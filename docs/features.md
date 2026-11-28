@@ -22,6 +22,9 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | Floats, `f32` and `f64` | [tour](tour.md#floats), [verifier](verifier.md#floats) | [floats](../tests/verify/floats.pia) |
 | Floats as reals: `to_real`, `finite`, `eps`, `tiny` and rounding error | [tour](tour.md#floats), [verifier](verifier.md#floats-as-reals) | [float_reals](../tests/verify/float_reals.pia) |
 | Error bounds of long sums and dot products (`Pia.Float.Error`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_error_use](../tests/std/float_error_use.pia) |
+| `exp` on `f32` for `x <= 0`, proved finite and in `[0, 1]` (`Pia.Float.Exp`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_exp](../tests/std/float_exp.pia) |
+| softmax summing to within 5γₙ of 1, SiLU and rmsnorm, proved finite and bounded (`Pia.Float.Nn`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_nn](../tests/std/float_nn.pia) |
+| Error bounds of matrix-vector products, one opaque fact per row (`Pia.Float.Matvec`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_matvec](../tests/std/float_matvec.pia) |
 | Licensed reassociation and FMA, `@fp(reassoc, contract)` | [tour](tour.md#licensed-reassociation-and-fma), [codegen](codegen.md) | [fp_licence](../tests/verify/fp_licence.pia) |
 
 ## Contracts and proofs
@@ -54,6 +57,8 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | --- | --- | --- |
 | Theories: sorts, abstract functions, axioms and triggers | [theories](theories.md), [verifier](verifier.md#theories) | [theory_lip](../tests/verify/theory_lip.pia), [theory_closure](../tests/verify/theory_closure.pia) |
 | Models, which prove a theory's axioms | [theories](theories.md#writing-a-theory) | [models](../tests/verify/models.pia), [model_check](../tests/verify/model_check.pia) |
+| Type-level metaprograms over `usize` and the target: `target_value`, value arguments computed by a metaprogram, and constraints on a generic type's arguments | [meta](meta.md#type-level-metaprograms), [ADR 0087](adr/0087-simd-vectors-as-a-library-type.md) | [target_queries](../tests/verify/target_queries.pia), [target_query_errors](../tests/irgen/target_query_errors.pia) |
+| Theories across modules: `let theory T` in an interface, `@modelled` and `@trusted` artifacts, `import ... trusting` | [theories](theories.md#theories-across-modules), [ADR 0088](adr/0088-theories-cross-module-boundaries.md) | [theories](../tests/modules/theories.pia), [theory_trust_errors](../tests/modules/theory_trust_errors.pia), [theory_export_errors](../tests/modules/theory_export_errors.pia) |
 | Consistency of trusted theories | [verifier](verifier.md#theories) | [trust_checks](../tests/verify/trust_checks.pia) |
 | Theories built by metaprograms, such as `machine` | [theories](theories.md#state-machines), [meta](meta.md#theory-building-metaprograms) | [machine](../tests/verify/machine.pia) |
 | The target as a theory, and `@target(m)` items | [theories](theories.md#the-target), [ADR 0049](adr/0049-targets-are-theories.md) | [target](../tests/verify/target.pia), [target_items](../tests/verify/target_items.pia), [target_theory](../tests/verify/target_theory.pia) |
