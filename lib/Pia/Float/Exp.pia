@@ -9,15 +9,24 @@
    exp x, relative, plus 2^-149, absolute, below f32's normals. The real
    exp is the theory RealExp, whose Lean model is Mathlib's Real.exp, so
    nothing of it is trusted (ExpProofs.lean, ADR 0061). The interface
-   gives the range, finite, in [0, 1] and at least 0.25 for x >= -0.34,
-   since interfaces do not carry theories yet. *)
+   exports RealExp, modelled, with the spec functions its axioms name
+   (ADR 0088), and states exp's error against RealExp.rexp, as well as
+   its range: finite, in [0, 1] and at least 0.25 for x >= -0.34. *)
 module Pia.Float.Exp : Exp
 
 interface Exp = sig
+  let spec rabs : (x : real) -> real
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let spec t7 : (r : real) -> real
+  let spec bit_f : (k : int) -> (b : int) -> (c : real) -> real
+  let spec bit_r : (k : int) -> (b : int) -> int
+  let spec scaled : (v : real) -> (n : int) -> real
+  let theory RealExp
   let exp : (x : f32) -> f32
     requires finite x && x <= 0.0
     ensures finite result && 0.0 <= to_real result && to_real result <= 1.0
     ensures -0.34 <= to_real x ==> 0.25 <= to_real result
+    ensures near (to_real result) (RealExp.rexp (to_real x)) (1.0e-7 * RealExp.rexp (to_real x) + 2.0 * tiny f32)
 end
 
 (* |x| and |x - c| <= b, over reals. *)

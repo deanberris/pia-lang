@@ -1,7 +1,8 @@
 (* Pia.Float.Exp (ADR 0067, X2): every goal of the module is proved, among
    them exp's error against the real exp, and both of its lemmas given
    `by lean`, the model of RealExp and scaled_lin, are proved by their
-   receipts, so nothing is trusted. Its interface gives exp's range.
+   receipts, so nothing is trusted. Its interface exports RealExp,
+   modelled, and exp's error against it.
 // RUN: FileCheck %s < %S/../../lib/Pia/Float/exp.goals
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Float/Exp.pia
 // RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Float.Exp.Exp.piai
@@ -12,5 +13,6 @@
 // CHECK: proved: the Lean theorem 'ExpProofs.reals' proves 'reals' [lean]
 // CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
 // IFACE: module Pia.Float.Exp
+// IFACE: let theory RealExp @modelled
 // IFACE: let exp : (x : f32) -> f32
 *)

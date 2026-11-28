@@ -764,9 +764,12 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       continue;
     }
     std::string where = "'" + path + "'";
+    // An exported theory is a member too, so a contract that names its
+    // items, `T.f x`, names them through the module (ADR 0088).
     std::set<std::string> members;
     for (const NodePtr &k : iface->kids)
-      if (k->kind == N::SigVal || k->kind == N::SigType)
+      if (k->kind == N::SigVal || k->kind == N::SigType ||
+          k->kind == N::SigTheory)
         members.insert(k->text);
     // Shown types and concepts, which an inlined definition names through
     // the module; its calls find the module's functions by their own
