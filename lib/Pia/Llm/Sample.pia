@@ -1,0 +1,363 @@
+(* Pia.Llm.Sample: token sampling for llama2.c (ADR 0067, M3).
+
+   Ports run.c's sampler (Karpathy, MIT):
+   - xorshift64* PRNG (`xorshift_state`, `xorshift_u32`, `next_u32`,
+     `next_f32`), matching run.c bit for bit;
+   - `argmax`: greedy decoding, proved to return an index below `len xs`
+     whose entry is at least every other;
+   - `scale_temperature`: divides logits by temperature into a scratch
+     buffer, keeping every entry finite and within softmax's input bound;
+   - `sample_mult`: categorical draw from probabilities with a coin in
+     [0, 1), proved to return an index below `len probs` and to pick a
+     positive-probability token whenever one exists;
+   - `sample_topp`: nucleus (top-p) sampling with in-place heapsort
+     (descending by probability), handling `len probs = 1` and empty
+     cutoff sets safely by falling back to `argmax`, and preserving the
+     distribution's support;
+   - `sample`: full entry point matching run.c's `sample()`. *)
+module Pia.Llm.Sample : Sample
+
+import Pia.Float.Error.Error
+import Pia.Float.Nn.Nn
+
+interface Sample = sig
+  (** State of llama2.c's xorshift64* PRNG. *)
+  let rng = type { state : u64 }
+
+  (** A (probability, token index) pair for top-p (nucleus) sampling. *)
+  let prob_index = type { prob : f32; index : usize }
+
+  (** One xorshift64* state transition, matching run.c's random_u32. *)
+  let xorshift_state : (s : u64) -> u64
+
+  (** Output word of xorshift64* from an updated state. *)
+  let xorshift_u32 : (s : u64) -> u32
+
+  (** Advances r and returns a 32-bit unsigned value, matching run.c. *)
+  let next_u32 : (r : borrowed inout mutable rng) -> u32
+
+  (** Advances r and returns a float in [0, 1), matching run.c's random_f32. *)
+  let next_f32 : (r : borrowed inout mutable rng) -> f32
+    ensures finite result && 0.0 <= to_real result && to_real result < 1.0
+
+  (** Index of the largest element (greedy decoding, run.c's sample_argmax). *)
+  let argmax : (xs : [f32]) -> usize
+    requires len xs > 0
+    requires forall (i in 0..len xs). finite xs.[i]
+    ensures result < len xs
+    ensures forall (i in 0..len xs). to_real xs.[i] <= to_real xs.[result]
+
+  (** Scales logits by 1 / temperature into dst, keeping them finite and
+      within Pia.Float.Nn.softmax's input bound. *)
+  let scale_temperature : (dst : borrowed inout mutable [f32]) -> (logits : [f32]) -> (temperature : f32) -> unit
+    requires len dst = len logits && 0 < len logits && len logits <= 65536
+    requires finite temperature && 1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6
+    requires forall (i in 0..len logits). finite logits.[i] && Pia.Float.Error.near (to_real logits.[i]) 0.0 1.0e20
+    ensures forall (i in 0..len dst). finite dst.[i] && Pia.Float.Error.near (to_real dst.[i]) 0.0 1.0e30
+
+  (** Categorical draw from probabilities with coin in [0, 1), matching run.c's
+      sample_mult when every probability is positive and preserving the
+      distribution's support. *)
+  let sample_mult : (probs : [f32]) -> (coin : f32) -> usize
+    requires len probs > 0 && len probs <= 65536
+    requires finite coin && 0.0 <= to_real coin && to_real coin < 1.0
+    requires forall (i in 0..len probs). finite probs.[i] && 0.0 <= to_real probs.[i] && to_real probs.[i] <= 1.0
+    ensures result < len probs
+    ensures (exists (i in 0..len probs). to_real probs.[i] > 0.0) ==> to_real probs.[result] > 0.0
+
+  (** Nucleus (top-p) sampling, matching run.c's sample_topp with safe
+      handling of len probs = 1 and empty cutoff sets, and preserving the
+      distribution's support. *)
+  let sample_topp : (probs : [f32]) -> (topp : f32) -> (coin : f32) -> (buf : borrowed inout mutable [prob_index]) -> usize
+    requires len probs > 0 && len probs <= 65536 && len buf = len probs
+    requires finite topp && 0.0 < to_real topp && to_real topp <= 1.0
+    requires finite coin && 0.0 <= to_real coin && to_real coin < 1.0
+    requires forall (i in 0..len probs). finite probs.[i] && 0.0 <= to_real probs.[i] && to_real probs.[i] <= 1.0
+    ensures result < len probs
+    ensures (exists (i in 0..len probs). to_real probs.[i] > 0.0) ==> to_real probs.[result] > 0.0
+
+  (** Full sampler matching run.c's sample(): greedy argmax when
+      temperature = 0, otherwise temperature-scaled softmax followed by
+      multinomial or top-p draw using r. *)
+  let sample : (logits : [f32]) -> (scaled : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (buf : borrowed inout mutable [prob_index]) -> (temperature : f32) -> (topp : f32) -> (r : borrowed inout mutable rng) -> usize
+    requires len logits > 0 && len logits <= 65536
+    requires len scaled = len logits && len probs = len logits && len exp_buf = len logits && len buf = len logits
+    requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
+    requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
+    requires forall (i in 0..len logits). finite logits.[i] && Pia.Float.Error.near (to_real logits.[i]) 0.0 1.0e20
+    ensures result < len logits
+end
+
+let rng = type { state : u64 }
+
+let prob_index = type { prob : f32; index : usize }
+
+let xorshift_state (s : u64) : u64 @overflow(wrap)
+= let a : u64 = s ^ (s >> 12) in
+  let b : u64 = a ^ (a << 25) in
+  b ^ (b >> 27)
+
+let xorshift_u32 (s : u64) : u32 @overflow(wrap)
+= let prod : u64 = s * 0x2545F4914F6CDD1D in
+  prod >> 32
+
+let next_u32 (r : borrowed inout mutable rng) : u32
+= let s = xorshift_state r.state in
+  r.state <- s;
+  xorshift_u32 s
+
+let next_f32 (r : borrowed inout mutable rng) : f32
+= let u = next_u32 r in
+  let q : u32 = u >> 8 in
+  let x = f32 q / 16777216.0 in
+  if x < 0.0 then 0.0 else if x >= 1.0 then 0.99999994 else x
+
+let argmax (xs : [f32]) : usize
+= let best : mutable usize = 0 in
+  for i in 1..len xs
+    invariant best < i
+    invariant forall (k in 0..i). to_real xs.[k] <= to_real xs.[best]
+  do
+    if xs.[i] > xs.[best] then best <- i else ()
+  done;
+  best
+
+let scale_one (x : f32) (temperature : f32) : f32
+  requires finite x && Pia.Float.Error.near (to_real x) 0.0 1.0e20
+  requires finite temperature && 1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 1.0e30
+= x / temperature
+
+let scale_temperature (dst : borrowed inout mutable [f32]) (logits : [f32]) (temperature : f32) : unit
+= for i in 0..len logits
+    invariant forall (k in 0..i). finite dst.[k] && Pia.Float.Error.near (to_real dst.[k]) 0.0 1.0e30
+  do
+    dst.[i] <- scale_one logits.[i] temperature
+  done
+
+(* One CDF accumulation step, keeping the sum finite and bounded by 2 * (k + 1). *)
+let add_prob (cdf : f32) (p : f32) (k : int{0..65535}) : f32
+  requires finite cdf && 0.0 <= to_real cdf && to_real cdf <= 2.0 * real k
+  requires finite p && 0.0 <= to_real p && to_real p <= 1.0
+  ensures finite result && 0.0 <= to_real result && to_real result <= 2.0 * real (k + 1) && to_real result <= 131072.0
+= let s = cdf + p in
+  if s < 0.0 then 0.0 else s
+
+let sample_mult (probs : [f32]) (coin : f32) : usize
+= let n = len probs in
+  let cdf : mutable f32 = 0.0 in
+  let chosen : mutable usize = 0 in
+  let has_pos : mutable bool = false in
+  let found : mutable bool = false in
+  let i : mutable usize = 0 in
+  while i < n && found = false
+    invariant i <= n && chosen < n
+    invariant finite cdf && 0.0 <= to_real cdf && to_real cdf <= 2.0 * real i
+    invariant has_pos ==> to_real probs.[chosen] > 0.0
+    invariant found ==> to_real probs.[chosen] > 0.0
+    invariant (exists (q in 0..i). to_real probs.[q] > 0.0) ==> has_pos
+    decreases n - i
+  do
+    let p = probs.[i] in
+    if p > 0.0 then (
+      chosen <- i;
+      has_pos <- true;
+      cdf <- add_prob cdf p i;
+      if coin < cdf then found <- true else ()
+    ) else (
+      cdf <- add_prob cdf 0.0 i
+    );
+    i <- i + 1
+  done;
+  chosen
+
+(* Every entry in buf.[0..n0] names a positive-probability element of probs. *)
+let spec entries_valid (probs : [f32]) (buf : [prob_index]) (n0 : usize) : bool @opaque
+= n0 <= len buf &&
+  forall (k in 0..n0).
+    buf.[k].index < len probs &&
+    to_real buf.[k].prob = to_real probs.[buf.[k].index] &&
+    finite buf.[k].prob &&
+    0.0 < to_real buf.[k].prob &&
+    to_real buf.[k].prob <= 1.0
+
+let lemma entries_empty (probs : [f32]) (buf : [prob_index]) : unit
+  ensures entries_valid probs buf 0
+  with entries_valid
+= ()
+
+let push_entry (probs : [f32]) (buf : borrowed inout mutable [prob_index]) (n0 : usize) (idx : usize) (p : f32) : unit
+  requires n0 < len buf && idx < len probs
+  requires to_real p = to_real probs.[idx] && finite p && 0.0 < to_real p && to_real p <= 1.0
+  requires entries_valid probs buf n0
+  ensures entries_valid probs buf (n0 + 1)
+  with entries_valid
+= buf.[n0] <- { prob = p; index = idx }
+
+let swap_pi (probs : [f32]) (buf : borrowed inout mutable [prob_index]) (n0 : usize) (i : usize) (j : usize) : unit
+  requires n0 <= len buf && i < n0 && j < n0
+  requires entries_valid probs buf n0
+  ensures entries_valid probs buf n0
+  with entries_valid
+= let t = buf.[i] in
+  buf.[i] <- buf.[j];
+  buf.[j] <- t
+
+(* Min-heap sift-down on buf.[0..heap_len] by prob, so extracting the
+   minimum to the end leaves buf.[0..n0] sorted descending by prob. *)
+let sift_down (probs : [f32]) (buf : borrowed inout mutable [prob_index]) (n0 : usize) (heap_len : int{0..65536}) (start : usize) : unit
+  requires n0 <= len buf && heap_len <= n0 && start < heap_len
+  requires entries_valid probs buf n0
+  ensures entries_valid probs buf n0
+= let cur : mutable usize = start in
+  let done_sift : mutable bool = false in
+  while done_sift = false
+    invariant cur <= heap_len
+    invariant done_sift = false ==> cur < heap_len
+    invariant entries_valid probs buf n0
+    decreases heap_len - cur
+  do
+    let left : usize = cur * 2 + 1 in
+    if left >= heap_len then (
+      done_sift <- true;
+      cur <- heap_len
+    ) else (
+      let smallest : mutable usize = cur in
+      if buf.[left].prob < buf.[smallest].prob then smallest <- left else ();
+      let right : usize = left + 1 in
+      if right < heap_len && buf.[right].prob < buf.[smallest].prob then
+        smallest <- right
+      else ();
+      if smallest = cur then (
+        done_sift <- true;
+        cur <- heap_len
+      ) else (
+        let cur_idx = cur in
+        let sm_idx = smallest in
+        swap_pi probs buf n0 cur_idx sm_idx;
+        cur <- sm_idx
+      )
+    )
+  done
+
+(* In-place heapsort of buf.[0..n0] into descending order by prob. *)
+let sort_desc (probs : [f32]) (buf : borrowed inout mutable [prob_index]) (n0 : int{0..65536}) : unit
+  requires n0 <= len buf
+  requires entries_valid probs buf n0
+  ensures entries_valid probs buf n0
+= if n0 <= 1 then ()
+  else (
+    let start : mutable usize = n0 / 2 in
+    while start > 0
+      invariant start <= n0 / 2
+      invariant entries_valid probs buf n0
+      decreases start
+    do
+      start <- start - 1;
+      sift_down probs buf n0 n0 start
+    done;
+    let end_idx : mutable usize = n0 - 1 in
+    while end_idx > 0
+      invariant end_idx < n0
+      invariant entries_valid probs buf n0
+      decreases end_idx
+    do
+      swap_pi probs buf n0 0 end_idx;
+      sift_down probs buf n0 end_idx 0;
+      end_idx <- end_idx - 1
+    done
+  )
+
+let lemma entry_at (probs : [f32]) (buf : [prob_index]) (n0 : usize) (k : usize) : unit
+  requires entries_valid probs buf n0 && k < n0
+  ensures buf.[k].index < len probs
+  ensures to_real buf.[k].prob = to_real probs.[buf.[k].index]
+  ensures finite buf.[k].prob && 0.0 < to_real buf.[k].prob && to_real buf.[k].prob <= 1.0
+  with entries_valid
+= ()
+
+let cutoff_of (topp : f32) (n : int{2..65536}) : f32
+  requires finite topp && 0.0 < to_real topp && to_real topp <= 1.0
+  ensures finite result
+= let nu : u32 = n in
+  let d : u32 = nu - 1 in
+  (1.0 - topp) / f32 d
+
+let scale_coin (coin : f32) (cum : f32) : f32
+  requires finite coin && 0.0 <= to_real coin && to_real coin < 1.0
+  requires finite cum && 0.0 <= to_real cum && to_real cum <= 131072.0
+  ensures finite result
+= coin * cum
+
+let sample_topp (probs : [f32]) (topp : f32) (coin : f32) (buf : borrowed inout mutable [prob_index]) : usize
+= let n = len probs in
+  if n = 1 then 0
+  else (
+    let cutoff = cutoff_of topp n in
+    entries_empty probs buf;
+    let n0 : mutable usize = 0 in
+    for i in 0..n
+      invariant n0 <= i
+      invariant entries_valid probs buf n0
+    do
+      let p = probs.[i] in
+      if p >= cutoff && p > 0.0 then (
+        push_entry probs buf n0 i p;
+        n0 <- n0 + 1
+      ) else ()
+    done;
+    if n0 = 0 then argmax probs
+    else (
+      sort_desc probs buf n0;
+      let cum : mutable f32 = 0.0 in
+      let last_idx : mutable usize = n0 - 1 in
+      let i : mutable usize = 0 in
+      let stop : mutable bool = false in
+      while i < n0 && stop = false
+        invariant i <= n0 && last_idx < n0
+        invariant finite cum && 0.0 <= to_real cum && to_real cum <= 2.0 * real i && to_real cum <= 131072.0
+        decreases n0 - i
+      do
+        entry_at probs buf n0 i;
+        cum <- add_prob cum buf.[i].prob i;
+        if cum > topp then (
+          last_idx <- i;
+          stop <- true
+        ) else ();
+        i <- i + 1
+      done;
+      let r = scale_coin coin cum in
+      entry_at probs buf n0 last_idx;
+      let cdf : mutable f32 = 0.0 in
+      let chosen : mutable usize = buf.[last_idx].index in
+      let found : mutable bool = false in
+      let k : mutable usize = 0 in
+      while k <= last_idx && found = false
+        invariant k <= last_idx + 1 && chosen < n && to_real probs.[chosen] > 0.0
+        invariant finite cdf && 0.0 <= to_real cdf && to_real cdf <= 2.0 * real k
+        decreases last_idx + 1 - k
+      do
+        entry_at probs buf n0 k;
+        cdf <- add_prob cdf buf.[k].prob k;
+        if r < cdf then (
+          chosen <- buf.[k].index;
+          found <- true
+        ) else ();
+        k <- k + 1
+      done;
+      chosen
+    )
+  )
+
+let sample (logits : [f32]) (scaled : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (buf : borrowed inout mutable [prob_index]) (temperature : f32) (topp : f32) (r : borrowed inout mutable rng) : usize
+= if temperature = 0.0 then
+    argmax logits
+  else (
+    scale_temperature scaled logits temperature;
+    Pia.Float.Nn.softmax probs exp_buf scaled;
+    let coin = next_f32 r in
+    if topp <= 0.0 || topp >= 1.0 then
+      sample_mult probs coin
+    else
+      sample_topp probs topp coin buf
+  )

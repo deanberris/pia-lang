@@ -1,0 +1,27 @@
+(* Pia.Llm.Sample (ADR 0067, M3): every goal of the sampler is proved with
+   nothing accepted unproved, and its interface exports the PRNG, argmax,
+   temperature scaling, multinomial and top-p samplers and their contracts.
+// RUN: mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Llm/Sample.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Llm.Sample.Sample.piai
+// RUN: FileCheck %s < %S/../../lib/Pia/Llm/sample.goals
+*)
+
+(*
+// CHECK-NOT: warning
+// CHECK-NOT: failed
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+*)
+
+(*
+// IFACE:      {{^}}module Pia.Llm.Sample{{$}}
+// IFACE-NEXT: {{^}}interface Sample = sig{{$}}
+// IFACE:      {{^}}  let next_u32 :
+// IFACE:      {{^}}  let next_f32 :
+// IFACE:      {{^}}  let argmax :
+// IFACE:      {{^}}  let scale_temperature :
+// IFACE:      {{^}}  let sample_mult :
+// IFACE:      {{^}}  let sample_topp :
+// IFACE:      {{^}}  let sample :
+// IFACE:      {{^}}end{{$}}
+*)
