@@ -1,0 +1,120 @@
+(* examples/llm/stories.pia: C-callable driver for the proved Llama 2
+   inference engine (ADR 0067, M4). Ties Pia.Llm.Llama, Pia.Llm.Sample,
+   and Pia.Format.Safetensors together. Tokenization and detokenization
+   live in stories_tok.pia. *)
+module Stories : StoriesApi
+
+import Pia.Float.Error.Error
+import Pia.Format.Safetensors.Safetensors as ST
+import Pia.Text.Json.Spec.Grammar as Spec
+import Pia.Text.Json.Read.Reader as J
+import Pia.Llm.Sample.Sample as S
+import Pia.Llm.Llama.Llama as L
+
+interface StoriesApi @abi(c) = sig
+  (** Parses the safetensors header and writes the 8 config fields
+      [dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len,
+      shared_classifier] into out_cfg.[0..8]. Returns 0 on success. *)
+  let pia_stories_inspect : (model_file : [u8]) -> (ts : borrowed inout mutable [ST.tensor]) -> (out_cfg : borrowed inout mutable [u64]) -> i32
+
+  (** Parses safetensors, validates and loads all weights, verifies every
+      prompt token is in range, and runs proved Llama generation for up to
+      steps tokens, writing the emitted token count to out_n.[0]. Returns 0
+      on success or a negative error code. *)
+  let pia_stories_generate : (model_file : [u8]) -> (prompt_tokens : [u32]) -> (n_prompt : usize) -> (steps : usize) -> (temperature : f32) -> (topp : f32) -> (seed : u64) -> (ts : borrowed inout mutable [ST.tensor]) -> (tok_emb : borrowed inout mutable [f32]) -> (rms_att : borrowed inout mutable [f32]) -> (wq : borrowed inout mutable [f32]) -> (wk : borrowed inout mutable [f32]) -> (wv : borrowed inout mutable [f32]) -> (wo : borrowed inout mutable [f32]) -> (rms_ffn : borrowed inout mutable [f32]) -> (w1 : borrowed inout mutable [f32]) -> (w2 : borrowed inout mutable [f32]) -> (w3 : borrowed inout mutable [f32]) -> (rms_final : borrowed inout mutable [f32]) -> (wcls : borrowed inout mutable [f32]) -> (x : borrowed inout mutable [f32]) -> (xb : borrowed inout mutable [f32]) -> (xb2 : borrowed inout mutable [f32]) -> (hb : borrowed inout mutable [f32]) -> (hb2 : borrowed inout mutable [f32]) -> (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (v : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (key_cache : borrowed inout mutable [f32]) -> (value_cache : borrowed inout mutable [f32]) -> (logits : borrowed inout mutable [f32]) -> (sample_scaled : borrowed inout mutable [f32]) -> (sample_probs : borrowed inout mutable [f32]) -> (sample_exp : borrowed inout mutable [f32]) -> (sample_buf : borrowed inout mutable [S.prob_index]) -> (out_tokens : borrowed inout mutable [u32]) -> (out_n : borrowed inout mutable [u64]) -> i32
+
+  (** Loads a safetensors model into weight buffers and runs a forward pass
+      sequence over tokens.[0..n_steps], writing the final step's logits into
+      logits. Used by the differential test against llama2.c's run.c. *)
+  let pia_stories_logits : (model_file : [u8]) -> (tokens : [u32]) -> (n_steps : usize) -> (ts : borrowed inout mutable [ST.tensor]) -> (tok_emb : borrowed inout mutable [f32]) -> (rms_att : borrowed inout mutable [f32]) -> (wq : borrowed inout mutable [f32]) -> (wk : borrowed inout mutable [f32]) -> (wv : borrowed inout mutable [f32]) -> (wo : borrowed inout mutable [f32]) -> (rms_ffn : borrowed inout mutable [f32]) -> (w1 : borrowed inout mutable [f32]) -> (w2 : borrowed inout mutable [f32]) -> (w3 : borrowed inout mutable [f32]) -> (rms_final : borrowed inout mutable [f32]) -> (wcls : borrowed inout mutable [f32]) -> (x : borrowed inout mutable [f32]) -> (xb : borrowed inout mutable [f32]) -> (xb2 : borrowed inout mutable [f32]) -> (hb : borrowed inout mutable [f32]) -> (hb2 : borrowed inout mutable [f32]) -> (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (v : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (key_cache : borrowed inout mutable [f32]) -> (value_cache : borrowed inout mutable [f32]) -> (logits : borrowed inout mutable [f32]) -> i32
+end
+
+let err_code (e : L.llama_error) : i32
+= match e with
+  | BadSafetensors -> -1
+  | MissingMetadata -> -2
+  | BadConfig -> -3
+  | MissingTensor -> -4
+  | BadTensorShape -> -5
+  | BadWeightValue -> -6
+  | BadBufferSize -> -7
+  | ActivationOverflow -> -8
+
+let pia_stories_inspect (model_file : [u8]) (ts : borrowed inout mutable [ST.tensor]) (out_cfg : borrowed inout mutable [u64]) : i32
+= if len out_cfg < 8 then -7
+  else (
+    match L.parse_config model_file ts with
+    | Err e -> err_code e
+    | Ok pm ->
+        out_cfg.[0] <- pm.cfg.dim;
+        out_cfg.[1] <- pm.cfg.hidden_dim;
+        out_cfg.[2] <- pm.cfg.n_layers;
+        out_cfg.[3] <- pm.cfg.n_heads;
+        out_cfg.[4] <- pm.cfg.n_kv_heads;
+        out_cfg.[5] <- pm.cfg.vocab_size;
+        out_cfg.[6] <- pm.cfg.seq_len;
+        out_cfg.[7] <- (if pm.cfg.shared_classifier then 1 else 0);
+        0)
+
+let tokens_in_vocab (tokens : [u32]) (n : usize) (vocab_size : usize) : bool
+  requires n <= len tokens
+  ensures result ==> forall (i in 0..n). tokens.[i] < vocab_size
+= let ok : mutable bool = true in
+  for i in 0..n
+    invariant ok ==> forall (j in 0..i). tokens.[j] < vocab_size
+  do
+    if tokens.[i] >= vocab_size then ok <- false else ()
+  done;
+  ok
+
+let pia_stories_generate (model_file : [u8]) (prompt_tokens : [u32]) (n_prompt : usize) (steps : usize) (temperature : f32) (topp : f32) (seed : u64) (ts : borrowed inout mutable [ST.tensor]) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) (sample_scaled : borrowed inout mutable [f32]) (sample_probs : borrowed inout mutable [f32]) (sample_exp : borrowed inout mutable [f32]) (sample_buf : borrowed inout mutable [S.prob_index]) (out_tokens : borrowed inout mutable [u32]) (out_n : borrowed inout mutable [u64]) : i32
+= if len out_n < 1 then -7
+  else if n_prompt = 0 || n_prompt > len prompt_tokens then -7
+  else if (temperature = 0.0 || (temperature >= 2.0e-6 && temperature <= 5.0e5)) = false then -9
+  else if (topp >= 0.0 && topp <= 1.0) = false then -9
+  else (
+    match L.parse_config model_file ts with
+    | Err e -> err_code e
+    | Ok pm ->
+        let cfg = pm.cfg in
+        if steps = 0 || steps > cfg.seq_len || steps > len out_tokens then -7
+        else if len sample_scaled <> cfg.vocab_size || len sample_probs <> cfg.vocab_size || len sample_exp <> cfg.vocab_size || len sample_buf <> cfg.vocab_size then -7
+        else if tokens_in_vocab prompt_tokens n_prompt cfg.vocab_size = false then -10
+        else (
+          match L.load_weights model_file ts pm.layout.count cfg tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls with
+          | Err e -> err_code e
+          | Ok ->
+              let rng : mutable S.rng = { state = seed } in
+              match L.generate cfg prompt_tokens n_prompt steps temperature topp rng tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits sample_scaled sample_probs sample_exp sample_buf out_tokens with
+              | Err e -> err_code e
+              | Ok n_emitted ->
+                  out_n.[0] <- n_emitted;
+                  0))
+
+let pia_stories_logits (model_file : [u8]) (tokens : [u32]) (n_steps : usize) (ts : borrowed inout mutable [ST.tensor]) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) : i32
+= match L.parse_config model_file ts with
+  | Err e -> err_code e
+  | Ok pm ->
+      let cfg = pm.cfg in
+      if n_steps = 0 || n_steps > len tokens || n_steps > cfg.seq_len then -7
+      else if tokens_in_vocab tokens n_steps cfg.vocab_size = false then -9
+      else (
+        match L.load_weights model_file ts pm.layout.count cfg tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls with
+        | Err e -> err_code e
+        | Ok ->
+            L.zero_cache key_cache 2.1e11;
+            L.zero_cache value_cache 1.0e11;
+            let err_flag : mutable bool = false in
+            let err_val : mutable i32 = 0 in
+            for pos in 0..n_steps
+              invariant L.bounded_vec key_cache 2.1e11
+              invariant L.bounded_vec value_cache 1.0e11
+            do
+              if err_flag = false then (
+                let tok : usize = tokens.[pos] in
+                match L.forward cfg tok pos tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits with
+                | Ok -> ()
+                | Err e -> err_flag <- true; err_val <- err_code e
+              ) else ()
+            done;
+            if err_flag then err_val else 0)

@@ -9,6 +9,7 @@ package(default_visibility = ["//visibility:public"])
 
 # Its tests read the source, to prove it and to write its interfaces.
 exports_files([
+    "Llama.pia",
     "Sample.pia",
     "Tokenizer.pia",
 ])
@@ -32,5 +33,23 @@ pia_library(
     deps = [
         "//lib/Pia/Float:error",
         "//lib/Pia/Float:nn",
+    ],
+)
+
+# Llama 2 transformer inference engine (ADR 0067, M4): safetensors config
+# and weight loading, full forward pass, and autoregressive generation.
+pia_library(
+    name = "llama",
+    src = "Llama.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":sample",
+        "//lib/Pia/Float:attention",
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Float:matvec",
+        "//lib/Pia/Float:nn",
+        "//lib/Pia/Format:safetensors",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:spec",
     ],
 )

@@ -1,0 +1,1105 @@
+(* Pia.Llm.Llama: the Llama 2 transformer inference engine (ADR 0067, M4),
+   porting llama2.c's run.c (Karpathy, MIT) over the proved standard
+   library kernels:
+   - Pia.Format.Safetensors + Pia.Text.Json.Read for checkpoint loading
+     and load-time shape/dtype/finiteness/magnitude validation;
+   - Pia.Float.Nn (rmsnorm, silu, softmax);
+   - Pia.Float.Matvec (Q/K/V/O, SwiGLU FFN w1/w2/w3, and classifier);
+   - Pia.Float.Attention (RoPE, KV cache store, and GQA attention);
+   - Pia.Llm.Sample (greedy argmax, temperature, multinomial, top-p).
+
+   What is proved (0 failed, 0 skipped, 0 trusted items):
+   - parse_config and load_weights are total: any truncated, malformed,
+     wrong-shape, non-F32, NaN, infinite, or out-of-range checkpoint
+     returns an explicit Err without crashing or out-of-bounds access.
+   - forward checks every intermediate activation bound without altering
+     any value, proves every buffer index and slice in bounds, proves
+     every kernel precondition, and on Ok () guarantees every output
+     logit is finite and within 1e20 of 0 (satisfying Sample.sample).
+   - generate proves every emitted token id is below cfg.vocab_size. *)
+module Pia.Llm.Llama : Llama
+
+import Pia.Float.Error.Error
+import Pia.Float.Matvec.Matvec
+import Pia.Float.Nn.Nn
+import Pia.Float.Attention.Attention
+import Pia.Format.Safetensors.Safetensors as ST
+import Pia.Text.Json.Spec.Grammar as Spec
+import Pia.Text.Json.Read.Reader as J
+import Pia.Llm.Sample.Sample as S
+
+interface Llama = sig
+  (** Llama 2 model hyperparameters from safetensors __metadata__. *)
+  let config = type {
+    dim : usize;
+    hidden_dim : usize;
+    n_layers : usize;
+    n_heads : usize;
+    n_kv_heads : usize;
+    vocab_size : usize;
+    seq_len : usize;
+    shared_classifier : bool
+  }
+
+  (** Parsed safetensors header together with its validated model config. *)
+  let parsed_model = type { cfg : config; layout : Pia.Format.Safetensors.layout }
+
+  (** What checkpoint loading or inference can refuse. *)
+  let llama_error = type
+    | BadSafetensors
+    | MissingMetadata
+    | BadConfig
+    | MissingTensor
+    | BadTensorShape
+    | BadWeightValue
+    | BadBufferSize
+    | ActivationOverflow
+
+  (** Whether cfg satisfies all Llama geometry constraints (dim, hidden_dim,
+      vocab_size, seq_len in 1..65536; n_layers in 1..64; even head_size >= 2;
+      n_heads divisible by n_kv_heads). *)
+  let spec valid_config : (c : config) -> bool
+
+  (** Every element of xs is finite and within b of 0. Opaque so callers
+      carry one fact per buffer instead of 12 quantified invariants. *)
+  let spec bounded_vec : (xs : [f32]) -> (b : real) -> bool
+
+  (** Parses a safetensors checkpoint header and validates its __metadata__
+      as a Llama config. *)
+  let parse_config : (file : [u8]) -> (ts : borrowed inout mutable [Pia.Format.Safetensors.tensor]) -> result parsed_model llama_error
+    ensures (match result with
+      | Ok pm -> valid_config pm.cfg
+                 && pm.layout.count <= len ts && 8 <= pm.layout.data && pm.layout.data <= len file
+                 && (forall (j in 0..pm.layout.count). Pia.Format.Safetensors.placed (len file) pm.layout.data ts.[j])
+      | Err _ -> true)
+
+  (** Loads one F32 tensor by name from a parsed safetensors file into dst,
+      verifying dtype = F32, exact element count = len dst, finiteness, and
+      |w| <= 100.0 for every weight. *)
+  let load_tensor : (file : [u8]) -> (ts : [Pia.Format.Safetensors.tensor]) -> (count : usize) -> (name : [u8]) -> (dst : borrowed inout mutable [f32]) -> result unit llama_error
+    requires count <= len ts
+    requires forall (j in 0..count). Pia.Format.Safetensors.within (len file) ts.[j]
+    ensures (match result with
+      | Ok -> bounded_vec dst 100.0
+      | Err _ -> true)
+
+  (** Loads all weights of a Llama checkpoint (tools/llm/export.py layout)
+      into caller-provided buffers, verifying every shape, dtype and weight
+      bound (|w| <= 100.0). When cfg.shared_classifier is true, wcls is
+      populated with tok_embeddings.weight. *)
+  let load_weights : (file : [u8]) -> (ts : [Pia.Format.Safetensors.tensor]) -> (count : usize) -> (cfg : config) -> (tok_emb : borrowed inout mutable [f32]) -> (rms_att : borrowed inout mutable [f32]) -> (wq : borrowed inout mutable [f32]) -> (wk : borrowed inout mutable [f32]) -> (wv : borrowed inout mutable [f32]) -> (wo : borrowed inout mutable [f32]) -> (rms_ffn : borrowed inout mutable [f32]) -> (w1 : borrowed inout mutable [f32]) -> (w2 : borrowed inout mutable [f32]) -> (w3 : borrowed inout mutable [f32]) -> (rms_final : borrowed inout mutable [f32]) -> (wcls : borrowed inout mutable [f32]) -> result unit llama_error
+    requires valid_config cfg && count <= len ts
+    requires forall (j in 0..count). Pia.Format.Safetensors.within (len file) ts.[j]
+    ensures (match result with
+      | Ok ->
+          bounded_vec tok_emb 100.0 && bounded_vec rms_att 100.0
+          && bounded_vec wq 100.0 && bounded_vec wk 100.0
+          && bounded_vec wv 100.0 && bounded_vec wo 100.0
+          && bounded_vec rms_ffn 100.0 && bounded_vec w1 100.0
+          && bounded_vec w2 100.0 && bounded_vec w3 100.0
+          && bounded_vec rms_final 100.0 && bounded_vec wcls 100.0
+      | Err _ -> true)
+
+  (** Zeroes a KV cache buffer, establishing the cache magnitude bound. *)
+  let zero_cache : (cache : borrowed inout mutable [f32]) -> (b : real) -> unit
+    requires 0.0 <= b
+    ensures bounded_vec cache b
+
+  (** Runs one transformer forward pass for `token` at `pos`, updating
+      key_cache and value_cache and writing logits.[0..cfg.vocab_size].
+      Every buffer size is checked; on Ok () every logit is finite and
+      within 1e20 of 0, ready for Pia.Llm.Sample.sample. *)
+  let forward : (cfg : config) -> (token : usize) -> (pos : usize) -> (tok_emb : [f32]) -> (rms_att : [f32]) -> (wq : [f32]) -> (wk : [f32]) -> (wv : [f32]) -> (wo : [f32]) -> (rms_ffn : [f32]) -> (w1 : [f32]) -> (w2 : [f32]) -> (w3 : [f32]) -> (rms_final : [f32]) -> (wcls : [f32]) -> (x : borrowed inout mutable [f32]) -> (xb : borrowed inout mutable [f32]) -> (xb2 : borrowed inout mutable [f32]) -> (hb : borrowed inout mutable [f32]) -> (hb2 : borrowed inout mutable [f32]) -> (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (v : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (key_cache : borrowed inout mutable [f32]) -> (value_cache : borrowed inout mutable [f32]) -> (logits : borrowed inout mutable [f32]) -> result unit llama_error
+    requires valid_config cfg && token < cfg.vocab_size && pos < cfg.seq_len
+    requires bounded_vec tok_emb 100.0 && bounded_vec rms_att 100.0
+    requires bounded_vec wq 100.0 && bounded_vec wk 100.0 && bounded_vec wv 100.0 && bounded_vec wo 100.0
+    requires bounded_vec rms_ffn 100.0 && bounded_vec w1 100.0 && bounded_vec w2 100.0 && bounded_vec w3 100.0
+    requires bounded_vec rms_final 100.0 && bounded_vec wcls 100.0
+    requires bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+    ensures bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+    ensures (match result with
+      | Ok -> len logits = cfg.vocab_size && bounded_vec logits 1.0e20
+      | Err _ -> true)
+
+  (** Autoregressive generation loop matching llama2.c's generate():
+      consumes prompt.[0..n_prompt] (typically starting with BOS = 1) and
+      emits up to steps tokens into out_tokens, returning the count written.
+      Every emitted token id is proved < cfg.vocab_size. *)
+  let generate : (cfg : config) -> (prompt : [u32]) -> (n_prompt : usize) -> (steps : usize) -> (temperature : f32) -> (topp : f32) -> (r : borrowed inout mutable Pia.Llm.Sample.rng) -> (tok_emb : [f32]) -> (rms_att : [f32]) -> (wq : [f32]) -> (wk : [f32]) -> (wv : [f32]) -> (wo : [f32]) -> (rms_ffn : [f32]) -> (w1 : [f32]) -> (w2 : [f32]) -> (w3 : [f32]) -> (rms_final : [f32]) -> (wcls : [f32]) -> (x : borrowed inout mutable [f32]) -> (xb : borrowed inout mutable [f32]) -> (xb2 : borrowed inout mutable [f32]) -> (hb : borrowed inout mutable [f32]) -> (hb2 : borrowed inout mutable [f32]) -> (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (v : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (key_cache : borrowed inout mutable [f32]) -> (value_cache : borrowed inout mutable [f32]) -> (logits : borrowed inout mutable [f32]) -> (sample_scaled : borrowed inout mutable [f32]) -> (sample_probs : borrowed inout mutable [f32]) -> (sample_exp : borrowed inout mutable [f32]) -> (sample_buf : borrowed inout mutable [Pia.Llm.Sample.prob_index]) -> (out_tokens : borrowed inout mutable [u32]) -> result usize llama_error
+    requires valid_config cfg && 0 < n_prompt && n_prompt <= len prompt
+    requires forall (i in 0..n_prompt). prompt.[i] < cfg.vocab_size
+    requires 0 < steps && steps <= cfg.seq_len && steps <= len out_tokens
+    requires len sample_scaled = cfg.vocab_size && len sample_probs = cfg.vocab_size && len sample_exp = cfg.vocab_size && len sample_buf = cfg.vocab_size
+    requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
+    requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
+    requires bounded_vec tok_emb 100.0 && bounded_vec rms_att 100.0
+    requires bounded_vec wq 100.0 && bounded_vec wk 100.0 && bounded_vec wv 100.0 && bounded_vec wo 100.0
+    requires bounded_vec rms_ffn 100.0 && bounded_vec w1 100.0 && bounded_vec w2 100.0 && bounded_vec w3 100.0
+    requires bounded_vec rms_final 100.0 && bounded_vec wcls 100.0
+    ensures (match result with
+      | Ok n -> n <= steps && (forall (i in 0..n). out_tokens.[i] < cfg.vocab_size)
+      | Err _ -> true)
+end
+
+let config = type {
+  dim : usize;
+  hidden_dim : usize;
+  n_layers : usize;
+  n_heads : usize;
+  n_kv_heads : usize;
+  vocab_size : usize;
+  seq_len : usize;
+  shared_classifier : bool
+}
+
+let parsed_model = type { cfg : config; layout : ST.layout }
+
+let llama_error = type
+  | BadSafetensors
+  | MissingMetadata
+  | BadConfig
+  | MissingTensor
+  | BadTensorShape
+  | BadWeightValue
+  | BadBufferSize
+  | ActivationOverflow
+
+let spec valid_config (c : config) : bool @opaque
+= if 0 < c.dim && c.dim <= 65536
+     && 0 < c.hidden_dim && c.hidden_dim <= 65536
+     && 0 < c.n_layers && c.n_layers <= 64
+     && 0 < c.n_kv_heads && c.n_kv_heads <= c.n_heads && c.n_heads <= 65536
+     && 0 < c.vocab_size && c.vocab_size <= 65536
+     && 0 < c.seq_len && c.seq_len <= 65536 then
+    c.n_heads % c.n_kv_heads = 0
+    && c.dim % c.n_heads = 0
+    && 2 <= c.dim / c.n_heads
+    && (c.dim / c.n_heads) % 2 = 0
+  else false
+
+let spec bounded_vec (xs : [f32]) (b : real) : bool @opaque
+= forall (i in 0..len xs). finite xs.[i] && Pia.Float.Error.near (to_real xs.[i]) 0.0 b
+
+let lemma bounded_sub (xs : [f32]) (lo : usize) (hi : usize) (b : real) : unit
+  requires lo <= hi && hi <= len xs && bounded_vec xs b
+  ensures bounded_vec (xs.[lo .. hi]) b
+  with bounded_vec
+= ()
+
+let lemma bounded_weaken (xs : [f32]) (b1 : real) (b2 : real) : unit
+  requires bounded_vec xs b1 && b1 <= b2
+  ensures bounded_vec xs b2
+  with bounded_vec
+= ()
+
+(* --- Config and Safetensors loading --- *)
+
+let key_dim : [u8; 3] = [100; 105; 109]
+let key_hidden_dim : [u8; 10] = [104; 105; 100; 100; 101; 110; 95; 100; 105; 109]
+let key_n_layers : [u8; 8] = [110; 95; 108; 97; 121; 101; 114; 115]
+let key_n_heads : [u8; 7] = [110; 95; 104; 101; 97; 100; 115]
+let key_n_kv_heads : [u8; 10] = [110; 95; 107; 118; 95; 104; 101; 97; 100; 115]
+let key_vocab_size : [u8; 10] = [118; 111; 99; 97; 98; 95; 115; 105; 122; 101]
+let key_seq_len : [u8; 7] = [115; 101; 113; 95; 108; 101; 110]
+let key_shared : [u8; 17] = [115; 104; 97; 114; 101; 100; 95; 99; 108; 97; 115; 115; 105; 102; 105; 101; 114]
+
+let bytes_eq (s : [u8]) (start : usize) (stop : usize) (pat : [u8]) : bool
+  requires start <= stop && stop <= len s
+= if stop - start <> len pat then false
+  else (
+    let seg = s.[start .. stop] in
+    let ok : mutable bool = true in
+    for i in 0..len pat do
+      if seg.[i] <> pat.[i] then ok <- false else ()
+    done;
+    ok)
+
+(* Parses a non-empty ASCII decimal integer in 0..65536 inside quotes s.[start..stop]. *)
+let parse_quoted_usize (s : [u8]) (start : usize) (stop : usize) : result usize llama_error
+  requires start <= stop && stop <= len s
+= if stop - start < 3 then Err BadConfig
+  else (
+    let n : usize = stop - start - 2 in
+    if n > 6 then Err BadConfig
+    else (
+      let acc : mutable usize = 0 in
+      let ok : mutable bool = true in
+      for i in 0..n
+        invariant acc <= 9999999
+      do
+        let b : u8 = s.[start + 1 + i] in
+        if b >= 48 && b <= 57 then (
+          let d : usize = b - 48 in
+          if acc <= 65536 then acc <- acc * 10 + d else ok <- false
+        ) else ok <- false
+      done;
+      if ok && acc <= 65536 then Ok acc else Err BadConfig))
+
+let check_config (c : config) : bool
+  ensures result ==> valid_config c
+  with valid_config
+= if 0 < c.dim && c.dim <= 65536
+     && 0 < c.hidden_dim && c.hidden_dim <= 65536
+     && 0 < c.n_layers && c.n_layers <= 64
+     && 0 < c.n_kv_heads && c.n_kv_heads <= c.n_heads && c.n_heads <= 65536
+     && 0 < c.vocab_size && c.vocab_size <= 65536
+     && 0 < c.seq_len && c.seq_len <= 65536 then
+    c.n_heads % c.n_kv_heads = 0
+    && c.dim % c.n_heads = 0
+    && 2 <= c.dim / c.n_heads
+    && (c.dim / c.n_heads) % 2 = 0
+  else false
+
+let meta_key_id (obj : [u8]) (kstart : usize) (kstop : usize) : int{0..8}
+  requires kstart <= kstop && kstop <= len obj
+= if kstop - kstart < 2 then 0
+  else (
+    let ks : usize = kstart + 1 in
+    let ke : usize = kstop - 1 in
+    if bytes_eq obj ks ke key_dim then 1
+    else if bytes_eq obj ks ke key_hidden_dim then 2
+    else if bytes_eq obj ks ke key_n_layers then 3
+    else if bytes_eq obj ks ke key_n_heads then 4
+    else if bytes_eq obj ks ke key_n_kv_heads then 5
+    else if bytes_eq obj ks ke key_vocab_size then 6
+    else if bytes_eq obj ks ke key_seq_len then 7
+    else if bytes_eq obj ks ke key_shared then 8
+    else 0)
+
+let meta_step = type { kid : int{0..8}; val_num : usize; next_pos : usize; more : bool; ok : bool }
+
+(* Reads one "key": "value" member from __metadata__ starting at pos,
+   always advancing next_pos > pos on ok = true so the caller's loop
+   measure is simply len obj - pos. *)
+let read_meta_member (obj : [u8]) (pos : usize) : meta_step
+  requires pos <= len obj
+  ensures result.next_pos <= len obj
+  ensures result.ok ==> result.next_pos > pos
+= match J.read_key obj pos with
+  | Err _ -> { kid = 0; val_num = 0; next_pos = len obj; more = false; ok = false }
+  | Ok k ->
+      match J.read_str obj k.next with
+      | Err _ -> { kid = 0; val_num = 0; next_pos = len obj; more = false; ok = false }
+      | Ok v ->
+          let kid = meta_key_id obj k.start k.stop in
+          let num_ok : mutable bool = true in
+          let num_val : mutable usize = 0 in
+          (if kid > 0 then (
+            match parse_quoted_usize obj v.start v.stop with
+            | Err _ -> num_ok <- false
+            | Ok x -> num_val <- x
+          ) else ());
+          match J.after_member obj v.stop with
+          | Err _ -> { kid = 0; val_num = 0; next_pos = len obj; more = false; ok = false }
+          | Ok sep ->
+              if num_ok = false || sep.next <= pos || sep.next > len obj then
+                { kid = 0; val_num = 0; next_pos = len obj; more = false; ok = false }
+              else
+                { kid = kid; val_num = num_val; next_pos = sep.next; more = sep.more; ok = true }
+
+let apply_meta_field (c : config) (kid : int{0..8}) (v : usize) : config
+= if kid = 1 then { dim = v; hidden_dim = c.hidden_dim; n_layers = c.n_layers; n_heads = c.n_heads; n_kv_heads = c.n_kv_heads; vocab_size = c.vocab_size; seq_len = c.seq_len; shared_classifier = c.shared_classifier }
+  else if kid = 2 then { dim = c.dim; hidden_dim = v; n_layers = c.n_layers; n_heads = c.n_heads; n_kv_heads = c.n_kv_heads; vocab_size = c.vocab_size; seq_len = c.seq_len; shared_classifier = c.shared_classifier }
+  else if kid = 3 then { dim = c.dim; hidden_dim = c.hidden_dim; n_layers = v; n_heads = c.n_heads; n_kv_heads = c.n_kv_heads; vocab_size = c.vocab_size; seq_len = c.seq_len; shared_classifier = c.shared_classifier }
+  else if kid = 4 then { dim = c.dim; hidden_dim = c.hidden_dim; n_layers = c.n_layers; n_heads = v; n_kv_heads = c.n_kv_heads; vocab_size = c.vocab_size; seq_len = c.seq_len; shared_classifier = c.shared_classifier }
+  else if kid = 5 then { dim = c.dim; hidden_dim = c.hidden_dim; n_layers = c.n_layers; n_heads = c.n_heads; n_kv_heads = v; vocab_size = c.vocab_size; seq_len = c.seq_len; shared_classifier = c.shared_classifier }
+  else if kid = 6 then { dim = c.dim; hidden_dim = c.hidden_dim; n_layers = c.n_layers; n_heads = c.n_heads; n_kv_heads = c.n_kv_heads; vocab_size = v; seq_len = c.seq_len; shared_classifier = c.shared_classifier }
+  else if kid = 7 then { dim = c.dim; hidden_dim = c.hidden_dim; n_layers = c.n_layers; n_heads = c.n_heads; n_kv_heads = c.n_kv_heads; vocab_size = c.vocab_size; seq_len = v; shared_classifier = c.shared_classifier }
+  else if kid = 8 then { dim = c.dim; hidden_dim = c.hidden_dim; n_layers = c.n_layers; n_heads = c.n_heads; n_kv_heads = c.n_kv_heads; vocab_size = c.vocab_size; seq_len = c.seq_len; shared_classifier = (v <> 0) }
+  else c
+
+let parse_meta_config (s : [u8]) (meta_start : usize) (meta_stop : usize) : result config llama_error
+  requires meta_start <= meta_stop && meta_stop <= len s
+  ensures (match result with | Ok c -> valid_config c | Err _ -> true)
+= if meta_start = meta_stop then Err MissingMetadata
+  else (
+    let obj = s.[meta_start .. meta_stop] in
+    match J.open_object obj 0 with
+    | Err _ -> Err BadConfig
+    | Ok op ->
+        if op.empty then Err BadConfig
+        else (
+          let pos : mutable usize = op.next in
+          let more : mutable bool = true in
+          let bad : mutable bool = false in
+          let acc : mutable config = {
+            dim = 0; hidden_dim = 0; n_layers = 0; n_heads = 0;
+            n_kv_heads = 0; vocab_size = 0; seq_len = 0;
+            shared_classifier = true
+          } in
+          for _step in 0..len obj
+            invariant pos <= len obj
+          do
+            if more then (
+              let st = read_meta_member obj pos in
+              if st.ok = false then (bad <- true; more <- false)
+              else (
+                acc <- apply_meta_field acc st.kid st.val_num;
+                pos <- st.next_pos;
+                more <- st.more)
+            ) else ()
+          done;
+          if bad || more then Err BadConfig
+          else (
+            let c : config = acc in
+            if check_config c then Ok c else Err BadConfig)))
+
+let parse_config (file : [u8]) (ts : borrowed inout mutable [ST.tensor]) : result parsed_model llama_error
+= match ST.parse file ts with
+  | Err _ -> Err BadSafetensors
+  | Ok l ->
+      match parse_meta_config file l.meta_start l.meta_stop with
+      | Err e -> Err e
+      | Ok c -> Ok { cfg = c; layout = l }
+
+let load_tensor (file : [u8]) (ts : [ST.tensor]) (count : usize) (name : [u8]) (dst : borrowed inout mutable [f32]) : result unit llama_error
+  with bounded_vec
+= match ST.find file ts count name with
+  | Missing -> Err MissingTensor
+  | Found idx ->
+      let t = ts.[idx] in
+      match t.dtype with
+      | F32 ->
+          if t.count <> len dst then Err BadTensorShape
+          else (
+            let ok : mutable bool = true in
+            for i in 0..len dst
+              invariant ok ==> forall (j in 0..i). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 100.0
+            do
+              let w : f32 = from_bits (ST.f32_word file t i) in
+              if w >= -100.0 && w <= 100.0 then dst.[i] <- w
+              else ok <- false
+            done;
+            if ok then Ok () else Err BadWeightValue)
+      | _ -> Err BadTensorShape
+
+(* Formats "layers.<l><suffix>" into buf.[0..n] for 0 <= l < 64. *)
+let format_layer_name (buf : borrowed inout mutable [u8]) (l : int{0..63}) (suffix : [u8]) : usize
+  requires len buf >= 64 && len suffix <= 50
+  ensures result <= len buf
+= buf.[0] <- 108; buf.[1] <- 97; buf.[2] <- 121; buf.[3] <- 101;
+  buf.[4] <- 114; buf.[5] <- 115; buf.[6] <- 46;
+  let pos : mutable usize = 7 in
+  (if l >= 10 then (
+    let tens : u8 = l / 10 in
+    let ones : u8 = l % 10 in
+    buf.[7] <- 48 + tens;
+    buf.[8] <- 48 + ones;
+    pos <- 9
+  ) else (
+    let ones : u8 = l in
+    buf.[7] <- 48 + ones;
+    pos <- 8
+  ));
+  let start : usize = pos in
+  for i in 0..len suffix do
+    buf.[start + i] <- suffix.[i]
+  done;
+  start + len suffix
+
+let name_tok_emb : [u8; 21] = [116; 111; 107; 95; 101; 109; 98; 101; 100; 100; 105; 110; 103; 115; 46; 119; 101; 105; 103; 104; 116]
+let name_norm : [u8; 11] = [110; 111; 114; 109; 46; 119; 101; 105; 103; 104; 116]
+let name_output : [u8; 13] = [111; 117; 116; 112; 117; 116; 46; 119; 101; 105; 103; 104; 116]
+let suf_att_norm : [u8; 22] = [46; 97; 116; 116; 101; 110; 116; 105; 111; 110; 95; 110; 111; 114; 109; 46; 119; 101; 105; 103; 104; 116]
+let suf_wq : [u8; 20] = [46; 97; 116; 116; 101; 110; 116; 105; 111; 110; 46; 119; 113; 46; 119; 101; 105; 103; 104; 116]
+let suf_wk : [u8; 20] = [46; 97; 116; 116; 101; 110; 116; 105; 111; 110; 46; 119; 107; 46; 119; 101; 105; 103; 104; 116]
+let suf_wv : [u8; 20] = [46; 97; 116; 116; 101; 110; 116; 105; 111; 110; 46; 119; 118; 46; 119; 101; 105; 103; 104; 116]
+let suf_wo : [u8; 20] = [46; 97; 116; 116; 101; 110; 116; 105; 111; 110; 46; 119; 111; 46; 119; 101; 105; 103; 104; 116]
+let suf_ffn_norm : [u8; 16] = [46; 102; 102; 110; 95; 110; 111; 114; 109; 46; 119; 101; 105; 103; 104; 116]
+let suf_w1 : [u8; 23] = [46; 102; 101; 101; 100; 95; 102; 111; 114; 119; 97; 114; 100; 46; 119; 49; 46; 119; 101; 105; 103; 104; 116]
+let suf_w2 : [u8; 23] = [46; 102; 101; 101; 100; 95; 102; 111; 114; 119; 97; 114; 100; 46; 119; 50; 46; 119; 101; 105; 103; 104; 116]
+let suf_w3 : [u8; 23] = [46; 102; 101; 101; 100; 95; 102; 111; 114; 119; 97; 114; 100; 46; 119; 51; 46; 119; 101; 105; 103; 104; 116]
+
+(* Opaque layer-slicing predicates and pure-integer helpers. *)
+let spec layer_buf (n_layers : usize) (stride : usize) (total : usize) : bool @opaque
+= if 0 < n_layers && n_layers <= 64 && stride <= 4294967296 then
+    n_layers * stride = total
+  else false
+
+let spec layer_at (l : usize) (stride : usize) (off : usize) : bool @opaque
+= if l <= 64 && stride <= 4294967296 then
+    off = l * stride
+  else false
+
+let spec bounded_prefix (xs : [f32]) (n : usize) : bool @opaque
+= n <= len xs && (forall (j in 0..n). finite xs.[j] && Pia.Float.Error.near (to_real xs.[j]) 0.0 100.0)
+
+let lemma bounded_prefix_zero (xs : [f32]) : unit
+  ensures bounded_prefix xs 0
+  with bounded_prefix
+= ()
+
+let lemma bounded_prefix_full (xs : [f32]) : unit
+  requires bounded_prefix xs (len xs)
+  ensures bounded_vec xs 100.0
+  with bounded_prefix, bounded_vec
+= ()
+
+let lemma layer_at_zero (stride : usize) : unit
+  requires stride <= 4294967296
+  ensures layer_at 0 stride 0
+  with layer_at
+= ()
+
+let lemma layer_at_fits (l : usize) (n_layers : usize) (stride : usize) (total : usize) (off : usize) : unit
+  requires layer_buf n_layers stride total && layer_at l stride off && l < n_layers
+  ensures off <= total && stride <= total - off && off + stride <= total
+  with layer_buf, layer_at
+= ()
+
+let lemma layer_at_step (l : usize) (stride : usize) (off : usize) : unit
+  requires layer_at l stride off && l < 64 && stride <= 4294967296
+  ensures layer_at (l + 1) stride (off + stride)
+  with layer_at
+= ()
+
+let lemma layer_at_end (n_layers : usize) (stride : usize) (total : usize) (off : usize) : unit
+  requires layer_buf n_layers stride total && layer_at n_layers stride off
+  ensures off = total
+  with layer_buf, layer_at
+= ()
+
+let layer_offset (l : usize) (n_layers : usize) (stride : usize) (total : usize) : usize
+  requires layer_buf n_layers stride total && l < n_layers
+  ensures result <= total && stride <= total - result && result + stride <= total
+  with layer_buf
+= l * stride
+
+let prod65k (a : int{0..65536}) (b : int{0..65536}) : int{0..4294967296}
+  ensures result = a * b
+= let au : usize = a in
+  let bu : usize = b in
+  au * bu
+
+let prod_layers (nl : int{1..64}) (stride : int{0..4294967296}) : usize
+  ensures result = nl * stride
+= let nlu : usize = nl in
+  let su : usize = stride in
+  nlu * su
+
+let lemma mul_mono_65k (a : int{0..65536}) (b : int{0..65536}) (c : int{0..65536}) : unit
+  requires a <= b
+  ensures prod65k a c <= prod65k b c
+= ()
+
+let write_bounded_elem (dst : borrowed inout mutable [f32]) (idx : usize) (w : f32) : unit
+  requires idx < len dst && bounded_prefix dst idx
+  requires finite w && Pia.Float.Error.near (to_real w) 0.0 100.0
+  ensures bounded_prefix dst (idx + 1)
+  with bounded_prefix
+= dst.[idx] <- w
+
+let load_layer_slice (file : [u8]) (t : ST.tensor) (dst : borrowed inout mutable [f32]) (off : usize) (stride : usize) : result unit llama_error
+  requires off <= len dst && stride <= len dst - off
+  requires ST.within (len file) t
+  requires bounded_prefix dst off
+  ensures (match result with
+    | Ok -> bounded_prefix dst (off + stride)
+    | Err _ -> true)
+= match t.dtype with
+  | F32 ->
+      if t.count <> stride then Err BadTensorShape
+      else (
+        let ok : mutable bool = true in
+        for i in 0..stride
+          invariant ok ==> bounded_prefix dst (off + i)
+        do
+          if ok then (
+            let w : f32 = from_bits (ST.f32_word file t i) in
+            if w >= -100.0 && w <= 100.0 then write_bounded_elem dst (off + i) w
+            else ok <- false
+          ) else ()
+        done;
+        if ok then Ok () else Err BadWeightValue)
+  | _ -> Err BadTensorShape
+
+let load_stacked_layers (file : [u8]) (ts : [ST.tensor]) (count : usize) (n_layers : int{1..64}) (stride : int{0..4294967296}) (suffix : [u8]) (dst : borrowed inout mutable [f32]) : result unit llama_error
+  requires count <= len ts
+  requires layer_buf n_layers stride (len dst) && len suffix <= 50
+  requires forall (j in 0..count). ST.within (len file) ts.[j]
+  ensures (match result with
+    | Ok -> bounded_vec dst 100.0
+    | Err _ -> true)
+= let name_buf : mutable [u8; 64] = [0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0] in
+  let off : mutable usize = 0 in
+  let err : mutable bool = false in
+  let err_val : mutable llama_error = MissingTensor in
+  layer_at_zero stride;
+  bounded_prefix_zero dst;
+  let nl : usize = n_layers in
+  for l in 0..nl
+    invariant layer_at l stride off && off <= len dst
+    invariant err = false ==> bounded_prefix dst off
+  do
+    layer_at_fits l nl stride (len dst) off;
+    (if err = false then (
+      let nlen : usize = format_layer_name name_buf l suffix in
+      match ST.find file ts count (name_buf.[0..nlen]) with
+      | Missing -> err <- true; err_val <- MissingTensor
+      | Found idx ->
+          match load_layer_slice file ts.[idx] dst off stride with
+          | Ok -> ()
+          | Err e -> err <- true; err_val <- e
+    ) else ());
+    layer_at_step l stride off;
+    off <- off + stride
+  done;
+  layer_at_end nl stride (len dst) off;
+  if err then Err err_val
+  else (bounded_prefix_full dst; Ok ())
+
+let spec is_even (n : usize) : bool = n % 2 = 0
+
+let cfg_head_size (cfg : config) : int{2..65536}
+  requires valid_config cfg
+  ensures is_even result && cfg.n_heads * result = cfg.dim
+  with valid_config
+= cfg.dim / cfg.n_heads
+
+let cfg_dim_b (cfg : config) : int{1..65536}
+  requires valid_config cfg
+  ensures result = cfg.dim
+  with valid_config
+= cfg.dim
+
+let cfg_hidden_b (cfg : config) : int{1..65536}
+  requires valid_config cfg
+  ensures result = cfg.hidden_dim
+  with valid_config
+= cfg.hidden_dim
+
+let cfg_layers_b (cfg : config) : int{1..64}
+  requires valid_config cfg
+  ensures result = cfg.n_layers
+  with valid_config
+= cfg.n_layers
+
+let cfg_heads_b (cfg : config) : int{1..65536}
+  requires valid_config cfg
+  ensures result = cfg.n_heads
+  with valid_config
+= cfg.n_heads
+
+let cfg_kv_heads_b (cfg : config) : int{1..65536}
+  requires valid_config cfg
+  ensures result = cfg.n_kv_heads && result <= cfg.n_heads
+  with valid_config
+= cfg.n_kv_heads
+
+let cfg_kv_dim (cfg : config) (hs : int{2..65536}) : int{1..65536}
+  requires valid_config cfg && cfg.n_heads * hs = cfg.dim
+  ensures result = cfg.n_kv_heads * hs
+= let nh : int{1..65536} = cfg_heads_b cfg in
+  let nkv : int{1..65536} = cfg_kv_heads_b cfg in
+  let d : int{1..65536} = cfg_dim_b cfg in
+  mul_mono_65k nkv nh hs;
+  let kvd : int{0..4294967296} = prod65k nkv hs in
+  let nhd : int{0..4294967296} = prod65k nh hs in
+  assert nhd = d && kvd <= d && kvd >= 1;
+  kvd
+
+let check_load_sizes (cfg : config) (kv_dim : int{1..65536}) (dd : int{0..4294967296}) (kd : int{0..4294967296}) (hdd : int{0..4294967296}) (l_tok : usize) (l_rms_att : usize) (l_wq : usize) (l_wk : usize) (l_wv : usize) (l_wo : usize) (l_rms_ffn : usize) (l_w1 : usize) (l_w2 : usize) (l_w3 : usize) (l_rms_final : usize) (l_wcls : usize) : bool
+  requires valid_config cfg
+  ensures result ==>
+    layer_buf cfg.n_layers cfg.dim l_rms_att
+    && layer_buf cfg.n_layers dd l_wq
+    && layer_buf cfg.n_layers kd l_wk
+    && layer_buf cfg.n_layers kd l_wv
+    && layer_buf cfg.n_layers dd l_wo
+    && layer_buf cfg.n_layers cfg.dim l_rms_ffn
+    && layer_buf cfg.n_layers hdd l_w1
+    && layer_buf cfg.n_layers hdd l_w2
+    && layer_buf cfg.n_layers hdd l_w3
+  with valid_config, layer_buf
+= let nl : int{1..64} = cfg.n_layers in
+  let d : int{0..65536} = cfg.dim in
+  let hd : int{0..65536} = cfg.hidden_dim in
+  let vs : int{0..65536} = cfg.vocab_size in
+  if dd <> prod65k d d || kd <> prod65k kv_dim d || hdd <> prod65k hd d then false
+  else if l_tok <> prod65k vs d then false
+  else if l_rms_att <> prod_layers nl d then false
+  else if l_wq <> prod_layers nl dd then false
+  else if l_wk <> prod_layers nl kd then false
+  else if l_wv <> prod_layers nl kd then false
+  else if l_wo <> prod_layers nl dd then false
+  else if l_rms_ffn <> prod_layers nl d then false
+  else if l_w1 <> prod_layers nl hdd then false
+  else if l_w2 <> prod_layers nl hdd then false
+  else if l_w3 <> prod_layers nl hdd then false
+  else if l_rms_final <> cfg.dim then false
+  else l_wcls = prod65k vs d
+
+let load_weights (file : [u8]) (ts : [ST.tensor]) (count : usize) (cfg : config) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) : result unit llama_error
+= let nl : int{1..64} = cfg_layers_b cfg in
+  let d : int{1..65536} = cfg_dim_b cfg in
+  let hd : int{1..65536} = cfg_hidden_b cfg in
+  let hs : int{2..65536} = cfg_head_size cfg in
+  let kv_dim : int{1..65536} = cfg_kv_dim cfg hs in
+  let dd : int{0..4294967296} = prod65k d d in
+  let kd : int{0..4294967296} = prod65k kv_dim d in
+  let hdd : int{0..4294967296} = prod65k hd d in
+  if check_load_sizes cfg kv_dim dd kd hdd (len tok_emb) (len rms_att) (len wq) (len wk) (len wv) (len wo) (len rms_ffn) (len w1) (len w2) (len w3) (len rms_final) (len wcls) = false then
+    Err BadBufferSize
+  else (
+    load_tensor file ts count name_tok_emb tok_emb ?;
+    load_stacked_layers file ts count nl d suf_att_norm rms_att ?;
+    load_stacked_layers file ts count nl dd suf_wq wq ?;
+    load_stacked_layers file ts count nl kd suf_wk wk ?;
+    load_stacked_layers file ts count nl kd suf_wv wv ?;
+    load_stacked_layers file ts count nl dd suf_wo wo ?;
+    load_stacked_layers file ts count nl d suf_ffn_norm rms_ffn ?;
+    load_stacked_layers file ts count nl hdd suf_w1 w1 ?;
+    load_stacked_layers file ts count nl hdd suf_w2 w2 ?;
+    load_stacked_layers file ts count nl hdd suf_w3 w3 ?;
+    load_tensor file ts count name_norm rms_final ?;
+    if cfg.shared_classifier then load_tensor file ts count name_tok_emb wcls
+    else load_tensor file ts count name_output wcls)
+
+(* --- Forward pass primitives --- *)
+
+let zero_cache (cache : borrowed inout mutable [f32]) (b : real) : unit
+  with bounded_vec
+= for i in 0..len cache
+    invariant forall (j in 0..i). finite cache.[j] && Pia.Float.Error.near (to_real cache.[j]) 0.0 b
+  do
+    cache.[i] <- 0.0
+  done
+
+(* Runtime activation bound check: never modifies xs; proves boundedness on true. *)
+let check_bound (xs : [f32]) (lim : f32) (b : real) : bool
+  requires finite lim && 0.0 <= to_real lim && to_real lim <= b
+  ensures result ==> bounded_vec xs b
+  with bounded_vec
+= let ok : mutable bool = true in
+  for i in 0..len xs
+    invariant ok ==> forall (j in 0..i). finite xs.[j] && Pia.Float.Error.near (to_real xs.[j]) 0.0 b
+  do
+    let v = xs.[i] in
+    if v >= -lim && v <= lim then () else ok <- false
+  done;
+  ok
+
+let copy_row (dst : borrowed inout mutable [f32]) (table : [f32]) (base : usize) (b : real) : unit
+  requires base <= len table && len dst <= len table - base && 0.0 <= b
+  requires bounded_vec table b
+  ensures bounded_vec dst b
+  with bounded_vec
+= let row = table.[base .. base + len dst] in
+  for i in 0..len dst
+    invariant forall (j in 0..i). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 b
+  do
+    dst.[i] <- row.[i]
+  done
+
+let emb_offset (token : usize) (vocab_size : int{1..65536}) (dim : int{1..65536}) (table_len : usize) : usize
+  requires token < vocab_size && vocab_size * dim = table_len
+  ensures result <= table_len && dim <= table_len - result && result + dim <= table_len
+= token * dim
+
+let add_pair (a : f32) (b : f32) : f32
+  requires finite a && Pia.Float.Error.near (to_real a) 0.0 1.0e12
+  requires finite b && Pia.Float.Error.near (to_real b) 0.0 1.0e12
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 3.0e12
+= a + b
+
+let residual_add (x : borrowed inout mutable [f32]) (y : [f32]) : unit
+  requires len x = len y && bounded_vec x 1.0e12 && bounded_vec y 1.0e12
+  ensures bounded_vec x 3.0e12
+  with bounded_vec
+= for i in 0..len x
+    invariant forall (j in 0..i). finite x.[j] && Pia.Float.Error.near (to_real x.[j]) 0.0 3.0e12
+    invariant forall (j in i..len x). finite x.[j] && Pia.Float.Error.near (to_real x.[j]) 0.0 1.0e12
+  do
+    x.[i] <- add_pair x.[i] y.[i]
+  done
+
+let swiglu_elem (a : f32) (b : f32) : f32
+  requires finite a && Pia.Float.Error.near (to_real a) 0.0 1.0e11
+  requires finite b && Pia.Float.Error.near (to_real b) 0.0 1.0e11
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 2.0e22
+= let s = Pia.Float.Nn.silu a in
+  s * b
+
+let swiglu_mul (hb : borrowed inout mutable [f32]) (hb2 : [f32]) : unit
+  requires len hb = len hb2 && bounded_vec hb 1.0e11 && bounded_vec hb2 1.0e11
+  ensures bounded_vec hb 2.0e22
+  with bounded_vec
+= for i in 0..len hb
+    invariant forall (j in 0..i). finite hb.[j] && Pia.Float.Error.near (to_real hb.[j]) 0.0 2.0e22
+    invariant forall (j in i..len hb). finite hb.[j] && Pia.Float.Error.near (to_real hb.[j]) 0.0 1.0e11
+  do
+    hb.[i] <- swiglu_elem hb.[i] hb2.[i]
+  done
+
+(* Calls Pia.Float.Matvec.matvec and verifies the output bound without
+   altering any element. *)
+let matvec_checked (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) (bx : real) (lim : f32) (by : real) : result unit llama_error
+  requires len x <= 65536 && len y * len x = len w
+  requires 0.0 <= bx && bx <= 1.0e12 && finite lim && 0.0 <= to_real lim && to_real lim <= by
+  requires bounded_vec w 100.0 && bounded_vec x bx
+  ensures (match result with
+    | Ok -> bounded_vec y by
+    | Err _ -> true)
+  with bounded_vec
+= Pia.Float.Matvec.matvec y w x 100.0 bx;
+  if check_bound y lim by then Ok () else Err ActivationOverflow
+
+(* Calls Pia.Float.Nn.rmsnorm and verifies the output bound without
+   altering any element. *)
+let rmsnorm_checked (y : borrowed inout mutable [f32]) (x : [f32]) (w : [f32]) : result unit llama_error
+  requires len y = len x && len w = len x && 0 < len x && len x <= 65536
+  requires bounded_vec x 1.0e11 && bounded_vec w 100.0
+  ensures (match result with
+    | Ok -> bounded_vec y 1.0e5
+    | Err _ -> true)
+  with bounded_vec
+= Pia.Float.Nn.rmsnorm y x w 1.0e11 100.0;
+  if check_bound y 1.0e5 1.0e5 then Ok () else Err ActivationOverflow
+
+(* Thin wrappers over Pia.Float.Attention that accept and return bounded_vec. *)
+let rope_b (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (pos : int{0..65535}) (head_size : int{2..65536}) : unit
+  requires is_even head_size
+  requires 0 < len q && len q <= 65536 && len q % head_size = 0
+  requires 0 < len k && len k <= 65536 && len k % head_size = 0
+  requires bounded_vec q 1.0e11 && bounded_vec k 1.0e11
+  ensures bounded_vec q 2.1e11 && bounded_vec k 2.1e11
+  with bounded_vec
+= Pia.Float.Attention.rope q k pos head_size 1.0e11 1.0e11
+
+let kv_store_b (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : int{1..65536}) (b : real) : unit
+  requires 0 < len vec && len vec <= 65536 && pos < seq_len
+  requires seq_len * len vec = len cache && 0.0 <= b && b <= 1.0e20
+  requires bounded_vec cache b && bounded_vec vec b
+  ensures bounded_vec cache b
+  with bounded_vec
+= Pia.Float.Attention.kv_store cache vec pos seq_len b
+
+let gqa_b (dst : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (n_heads : usize) (n_kv_heads : usize) (head_size : int{2..65536}) : unit @allow(nonlinear_contract)
+  requires 0 < n_kv_heads && n_kv_heads <= n_heads && n_heads % n_kv_heads = 0
+  requires n_heads * head_size = len q && len dst = len q && len q <= 65536
+  requires pos < seq_len && len scores >= pos + 1 && len probs >= pos + 1 && len exp_buf >= pos + 1
+  requires seq_len * (n_kv_heads * head_size) = len key_cache && len value_cache = len key_cache
+  requires bounded_vec q 2.1e11 && bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+  ensures bounded_vec dst 2.0e11
+  with bounded_vec
+= Pia.Float.Attention.gqa_attention dst scores probs exp_buf q key_cache value_cache pos seq_len n_heads n_kv_heads head_size 2.1e11 2.1e11 1.0e11
+
+(* One transformer layer: attention block + SwiGLU FFN block.
+   All 12 buffer bounds are opaque bounded_vec atoms so goals stay tiny. *)
+let layer_forward (pos : usize) (seq_len : int{1..65536}) (n_heads : usize) (n_kv_heads : usize) (head_size : int{2..65536}) (rms_att_l : [f32]) (wq_l : [f32]) (wk_l : [f32]) (wv_l : [f32]) (wo_l : [f32]) (rms_ffn_l : [f32]) (w1_l : [f32]) (w2_l : [f32]) (w3_l : [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (kcache_l : borrowed inout mutable [f32]) (vcache_l : borrowed inout mutable [f32]) : result unit llama_error @allow(nonlinear_contract)
+  requires 0 < n_kv_heads && n_kv_heads <= n_heads && n_heads % n_kv_heads = 0
+  requires is_even head_size
+  requires n_heads * head_size = len x && 0 < len x && len x <= 65536 && len x % head_size = 0
+  requires n_kv_heads * head_size = len k && 0 < len k && len k <= 65536 && len k % head_size = 0
+  requires len xb = len x && len xb2 = len x && len q = len x && len v = len k
+  requires 0 < len hb && len hb <= 65536 && len hb2 = len hb
+  requires len rms_att_l = len x && len rms_ffn_l = len x
+  requires len q * len x = len wq_l && len k * len x = len wk_l && len v * len x = len wv_l && len x * len x = len wo_l
+  requires len hb * len x = len w1_l && len x * len hb = len w2_l && len hb2 * len x = len w3_l
+  requires pos < seq_len
+  requires len scores >= pos + 1 && len probs >= pos + 1 && len exp_buf >= pos + 1
+  requires seq_len * len k = len kcache_l && len vcache_l = len kcache_l
+  requires bounded_vec rms_att_l 100.0 && bounded_vec wq_l 100.0 && bounded_vec wk_l 100.0 && bounded_vec wv_l 100.0 && bounded_vec wo_l 100.0
+  requires bounded_vec rms_ffn_l 100.0 && bounded_vec w1_l 100.0 && bounded_vec w2_l 100.0 && bounded_vec w3_l 100.0
+  requires bounded_vec x 1.0e11 && bounded_vec kcache_l 2.1e11 && bounded_vec vcache_l 1.0e11
+  ensures bounded_vec kcache_l 2.1e11 && bounded_vec vcache_l 1.0e11
+  ensures (match result with
+    | Ok -> bounded_vec x 1.0e11
+    | Err _ -> true)
+= rmsnorm_checked xb x rms_att_l ?;
+  matvec_checked q wq_l xb 1.0e5 1.0e11 1.0e11 ?;
+  matvec_checked k wk_l xb 1.0e5 1.0e11 1.0e11 ?;
+  matvec_checked v wv_l xb 1.0e5 1.0e11 1.0e11 ?;
+  rope_b q k pos head_size;
+  kv_store_b kcache_l k pos seq_len 2.1e11;
+  kv_store_b vcache_l v pos seq_len 1.0e11;
+  gqa_b xb scores probs exp_buf q kcache_l vcache_l pos seq_len n_heads n_kv_heads head_size;
+  matvec_checked xb2 wo_l xb 2.0e11 1.0e12 1.0e12 ?;
+  bounded_weaken x 1.0e11 1.0e12;
+  residual_add x xb2;
+  if check_bound x 1.0e11 1.0e11 = false then Err ActivationOverflow
+  else (
+    rmsnorm_checked xb x rms_ffn_l ?;
+    matvec_checked hb w1_l xb 1.0e5 1.0e11 1.0e11 ?;
+    matvec_checked hb2 w3_l xb 1.0e5 1.0e11 1.0e11 ?;
+    swiglu_mul hb hb2;
+    if check_bound hb 1.0e11 1.0e11 = false then Err ActivationOverflow
+    else (
+      matvec_checked xb w2_l hb 1.0e11 1.0e12 1.0e12 ?;
+      bounded_weaken x 1.0e11 1.0e12;
+      residual_add x xb;
+      if check_bound x 1.0e11 1.0e11 then Ok () else Err ActivationOverflow))
+
+(* Validates all buffer lengths for forward in one pure-integer check. *)
+let spec fwd_layout (cfg : config) (hs : usize) (kv_dim : usize) (l_tok : usize) (l_rms_att : usize) (l_wq : usize) (l_wk : usize) (l_wv : usize) (l_wo : usize) (l_rms_ffn : usize) (l_w1 : usize) (l_w2 : usize) (l_w3 : usize) (l_rms_final : usize) (l_wcls : usize) (l_x : usize) (l_xb : usize) (l_xb2 : usize) (l_hb : usize) (l_hb2 : usize) (l_q : usize) (l_k : usize) (l_v : usize) (l_kc : usize) (l_vc : usize) (l_logits : usize) : bool @opaque
+  with valid_config
+= if valid_config cfg && 0 < hs && hs <= 65536 && 0 < kv_dim && kv_dim <= 65536 then
+    cfg.n_heads * hs = cfg.dim
+    && cfg.n_kv_heads * hs = kv_dim
+    && 2 <= hs && hs % 2 = 0 && cfg.dim % hs = 0 && kv_dim % hs = 0
+    && l_tok = cfg.vocab_size * cfg.dim
+    && l_x = cfg.dim && l_xb = cfg.dim && l_xb2 = cfg.dim && l_q = cfg.dim
+    && l_k = kv_dim && l_v = kv_dim && l_hb = cfg.hidden_dim && l_hb2 = cfg.hidden_dim
+    && l_rms_final = cfg.dim && l_logits = cfg.vocab_size && l_wcls = cfg.vocab_size * cfg.dim
+    && layer_buf cfg.n_layers cfg.dim l_rms_att
+    && layer_buf cfg.n_layers (cfg.dim * cfg.dim) l_wq
+    && layer_buf cfg.n_layers (kv_dim * cfg.dim) l_wk
+    && layer_buf cfg.n_layers (kv_dim * cfg.dim) l_wv
+    && layer_buf cfg.n_layers (cfg.dim * cfg.dim) l_wo
+    && layer_buf cfg.n_layers cfg.dim l_rms_ffn
+    && layer_buf cfg.n_layers (cfg.hidden_dim * cfg.dim) l_w1
+    && layer_buf cfg.n_layers (cfg.dim * cfg.hidden_dim) l_w2
+    && layer_buf cfg.n_layers (cfg.hidden_dim * cfg.dim) l_w3
+    && layer_buf cfg.n_layers (cfg.seq_len * kv_dim) l_kc
+    && l_vc = l_kc
+  else false
+
+let check_fwd_layout (cfg : config) (hs : int{2..65536}) (kv_dim : int{1..65536}) (l_tok : usize) (l_rms_att : usize) (l_wq : usize) (l_wk : usize) (l_wv : usize) (l_wo : usize) (l_rms_ffn : usize) (l_w1 : usize) (l_w2 : usize) (l_w3 : usize) (l_rms_final : usize) (l_wcls : usize) (l_x : usize) (l_xb : usize) (l_xb2 : usize) (l_hb : usize) (l_hb2 : usize) (l_q : usize) (l_k : usize) (l_v : usize) (l_kc : usize) (l_vc : usize) (l_logits : usize) : bool
+  requires valid_config cfg && is_even hs && cfg.n_heads * hs = cfg.dim
+  requires cfg.n_kv_heads * hs = kv_dim
+  ensures result ==> fwd_layout cfg hs kv_dim l_tok l_rms_att l_wq l_wk l_wv l_wo l_rms_ffn l_w1 l_w2 l_w3 l_rms_final l_wcls l_x l_xb l_xb2 l_hb l_hb2 l_q l_k l_v l_kc l_vc l_logits
+  with valid_config, fwd_layout, layer_buf
+= let nl : int{1..64} = cfg.n_layers in
+  let d : int{0..65536} = cfg.dim in
+  let hd : int{0..65536} = cfg.hidden_dim in
+  let vs : int{0..65536} = cfg.vocab_size in
+  let sl : int{0..65536} = cfg.seq_len in
+  let dd = prod65k d d in
+  let kd = prod65k kv_dim d in
+  let hdd = prod65k hd d in
+  let dhd = prod65k d hd in
+  let cs = prod65k sl kv_dim in
+  let kvu : usize = kv_dim in
+  if cfg.dim % hs <> 0 || kvu % hs <> 0 then false
+  else if l_tok <> prod65k vs d then false
+  else if l_x <> cfg.dim || l_xb <> cfg.dim || l_xb2 <> cfg.dim || l_q <> cfg.dim then false
+  else if l_k <> kv_dim || l_v <> kv_dim || l_hb <> cfg.hidden_dim || l_hb2 <> cfg.hidden_dim then false
+  else if l_rms_final <> cfg.dim || l_logits <> cfg.vocab_size || l_wcls <> prod65k vs d then false
+  else if l_rms_att <> prod_layers nl d then false
+  else if l_wq <> prod_layers nl dd then false
+  else if l_wk <> prod_layers nl kd then false
+  else if l_wv <> prod_layers nl kd then false
+  else if l_wo <> prod_layers nl dd then false
+  else if l_rms_ffn <> prod_layers nl d then false
+  else if l_w1 <> prod_layers nl hdd then false
+  else if l_w2 <> prod_layers nl dhd then false
+  else if l_w3 <> prod_layers nl hdd then false
+  else if l_kc <> prod_layers nl cs then false
+  else l_vc = l_kc
+
+(* Layer slice helper: updates key_cache.[o_kc..o_kc+cs] and
+   value_cache.[o_vc..o_vc+cs] while proving the whole-cache bounded_vec
+   invariants by frame preservation. *)
+let lemma same_bits_bounded (a : f32) (c : f32) (b : real) : unit
+  requires to_bits a = to_bits c
+  requires finite c && Pia.Float.Error.near (to_real c) 0.0 b
+  ensures finite a && Pia.Float.Error.near (to_real a) 0.0 b
+= ()
+
+let lemma bounded_patch (xs : [f32]) (old_xs : [f32]) (lo : usize) (hi : usize) (b : real) : unit
+  requires len xs = len old_xs && lo <= hi && hi <= len xs
+  requires bounded_vec old_xs b && bounded_vec (xs.[lo .. hi]) b
+  requires forall (i in 0..len xs). (i < lo || i >= hi) ==> to_bits xs.[i] = to_bits old_xs.[i]
+  ensures bounded_vec xs b
+  with bounded_vec
+= let s = xs.[lo .. hi] in
+  for i in 0..len xs
+    invariant forall (j in 0..i). finite xs.[j] && Pia.Float.Error.near (to_real xs.[j]) 0.0 b
+  do
+    if lo <= i && i < hi then
+      same_bits_bounded xs.[i] s.[i - lo] b
+    else
+      same_bits_bounded xs.[i] old_xs.[i] b
+  done
+
+(* Opaque shape predicate for one layer so run_layer carries zero nonlinear BV
+   ops alongside its 11 slice viewArray quantifiers. *)
+let spec layer_dims (seq_len : usize) (n_heads : usize) (n_kv_heads : usize) (hs : usize) (d : usize) (kv_dim : usize) (hd : usize) (dd : usize) (kd : usize) (hdd : usize) (dhd : usize) (cs : usize) : bool @opaque
+= if 0 < seq_len && seq_len <= 65536
+     && 0 < n_kv_heads && n_kv_heads <= n_heads && n_heads <= 65536
+     && 2 <= hs && hs <= 65536
+     && 0 < d && d <= 65536
+     && 0 < kv_dim && kv_dim <= 65536
+     && 0 < hd && hd <= 65536 then
+    n_heads % n_kv_heads = 0
+    && is_even hs
+    && n_heads * hs = d && d % hs = 0
+    && n_kv_heads * hs = kv_dim && kv_dim % hs = 0
+    && dd = d * d && kd = kv_dim * d && hdd = hd * d && dhd = d * hd && cs = seq_len * kv_dim
+  else false
+
+let layer_forward_d (pos : usize) (seq_len : int{1..65536}) (n_heads : usize) (n_kv_heads : usize) (hs : int{2..65536}) (d : int{1..65536}) (kv_dim : int{1..65536}) (hd : int{1..65536}) (dd : usize) (kd : usize) (hdd : usize) (dhd : usize) (cs : usize) (rms_att_l : [f32]) (wq_l : [f32]) (wk_l : [f32]) (wv_l : [f32]) (wo_l : [f32]) (rms_ffn_l : [f32]) (w1_l : [f32]) (w2_l : [f32]) (w3_l : [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (kcache_l : borrowed inout mutable [f32]) (vcache_l : borrowed inout mutable [f32]) : result unit llama_error
+  requires pos < seq_len
+  requires layer_dims seq_len n_heads n_kv_heads hs d kv_dim hd dd kd hdd dhd cs
+  requires len x = d && len xb = d && len xb2 = d && len q = d
+  requires len k = kv_dim && len v = kv_dim && len hb = hd && len hb2 = hd
+  requires len rms_att_l = d && len wq_l = dd && len wk_l = kd && len wv_l = kd && len wo_l = dd
+  requires len rms_ffn_l = d && len w1_l = hdd && len w2_l = dhd && len w3_l = hdd
+  requires len kcache_l = cs && len vcache_l = cs
+  requires len scores >= pos + 1 && len probs >= pos + 1 && len exp_buf >= pos + 1
+  requires bounded_vec rms_att_l 100.0 && bounded_vec wq_l 100.0 && bounded_vec wk_l 100.0 && bounded_vec wv_l 100.0 && bounded_vec wo_l 100.0
+  requires bounded_vec rms_ffn_l 100.0 && bounded_vec w1_l 100.0 && bounded_vec w2_l 100.0 && bounded_vec w3_l 100.0
+  requires bounded_vec x 1.0e11 && bounded_vec kcache_l 2.1e11 && bounded_vec vcache_l 1.0e11
+  ensures bounded_vec kcache_l 2.1e11 && bounded_vec vcache_l 1.0e11
+  ensures (match result with
+    | Ok -> bounded_vec x 1.0e11
+    | Err _ -> true)
+  with layer_dims
+= layer_forward pos seq_len n_heads n_kv_heads hs rms_att_l wq_l wk_l wv_l wo_l rms_ffn_l w1_l w2_l w3_l x xb xb2 hb hb2 q k v scores probs exp_buf kcache_l vcache_l
+
+let run_layer (l : usize) (n_layers : int{1..64}) (seq_len : int{1..65536}) (n_heads : usize) (n_kv_heads : usize) (hs : int{2..65536}) (pos : usize) (d : int{1..65536}) (kv_dim : int{1..65536}) (hd : int{1..65536}) (dd : usize) (kd : usize) (hdd : usize) (dhd : usize) (cs : usize) (rms_att : [f32]) (wq : [f32]) (wk : [f32]) (wv : [f32]) (wo : [f32]) (rms_ffn : [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) : result unit llama_error
+  requires l < n_layers && pos < seq_len
+  requires layer_dims seq_len n_heads n_kv_heads hs d kv_dim hd dd kd hdd dhd cs
+  requires len x = d && len xb = d && len xb2 = d && len q = d
+  requires len k = kv_dim && len v = kv_dim && len hb = hd && len hb2 = hd
+  requires layer_buf n_layers d (len rms_att)
+  requires layer_buf n_layers dd (len wq) && layer_buf n_layers kd (len wk) && layer_buf n_layers kd (len wv) && layer_buf n_layers dd (len wo)
+  requires layer_buf n_layers d (len rms_ffn)
+  requires layer_buf n_layers hdd (len w1) && layer_buf n_layers dhd (len w2) && layer_buf n_layers hdd (len w3)
+  requires layer_buf n_layers cs (len key_cache) && len value_cache = len key_cache
+  requires len scores >= pos + 1 && len probs >= pos + 1 && len exp_buf >= pos + 1
+  requires bounded_vec rms_att 100.0 && bounded_vec wq 100.0 && bounded_vec wk 100.0 && bounded_vec wv 100.0 && bounded_vec wo 100.0
+  requires bounded_vec rms_ffn 100.0 && bounded_vec w1 100.0 && bounded_vec w2 100.0 && bounded_vec w3 100.0
+  requires bounded_vec x 1.0e11 && bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+  ensures bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+  ensures (match result with
+    | Ok -> bounded_vec x 1.0e11
+    | Err _ -> true)
+= let o_att : usize = layer_offset l n_layers d (len rms_att) in
+  let o_wq : usize = layer_offset l n_layers dd (len wq) in
+  let o_wk : usize = layer_offset l n_layers kd (len wk) in
+  let o_wv : usize = layer_offset l n_layers kd (len wv) in
+  let o_wo : usize = layer_offset l n_layers dd (len wo) in
+  let o_ffn : usize = layer_offset l n_layers d (len rms_ffn) in
+  let o_w1 : usize = layer_offset l n_layers hdd (len w1) in
+  let o_w2 : usize = layer_offset l n_layers dhd (len w2) in
+  let o_w3 : usize = layer_offset l n_layers hdd (len w3) in
+  let o_kc : usize = layer_offset l n_layers cs (len key_cache) in
+  let o_vc : usize = layer_offset l n_layers cs (len value_cache) in
+  bounded_sub rms_att o_att (o_att + d) 100.0;
+  bounded_sub wq o_wq (o_wq + dd) 100.0;
+  bounded_sub wk o_wk (o_wk + kd) 100.0;
+  bounded_sub wv o_wv (o_wv + kd) 100.0;
+  bounded_sub wo o_wo (o_wo + dd) 100.0;
+  bounded_sub rms_ffn o_ffn (o_ffn + d) 100.0;
+  bounded_sub w1 o_w1 (o_w1 + hdd) 100.0;
+  bounded_sub w2 o_w2 (o_w2 + dhd) 100.0;
+  bounded_sub w3 o_w3 (o_w3 + hdd) 100.0;
+  bounded_sub key_cache o_kc (o_kc + cs) 2.1e11;
+  bounded_sub value_cache o_vc (o_vc + cs) 1.0e11;
+  let r = layer_forward_d pos seq_len n_heads n_kv_heads hs d kv_dim hd dd kd hdd dhd cs
+    (rms_att.[o_att .. o_att + d])
+    (wq.[o_wq .. o_wq + dd])
+    (wk.[o_wk .. o_wk + kd])
+    (wv.[o_wv .. o_wv + kd])
+    (wo.[o_wo .. o_wo + dd])
+    (rms_ffn.[o_ffn .. o_ffn + d])
+    (w1.[o_w1 .. o_w1 + hdd])
+    (w2.[o_w2 .. o_w2 + dhd])
+    (w3.[o_w3 .. o_w3 + hdd])
+    x xb xb2 hb hb2 q k v scores probs exp_buf
+    (key_cache.[o_kc .. o_kc + cs])
+    (value_cache.[o_vc .. o_vc + cs]) in
+  bounded_patch key_cache (old key_cache) o_kc (o_kc + cs) 2.1e11;
+  bounded_patch value_cache (old value_cache) o_vc (o_vc + cs) 1.0e11;
+  r
+
+let forward_checked (cfg : config) (hs : int{2..65536}) (kv_dim : int{1..65536}) (token : usize) (pos : usize) (tok_emb : [f32]) (rms_att : [f32]) (wq : [f32]) (wk : [f32]) (wv : [f32]) (wo : [f32]) (rms_ffn : [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (rms_final : [f32]) (wcls : [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) : result unit llama_error
+  requires fwd_layout cfg hs kv_dim (len tok_emb) (len rms_att) (len wq) (len wk) (len wv) (len wo) (len rms_ffn) (len w1) (len w2) (len w3) (len rms_final) (len wcls) (len x) (len xb) (len xb2) (len hb) (len hb2) (len q) (len k) (len v) (len key_cache) (len value_cache) (len logits)
+  requires token < cfg.vocab_size && pos < cfg.seq_len
+  requires len scores >= pos + 1 && len probs >= pos + 1 && len exp_buf >= pos + 1
+  requires bounded_vec tok_emb 100.0 && bounded_vec rms_att 100.0
+  requires bounded_vec wq 100.0 && bounded_vec wk 100.0 && bounded_vec wv 100.0 && bounded_vec wo 100.0
+  requires bounded_vec rms_ffn 100.0 && bounded_vec w1 100.0 && bounded_vec w2 100.0 && bounded_vec w3 100.0
+  requires bounded_vec rms_final 100.0 && bounded_vec wcls 100.0
+  requires bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+  ensures bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+  ensures (match result with
+    | Ok -> len logits = cfg.vocab_size && bounded_vec logits 1.0e20
+    | Err _ -> true)
+  with valid_config, fwd_layout, layer_dims
+= let d : int{1..65536} = cfg.dim in
+  let hd : int{1..65536} = cfg.hidden_dim in
+  let sl : int{1..65536} = cfg.seq_len in
+  let dd : usize = prod65k d d in
+  let kd : usize = prod65k kv_dim d in
+  let hdd : usize = prod65k hd d in
+  let dhd : usize = prod65k d hd in
+  let cs : usize = prod65k sl kv_dim in
+  let eoff : usize = emb_offset token cfg.vocab_size d (len tok_emb) in
+  copy_row x tok_emb eoff 100.0;
+  bounded_weaken x 100.0 1.0e11;
+  let failed : mutable bool = false in
+  let fail_err : mutable llama_error = ActivationOverflow in
+  for l in 0..cfg.n_layers
+    invariant bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+    invariant failed = false ==> bounded_vec x 1.0e11
+  do
+    if failed = false then (
+      match run_layer l cfg.n_layers sl cfg.n_heads cfg.n_kv_heads hs pos d kv_dim hd dd kd hdd dhd cs rms_att wq wk wv wo rms_ffn w1 w2 w3 x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache with
+      | Ok -> ()
+      | Err e -> failed <- true; fail_err <- e
+    ) else ()
+  done;
+  if failed then Err fail_err
+  else (
+    rmsnorm_checked xb x rms_final ?;
+    matvec_checked logits wcls xb 1.0e5 1.0e19 1.0e20)
+
+let forward (cfg : config) (token : usize) (pos : usize) (tok_emb : [f32]) (rms_att : [f32]) (wq : [f32]) (wk : [f32]) (wv : [f32]) (wo : [f32]) (rms_ffn : [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (rms_final : [f32]) (wcls : [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) : result unit llama_error
+= let hs : int{2..65536} = cfg_head_size cfg in
+  let kv_dim : int{1..65536} = cfg_kv_dim cfg hs in
+  if len scores < pos + 1 || len probs < pos + 1 || len exp_buf < pos + 1 then
+    Err BadBufferSize
+  else if check_fwd_layout cfg hs kv_dim (len tok_emb) (len rms_att) (len wq) (len wk) (len wv) (len wo) (len rms_ffn) (len w1) (len w2) (len w3) (len rms_final) (len wcls) (len x) (len xb) (len xb2) (len hb) (len hb2) (len q) (len k) (len v) (len key_cache) (len value_cache) (len logits) = false then
+    Err BadBufferSize
+  else
+    forward_checked cfg hs kv_dim token pos tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits
+
+(* --- Autoregressive generation --- *)
+
+let lemma valid_vocab_bounds (cfg : config) : unit
+  requires valid_config cfg
+  ensures 0 < cfg.vocab_size && cfg.vocab_size <= 65536
+  with valid_config
+= ()
+
+let sample_b (logits : [f32]) (scaled : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (buf : borrowed inout mutable [S.prob_index]) (temperature : f32) (topp : f32) (r : borrowed inout mutable S.rng) : usize
+  requires 0 < len logits && len logits <= 65536
+  requires len scaled = len logits && len probs = len logits && len exp_buf = len logits && len buf = len logits
+  requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
+  requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
+  requires bounded_vec logits 1.0e20
+  ensures result < len logits
+  with bounded_vec
+= S.sample logits scaled probs exp_buf buf temperature topp r
+
+let generate (cfg : config) (prompt : [u32]) (n_prompt : usize) (steps : usize) (temperature : f32) (topp : f32) (r : borrowed inout mutable S.rng) (tok_emb : [f32]) (rms_att : [f32]) (wq : [f32]) (wk : [f32]) (wv : [f32]) (wo : [f32]) (rms_ffn : [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (rms_final : [f32]) (wcls : [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) (sample_scaled : borrowed inout mutable [f32]) (sample_probs : borrowed inout mutable [f32]) (sample_exp : borrowed inout mutable [f32]) (sample_buf : borrowed inout mutable [S.prob_index]) (out_tokens : borrowed inout mutable [u32]) : result usize llama_error
+= valid_vocab_bounds cfg;
+  zero_cache key_cache 2.1e11;
+  zero_cache value_cache 1.0e11;
+  let token : mutable usize = prompt.[0] in
+  let emitted : mutable usize = 0 in
+  let done_gen : mutable bool = false in
+  let err_flag : mutable bool = false in
+  let err_val : mutable llama_error = ActivationOverflow in
+  for pos in 0..steps
+    invariant token < cfg.vocab_size
+    invariant emitted <= pos && emitted <= steps
+    invariant forall (i in 0..emitted). out_tokens.[i] < cfg.vocab_size
+    invariant bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
+  do
+    if done_gen = false && err_flag = false then (
+      match forward cfg token pos tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits with
+      | Err e -> err_flag <- true; err_val <- e
+      | Ok ->
+          let next : usize =
+            if pos + 1 < n_prompt then prompt.[pos + 1]
+            else sample_b logits sample_scaled sample_probs sample_exp sample_buf temperature topp r in
+          out_tokens.[emitted] <- next;
+          emitted <- emitted + 1;
+          token <- next;
+          if pos + 1 >= n_prompt && next = 1 then done_gen <- true else ()
+    ) else ()
+  done;
+  if err_flag then Err err_val else Ok emitted

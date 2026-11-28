@@ -84,6 +84,7 @@ Allocators, boxes and vectors, with no garbage collector and every allocation fa
 | [`Pia.Format.Safetensors`](../lib/Pia/Format/Safetensors.pia) | The safetensors container that model weights come in, read from a file's bytes and proved total and safe on every input ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
 | [`Pia.Llm.Tokenizer`](../lib/Pia/Llm/Tokenizer.pia) | llama2.c's byte-pair tokenizer, read from its `tokenizer.bin` and proved ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
 | [`Pia.Llm.Sample`](../lib/Pia/Llm/Sample.pia) | llama2.c's token sampler: xorshift64* PRNG, `argmax`, temperature scaling, multinomial and top-p sampling, proved in bounds and support-preserving ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
+| [`Pia.Llm.Llama`](../lib/Pia/Llm/Llama.pia) | llama2.c's Llama 2 transformer: safetensors config & weight validation, `zero_cache`, `forward` (RMSNorm, RoPE, GQA, SwiGLU, residual, classifier), and autoregressive `generate`, proved finite and in bounds ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
 
 ## Compression and images
 
