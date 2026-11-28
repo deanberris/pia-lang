@@ -206,3 +206,4 @@ nav:
       - adr/0086-spread-collectives.md
       - adr/0087-simd-vectors-as-a-library-type.md
       - adr/0088-theories-cross-module-boundaries.md
+      - adr/0089-shared-loop-invariants.md

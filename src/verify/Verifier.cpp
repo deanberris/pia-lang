@@ -1348,6 +1348,11 @@ class Encoder {
     return assertTerm(implies(pathCondition(), t));
   }
 
+  // What a goal before the target assumes, when not its own term: an
+  // invariant on entry is proved with its loads' ranges as hypotheses but
+  // assumed as written, so the queries after it are the same as without.
+  Value assumeAs_;
+
   // Registers goal number `counter_`. In the listing walk it records the
   // goal; in a query it asserts the negation at the target and assumes
   // the goal everywhere before it.
@@ -1359,11 +1364,11 @@ class Encoder {
       Goal g{kind, op, std::move(claim)};
       g.byIntervals = byIntervals;
       goals_.push_back(std::move(g));
-      assume(term);
+      assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     if (index != target_) {
-      assume(term);
+      assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     for (auto &[label, value] : witnesses) {
@@ -3036,7 +3041,12 @@ class Encoder {
         out.push_back(bv(0));  // a placeholder: buffers are not terms
         return true;
       }
-      out.push_back(create<mlir::smt::ArraySelectOp>(sort, arr, at));
+      Value x = create<mlir::smt::ArraySelectOp>(sort, arr, at);
+      if (auto it = mlir::dyn_cast<IntType>(ld.getType());
+          it && clampLoads_ && quantifierDepth_ == clampDepth_ &&
+          &arrays != &arrays_)
+        loadRanges_.push_back(inRange(x, it));
+      out.push_back(x);
       return true;
     }
     // An empty slice: no element can be read or written.
@@ -3388,6 +3398,35 @@ class Encoder {
     return declare(boolType(), "", false);
   }
 
+  // A loop invariant to prove on entry. Its loads are terms of their own,
+  // with no range fact as a load in code has, so the goal assumes each
+  // element it reads is in its type's range, as any buffer a program can
+  // hold is: `wave.[0] >= 0` holds for a [u32]. Only outside quantifiers,
+  // where the read names no bound variable; the goal gains facts and loses
+  // none, so no invariant that proved stops proving. After an iteration
+  // the invariant assumed before it already bounds what it reads, and the
+  // extra facts made those goals cost more (Huffman.pia, +46%).
+  bool clampLoads_ = false;
+  int clampDepth_ = 0;
+  llvm::SmallVector<Value> loadRanges_;
+  Value demandInvariant(Value p, Demand &d, Value &plain) {
+    bool saved = clampLoads_;
+    int savedDepth = clampDepth_;
+    auto savedRanges = std::move(loadRanges_);
+    loadRanges_.clear();
+    clampLoads_ = true;
+    clampDepth_ = quantifierDepth_;
+    Value t = demandPredicate(p, d);
+    clampLoads_ = saved;
+    clampDepth_ = savedDepth;
+    plain = t;
+    if (t)
+      for (Value r : loadRanges_)
+        t = implies(r, t);
+    loadRanges_ = std::move(savedRanges);
+    return t;
+  }
+
   // After a spread over lo .. hi: an iteration writes only the cells it
   // owns, so every cell of a written buffer that no iteration of the range
   // owns holds what it held before the loop. Without this, a spread over
@@ -3486,8 +3525,12 @@ class Encoder {
 
     for (auto inv : invariants) {
       Demand d = at(lb, inits, forOp.getInitArgs());
+      Value plain;
+      Value t = demandInvariant(inv.getPredicate(), d, plain);
+      assumeAs_ = plain;
       goal(ObligationKind::invariant, inv, "the loop invariant holds on entry",
-           demandPredicate(inv.getPredicate(), d), false);
+           t, false);
+      assumeAs_ = {};
       if (done_) return false;
     }
 
@@ -3621,8 +3664,12 @@ class Encoder {
 
     for (auto inv : invariants) {
       Demand d = at(inits);
+      Value plain;
+      Value t = demandInvariant(inv.getPredicate(), d, plain);
+      assumeAs_ = plain;
       goal(ObligationKind::invariant, inv, "the loop invariant holds on entry",
-           demandPredicate(inv.getPredicate(), d), false);
+           t, false);
+      assumeAs_ = {};
       if (done_) return false;
     }
 

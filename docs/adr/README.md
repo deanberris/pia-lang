@@ -92,3 +92,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0086](0086-spread-collectives.md) | Collectives in a `spread`: `all_reduce` and `halo_exchange`, proved to match by uniform control flow, run as phases on the async runtime | Proposed |
 | [0087](0087-simd-vectors-as-a-library-type.md) | SIMD vectors are a library type, `simd t k` in `Pia.Simd`, lowered to MLIR `vector` values | Proposed |
 | [0088](0088-theories-cross-module-boundaries.md) | Theories cross module boundaries: exported declarations, modelled or trusted status, and generated instances built in the importer | Proposed |
+| [0089](0089-shared-loop-invariants.md) | Loop invariants every iteration of a spread shares at a collective | Proposed |
