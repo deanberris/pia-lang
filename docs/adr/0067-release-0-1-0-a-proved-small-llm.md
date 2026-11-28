@@ -108,10 +108,10 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 | K1 | `matvec` with its γₙ tolerance and bounds lemmas | S | done: `Pia.Float.Matvec.matvec` |
 | K2 | `rmsnorm`, `softmax` (max-subtracted, probabilities in `[0, 1]`, sum within tolerance of 1), `silu`/SwiGLU, residual add | M | done (`Pia.Float.Nn`): softmax in [0, 1] summing to within 5γₙ of 1, sigmoid, SiLU, rmsnorm finite and bounded; rmsnorm's normalisation waits on a real contract for `sqrt` |
 | K3 | `rope` and grouped-query attention over a KV cache | M | done (`Pia.Float.Attention`): `rope_freq`, `rope_vec`, `rope`, `kv_store`, `gqa_attention`, proved finite and bounded independent of sequence length, differential-tested against `run.c` |
-| M1 | `Pia.Format.Safetensors`, proved total, and `tools/llm/export.py` | M | integer-only, can start now |
-| M2 | Tokenizer: `tok512` vocabulary loader, BPE encode, decode, the round trip | M | integer-only, can start now |
+| M1 | `Pia.Format.Safetensors`, proved total, and `tools/llm/export.py` | M | done: `Pia.Format.Safetensors` + `tools/llm/export.py` |
+| M2 | Tokenizer: `tok512` vocabulary loader, BPE encode, decode, the round trip | M | done: `Pia.Llm.Tokenizer` |
 | M3 | Sampling: argmax, temperature, top-p, xorshift | S | done: `Pia.Llm.Sample` |
-| M4 | `Pia.Llm.Llama`: config, weights, load checks, `forward`, `generate`; `examples/llm/stories.pia` as a command; the differential test against `run.c` | L | needs K1-K3, M1-M3 |
+| M4 | `Pia.Llm.Llama`: config, weights, load checks, `forward`, `generate`; `examples/llm/stories.pia` as a command; the differential test against `run.c` | L | done: `Pia.Llm.Llama`, `examples/llm:stories`, `examples/llm:llama_diff_test` |
 
 **Execution**
 
