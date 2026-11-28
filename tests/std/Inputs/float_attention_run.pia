@@ -1,0 +1,61 @@
+(* C-callable wrapper around Pia.Float.Attention for differential testing
+   against llama2.c's run.c (ADR 0067, K3). *)
+module AttentionRun : Run
+
+import Pia.Float.Error.Error
+import Pia.Float.Attention.Attention as A
+
+interface Run @abi(c) = sig
+  let pia_rope_freq : (head_dim : usize) -> (head_size : usize) -> f32
+  let pia_rope : (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (pos : usize) -> (head_size : usize) -> i32
+  let pia_kv_store : (cache : borrowed inout mutable [f32]) -> (vec : [f32]) -> (pos : usize) -> (seq_len : usize) -> i32
+  let pia_gqa_attention : (dst : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (q : [f32]) -> (key_cache : [f32]) -> (value_cache : [f32]) -> (pos : usize) -> (seq_len : usize) -> (n_heads : usize) -> (n_kv_heads : usize) -> (head_size : usize) -> i32
+end
+
+let all_bounded_1e6 (xs : [f32]) : bool
+  ensures result ==> forall (i in 0..len xs). finite xs.[i] && Pia.Float.Error.near (to_real xs.[i]) 0.0 1.0e6
+= let ok : mutable bool = true in
+  for i in 0..len xs
+    invariant ok ==> forall (k in 0..i). finite xs.[k] && Pia.Float.Error.near (to_real xs.[k]) 0.0 1.0e6
+  do
+    let x = xs.[i] in
+    if x >= -5.0e5 && x <= 5.0e5 then () else ok <- false
+  done;
+  ok
+
+let pia_rope_freq (head_dim : usize) (head_size : usize) : f32
+= if head_size = 0 || head_size > 65536 || head_dim >= head_size then -1.0
+  else A.rope_freq head_dim head_size
+
+let pia_rope (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (pos : usize) (head_size : usize) : i32
+= if head_size < 2 || head_size > 65536 || head_size % 2 <> 0 then -1
+  else if len q = 0 || len q > 65536 || len q % head_size <> 0 then -1
+  else if len k = 0 || len k > 65536 || len k % head_size <> 0 then -1
+  else if pos >= 65536 then -1
+  else if all_bounded_1e6 q && all_bounded_1e6 k then (
+    A.rope q k pos head_size 1.0e6 1.0e6;
+    0
+  )
+  else -1
+
+let pia_kv_store (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : usize) : i32
+= if len vec = 0 || len vec > 65536 || seq_len = 0 || seq_len > 65536 || pos >= seq_len then -1
+  else if seq_len * len vec <> len cache then -1
+  else if all_bounded_1e6 cache && all_bounded_1e6 vec then (
+    A.kv_store cache vec pos seq_len 1.0e6;
+    0
+  )
+  else -1
+
+let pia_gqa_attention (dst : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : usize) (n_heads : usize) (n_kv_heads : usize) (head_size : usize) : i32
+= if n_kv_heads = 0 || n_kv_heads > n_heads || n_heads > 65536 || n_heads % n_kv_heads <> 0 then -1
+  else if head_size < 2 || head_size > 65536 then -1
+  else if n_heads * head_size <> len q || len dst <> len q || len q > 65536 then -1
+  else if seq_len = 0 || seq_len > 65536 || pos >= seq_len then -1
+  else if len scores < pos + 1 || len probs < pos + 1 || len exp_buf < pos + 1 then -1
+  else if seq_len * (n_kv_heads * head_size) <> len key_cache || len value_cache <> len key_cache then -1
+  else if all_bounded_1e6 q && all_bounded_1e6 key_cache && all_bounded_1e6 value_cache then (
+    A.gqa_attention dst scores probs exp_buf q key_cache value_cache pos seq_len n_heads n_kv_heads head_size 1.0e6 1.0e6 1.0e6;
+    0
+  )
+  else -1

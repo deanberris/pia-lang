@@ -1,0 +1,16 @@
+(* Pia.Float.Attention (ADR 0067, K3): every goal of the module is proved,
+   with zero failed, zero skipped, and zero trusted items.
+// RUN: FileCheck %s < %S/../../lib/Pia/Float/attention.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Float/Attention.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Float.Attention.Attention.piai
+*)
+
+(* CHECK-NOT: failed
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+// IFACE: module Pia.Float.Attention
+// IFACE: let rope_freq : (head_dim : usize) -> (head_size : usize) -> f32
+// IFACE: let rope_vec :
+// IFACE: let rope :
+// IFACE: let kv_store :
+// IFACE: let gqa_attention :
+*)

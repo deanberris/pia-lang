@@ -37,6 +37,7 @@ The vocabulary types, concepts and algorithms that everything else is built from
 | [`Pia.Float.Trig`](../lib/Pia/Float/Trig.pia) | `sin` and `cos` for `f32` on `|x| <= 65536`, for RoPE, proved within 1e-7 of the real functions (Mathlib's `Real.sin` and `Real.cos`, through `RealTrig` modelled in Lean) and finite in `[-1, 1]`; its interface exports `RealTrig`, modelled, with bounds and the Pythagorean identity ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 | [`Pia.Float.Nn`](../lib/Pia/Float/Nn.pia) | A transformer's activations: `softmax` with every output in `[0, 1]` and their sum within 5γₙ of 1, `sigmoid` in `[0, 1]`, `silu` no larger than its input, and `rmsnorm`'s outputs finite and bounded ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 | [`Pia.Float.Matvec`](../lib/Pia/Float/Matvec.pia) | A matrix-vector product over a row-major `f32` matrix, each output proved finite and within `dot`'s bound of its row's exact dot product, as the opaque `row_ok` ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.Attention`](../lib/Pia/Float/Attention.pia) | Rotary position embeddings (`rope_freq`, `rope_vec`, `rope`), KV cache storage (`kv_store`), and grouped-query attention (`gqa_attention`) over a KV cache, proved finite and bounded independent of sequence length ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 
 ### Algorithms
 
