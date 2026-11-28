@@ -45,6 +45,7 @@ filegroup(
         "//lib/Pia/Float:exp",
         "//lib/Pia/Float:matvec",
         "//lib/Pia/Float:nn",
+        "//lib/Pia/Float:trig",
         "//lib/Pia/Format:safetensors",
         "//lib/Pia/Image/Gif:decode",
         "//lib/Pia/Image/Gif:encode",
@@ -106,6 +107,7 @@ lit_tests(
         "//lib/Pia/Float:Exp.pia",
         "//lib/Pia/Float:Matvec.pia",
         "//lib/Pia/Float:Nn.pia",
+        "//lib/Pia/Float:Trig.pia",
         "//lib/Pia/Core/Algo:BinarySearch.pia",
         "//lib/Pia/Core/Algo:Heap.pia",
         "//lib/Pia/Core/Algo:Merge.pia",
@@ -1127,6 +1129,19 @@ cc_test(
     srcs = [
         "float_exp_run_test.c",
         "//lib/Pia/Float:exp",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Float.Trig's sin and cos against libm's (ADR 0067, X3): the proof
+# bounds each error by 1e-7 of the real function, and this checks the
+# compiled code across [-65536, 65536] and every RoPE angle.
+cc_test(
+    name = "float_trig_run_test",
+    srcs = [
+        "float_trig_run_test.c",
+        "//lib/Pia/Float:trig",
     ],
     linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,
