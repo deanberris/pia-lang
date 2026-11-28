@@ -123,7 +123,7 @@ arrow_dom: modifiers union_type
 
 type_atom: IDENT (DOT IDENT)*                         -> type_name
          | TYPE                                      -> type_kind
-         | IDENT TARGS_OPEN targs TARGS_CLOSE        -> type_inst
+         | IDENT (DOT IDENT)* TARGS_OPEN targs TARGS_CLOSE (DOT IDENT)? -> type_inst
          | IDENT LBRACE_ADJ add_e DOTDOT add_e RBRACE -> range_type
          | LBRACKET type RBRACKET                    -> slice_type
          | LBRACKET type SEMI expr RBRACKET          -> array_type
@@ -144,8 +144,9 @@ named_targ.2: IDENT EQ elem
 field_decls: field_decl (SEMI field_decl)* SEMI?
 field_decl: SPEC? IDENT COLON annot
 
-// A type value: `type | A | B of t`, `type { ... } where p`, `type t @fp(reassoc)`.
-type_value: TYPE type_body attribute* (WHERE stmt)? attribute*
+// A type value: `type | A | B of t`, `type { ... } where p with gen t k`, `type t @fp(reassoc)`.
+type_value: TYPE type_body type_tail*
+?type_tail: attribute | WHERE stmt | WITH app
 ?type_body: variants | type
 variants: (BAR ctor)+
 ctor: IDENT (OF app_type)?

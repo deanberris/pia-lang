@@ -79,7 +79,7 @@ namespace pia::syntax {
   X(ArrowType)     /* Domain, result, Contracts? (innermost, ADR 0044) */    \
   X(Domain)        /* text=parameter name or empty; Modifiers, type, where? */ \
   X(TypeApp)       /* head, argument* */                                     \
-  X(TypeValue)     /* body, Attrs, where-predicate? */                       \
+  X(TypeValue)     /* body, Attrs, where-predicate?, with-theory? */         \
   X(Variants)      /* Ctor* */                                               \
   X(Ctor)          /* text=name; payload? */                                 \
   /* expressions */                                                          \

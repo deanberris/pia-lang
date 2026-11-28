@@ -24,6 +24,7 @@
 
 #include "dialect/ContractDialect.h"
 #include "dialect/PiaDialect.h"
+#include "meta/Expand.h"
 #include "meta/Interpreter.h"
 #include "meta/Totality.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -228,6 +229,15 @@ void collectAssigned(const Node &n, std::set<std::string> &out) {
   for (const syntax::NodePtr &k : n.kids) collectAssigned(*k, out);
 }
 
+// A concrete instantiation of a generic type that carries a `with` theory
+// clause (ADR 0088, section 3): `simd f32 4` records {"simd", {"f32", "4"}}.
+struct TypeTheoryReq {
+  std::string generic;
+  std::vector<std::string> args;
+  std::vector<bool> isValue;
+  syntax::SourceLoc at;
+};
+
 class Gen {
  public:
   Gen(mlir::MLIRContext &ctx, std::string_view filename,
@@ -241,6 +251,9 @@ class Gen {
         interp_([](const std::string &) { return true; }) {}
 
   void setTheoryInfo(TheoryInfo info) { theoryInfo_ = std::move(info); }
+  void setTypeTheoryRequests(std::vector<TypeTheoryReq> *reqs) {
+    discoveredTypeTheories_ = reqs;
+  }
 
   // Whether `sig` is a constant of the built-in theory `Target`, such as
   // `Target.page_size`, which code may use as a value (ADR 0049). Proofs
@@ -260,6 +273,11 @@ class Gen {
     mlir::OwningOpRef<mlir::ModuleOp> module =
         mlir::ModuleOp::create(mlir::FileLineColLoc::get(file_, 1, 1));
     module_ = *module;
+    for (const syntax::NodePtr &item : program.kids)
+      if (item->kind == NodeKind::ModuleHeader) {
+        moduleName_ = item->text;
+        types_.setModuleName(moduleName_);
+      }
     collectTypeFunctions(program);
     // `result t e` comes with the language (ADR 0028), unless the program
     // brings its own `result`, `Ok` or `Err`.
@@ -3085,7 +3103,7 @@ class Gen {
       case NodeKind::RecordLit:
         return genRecordLit(n, expected);
       case NodeKind::Field:
-        return genField(n);
+        return genField(n, expected);
       case NodeKind::Assign:
         return genAssign(n);
       case NodeKind::If:
@@ -5160,9 +5178,10 @@ class Gen {
       callee = callee->kids[0].get();
     }
     const Node &fn = *callee;
-    // `r.op x` through a function reference field (ADR 0071).
+    // `lanes_theory<t, k>.lane v 0` (ADR 0088) or `r.op x` through a
+    // function reference field (ADR 0071).
     if (fn.kind == NodeKind::Field && !targs)
-      return genFieldReferenceCall(n);
+      return genFieldReferenceCall(n, expected);
     if (fn.kind != NodeKind::Name)
       return fail(fn, "only named functions can be called for now");
     size_t argc = n.kids.size() - 1;
@@ -7578,6 +7597,118 @@ class Gen {
               return std::nullopt;
           return predicateUnmet(q, bound, valueNames);
         });
+    types_.setOnStandIn([this](Type t) {
+      if (standIns_.contains(t) || valueStandIns_.contains(t)) {
+        if (checking_)
+          opaqueStandIn_ = true;
+        return true;
+      }
+      return false;
+    });
+    types_.setOnTypeTheory([this](const sema::Generic &g,
+                                  llvm::ArrayRef<Type> args,
+                                  syntax::SourceLoc at) {
+      if (!discoveredTypeTheories_)
+        return;
+      for (Type a : args)
+        if (standIns_.contains(a) || valueStandIns_.contains(a))
+          return;
+      TypeTheoryReq req;
+      req.generic = g.name;
+      req.at = at;
+      for (size_t i = 0; i < args.size(); ++i) {
+        const Node *vt = i < g.valueTypes.size() ? g.valueTypes[i] : nullptr;
+        if (vt) {
+          auto single = mlir::dyn_cast<IntType>(args[i]);
+          if (!single || single.getLo() != single.getHi())
+            return;
+          req.args.push_back(llvm::toString(single.getLo(), 10, true));
+          req.isValue.push_back(true);
+        } else {
+          req.args.push_back(sema::typeName(args[i]));
+          req.isValue.push_back(false);
+        }
+      }
+      discoveredTypeTheories_->push_back(std::move(req));
+    });
+  }
+
+  // `lanes_theory<t, k>.lane` or `M.lanes_theory<f32, 4>.lane`: resolves a
+  // member of a generated theory instance (ADR 0088, section 3), or nullopt
+  // when `field` is an ordinary record field access.
+  std::optional<std::string> resolveTheoryInstanceMember(const Node &field) {
+    if (field.kind != NodeKind::Field || field.kids.size() != 1 ||
+        field.kids[0]->kind != NodeKind::Instantiate ||
+        field.kids[0]->kids.size() < 2)
+      return std::nullopt;
+    const Node &inst = *field.kids[0];
+    std::function<std::string(const Node &)> dotted =
+        [&](const Node &e) -> std::string {
+      if (e.kind == NodeKind::Name)
+        return e.text;
+      if (e.kind == NodeKind::Field && e.kids.size() == 1) {
+        std::string b = dotted(*e.kids[0]);
+        return b.empty() ? "" : b + "." + e.text;
+      }
+      return "";
+    };
+    std::string gen = dotted(*inst.kids[0]);
+    if (gen.empty())
+      return std::nullopt;
+    std::string args;
+    for (size_t i = 1; i < inst.kids.size(); ++i) {
+      const Node &a = *inst.kids[i];
+      std::string piece;
+      if (a.kind == NodeKind::IntLit || a.kind == NodeKind::FloatLit ||
+          a.kind == NodeKind::BoolLit || a.kind == NodeKind::StringLit) {
+        piece = a.text;
+      } else if (a.kind == NodeKind::Name || a.kind == NodeKind::TypeName) {
+        if (const sema::TypeResolver::ValueArg *vp =
+                types_.valueParam(a.text)) {
+          piece = llvm::toString(vp->value, 10, true);
+        } else if (Type tp = types_.typeParam(a.text)) {
+          if (standIns_.contains(tp) || valueStandIns_.contains(tp)) {
+            if (checking_)
+              opaqueStandIn_ = true;
+            return std::nullopt;
+          }
+          auto single = mlir::dyn_cast<IntType>(tp);
+          piece = (single && single.getLo() == single.getHi())
+                      ? llvm::toString(single.getLo(), 10, true)
+                      : sema::typeName(tp);
+        } else if (Type bt = types_.builtin(a.text)) {
+          piece = sema::typeName(bt);
+        } else if (Type nt = types_.named(a.text)) {
+          piece = sema::typeName(nt);
+        } else {
+          piece = a.text;
+        }
+      } else {
+        Type rt = types_.resolve(a);
+        if (!rt)
+          return std::nullopt;
+        if (standIns_.contains(rt) || valueStandIns_.contains(rt)) {
+          if (checking_)
+            opaqueStandIn_ = true;
+          return std::nullopt;
+        }
+        auto single = mlir::dyn_cast<IntType>(rt);
+        piece = (single && single.getLo() == single.getHi())
+                    ? llvm::toString(single.getLo(), 10, true)
+                    : sema::typeName(rt);
+      }
+      args += (i > 1 ? ", " : "") + piece;
+    }
+    std::string suffix = "<" + args + ">." + field.text;
+    std::string direct = gen + suffix;
+    if (sigs_.count(direct) || overloads_.count(direct))
+      return direct;
+    if (gen.find('.') == std::string::npos && !moduleName_.empty()) {
+      std::string qualified = moduleName_ + "." + direct;
+      if (sigs_.count(qualified) || overloads_.count(qualified))
+        return qualified;
+    }
+    return std::nullopt;
   }
 
   // Decides which type-level metaprograms terminate (ADR 0035, "Constraints
@@ -10705,7 +10836,10 @@ class Gen {
     return create<RecordOp>(l, rt, fields);
   }
 
-  R genField(const Node &n) {
+  R genField(const Node &n, Type expected = Type()) {
+    if (std::optional<std::string> resolved = resolveTheoryInstanceMember(n))
+      return genName(*keep(syntax::makeNode(NodeKind::Name, n.loc, *resolved)),
+                     expected);
     R obj = genExpr(*n.kids[0], Type());
     if (!obj) return obj;
     unconsume(*n.kids[0]);
@@ -14575,8 +14709,16 @@ class Gen {
   // `r.op x` through a function reference field: a call of the field's
   // proxy, which every record with this field shares. A field of a
   // distinct arrow type is called through that type's own field.
-  R genFieldReferenceCall(const Node &n) {
+  R genFieldReferenceCall(const Node &n, Type expected = Type()) {
     const Node *fnp = n.kids[0].get();
+    if (std::optional<std::string> resolved =
+            resolveTheoryInstanceMember(*fnp)) {
+      auto call = syntax::makeNode(NodeKind::Apply, n.loc);
+      call->add(syntax::makeNode(NodeKind::Name, fnp->loc, *resolved));
+      for (size_t i = 1; i < n.kids.size(); ++i)
+        call->add(syntax::clone(*n.kids[i]));
+      return genApply(*keep(std::move(call)), expected);
+    }
     R f = genField(*fnp);
     if (!f)
       return f;
@@ -15083,16 +15225,26 @@ class Gen {
   // Set when a type-level metaprogram is applied to a stand-in while a
   // definition is checked.
   bool opaqueStandIn_ = false;
+  // Module name from ModuleHeader (ADR 0088), for resolving canonical
+  // generated theory names inside the defining module.
+  std::string moduleName_;
+  // Records concrete instantiations of generic types with `with` clauses
+  // during `generateWithTypeTheories` discovery (ADR 0088, section 3).
+  std::vector<TypeTheoryReq> *discoveredTypeTheories_ = nullptr;
 };
 
 }  // namespace
 
 namespace {
-mlir::OwningOpRef<mlir::ModuleOp> generateOnce(const syntax::Node &program,
-                                               std::string_view filename,
-                                               mlir::MLIRContext &ctx,
-                                               syntax::Diagnostics &diags,
-                                               const Options &options);
+mlir::OwningOpRef<mlir::ModuleOp>
+generateOnce(const syntax::Node &program, std::string_view filename,
+             mlir::MLIRContext &ctx, syntax::Diagnostics &diags,
+             const Options &options,
+             std::vector<TypeTheoryReq> *discoveredTypeTheories = nullptr);
+mlir::OwningOpRef<mlir::ModuleOp>
+generateWithTypeTheories(const syntax::Node &program, std::string_view filename,
+                         mlir::MLIRContext &ctx, syntax::Diagnostics &diags,
+                         const Options &options);
 mlir::OwningOpRef<mlir::ModuleOp>
 generateInherited(const syntax::Node &programIn, std::string_view filename,
                   mlir::MLIRContext &ctx, syntax::Diagnostics &diags,
@@ -15128,12 +15280,180 @@ mlir::OwningOpRef<mlir::ModuleOp> generate(const syntax::Node &programIn,
 }
 
 namespace {
+
+// A generic type with a `with` theory-building metaprogram clause (ADR 0088,
+// section 3), such as `let simd = let (t : type) (k : usize) => type { ... }
+// with lanes_theory t k`.
+struct WithTypeInfo {
+  std::vector<std::string> params;
+  std::vector<bool> isValue;
+  const Node *withClause = nullptr;
+};
+
+std::map<std::string, WithTypeInfo> collectWithTypes(const syntax::Node &prog) {
+  std::map<std::string, WithTypeInfo> out;
+  for (const syntax::NodePtr &item : prog.kids) {
+    if (!sema::isGenericTypeItem(*item))
+      continue;
+    const Node &lam = *item->kids[3];
+    const Node &tv = *lam.kids.back();
+    if (tv.kind != NodeKind::TypeValue || tv.kids.size() <= 3)
+      continue;
+    WithTypeInfo info;
+    info.withClause = tv.kids[3].get();
+    for (size_t i = 0; i + 1 < lam.kids.size(); ++i) {
+      const Node &p = *lam.kids[i];
+      info.params.push_back(p.kids[0]->text);
+      const Node &annot = *p.kids[1];
+      info.isValue.push_back(annot.kids[1]->kind != NodeKind::TypeKind);
+    }
+    out[item->text] = std::move(info);
+  }
+  return out;
+}
+
+std::string typeTheoryReqKey(const TypeTheoryReq &r) {
+  std::string k = r.generic + "<";
+  for (size_t i = 0; i < r.args.size(); ++i)
+    k += (i ? ", " : "") + r.args[i];
+  return k + ">";
+}
+
+// Substitutes `params` -> `args` inside a cloned `with` clause call.
+void substituteWithArgs(Node &n, const WithTypeInfo &info,
+                        const TypeTheoryReq &req) {
+  if (n.kind == NodeKind::Name || n.kind == NodeKind::TypeName) {
+    for (size_t i = 0; i < info.params.size() && i < req.args.size(); ++i) {
+      if (n.text == info.params[i]) {
+        if (req.isValue[i]) {
+          n.kind = NodeKind::IntLit;
+          n.text = req.args[i];
+        } else {
+          n.kind = NodeKind::Name;
+          n.text = req.args[i];
+        }
+        return;
+      }
+    }
+  }
+  for (syntax::NodePtr &k : n.kids)
+    substituteWithArgs(*k, info, req);
+}
+
+// Finds concrete applications of `with`-carrying generic types directly in the
+// AST, so simple uses (`simd f32 4`) expand in a single pass.
+void seedStaticTypeTheories(
+    const Node &program, const std::map<std::string, WithTypeInfo> &withTypes,
+    std::vector<TypeTheoryReq> &reqs, std::set<std::string> &seen) {
+  std::set<std::string> knownTypes = {
+      "u8",    "u16",   "u32", "u64", "i8",   "i16",  "i32", "i64",
+      "usize", "isize", "f32", "f64", "bool", "unit", "int", "real"};
+  for (const syntax::NodePtr &item : program.kids)
+    if (sema::isTypeItem(*item))
+      knownTypes.insert(item->text);
+
+  std::function<void(const Node &)> walk = [&](const Node &n) {
+    if ((n.kind == NodeKind::TypeApp && n.kids.size() > 1 &&
+         n.kids[0]->kind == NodeKind::TypeName) ||
+        n.kind == NodeKind::TypeInst) {
+      std::string head = n.kind == NodeKind::TypeApp ? n.kids[0]->text : n.text;
+      auto it = withTypes.find(head);
+      if (it != withTypes.end()) {
+        size_t start = n.kind == NodeKind::TypeApp ? 1 : 0;
+        size_t argc = n.kids.size() - start;
+        if (argc == it->second.params.size()) {
+          TypeTheoryReq req;
+          req.generic = head;
+          req.at = n.loc;
+          bool ok = true;
+          for (size_t i = 0; i < argc; ++i) {
+            const Node &a = *n.kids[start + i];
+            if (it->second.isValue[i]) {
+              if (a.kind != NodeKind::IntLit) {
+                ok = false;
+                break;
+              }
+              req.args.push_back(a.text);
+              req.isValue.push_back(true);
+            } else {
+              if ((a.kind != NodeKind::TypeName && a.kind != NodeKind::Name) ||
+                  !knownTypes.count(a.text)) {
+                ok = false;
+                break;
+              }
+              req.args.push_back(a.text);
+              req.isValue.push_back(false);
+            }
+          }
+          if (ok && seen.insert(typeTheoryReqKey(req)).second)
+            reqs.push_back(std::move(req));
+        }
+      }
+    }
+    for (const syntax::NodePtr &k : n.kids)
+      walk(*k);
+  };
+  walk(program);
+}
+
+mlir::OwningOpRef<mlir::ModuleOp>
+generateWithTypeTheories(const syntax::Node &program, std::string_view filename,
+                         mlir::MLIRContext &ctx, syntax::Diagnostics &diags,
+                         const Options &options) {
+  auto withTypes = collectWithTypes(program);
+  if (withTypes.empty())
+    return generateOnce(program, filename, ctx, diags, options);
+
+  std::vector<TypeTheoryReq> reqs;
+  std::set<std::string> seen;
+  seedStaticTypeTheories(program, withTypes, reqs, seen);
+
+  for (int iter = 0; iter < 4; ++iter) {
+    syntax::NodePtr work = syntax::clone(program);
+    if (!reqs.empty()) {
+      for (const TypeTheoryReq &req : reqs) {
+        auto it = withTypes.find(req.generic);
+        if (it == withTypes.end())
+          continue;
+        syntax::NodePtr call = syntax::clone(*it->second.withClause);
+        substituteWithArgs(*call, it->second, req);
+        auto th = syntax::makeNode(NodeKind::Theory, req.at, "#type_theory");
+        th->flags = "call";
+        th->add(std::move(call));
+        work->kids.push_back(std::move(th));
+      }
+      meta::Options metaOpts;
+      metaOpts.reexpand = true;
+      if (!meta::expand(*work, diags, metaOpts))
+        return nullptr;
+    }
+    std::vector<TypeTheoryReq> discovered;
+    syntax::Diagnostics scratch;
+    auto module =
+        generateOnce(*work, filename, ctx, scratch, options, &discovered);
+    bool added = false;
+    for (TypeTheoryReq &d : discovered)
+      if (seen.insert(typeTheoryReqKey(d)).second) {
+        reqs.push_back(std::move(d));
+        added = true;
+      }
+    if (!added) {
+      for (const syntax::Diagnostic &d : scratch.errors())
+        diags.error(d.loc, d.message);
+      return module;
+    }
+  }
+  diags.error(program.loc,
+              "generic type 'with' theories did not settle within 4 passes");
+  return nullptr;
+}
+
 mlir::OwningOpRef<mlir::ModuleOp>
 generateInherited(const syntax::Node &programIn, std::string_view filename,
                   mlir::MLIRContext &ctx, syntax::Diagnostics &diags,
                   const Options &options) {
   if (!hasErasedBoxes(programIn))
-    return generateOnce(programIn, filename, ctx, diags, options);
+    return generateWithTypeTheories(programIn, filename, ctx, diags, options);
   // A box over a concept (ADR 0046) becomes its own record and theory. A
   // first pass, with a stand-in for the box, finds the types the module
   // widens to each concept; the second makes `box C` one cache line of the
@@ -15145,7 +15465,8 @@ generateInherited(const syntax::Node &programIn, std::string_view filename,
   std::map<std::string, std::vector<std::string>> widened;
   {
     syntax::Diagnostics scratch;
-    auto module = generateOnce(*first, filename, ctx, scratch, options);
+    auto module =
+        generateWithTypeTheories(*first, filename, ctx, scratch, options);
     if (scratch.hasErrors() || !module) {
       for (const syntax::Diagnostic &d : scratch.errors())
         diags.error(d.loc, d.message);
@@ -15183,14 +15504,14 @@ generateInherited(const syntax::Node &programIn, std::string_view filename,
   int words = targetModelFor(options.triple) == "arm64_macos" ? 16 : 8;
   expandErasedBoxes(*second, options.source, diags, &byConcept, words);
   if (diags.hasErrors()) return nullptr;
-  return generateOnce(*second, filename, ctx, diags, options);
+  return generateWithTypeTheories(*second, filename, ctx, diags, options);
 }
 
-mlir::OwningOpRef<mlir::ModuleOp> generateOnce(const syntax::Node &program,
-                                               std::string_view filename,
-                                               mlir::MLIRContext &ctx,
-                                               syntax::Diagnostics &diags,
-                                               const Options &options) {
+mlir::OwningOpRef<mlir::ModuleOp>
+generateOnce(const syntax::Node &program, std::string_view filename,
+             mlir::MLIRContext &ctx, syntax::Diagnostics &diags,
+             const Options &options,
+             std::vector<TypeTheoryReq> *discoveredTypeTheories) {
   // Region parameters (ADR 0042, step 2) are erased into marks first.
   syntax::NodePtr erased;
   RegionInfo regions;
@@ -15233,6 +15554,7 @@ mlir::OwningOpRef<mlir::ModuleOp> generateOnce(const syntax::Node &program,
                     std::to_string(at.line) + ":" + std::to_string(at.column)));
     Gen gen(ctx, filename, diags, options);
     gen.setTheoryInfo(std::move(info));
+    gen.setTypeTheoryRequests(discoveredTypeTheories);
     gen.setRegionInfo(regions);
     gen.setTrusted(isTrustedFile(program));
     auto module = gen.run(*flat);
@@ -15241,6 +15563,7 @@ mlir::OwningOpRef<mlir::ModuleOp> generateOnce(const syntax::Node &program,
     return module;
   }
   Gen gen(ctx, filename, diags, options);
+  gen.setTypeTheoryRequests(discoveredTypeTheories);
   gen.setRegionInfo(std::move(regions));
   gen.setTrusted(isTrustedFile(program));
   return gen.run(source);

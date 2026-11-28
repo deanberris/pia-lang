@@ -16,6 +16,9 @@ interface Bad = sig
 *)
   let theory Stated @modelled
   let theory Private
+(* CHECK: theory_export_errors.pia:[[@LINE+2]]:3: error: the type 'UnlistedWith' uses 'hidden_gen' in its 'with' clause, which the interface 'Bad' does not list
+*)
+  let UnlistedWith = let (k : usize) => type { v : [u8; k] } with hidden_gen k
 end
 
 let theory Stated = sig
@@ -29,3 +32,8 @@ let secret = type { v : u8 }
 let theory Private = sig
   let sort hidden = secret
 end
+
+let meta hidden_gen (k : int) : list =
+  [ `( let theory H = sig let sort s end ) ]
+
+let UnlistedWith = let (k : usize) => type { v : [u8; k] } with hidden_gen k
