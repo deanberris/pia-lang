@@ -12099,7 +12099,7 @@ class Gen {
     // The spread's range, and the invariants of the loops around the code
     // being generated that hold a collective, with their loop variables:
     // at each collective every iteration proves its own instance and
-    // learns every other's (ADR 0088).
+    // learns every other's (ADR 0089).
     const Node *range = nullptr;
     std::vector<const Node *> shared;
     std::set<std::string> loopVars;
@@ -12766,7 +12766,7 @@ class Gen {
   }
 
   // An invariant of a loop that holds a collective, at one of its
-  // collectives (ADR 0088): with the other iterations' cells forgotten,
+  // collectives (ADR 0089): with the other iterations' cells forgotten,
   // this iteration proves its own instance, which so holds whatever they
   // wrote, and then learns every iteration's, `forall (i in lo .. hi). p`.
   bool shareInvariant(Location l, const Node &inv) {
@@ -12817,7 +12817,7 @@ class Gen {
   // What an invariant shared at a collective may name: the spread's
   // variable, the variables of the loops around it and names bound
   // before the spread, but no value of this iteration's own, which would
-  // mean something else in another iteration (ADR 0088).
+  // mean something else in another iteration (ADR 0089).
   const Node *ownValueIn(const Node &n, const std::set<std::string> &bound) {
     if (n.kind == NodeKind::Name && n.text != spread_->var &&
         !spread_->loopVars.count(n.text) && !bound.count(n.text))
@@ -12852,7 +12852,7 @@ class Gen {
                                 "iteration learns this invariant at the "
                                 "collectives in the loop: name only cells, "
                                 "the loop's variables and names bound before "
-                                "the spread (ADR 0088)");
+                                "the spread (ADR 0089)");
         spread_->shared.push_back(a->kids[0].get());
       }
     }

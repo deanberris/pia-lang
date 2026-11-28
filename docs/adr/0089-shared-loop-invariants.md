@@ -1,4 +1,4 @@
-# 88. Loop invariants every iteration of a spread shares at a collective
+# 89. Loop invariants every iteration of a spread shares at a collective
 
 Date: 2026-11-28
 

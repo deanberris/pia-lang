@@ -3308,12 +3308,14 @@ class Encoder {
     return declare(boolType(), "", false);
   }
 
-  // A loop invariant to prove, at entry or after an iteration. Its loads
-  // are terms of their own, with no range fact as a load in code has, so
-  // the goal assumes each element it reads is in its type's range, as any
-  // buffer a program can hold is: `wave.[0] >= 0` holds for a [u32]. Only
-  // outside quantifiers, where the read names no bound variable; the goal
-  // gains facts and loses none, so no invariant that proved stops proving.
+  // A loop invariant to prove on entry. Its loads are terms of their own,
+  // with no range fact as a load in code has, so the goal assumes each
+  // element it reads is in its type's range, as any buffer a program can
+  // hold is: `wave.[0] >= 0` holds for a [u32]. Only outside quantifiers,
+  // where the read names no bound variable; the goal gains facts and loses
+  // none, so no invariant that proved stops proving. After an iteration
+  // the invariant assumed before it already bounds what it reads, and the
+  // extra facts made those goals cost more (Huffman.pia, +46%).
   bool clampLoads_ = false;
   int clampDepth_ = 0;
   llvm::SmallVector<Value> loadRanges_;
@@ -3481,7 +3483,7 @@ class Encoder {
         Demand d = at(next, yields, body.getTerminator()->getOperands());
         goal(ObligationKind::invariant, inv,
              "the loop invariant holds after each iteration",
-             demandInvariant(inv.getPredicate(), d), false);
+             demandPredicate(inv.getPredicate(), d), false);
         if (done_) break;
       }
       for (auto m : measures) {
@@ -3602,7 +3604,7 @@ class Encoder {
           Demand d = at(yields);
           goal(ObligationKind::invariant, inv,
                "the loop invariant holds after each iteration",
-               demandInvariant(inv.getPredicate(), d), false);
+               demandPredicate(inv.getPredicate(), d), false);
           if (done_) break;
         }
         for (auto [m, now] : llvm::zip(measures, nows)) {

@@ -30,7 +30,7 @@ through a specification of the step as a function of its input (section
 3): the loop over the waves keeps, as its invariant, that every cell of an
 earlier wave holds that function's value, and every iteration learns the
 others' invariant at each collective ([ADR
-0088](adr/0088-shared-loop-invariants.md)). Then the step keeps the
+0089](adr/0089-shared-loop-invariants.md)). Then the step keeps the
 promise pull.pia.md's theorem turns into equality with the sequential step
 (section 6). `examples/streams/streams_test.c` also runs it against the
 pull step.
@@ -388,7 +388,7 @@ wave `t` erode or deposit, writing their own cells of `bed`, `flux` and
 The loop's invariant says that a cell of an earlier wave holds what the
 step as a function says. It is about the iteration's own cells, and at
 each collective in the loop every iteration learns every other's
-([ADR 0088](adr/0088-shared-loop-invariants.md)). So after `exchange flux`
+([ADR 0089](adr/0089-shared-loop-invariants.md)). So after `exchange flux`
 a cell knows that its upstream neighbours, which are in earlier waves,
 hold their loads, and so that the inflow it gathers is `sin`.
 

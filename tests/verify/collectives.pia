@@ -89,7 +89,7 @@ let smooth (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32])
   done
 
 (* A loop around a collective runs in step in every iteration, so its
-   invariant is shared (ADR 0088): each iteration proves its own instance
+   invariant is shared (ADR 0089): each iteration proves its own instance
    at the collective, whatever the others write, and then knows every
    iteration's. Here the left neighbour's cell holds the step number. *)
 let counts (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) (n : u32) : unit
