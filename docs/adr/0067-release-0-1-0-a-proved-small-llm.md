@@ -110,7 +110,7 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 | K3 | `rope` and grouped-query attention over a KV cache | M | needs X3, K1, K2 |
 | M1 | `Pia.Format.Safetensors`, proved total, and `tools/llm/export.py` | M | integer-only, can start now |
 | M2 | Tokenizer: `tok512` vocabulary loader, BPE encode, decode, the round trip | M | integer-only, can start now |
-| M3 | Sampling: argmax, temperature, top-p, xorshift | S | needs F1 for the probabilities |
+| M3 | Sampling: argmax, temperature, top-p, xorshift | S | done: `Pia.Llm.Sample` |
 | M4 | `Pia.Llm.Llama`: config, weights, load checks, `forward`, `generate`; `examples/llm/stories.pia` as a command; the differential test against `run.c` | L | needs K1-K3, M1-M3 |
 
 **Execution**

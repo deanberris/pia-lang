@@ -55,6 +55,7 @@ filegroup(
         "//lib/Pia/Image/Gif:spec",
         "//lib/Pia/Image:bits",
         "//lib/Pia/Image:raster",
+        "//lib/Pia/Llm:sample",
         "//lib/Pia/Llm:tokenizer",
         "//lib/Pia/Mem:alloc",
         "//lib/Pia/Mem:box",
@@ -136,6 +137,7 @@ lit_tests(
         "//lib/Pia/Image/Gif:Quantise.pia",
         "//lib/Pia/Image/Gif:Ref.pia",
         "//lib/Pia/Image/Gif:Spec.pia",
+        "//lib/Pia/Llm:Sample.pia",
         "//lib/Pia/Llm:Tokenizer.pia",
         "//lib/Pia/Mem:Alloc.pia",
         "//lib/Pia/Mem:Box.pia",
@@ -953,6 +955,27 @@ cc_test(
     ],
     args = ["$(rootpath Inputs/tok512.bin)"],
     data = ["Inputs/tok512.bin"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Llm.Sample differential run test against llama2.c's run.c (ADR 0067, M3).
+pia_library(
+    name = "llm_sample_run",
+    src = "Inputs/llm_sample_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Llm:sample",
+    ],
+)
+
+cc_test(
+    name = "llm_sample_run_test",
+    srcs = [
+        "Inputs/llm_sample_run_main.c",
+        ":llm_sample_run",
+    ],
+    linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,
 )
 
