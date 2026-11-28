@@ -35,6 +35,7 @@
 #include "sema/Sema.h"
 #include "syntax/Interfaces.h"
 #include "syntax/Parser.h"
+#include "transforms/ScalarizeRecords.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
@@ -534,6 +535,15 @@ class Gen {
   // Converts `v` to `target`: integers convert between range types
   // (narrowing becomes a proof obligation); other types must match.
   R coerce(const TV &v, Type target, const Node &at) {
+    // A bare arrow's place, such as `option (u8 -> u8)`'s payload, has the
+    // machine type of every arrow of its shape, contracted or not, so it
+    // takes only a reference known to have no contract (ADR 0071).
+    if (mlir::isa<mlir::FunctionType>(target) && !referenceSelf_.count(&at) &&
+        !bareReference(at))
+      return fail(at, "this place holds a function reference of no "
+                      "contract, so it takes a function's name or another "
+                      "such reference; a reference with a contract goes in "
+                      "a distinct arrow type (ADR 0071)");
     if (v.type == target) return v;
     // An array passes as a slice of all of it.
     if (auto a = mlir::dyn_cast<ArrayType>(v.type))
@@ -674,6 +684,9 @@ class Gen {
     const Node *clause;
     Value bound;
     BindingPtr spent;
+    // A function parameter that stays a value, an object or the stand-in
+    // of a generic proof: its events are its applications.
+    bool param = false;
   };
   std::vector<Counter> costs_;
   std::string costSymbol_; // the function they belong to
@@ -1177,7 +1190,12 @@ class Gen {
       // it (ADR 0058).
       if (sig.params[i].spec)
         fn.setArgAttr(i, PiaDialect::getSpecStateAttrName(), b_.getUnitAttr());
+      if (auto marks = oneAddresses(sig.params[i].type))
+        fn.setArgAttr(i, PiaDialect::getOneAddressAttrName(), marks);
     }
+    if (sig.result && !isUnit(sig.result))
+      if (auto marks = oneAddresses(sig.result))
+        fn.setResultAttr(0, PiaDialect::getOneAddressAttrName(), marks);
     Block *entry = fn.addEntryBlock();
     b_.setInsertionPointToStart(entry);
 
@@ -1893,12 +1911,12 @@ class Gen {
                  "cost; a cost clause belongs on code");
         return false;
       }
-      if (!isEventCounter(c->text) && !isCountedFunction(c->text)) {
+      if (!isCounter(c->text)) {
         fail(*c, "'" + c->text +
                      "' is not a counter: a cost clause counts "
-                     "'iterations', 'calls' or the calls of a function of "
-                     "this module, and function parameters and concept "
-                     "requirements come later (ADR 0062)");
+                     "'iterations', 'calls', or the calls of a function of "
+                     "this module, a function parameter or a concept's "
+                     "requirement (ADR 0062)");
         return false;
       }
       for (const Counter &k : costs_)
@@ -1921,7 +1939,8 @@ class Gen {
       spent->value = counterConst(l, 0);
       spent->type = counterType();
       spent->isMutable = true;
-      costs_.push_back({c->text, c.get(), e->value, spent});
+      costs_.push_back(
+          {c->text, c.get(), e->value, spent, isParamCounter(c->text)});
       b_.getBlock()->getParentOp()->setAttr("pia.costs", b_.getUnitAttr());
     }
     return true;
@@ -1931,12 +1950,87 @@ class Gen {
     return counter == "iterations" || counter == "calls";
   }
 
-  // Whether `name` is a function of this module that code calls, whose
-  // calls a cost clause can count (ADR 0062, section 2).
+  bool isCounter(const std::string &name) {
+    return isEventCounter(name) || isCountedFunction(name) ||
+           isParamCounter(name);
+  }
+
+  // Whether `name` is a function of this module that code calls, or a
+  // requirement of a concept the function being made constrains its types
+  // by, whose calls a cost clause can count (ADR 0062, section 2).
   bool isCountedFunction(const std::string &name) {
+    auto code = [&](const Node *item) {
+      return item && item->text == name && !hasFlag(*item, "spec") &&
+             !hasFlag(*item, "lemma");
+    };
     for (const auto &[symbol, sig] : sigs_)
-      if (sig.item && sig.item->text == name && !hasFlag(*sig.item, "spec") &&
-          !hasFlag(*sig.item, "lemma"))
+      if (code(sig.item))
+        return true;
+    for (const sema::FuncSig &r : promisedSigs_)
+      if (code(r.item))
+        return true;
+    return false;
+  }
+
+  // Whether `name` is a parameter of the function being made that is a
+  // function and stays a value in its body: a function object, applied
+  // through its `apply`, or the stand-in `p#type` of a higher-order
+  // function's proof (ADR 0062, section 2). A parameter given a lambda or a
+  // named function is renamed to it, and counts as that function.
+  bool isParamCounter(const std::string &name) {
+    BindingPtr b = lookup(name);
+    if (!b || !b->isParam)
+      return false;
+    auto it = sigs_.find(costSymbol_);
+    if (it == sigs_.end() || !it->second.item)
+      return false;
+    for (const NodePtr &q : it->second.item->kids[0]->kids) {
+      if (q->kind != NodeKind::Param || q->text != name)
+        continue;
+      if (sema::isFunctionParam(*q))
+        return true;
+      const Node *annot = q->kids.empty() ? nullptr : q->kids[0].get();
+      if (annot && annot->kind == NodeKind::Annot && annot->kids.size() > 1 &&
+          annot->kids[1]->kind == NodeKind::TypeName &&
+          (llvm::StringRef(annot->kids[1]->text).ends_with("#type") ||
+           llvm::is_contained(it->second.typeParams, annot->kids[1]->text)))
+        return true;
+    }
+    for (const sema::FuncSig *s : overloadSet("apply"))
+      if (!s->params.empty() && s->params[0].type == b->type)
+        return true;
+    return false;
+  }
+
+  // Whether a call applies a function value: `apply`, the wrapper with an
+  // arrow's contract, or a closure's `apply`.
+  static bool isApplication(const sema::FuncSig &sig) {
+    llvm::StringRef n(sig.name);
+    return (sig.item && sig.item->text == "apply") || n.starts_with("apply@") ||
+           n.starts_with("apply[");
+  }
+
+  // Whether `v` may hold the parameter `p`: `p` itself, or a value made
+  // from it, such as a closure that captured it. A value carried around a
+  // loop may hold it when it could, by its type.
+  static bool mayHold(Value v, Value p, unsigned depth = 0) {
+    if (v == p)
+      return true;
+    if (depth > 16)
+      return true;
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      if (arg.getOwner()->isEntryBlock() &&
+          mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp()))
+        return false;
+      return v.getType() == p.getType() || mlir::isa<RecordType>(v.getType());
+    }
+    mlir::Operation *op = v.getDefiningOp();
+    if (!op)
+      return false;
+    if (op->getNumRegions() > 0)
+      return v.getType() == p.getType() || mlir::isa<RecordType>(v.getType());
+    for (Value o : op->getOperands())
+      if (mayHold(o, p, depth + 1))
         return true;
     return false;
   }
@@ -1967,7 +2061,8 @@ class Gen {
       if (!call)
         return mlir::WalkResult::advance();
       std::string g = call.getCallee().str();
-      if (sourceName(g) == counter || mayReach(g, counter, seen)) {
+      if (g == counter || sourceName(g) == counter ||
+          mayReach(g, counter, seen)) {
         found = true;
         return mlir::WalkResult::interrupt();
       }
@@ -2026,6 +2121,38 @@ class Gen {
     Location l = loc(n);
     for (Counter &k : costs_) {
       Value part;
+      if (k.param) {
+        // An application of the parameter is one event. A call it is
+        // passed to applies it at most as often as the callee calls
+        // `apply` at all, which a higher-order callee's clause on its own
+        // parameter bounds once it is given an object.
+        BindingPtr b = lookup(k.name);
+        if (!b)
+          continue;
+        if (isApplication(sig) && !operands.empty() &&
+            operands[0] == b->value) {
+          k.spent->value = addCost(l, k.spent->value, counterConst(l, 1));
+          continue;
+        }
+        if (llvm::none_of(operands,
+                          [&](Value o) { return mayHold(o, b->value); }))
+          continue;
+        const Node *clause = costClause(sig, "apply");
+        if (!clause) {
+          std::string callee =
+              llvm::StringRef(sig.source()).split('[').first.str();
+          fail(n, "'" + k.name + "' is passed to '" + callee +
+                      "', which may call it, so '" + callee +
+                      "' needs a bound on the calls of its function "
+                      "parameter, as in 'costs p <= ...' (ADR 0062)");
+          return false;
+        }
+        std::optional<Value> v = boundAt(n, *clause, sig, operands);
+        if (!v)
+          return false;
+        k.spent->value = addCost(l, k.spent->value, *v);
+        continue;
+      }
       if (const Node *clause = costClause(sig, k.name)) {
         // A recursive call is bounded by the function's own clause, which
         // holds by induction on its measure (ADR 0062, section 4).
@@ -3134,6 +3261,12 @@ class Gen {
       sema::FuncSig &sig = *set[0];
       if (sig.isGeneric())
         return genGenericCall(n, sig, nullptr, {}, expected);
+      // `Some succ` for an `option (u8 -> u8)`: a reference checked
+      // against the bare arrow (ADR 0071).
+      if (auto ft = mlir::dyn_cast_or_null<mlir::FunctionType>(expected);
+          ft && !sig.params.empty())
+        if (const Node *bare = types_.bareArrow(ft))
+          return referenceValue(n, arrowOf(*bare), ft, "'" + n.text + "'");
       // A distinct arrow type is made only by applying it (ADR 0064).
       if (!sig.params.empty() && arrowField(expected)) {
         std::string t = typeName(expected);
@@ -3765,6 +3898,59 @@ class Gen {
     return TV{create<RecordOp>(l, rt, fields).getResult(), rt};
   }
 
+  // The tag of the constructor that carries a reference, when `t` is a
+  // variant of two constructors, one with no payload and one whose
+  // payload is only a function reference, perhaps inside one-field
+  // records such as a distinct arrow type (ADR 0071, amendment of
+  // 2026-11-28). Such a value crosses the C boundary as one address, zero
+  // for the constructor without a payload.
+  std::optional<unsigned> oneAddressTag(Type t) {
+    std::vector<const sema::Ctor *> ctors = types_.ctorsOf(t);
+    if (ctors.size() != 2)
+      return std::nullopt;
+    const sema::Ctor *some = ctors[0]->payload ? ctors[0] : ctors[1];
+    const sema::Ctor *none = some == ctors[0] ? ctors[1] : ctors[0];
+    if (none->payload || !some->payload)
+      return std::nullopt;
+    Type leaf = some->payload;
+    while (auto r = mlir::dyn_cast<RecordType>(leaf)) {
+      if (r.getFieldTypes().size() != 1 || types_.isVariant(r))
+        return std::nullopt;
+      leaf = r.getFieldTypes()[0];
+    }
+    if (!mlir::isa<mlir::FunctionType>(leaf))
+      return std::nullopt;
+    return some->tag;
+  }
+
+  // Where a value of `t` holds an `option` of a reference, as pairs of
+  // its tag's leaf, in the order ScalarizeRecords gives a record's leaves,
+  // and the tag of the constructor with the reference; null when it holds
+  // none. A buffer's elements keep their own layout.
+  mlir::DenseI64ArrayAttr oneAddresses(Type t) {
+    llvm::SmallVector<int64_t> marks;
+    int64_t leaf = 0;
+    std::function<void(Type)> walk = [&](Type u) {
+      if (auto tag = oneAddressTag(u)) {
+        marks.append({leaf, int64_t(*tag)});
+        leaf += 2;
+        return;
+      }
+      if (auto r = mlir::dyn_cast<RecordType>(u)) {
+        for (Type f : r.getFieldTypes())
+          walk(f);
+        return;
+      }
+      llvm::SmallVector<Type> leaves;
+      transforms::recordLeaves(u, leaves);
+      leaf += leaves.size();
+    };
+    walk(t);
+    if (marks.empty())
+      return {};
+    return b_.getDenseI64ArrayAttr(marks);
+  }
+
   // A function reference that nothing calls, for an unused payload of a
   // variant (ADR 0071): the address of a private function per type, which
   // returns its result's default. Only the constructor's own payload is
@@ -4223,7 +4409,7 @@ class Gen {
       }
       auto p = create<RecPayloadOp>(l, mlir::TypeRange{c->payload}, b->value,
                                     b_.getStringAttr(c->name));
-      return TV{p->getResult(0), c->payload};
+      return stored(n, TV{p->getResult(0), c->payload});
     }
     auto rt = mlir::cast<RecordType>(b->type);
     if (n.kids[0]->text == "#is") {
@@ -4237,7 +4423,7 @@ class Gen {
     }
     Value v = create<FieldOp>(l, c->payload, b->value,
                               b_.getStringAttr(c->name));
-    return TV{v, c->payload};
+    return stored(n, TV{v, c->payload});
   }
 
   // `abort ()`: proved unreachable. In a context that wants a value it has
@@ -5195,9 +5381,7 @@ class Gen {
       // `spent iterations`: what the function has spent so far on a
       // counter its cost clause bounds (ADR 0062).
       if (fn.text == "spent" && argc == 1 &&
-          n.kids[1]->kind == NodeKind::Name &&
-          (isEventCounter(n.kids[1]->text) ||
-           isCountedFunction(n.kids[1]->text))) {
+          n.kids[1]->kind == NodeKind::Name && isCounter(n.kids[1]->text)) {
         const std::string &c = n.kids[1]->text;
         if (!spentOk_)
           return fail(n, "'spent " + c +
@@ -5311,7 +5495,8 @@ class Gen {
         unconsume(*args[i]);
       else if (!moveArgument(*args[i], c->type, sig, sig.params[i]))
         return std::nullopt;
-      if (!emptyBox(*args[i], c->type, sig, sig.params[i]))
+      if (!emptyBox(*args[i], c->type, sig, sig.params[i]) ||
+          !fullForGeneric(*args[i], *c, sig, i))
         return std::nullopt;
       // `inout` may update a lender, as `alloc` updates its allocator:
       // what the callee's contract promises keeps the loans valid. `out`
@@ -6279,6 +6464,18 @@ class Gen {
   }
 
   // Makes each application `p x` in `n` call `via p x`.
+  // `spent p` in a specialisation reads the counter of what `p` is given.
+  static void renameSpent(Node &n,
+                          const std::map<std::string, std::string> &to) {
+    for (NodePtr &k : n.kids)
+      renameSpent(*k, to);
+    if (n.kind == NodeKind::Apply && n.kids.size() == 2 &&
+        n.kids[0]->kind == NodeKind::Name && n.kids[0]->text == "spent" &&
+        n.kids[1]->kind == NodeKind::Name)
+      if (auto it = to.find(n.kids[1]->text); it != to.end())
+        n.kids[1]->text = it->second;
+  }
+
   static void applyThrough(Node &n, const std::string &p, const std::string &via) {
     for (NodePtr &k : n.kids) applyThrough(*k, p, via);
     if (n.kind == NodeKind::Apply && !n.kids.empty() &&
@@ -6726,6 +6923,15 @@ class Gen {
     std::map<std::string, Type> bound = deduceFromArguments(hof, valueParams, args);
     std::vector<std::string> symbols;
     std::map<std::string, std::string> rename;
+    // A cost clause on a function parameter counts the calls of what it
+    // is given: the lambda, or the named function, through the wrapper
+    // with the arrow's contract too, and for an object or a closure its
+    // `apply`, which counts every `apply` and so never undercounts (ADR
+    // 0062, section 2).
+    std::map<std::string, std::string> counted;
+    // The parameters given a lambda without captures, which nothing else
+    // can call: the proof over any function argument counts its calls.
+    std::set<std::string> lambdaGiven;
     // Function objects: each parameter's type, and what its applications
     // call, `apply` or a wrapper with the arrow's contract.
     std::map<std::string, std::pair<Type, std::string>> objects;
@@ -6782,6 +6988,7 @@ class Gen {
         std::optional<std::string> via = objectApply(a, *ap, arrow);
         if (!via) return std::nullopt;
         objects[p.text] = {g->type, *via};
+        counted[p.text] = "apply";
         symbols.push_back(tname);
         rest.push_back(args[i]);
         continue;
@@ -6799,6 +7006,7 @@ class Gen {
               objectApply(a, sigs_.at(c->apply), arrow);
           if (!via) return std::nullopt;
           objects[p.text] = {c->type, *via};
+          counted[p.text] = "apply";
           symbols.push_back("lambda@" + placeOf(a));
           if (effectful(*caps)) {
             if (!effectfulArrow(arrow))
@@ -6826,6 +7034,7 @@ class Gen {
           continue;
         }
         symbol = liftLambda(a, &arrow, hof.typeParams, what, nullptr, &bound);
+        lambdaGiven.insert(p.text);
       } else if (a.kind == NodeKind::Name && a.flags.empty() &&
                  !overloadSet(a.text).empty()) {
         symbol = functionArgument(a, arrow, what);
@@ -6842,6 +7051,11 @@ class Gen {
       if (!symbol) return std::nullopt;
       symbols.push_back(*symbol);
       rename[p.text] = *symbol;
+      counted[p.text] = *symbol;
+      if (a.kind == NodeKind::Name)
+        if (std::vector<sema::FuncSig *> set = overloadSet(a.text);
+            set.size() == 1)
+          counted[p.text] = set[0]->source();
     }
     std::string key = hof.name + "[" + llvm::join(symbols, ", ") + "]";
     auto it = sigs_.find(key);
@@ -6866,7 +7080,13 @@ class Gen {
                                 return sema::isFunctionParam(*q);
                               }),
                ps.end());
+      renameSpent(*item, counted);
       renameNames(*item, rename, nullptr);
+      if (item->kids.size() > 2 && item->kids[2]->kind == NodeKind::Contracts)
+        for (NodePtr &c : item->kids[2]->kids)
+          if (auto to = counted.find(c->text);
+              c->kind == NodeKind::Costs && to != counted.end())
+            c->text = to->second;
       sema::FuncSig sig;
       sig.name = key;
       sig.item = item.get();
@@ -6879,8 +7099,17 @@ class Gen {
       it = sigs_.emplace(key, std::move(sig)).first;
       overloads_[key].push_back(key);
       // Discharged by the higher-order function's proof, unless a closure
-      // writes through it, which the proof does not cover.
-      if (auto p = hofProof_.find(hof.name); p != hofProof_.end() && writing.empty())
+      // writes through it, which the proof does not cover, or a cost
+      // clause counts a function the body may call besides through the
+      // parameter, or that calls itself: the proof counts applications.
+      bool countsMore = false;
+      if (hof.item->kids.size() > 2 &&
+          hof.item->kids[2]->kind == NodeKind::Contracts)
+        for (const NodePtr &c : hof.item->kids[2]->kids)
+          countsMore |= c->kind == NodeKind::Costs && counted.count(c->text) &&
+                        !lambdaGiven.count(c->text);
+      if (auto p = hofProof_.find(hof.name);
+          p != hofProof_.end() && writing.empty() && !countsMore)
         provedBy_[key] = p->second;
     }
     sema::FuncSig &spec = it->second;
@@ -8182,8 +8411,26 @@ class Gen {
                 sigValUnmet(*r, key, scope, via, nullptr))
           return why;
       } else if (r->kind == NodeKind::SigLemma) {
+        NodePtr contracts = syntax::clone(*r->kids[1]);
+        // A law holds of a box over a concept when it is full, as the
+        // requirements do (queueContractLemma).
+        for (const syntax::NodePtr &p : r->kids[0]->kids) {
+          if (p->kids.empty() || p->kids[0]->kind != NodeKind::Annot ||
+              p->kids[0]->kids[1]->kind != NodeKind::TypeName)
+            continue;
+          auto t = scope.find(p->kids[0]->kids[1]->text);
+          auto rt = t == scope.end() ? RecordType()
+                                     : mlir::dyn_cast<RecordType>(t->second);
+          if (!rt || !isConceptBox(rt.getName().str()))
+            continue;
+          Node *req =
+              contracts->add(syntax::makeNode(NodeKind::Requires, r->loc));
+          Node *full = req->add(syntax::makeNode(NodeKind::Apply, r->loc));
+          full->add(syntax::makeNode(NodeKind::Name, r->loc, "full"));
+          full->add(syntax::makeNode(NodeKind::Name, r->loc, p->text));
+        }
         queueLemma(key + "." + r->text, syntax::clone(*r->kids[0]),
-                   syntax::clone(*r->kids[1]),
+                   std::move(contracts),
                    syntax::makeNode(NodeKind::Unit, r->loc), scope, r->loc,
                    via);
       }
@@ -8356,6 +8603,16 @@ class Gen {
                                                               : nullptr);
       contracts->add(std::move(copy));
     }
+    // A box over a concept meets it when full: a call of generic code
+    // passes only full boxes (fullForGeneric).
+    for (size_t i = 0; i < names.size(); ++i)
+      if (auto rt = mlir::dyn_cast<RecordType>(found.params[i].type);
+          rt && isConceptBox(rt.getName().str())) {
+        Node *r = contracts->add(syntax::makeNode(NodeKind::Requires, at));
+        Node *full = r->add(syntax::makeNode(NodeKind::Apply, at));
+        full->add(syntax::makeNode(NodeKind::Name, at, "full"));
+        full->add(syntax::makeNode(NodeKind::Name, at, found.params[i].name));
+      }
     // The body asserts the function's own preconditions, in its own names.
     // A lemma's postcondition names no `result`, so the body ends with a
     // call of it, which assumes what the lemma proved (#305).
@@ -10471,7 +10728,7 @@ class Gen {
     if (rt.isSpecField(*i))
       specFieldSeen_ = true;
     Value v = create<FieldOp>(loc(n), ft, obj->value, b_.getStringAttr(n.text));
-    return TV{v, ft};
+    return stored(n, TV{v, ft});
   }
 
   // `xs.[i].r <- v` reads element i, replaces its field and writes it back.
@@ -10815,6 +11072,69 @@ class Gen {
   // from after the call, except in a match's `Err` arms (genMatch). Only
   // a local or a `moved` parameter can be left empty, since the checker
   // tracks nothing else.
+  // `full v` for a box over a concept (ADR 0046, a box's state), assumed
+  // or asserted with the claim `claim`; nothing for any other value, or in
+  // a contract.
+  bool boxFull(const Node &at, Value v, Type t, bool assume,
+               const std::string &claim) {
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (contract_ || ghost_ || !rt || !isConceptBox(rt.getName().str()))
+      return true;
+    const std::string hidden = "pia$box";
+    NodePtr call = syntax::makeNode(NodeKind::Apply, at.loc);
+    call->add(syntax::makeNode(NodeKind::Name, at.loc, "full"));
+    call->add(syntax::makeNode(NodeKind::Name, at.loc, hidden));
+    scopes_.emplace_back();
+    auto binding = std::make_shared<Binding>();
+    binding->name = hidden;
+    binding->value = v;
+    binding->type = t;
+    scopes_.back()[hidden] = std::move(binding);
+    R p = genPredicate(*call);
+    scopes_.pop_back();
+    if (!p)
+      return false;
+    Location l = loc(at);
+    if (assume) {
+      create<contract::AssumeOp>(l, p->value);
+      return true;
+    }
+    auto a = create<contract::AssertOp>(l, p->value);
+    a->setAttr("pia.claim", b_.getStringAttr(claim));
+    return true;
+  }
+
+  // A box read from a field or a payload is full until the amendment's
+  // step 3 states them: only a local or a `moved` parameter can be left
+  // empty, and the move checker keeps a box so left from being stored
+  // anywhere, so no empty box is there. A slice's boxes are each their own
+  // (Dean, 2026-11-28): their states are stated in contracts, element by
+  // element, and never assumed.
+  R stored(const Node &at, R r) {
+    if (r && !boxFull(at, r->value, r->type, /*assume=*/true, ""))
+      return std::nullopt;
+    return r;
+  }
+
+  // A box passed to a generic function as a value of its type parameter
+  // must be full: the box meets its concept only then, and generic code
+  // states no box's state.
+  bool fullForGeneric(const Node &arg, const TV &v, const sema::FuncSig &sig,
+                      size_t i) {
+    if (sig.typeArgs.empty() || !sig.item)
+      return true;
+    std::vector<const Node *> ps = valueParamsOf(sig);
+    if (i >= ps.size() || ps[i]->kids.empty() ||
+        ps[i]->kids[0]->kind != NodeKind::Annot)
+      return true;
+    const Node &type = *ps[i]->kids[0]->kids[1];
+    if (type.kind != NodeKind::TypeName || !sig.typeArgs.count(type.text))
+      return true;
+    return boxFull(arg, v.value, v.type, /*assume=*/false,
+                   "the box passed as '" + type.text + "' to '" + sig.source() +
+                       "' is full");
+  }
+
   bool emptyBox(const Node &arg, Type t, const sema::FuncSig &sig,
                 const sema::Param &p) {
     if (contract_ || ghost_ || !sig.item)
@@ -11287,7 +11607,11 @@ class Gen {
                              b_.getArrayAttr(thunks), args)
                .getOperation();
     } else if (box.kind == BoxOp::Holds) {
-      op = create<BoxHoldsOp>(loc(body), b_.getStringAttr(box.descriptor), args)
+      mlir::IntegerAttr entries;
+      if (box.emptyBlock)
+        entries = b_.getI64IntegerAttr(box.entry);
+      op = create<BoxHoldsOp>(loc(body), b_.getStringAttr(box.descriptor),
+                              entries, args)
                .getOperation();
     } else if (box.kind == BoxOp::Unpack) {
       op = create<BoxUnpackOp>(loc(body), results, args).getOperation();
@@ -12201,6 +12525,13 @@ class Gen {
     std::set<std::string> halo;
     std::set<const Node *> compounds;
     bool collectives = false;
+    // The spread's range, and the invariants of the loops around the code
+    // being generated that hold a collective, with their loop variables:
+    // at each collective every iteration proves its own instance and
+    // learns every other's (ADR 0089).
+    const Node *range = nullptr;
+    std::vector<const Node *> shared;
+    std::set<std::string> loopVars;
   };
   std::optional<SpreadScope> spread_;
 
@@ -12529,6 +12860,7 @@ class Gen {
                          "the same time (ADR 0060)");
     SpreadScope sc;
     sc.var = pattern.text;
+    sc.range = &iterable;
     collectWrittenBuffers(body, sc.written);
     for (const auto &scope : scopes_)
       for (const auto &[name, b] : scope)
@@ -12845,7 +13177,7 @@ class Gen {
   // At a collective, and around an if, for or while that holds one, the
   // other iterations may have written their cells: forget them, and close
   // the halo window (ADR 0086, section 3).
-  void spreadBarrier(Location l) {
+  bool spreadBarrier(Location l) {
     spread_->halo.clear();
     for (const std::string &name : spread_->written) {
       BindingPtr wb = lookup(name);
@@ -12856,17 +13188,113 @@ class Gen {
           owner != spread_->owners.end() ? owner->second->value : Value();
       create<contract::HavocOthersOp>(l, wb->value, spread_->iv, ov);
     }
+    for (const Node *inv : std::vector<const Node *>(spread_->shared))
+      if (!shareInvariant(l, *inv))
+        return false;
+    return true;
+  }
+
+  // An invariant of a loop that holds a collective, at one of its
+  // collectives (ADR 0089): with the other iterations' cells forgotten,
+  // this iteration proves its own instance, which so holds whatever they
+  // wrote, and then learns every iteration's, `forall (i in lo .. hi). p`.
+  bool shareInvariant(Location l, const Node &inv) {
+    SpreadScope saved = *spread_;
+    std::string var = saved.var;
+    spread_.reset();
+    struct Restore {
+      std::optional<SpreadScope> &to;
+      SpreadScope &from;
+      ~Restore() { to = from; }
+    } restore{spread_, saved};
+    R own = genPredicate(inv);
+    if (!own)
+      return false;
+    auto as = create<contract::AssertOp>(loc(inv), own->value);
+    as->setAttr("pia.claim",
+                b_.getStringAttr("the loop invariant holds for this "
+                                 "iteration at the collective, whatever the "
+                                 "others write"));
+    std::string all = "$every_" + var;
+    std::function<void(Node &)> rename = [&](Node &k) {
+      if (k.kind == NodeKind::Name && k.text == var)
+        k.text = all;
+      for (syntax::NodePtr &c : k.kids)
+        if (c)
+          rename(*c);
+    };
+    auto q = std::make_unique<Node>();
+    q->kind = NodeKind::Quantifier;
+    q->text = "forall";
+    q->loc = inv.loc;
+    auto binder = std::make_unique<Node>();
+    binder->kind = NodeKind::RangeBinder;
+    binder->text = all;
+    binder->loc = inv.loc;
+    binder->kids.push_back(syntax::clone(*saved.range));
+    q->kids.push_back(std::move(binder));
+    syntax::NodePtr body = syntax::clone(inv);
+    rename(*body);
+    q->kids.push_back(std::move(body));
+    R every = genPredicate(*keep(std::move(q)));
+    if (!every)
+      return false;
+    create<contract::AssumeOp>(l, every->value);
+    return true;
+  }
+
+  // What an invariant shared at a collective may name: the spread's
+  // variable, the variables of the loops around it and names bound
+  // before the spread, but no value of this iteration's own, which would
+  // mean something else in another iteration (ADR 0089).
+  const Node *ownValueIn(const Node &n, const std::set<std::string> &bound) {
+    if (n.kind == NodeKind::Name && n.text != spread_->var &&
+        !spread_->loopVars.count(n.text) && !bound.count(n.text))
+      if (BindingPtr b = lookup(n.text); b && !spread_->outside.count(b.get()))
+        return &n;
+    std::set<std::string> inner = bound;
+    for (const syntax::NodePtr &k : n.kids)
+      if (k && (k->kind == NodeKind::RangeBinder || k->kind == NodeKind::PVar))
+        inner.insert(k->text);
+    for (const syntax::NodePtr &k : n.kids)
+      if (k)
+        if (const Node *bad = ownValueIn(*k, inner))
+          return bad;
+    return nullptr;
   }
 
   R genCollectiveCompound(const Node &n, Type expected) {
     Location l = loc(n);
-    spreadBarrier(l);
+    if (!spreadBarrier(l))
+      return std::nullopt;
+    // A loop's invariants are shared at the collectives in its body.
+    size_t mark = spread_->shared.size();
+    std::set<std::string> vars = spread_->loopVars;
+    if (n.kind == NodeKind::For) {
+      spread_->loopVars.insert(n.kids[0]->text);
+      for (const syntax::NodePtr &a : n.kids[3]->kids) {
+        if (a->kind != NodeKind::Invariant)
+          continue;
+        if (const Node *bad = ownValueIn(*a->kids[0], {}))
+          return fail(*bad, "'" + bad->text +
+                                "' is this iteration's own value, but every "
+                                "iteration learns this invariant at the "
+                                "collectives in the loop: name only cells, "
+                                "the loop's variables and names bound before "
+                                "the spread (ADR 0089)");
+        spread_->shared.push_back(a->kids[0].get());
+      }
+    }
     const Node *saved = inCompound_;
     inCompound_ = &n;
     R r = genExprOf(n, expected);
     inCompound_ = saved;
-    if (r && spread_)
-      spreadBarrier(l);
+    if (spread_) {
+      spread_->shared.resize(mark);
+      spread_->loopVars = vars;
+    }
+    if (r && spread_ && !spreadBarrier(l))
+      return std::nullopt;
     return r;
   }
 
@@ -13020,7 +13448,10 @@ class Gen {
     }
     if (unitCall)
       call->add(syntax::clone(*n.kids[1]));
-    spreadBarrier(l);
+    if (!spreadBarrier(l)) {
+      popScope();
+      return std::nullopt;
+    }
     const Node &c = *keep(std::move(call));
     const Node *saved = inCollective_;
     inCollective_ = &c;
@@ -14101,6 +14532,31 @@ class Gen {
                 : RecordType();
   }
 
+  // Whether the arrow `a` has a contract on any of its levels.
+  static bool hasContract(const Node &a) {
+    for (const Node *n = &a; n->kind == NodeKind::ArrowType;
+         n = n->kids[1].get())
+      if (n->kids.size() > 2 && !n->kids[2]->kids.empty())
+        return true;
+    return false;
+  }
+
+  // Whether `at` makes a function reference known to have no contract: a
+  // top-level function's name, which the context checked against a bare
+  // arrow, a local bound to a bare arrow, or a payload of one, which only
+  // such references fill.
+  bool bareReference(const Node &at) {
+    if (at.kind == NodeKind::Name && at.flags.empty()) {
+      BindingPtr b = lookup(at.text);
+      if (!b)
+        return !overloadSet(at.text).empty();
+      return b->arrowType && !hasContract(*b->arrowType);
+    }
+    return at.kind == NodeKind::Apply && !at.kids.empty() &&
+           at.kids[0]->kind == NodeKind::Name &&
+           at.kids[0]->flags == "prelude" && at.kids[0]->text == "#payload";
+  }
+
   // The field of a distinct arrow type (ADR 0071, amendment of
   // 2026-11-28), a record whose one field holds a function reference, or
   // none for any other type.
@@ -14152,6 +14608,7 @@ class Gen {
     if (!proxy)
       return std::nullopt;
     std::vector<const Node *> all{&fn};
+    referenceSelf_.insert(&fn);
     for (size_t i = 1; i < n.kids.size(); ++i)
       all.push_back(n.kids[i].get());
     std::vector<std::optional<TV>> early(all.size());
@@ -14200,6 +14657,7 @@ class Gen {
       return std::nullopt;
     auto self = syntax::makeNode(NodeKind::Name, n.kids[0]->loc, h->name);
     std::vector<const Node *> all{keep(std::move(self))};
+    referenceSelf_.insert(all[0]);
     all.insert(all.end(), args.begin(), args.end());
     std::vector<std::optional<TV>> early(all.size());
     early[0] = TV{h->value, ft};
@@ -14346,6 +14804,12 @@ class Gen {
     pushScope();
     BindingPtr b =
         bind(n.text, v->value, v->type, sema::hasModifier(modifiers, "mutable"));
+    // `| Some f -> f y` on an `option (u8 -> u8)`: the payload is a
+    // reference of no contract, called through the bare arrow.
+    if (auto ft = mlir::dyn_cast<mlir::FunctionType>(v->type);
+        ft && bareReference(valueNode) && !b->arrowType)
+      if (valueNode.kind != NodeKind::Name)
+        b->arrowType = types_.bareArrow(ft);
     b->lenders = lendersOf(valueNode);
     b->writable = writable(valueNode);
     b->closure = valueNode.kind == NodeKind::Lambda;
@@ -14534,6 +14998,8 @@ class Gen {
   // The functions calls through mutable references go to (ADR 0071).
   std::set<std::string> proxies_;
   std::map<const void *, std::string> placeholders_; // by function type
+  // The reference a call through it passes to its proxy (ADR 0071).
+  std::set<const Node *> referenceSelf_;
   // Lemmas queued and functions matched to requirements, in order, so a
   // concept check can tell which are its own (certify).
   std::vector<std::string> queuedLog_, matchedLog_;

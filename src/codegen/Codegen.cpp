@@ -1090,6 +1090,39 @@ mlir::LLVM::GlobalOp boxDescriptor(OpBuilder &b, mlir::ModuleOp module,
                                     mlir::Attribute());
 }
 
+// The concept's empty control block `sym`, defined here once per module
+// and link-once across a program: size 0, alignment 1, no drop and null
+// entries, since nothing calls through an empty box. A `holds` lowered
+// first may have declared it as a placeholder, which this replaces.
+void emptyBlock(mlir::ConversionPatternRewriter &rw, mlir::ModuleOp module,
+                Location loc, llvm::StringRef sym, uint64_t entries) {
+  if (auto g = module.lookupSymbol<mlir::LLVM::GlobalOp>(sym)) {
+    if (!g.getInitializerRegion().empty())
+      return;
+    rw.eraseOp(g);
+  }
+  mlir::MLIRContext *ctx = rw.getContext();
+  auto ptr = mlir::LLVM::LLVMPointerType::get(ctx);
+  auto i64 = rw.getI64Type();
+  llvm::SmallVector<Type> fields{i64, i64, ptr};
+  for (uint64_t i = 0; i < entries; ++i)
+    fields.push_back(ptr);
+  auto type = mlir::LLVM::LLVMStructType::getLiteral(ctx, fields);
+  mlir::OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPointToStart(module.getBody());
+  auto g = make<mlir::LLVM::GlobalOp>(rw, loc, type, /*isConstant=*/true,
+                                      mlir::LLVM::Linkage::LinkonceODR, sym,
+                                      mlir::Attribute());
+  mlir::Block *init = rw.createBlock(&g.getInitializerRegion());
+  rw.setInsertionPointToStart(init);
+  Value v = make<mlir::LLVM::ZeroOp>(rw, loc, type);
+  Value one =
+      make<mlir::LLVM::ConstantOp>(rw, loc, i64, rw.getI64IntegerAttr(1));
+  v = make<mlir::LLVM::InsertValueOp>(rw, loc, v, one,
+                                      llvm::ArrayRef<int64_t>{1});
+  make<mlir::LLVM::ReturnOp>(rw, loc, v);
+}
+
 // A stack slot for a box's words, so that its object has an address.
 Value boxSlot(OpBuilder &b, Location loc, int64_t words) {
   auto ptr = mlir::LLVM::LLVMPointerType::get(b.getContext());
@@ -1231,7 +1264,10 @@ struct BoxHoldsLowering : mlir::OpConversionPattern<BoxHoldsOp> {
     if (box.empty() || box.front().getType() != rw.getI64Type())
       return mlir::failure();
     auto module = op->getParentOfType<mlir::ModuleOp>();
-    boxDescriptor(rw, module, loc, op.getDescriptor());
+    if (auto entries = op.getEntries())
+      emptyBlock(rw, module, loc, op.getDescriptor(), *entries);
+    else
+      boxDescriptor(rw, module, loc, op.getDescriptor());
     Value desc =
         make<mlir::LLVM::AddressOfOp>(rw, loc, ptr, op.getDescriptor());
     Value addr = make<mlir::LLVM::PtrToIntOp>(rw, loc, rw.getI64Type(), desc);
@@ -1278,40 +1314,19 @@ struct BoxUnpackLowering : mlir::OpConversionPattern<BoxUnpackOp> {
 };
 
 // `pia.box_empty`: a box whose first word is the address of the
-// concept's static control block, defined here once per module and
-// link-once across a program: size 0, alignment 1, no drop and null
-// entries, since nothing calls through an empty box.
+// concept's static control block (emptyBlock).
 struct BoxEmptyLowering : mlir::OpConversionPattern<BoxEmptyOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
   matchAndRewrite(BoxEmptyOp op, OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rw) const override {
     Location loc = op.getLoc();
-    mlir::MLIRContext *ctx = rw.getContext();
-    auto ptr = mlir::LLVM::LLVMPointerType::get(ctx);
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
     auto i64 = rw.getI64Type();
     int64_t words = op.getNumResults();
     auto module = op->getParentOfType<mlir::ModuleOp>();
     llvm::StringRef sym = op.getDescriptor();
-    if (!module.lookupSymbol<mlir::LLVM::GlobalOp>(sym)) {
-      llvm::SmallVector<Type> entries{i64, i64, ptr};
-      for (uint64_t i = 0; i < op.getEntries(); ++i)
-        entries.push_back(ptr);
-      auto type = mlir::LLVM::LLVMStructType::getLiteral(ctx, entries);
-      mlir::OpBuilder::InsertionGuard guard(rw);
-      rw.setInsertionPointToStart(module.getBody());
-      auto g = make<mlir::LLVM::GlobalOp>(rw, loc, type, /*isConstant=*/true,
-                                          mlir::LLVM::Linkage::LinkonceODR, sym,
-                                          mlir::Attribute());
-      mlir::Block *init = rw.createBlock(&g.getInitializerRegion());
-      rw.setInsertionPointToStart(init);
-      Value v = make<mlir::LLVM::ZeroOp>(rw, loc, type);
-      Value one =
-          make<mlir::LLVM::ConstantOp>(rw, loc, i64, rw.getI64IntegerAttr(1));
-      v = make<mlir::LLVM::InsertValueOp>(rw, loc, v, one,
-                                          llvm::ArrayRef<int64_t>{1});
-      make<mlir::LLVM::ReturnOp>(rw, loc, v);
-    }
+    emptyBlock(rw, module, loc, sym, op.getEntries());
     llvm::SmallVector<Value> out;
     Value desc = make<mlir::LLVM::AddressOfOp>(rw, loc, ptr, sym);
     out.push_back(make<mlir::LLVM::PtrToIntOp>(rw, loc, i64, desc));
@@ -2802,6 +2817,11 @@ struct Entry {
   // No C entry point, as for a function that takes or returns a
   // recursive value by value; only its link symbol, if it has one.
   bool noC = false;
+  // For each argument and result, the tag of the constructor that carries
+  // a reference when it is the tag of an `option` of one, whose reference
+  // is the next argument or result, or -1. C passes the pair as one
+  // address, zero for the other constructor (ADR 0071).
+  std::vector<int64_t> argOneAddress = {}, resultOneAddress = {};
 };
 
 // The C types of one core argument: a buffer is its data pointer, plus its
@@ -2884,8 +2904,17 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
 
   // A field buffer that shares another's length takes only its pointer.
   llvm::SmallVector<Type> argTypes;
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(ctx);
   for (auto [i, t] : llvm::enumerate(e.type.getInputs())) {
     if (e.argErased[i]) continue;
+    // An `option` of a reference is one address; its reference's leaf
+    // adds nothing.
+    if (e.argOneAddress[i] >= 0) {
+      argTypes.push_back(ptrType);
+      continue;
+    }
+    if (i > 0 && e.argOneAddress[i - 1] >= 0)
+      continue;
     if (e.lengthOf[i] >= 0) {
       argTypes.push_back(mlir::LLVM::LLVMPointerType::get(ctx));
       continue;
@@ -2895,16 +2924,22 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
   // A record result comes back through a pointer to a C struct of its
   // fields, which is the last argument.
   // Spec-only results are not returned.
+  // An `option` of a reference is one result, its tag's, which C sees as
+  // an address.
   llvm::SmallVector<unsigned> kept;
+  auto pairedResult = [&](unsigned i) {
+    return i > 0 && e.resultOneAddress[i - 1] >= 0;
+  };
   for (unsigned i = 0; i < e.type.getNumResults(); ++i)
-    if (!e.resultErased[i]) kept.push_back(i);
+    if (!e.resultErased[i] && !pairedResult(i))
+      kept.push_back(i);
   bool outStruct = kept.size() > 1;
   if (outStruct) argTypes.push_back(mlir::LLVM::LLVMPointerType::get(ctx));
   Type resultType = mlir::LLVM::LLVMVoidType::get(ctx);
   if (kept.size() == 1) {
     llvm::SmallVector<Type, 1> r;
     cArgTypes(e.type.getResult(kept[0]), ctx, r);
-    resultType = r[0];
+    resultType = e.resultOneAddress[kept[0]] >= 0 ? ptrType : r[0];
   }
 
   OpBuilder b(ctx);
@@ -2948,11 +2983,50 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
       operands.append({data, data, c64(0), size, c64(1)});
       continue;
     }
+    if (int64_t some = e.argOneAddress[i]; some >= 0) {
+      // Zero is the constructor without a payload, whose reference slot
+      // no code reads, so the address goes in it either way.
+      Value address = block->getArgument(arg++);
+      Value null = make<mlir::LLVM::ZeroOp>(b, e.loc, ptrType);
+      Value absent = make<mlir::LLVM::ICmpOp>(
+          b, e.loc, mlir::LLVM::ICmpPredicate::eq, address, null);
+      auto tagOf = [&](int64_t v) -> Value {
+        return make<mlir::LLVM::ConstantOp>(b, e.loc, t,
+                                            b.getIntegerAttr(t, v));
+      };
+      operands.push_back(make<mlir::LLVM::SelectOp>(
+          b, e.loc, absent, tagOf(1 - some), tagOf(some)));
+      operands.push_back(address);
+      ++i;
+      continue;
+    }
     if (auto ext = extAttr(t, e.argSigned[i]))
       entry.setArgAttr(arg, *ext, b.getUnitAttr());
     operands.push_back(block->getArgument(arg++));
   }
   auto call = make<mlir::LLVM::CallOp>(b, e.loc, internal, operands);
+  // The result `i` as C sees it: an `option` of a reference is its
+  // reference when the tag is the constructor's that carries it, and zero
+  // otherwise.
+  auto cResult = [&](unsigned i) -> Value {
+    auto part = [&](unsigned j) -> Value {
+      if (e.type.getNumResults() == 1)
+        return call.getResult();
+      return make<mlir::LLVM::ExtractValueOp>(
+          b, e.loc, call.getResult(), llvm::ArrayRef<int64_t>{int64_t(j)});
+    };
+    Value v = part(i);
+    int64_t some = e.resultOneAddress[i];
+    if (some < 0)
+      return v;
+    Type tagType = e.type.getResult(i);
+    Value present = make<mlir::LLVM::ICmpOp>(
+        b, e.loc, mlir::LLVM::ICmpPredicate::eq, v,
+        make<mlir::LLVM::ConstantOp>(b, e.loc, tagType,
+                                     b.getIntegerAttr(tagType, some)));
+    Value null = make<mlir::LLVM::ZeroOp>(b, e.loc, ptrType);
+    return make<mlir::LLVM::SelectOp>(b, e.loc, present, part(i + 1), null);
+  };
   if (outStruct) {
     // Each field at its C offset: aligned to its own size.
     Value out = block->getArgument(arg);
@@ -2961,11 +3035,12 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
       Type t = e.type.getResult(i);
       llvm::SmallVector<Type, 1> c;
       cArgTypes(t, ctx, c);
-      unsigned width = c[0].getIntOrFloatBitWidth();
+      // An address is 64 bits on both targets (ADR 0049).
+      unsigned width =
+          e.resultOneAddress[i] >= 0 ? 64 : c[0].getIntOrFloatBitWidth();
       unsigned size = width <= 8 ? 1 : width / 8;
       offset = (offset + size - 1) / size * size;
-      Value field = make<mlir::LLVM::ExtractValueOp>(
-          b, e.loc, call.getResult(), llvm::ArrayRef<int64_t>{int64_t(i)});
+      Value field = cResult(i);
       if (width == 1)
         field = make<mlir::LLVM::ZExtOp>(b, e.loc, b.getI8Type(), field);
       Value at = make<mlir::LLVM::GEPOp>(
@@ -2976,13 +3051,10 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
     }
     make<mlir::LLVM::ReturnOp>(b, e.loc, mlir::ValueRange{});
   } else if (kept.size() == 1) {
-    if (auto ext = extAttr(e.type.getResult(kept[0]), e.resultSigned))
-      entry.setResultAttr(0, *ext, b.getUnitAttr());
-    Value result = call.getResult();
-    if (e.type.getNumResults() > 1)
-      result = make<mlir::LLVM::ExtractValueOp>(
-          b, e.loc, result, llvm::ArrayRef<int64_t>{int64_t(kept[0])});
-    make<mlir::LLVM::ReturnOp>(b, e.loc, result);
+    if (e.resultOneAddress[kept[0]] < 0)
+      if (auto ext = extAttr(e.type.getResult(kept[0]), e.resultSigned))
+        entry.setResultAttr(0, *ext, b.getUnitAttr());
+    make<mlir::LLVM::ReturnOp>(b, e.loc, cResult(kept[0]));
   } else {
     make<mlir::LLVM::ReturnOp>(b, e.loc, mlir::ValueRange{});
   }
@@ -3040,9 +3112,16 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
           i, PiaDialect::getLengthOfAttrName());
       e.lengthOf.push_back(shared ? int(shared.getInt()) : -1);
       e.argErased.push_back(static_cast<bool>(f.getArgAttr(i, kErased)));
+      auto one = f.getArgAttrOfType<mlir::IntegerAttr>(
+          i, PiaDialect::getOneAddressAttrName());
+      e.argOneAddress.push_back(one ? one.getInt() : -1);
     }
-    for (unsigned i = 0; i < f.getNumResults(); ++i)
+    for (unsigned i = 0; i < f.getNumResults(); ++i) {
       e.resultErased.push_back(static_cast<bool>(f.getResultAttr(i, kErased)));
+      auto one = f.getResultAttrOfType<mlir::IntegerAttr>(
+          i, PiaDialect::getOneAddressAttrName());
+      e.resultOneAddress.push_back(one ? one.getInt() : -1);
+    }
     // The one result C sees, if there is one.
     llvm::SmallVector<unsigned> seen;
     for (unsigned i = 0; i < f.getNumResults(); ++i)

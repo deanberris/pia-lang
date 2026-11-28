@@ -664,6 +664,26 @@ let count_below (xs : [u32]) (v : u32) : usize
   n
 ```
 
+The counter can be a function parameter too, `costs p <= e`, which bounds how many times the function applies `p`, or a requirement of a concept, as in `costs less <= len xs` on a generic over `Ord t`. The bound is proved once, for any function or type, and a caller counts what it passed by its name, or `apply` for a closure or a function object:
+
+```ocaml
+let find_first (xs : [u8]) (p : u8 -> bool) : usize
+  ensures result <= len xs
+  costs p <= len xs
+= let i : mutable usize = 0 in
+  while i < len xs && p xs.[i] = false
+    invariant i <= len xs && spent p <= i
+    decreases len xs - i
+  do i <- i + 1 done;
+  i
+
+let big (x : u8) : bool = x > 3
+
+let first_big (xs : [u8]) : usize
+  costs big <= len xs
+= find_first xs big
+```
+
 ## Function values
 
 A nameless `let` is a function literal, a lambda: there is no `fun` keyword. A parameter with a function type, `(p : u8 -> bool)`, takes a lambda or the name of a top-level function. Each call compiles to its own copy of the function with the argument called directly, so a lambda costs what writing its body in the loop would ([ADR 0044](adr/0044-function-values-and-lambdas.md)).
@@ -881,7 +901,22 @@ let run (h : option op) (y : u8) : u8 requires y < 100 ensures result >= y =
 let start () : option op = Some (op succ)
 ```
 
-A function's name is never an `op` by itself: `let h : op = succ` is an error that suggests `op succ`. A stored reference takes and returns integers, bools and floats for now. Copies of a mutable reference into a local, `option (u8 -> u8)` of a bare arrow, `option` laid out as one nullable address, and references passed to C come later.
+A function's name is never an `op` by itself: `let h : op = succ` is an error that suggests `op succ`. An arrow with no contract is a type argument as it is, so `option (u8 -> u8)` holds any function that takes every `u8`: its name goes in directly, and a function with a precondition goes in only when the precondition holds for every argument. An arrow with a contract is never a type argument; name it as a type first:
+
+```ocaml
+let option = let (t : type) => type | None | Some of t
+
+let half (x : u8) : u8 = x / 2
+
+let run (h : option (u8 -> u8)) (y : u8) : u8 =
+  match h with
+  | Some f -> f y
+  | None -> y
+
+let start () : option (u8 -> u8) = Some half
+```
+
+A stored reference takes and returns integers, bools and floats for now. At the C boundary, an `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). Copies of a mutable reference into a local, and C functions passed in as references, come later.
 
 ## Parallel loops
 
@@ -968,6 +1003,29 @@ let share (xs : [u32]) (ys : out mutable [u64]) : unit
 In the spread, each iteration knows its own argument's cell of the gathered array, so `sum`'s postcondition says `total` is at least `xs.[i]`, which proves the subtraction, and `sum`'s precondition is a goal on the spread's range. `Pia.Par` defines the usual collectives this way: `sum`, `least`, `most`, `any`, `every` and `exchange` ([Library](library.md)).
 
 Every iteration must reach the same collectives in the same order, or the others would wait forever, and piac checks this as it reads the body: an `if` or `for` around a collective must have a condition or range that is the same in every iteration, computed from names bound before the spread, collective results and buffers no iteration writes, and so must every argument it does not gather. `if i = 0 then exchange a else ()` is a compile error at the collective, naming the condition. A value an iteration computes before a collective and uses after it is an error too, with a hint to keep it in a cell the iteration owns: codegen runs the code between collectives as its own parallel loop, so the join at its end is the barrier, and no new runtime is needed. A buffer the spread writes may be passed to a function only while a collective has published it, and only to a parameter the function reads (no `mutable`, `out`, `inout` or `moved`); before that, piac rejects the call, since the function could read a cell another iteration is writing. [pull_spread.pia.md](pull_spread.pia.md) passes the published loads to its `gather` this way.
+
+An iteration knows only its own cells after a collective, which is enough for races and bounds but not for what a cell computes from its neighbours. A `for` around a collective runs in step in every iteration, so its invariants are **shared** ([ADR 0089](adr/0089-shared-loop-invariants.md)): at each collective in the loop, each iteration proves its own instance, with the others' cells forgotten, and then knows every iteration's. An invariant about the iteration's own cell then tells every iteration about its neighbours':
+
+```ocaml
+let exchange (b : [u32]) : unit @collective = ()
+
+let counts (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) (n : u32) : unit
+  requires len b = len a
+  requires forall (k in 0 .. len a). a.[k] = 0
+= spread i in 0 .. len a do
+    for t in 0 .. n
+      invariant a.[i] = t
+    do
+      exchange a;
+      b.[i] <- (if i > 0 then a.[i - 1] else t);
+      assert b.[i] = t;
+      exchange b;
+      a.[i] <- t + 1
+    done
+  done
+```
+
+A shared invariant may name the spread's variable, the loop's variable and names bound before the spread, but not a value the iteration computed, which would mean something else in another iteration. [pull_spread.pia.md](pull_spread.pia.md) proves the sediment step equal to the sequential one this way.
 
 ## Metaprograms
 
