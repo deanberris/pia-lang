@@ -217,7 +217,7 @@ type_arg   = type_atom | INT | "(" expr ")"
 type_atom  = IDENT
            | "type"                               (* the type of types *)
            | IDENT "." IDENT { "." IDENT }        (* a theory's sort: Lip.layer *)
-           | IDENT "<" targ { "," targ } ">"      (* vec<u8, 16>, tiled<cell, 256, 256, halo = 1> *)
+           | IDENT { "." IDENT } "<" targ { "," targ } ">" [ "." IDENT ] (* vec<u8, 16>, M.lanes_theory<f32, 4>.vec *)
            | IDENT "{" expr ".." expr "}"         (* int{0..255} *)
            | "[" type "]"                         (* slice, length carried at run time *)
            | "[" type ";" expr "]"                (* array, length known to the prover *)
@@ -238,7 +238,7 @@ A type value is an expression. A `let` whose value names a type, such as `let by
 The type value:
 
 ```ebnf
-type_value = "type" ( variants | type ) { attribute } [ "where" stmt ] { attribute } ;
+type_value = "type" ( variants | type ) { attribute | "where" stmt | "with" app } ;
 variants   = "|" ctor { "|" ctor } ;
 ctor       = IDENT { attribute } [ "of" app_type ] ;
 attribute  = "@" IDENT [ "(" attr_arg { "," attr_arg } ")" ] ;

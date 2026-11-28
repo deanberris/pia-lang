@@ -1,0 +1,50 @@
+(* A module that exports theory-building metaprograms and a generic type
+   bound to one through `with` (ADR 0088, step 2). *)
+module Lib.Bounded : Bounded
+
+interface Bounded = sig
+  let meta bounded : list
+  let meta lane_theory : list
+  let pack = let (t : type) (k : usize) => type {
+    lanes : [t; k]
+  } with lane_theory t k
+end
+
+let meta bounded (hi : int) : list =
+  let x = "r#bounded" in
+  [ `( let theory V = sig
+         let sort reading
+         let spec value : (r : reading) -> int
+         let axiom small ($x : reading) ensures value $x <= $hi
+       end )
+  ; `( let model ints : V = struct
+         let sort reading = int{0..$hi}
+         let spec value ($x : int{0..$hi}) : int = int $x
+       end ) ]
+
+let meta lane_theory (t : expr) (k : int) : list =
+  let v = "v#lanes" in
+  let x = "x#lanes" in
+  let i = "i#lanes" in
+  [ `( let theory L = sig
+         let sort vec
+         let spec at : (v : vec) -> (i : usize) -> $t
+         let spec fill : (x : $t) -> vec
+         let axiom fill_at ($x : $t) ($i : usize)
+           requires $i < $k && $x = $x
+           ensures at (fill $x) $i = $x
+       end )
+  ; `( let model arr : L = struct
+         let sort vec = $t
+         let spec at ($v : $t) ($i : usize) : $t = $v
+         let spec fill ($x : $t) : $t = $x
+       end ) ]
+
+let pack = let (t : type) (k : usize) => type {
+  lanes : [t; k]
+} with lane_theory t k
+
+let lemma local_fill (p : pack u8 4) (x : u8) : unit
+  ensures lane_theory<u8, 4>.at (lane_theory<u8, 4>.fill x) 0 = x
+= ()
+

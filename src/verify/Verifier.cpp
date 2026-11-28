@@ -191,14 +191,24 @@ bool insideQuantifier(Operation *op) {
 }
 
 // A symbol as an SMT-LIB simple symbol: a concept's requirement in a
-// generic proof is `Function<f, t, bool>.apply`, and a comma or a space
-// would end it.
+// generic proof is `Function<f, t, bool>.apply`, and a generated theory
+// instance is `M.gen<f32, 4>.vec`; commas, spaces or quotes would end it.
 std::string smtSymbol(llvm::StringRef name) {
   std::string out;
   for (char c : name) {
     if (c == ' ') continue;
     // A function parameter's stand-in type, `p#type` (ADR 0044, step 6).
-    out += c == ',' ? '.' : c == '#' ? '!' : c == ':' ? '$' : c;
+    if (c == ',')
+      out += '.';
+    else if (c == '#')
+      out += '!';
+    else if (c == ':')
+      out += '$';
+    else if (std::isalnum(static_cast<unsigned char>(c)) ||
+             std::strchr("~!@$%^&*_-+=<>.?/", c))
+      out += c;
+    else
+      out += '_';
   }
   return out;
 }
@@ -723,8 +733,9 @@ class Encoder {
     if (mlir::isa<RealType>(t)) return realType();
     // A theory's sort is an uninterpreted SMT sort of the same name.
     if (auto so = mlir::dyn_cast<SortType>(t)) {
-      sorts_.insert(so.getName().str());
-      return mlir::smt::SortType::get(ctx_, so.getName());
+      std::string name = smtSymbol(so.getName());
+      sorts_.insert(name);
+      return mlir::smt::SortType::get(ctx_, name);
     }
     // A type parameter in a generic's proof (ADR 0043) is a record with no
     // fields, which ScalarizeRecords leaves there: an uninterpreted sort.

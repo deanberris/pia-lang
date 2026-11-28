@@ -1125,6 +1125,15 @@ class Parser {
         if (at(K::TargsOpen)) {
           auto n = makeNode(N::TypeInst, start, name);
           targs(*n);
+          // A sort of a generated theory instance: `lanes_theory<f32, 4>.vec`
+          // (ADR 0088, section 3).
+          if (at(K::Dot) && kind(1) == K::Ident) {
+            take();
+            auto f = makeNode(N::Field, start, text());
+            take();
+            f->add(std::move(n));
+            return f;
+          }
           return n;
         }
         if (accept(K::LBraceAdj)) {
@@ -1273,11 +1282,11 @@ class Parser {
   NodePtr typeValue() {
     auto n = makeNode(N::TypeValue, loc());
     expect(K::Type, "'type'");
+    NodePtr trailing;
     if (at(K::Bar)) {
       auto vs = makeNode(N::Variants, loc());
       // Attributes after the last constructor's name, with no payload
       // after them, are the type's, as they always were.
-      NodePtr trailing;
       while (accept(K::Bar)) {
         // `| $c of t` in a quote: a constructor a metaprogram names.
         std::string cname = at(K::SpliceIdent)
@@ -1300,16 +1309,6 @@ class Parser {
         vs->add(std::move(c));
       }
       n->add(std::move(vs));
-      if (trailing) {
-        NodePtr as = std::move(trailing);
-        NodePtr where = makeNode(N::None, loc());
-        addAttrs(*as);
-        if (accept(K::Where)) where = stmt();
-        addAttrs(*as);
-        n->add(std::move(as));
-        n->add(std::move(where));
-        return n;
-      }
     } else {
       n->add(type());
       // `type (x : u8) -> u8 requires x < 100`: a distinct arrow type
@@ -1324,12 +1323,26 @@ class Parser {
           cs->add(contract());
       }
     }
-    NodePtr as = attrs();
+    NodePtr as = trailing ? std::move(trailing) : makeNode(N::Attrs, loc());
     NodePtr where = makeNode(N::None, loc());
-    if (accept(K::Where)) where = stmt();
-    addAttrs(*as);
+    NodePtr withClause;
+    for (;;) {
+      if (at(K::Attr) || at(K::AttrOpen)) {
+        addAttrs(*as);
+      } else if (where->kind == N::None && accept(K::Where)) {
+        where = stmt();
+      } else if (!withClause && accept(K::With)) {
+        // `type { ... } with lanes_theory t k`: a theory-building metaprogram
+        // run for each instance of this generic type (ADR 0088, section 3).
+        withClause = application();
+      } else {
+        break;
+      }
+    }
     n->add(std::move(as));
     n->add(std::move(where));
+    if (withClause)
+      n->add(std::move(withClause));
     return n;
   }
 

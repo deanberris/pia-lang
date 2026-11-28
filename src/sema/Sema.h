@@ -339,6 +339,21 @@ class TypeResolver {
   const syntax::Node *checkTypeConstraints(const std::string &instance,
                                            const syntax::Node &p, bool &ok);
 
+  // Module name of the file being checked, for resolving canonical
+  // generated theory names `M.gen<args>.sort` inside the defining module
+  // (ADR 0088, section 3).
+  void setModuleName(std::string name) { moduleName_ = std::move(name); }
+  // Called whenever a generic type with a `with` theory clause is
+  // instantiated (ADR 0088, section 3).
+  using TypeTheoryHook = std::function<void(
+      const Generic &, llvm::ArrayRef<mlir::Type>, syntax::SourceLoc)>;
+  void setOnTypeTheory(TypeTheoryHook h) { onTypeTheory_ = std::move(h); }
+  // Returns true when `t` is a stand-in for a generic's definition check,
+  // marking the check opaque so each concrete instance is proved instead.
+  void setOnStandIn(std::function<bool(mlir::Type)> f) {
+    onStandIn_ = std::move(f);
+  }
+
   mlir::Type usize() { return builtin("usize"); }
   mlir::Type i32() { return builtin("i32"); }
   // `range` (ADR 0086): the positions `lo <= i < hi` a spread runs over,
@@ -392,6 +407,9 @@ class TypeResolver {
   // Where the instance being formed is used.
   syntax::SourceLoc formedAt_;
   TypeFunctionCall callTypeFunction_;
+  std::string moduleName_;
+  TypeTheoryHook onTypeTheory_;
+  std::function<bool(mlir::Type)> onStandIn_;
 };
 
 // Whether a top-level `let` defines a type: `let pixel = type { ... }`.

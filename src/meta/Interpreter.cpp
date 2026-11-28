@@ -386,6 +386,15 @@ ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
           return syntaxValue(std::move(name));
         }
   }
+  // Built-in type names (`f32`, `u8`, `i32`, ...), so a theory-building
+  // metaprogram can take a type argument such as `lanes_theory f32 4`
+  // (ADR 0088, section 3).
+  static const std::set<std::string> builtinTypes = {
+      "u8",    "u16",   "u32", "u64", "i8",   "i16",  "i32", "i64",
+      "usize", "isize", "f32", "f64", "bool", "unit", "int", "real",
+  };
+  if (builtinTypes.count(n.text))
+    return syntaxValue(makeNode(NodeKind::TypeName, site_, n.text));
   throw MetaError{site_, "unknown name '" + n.text + "' in a metaprogram"};
 }
 

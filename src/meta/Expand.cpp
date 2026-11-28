@@ -170,9 +170,17 @@ class Expander {
   }
 
   void run() {
-    declare(preludeProgram());
-    declare(program_);
-    checkListedMetaprograms();
+    for (const NodePtr &item : program_.kids) {
+      if (item->kind == NodeKind::ModuleHeader)
+        moduleName_ = item->text;
+      if (item->kind == NodeKind::Theory && item->flags != "call" &&
+          item->flags != "alias")
+        instances_[item->text] = item->text;
+    }
+    declare(preludeProgram(), /*isPrelude=*/true);
+    declare(program_, /*isPrelude=*/false);
+    if (!options_.reexpand)
+      checkListedMetaprograms();
     for (unsigned pass = 1;; ++pass) {
       size_t errors = diags_.errors().size();
       producers_.clear();
@@ -204,14 +212,53 @@ class Expander {
         break;
       }
     }
+    // Keep metaprograms named by generic types' `with` clauses (and any
+    // helper metaprograms they call), so IRGen can instantiate a type's
+    // theory at each concrete type instance (ADR 0088, section 3).
+    std::set<std::string> keepTheoryGens;
+    std::function<void(const Node &)> collectMetaRefs = [&](const Node &n) {
+      if (n.kind == NodeKind::Name && metaItems_.count(n.text) &&
+          !preludeMeta_.count(n.text))
+        keepTheoryGens.insert(n.text);
+      for (const NodePtr &k : n.kids)
+        collectMetaRefs(*k);
+    };
+    for (const NodePtr &item : program_.kids) {
+      if (!isGenericTypeItem(*item))
+        continue;
+      const Node &tv = *item->kids[3]->kids.back();
+      if (tv.kind == NodeKind::TypeValue && tv.kids.size() > 3)
+        collectMetaRefs(*tv.kids[3]);
+    }
+    for (bool more = true; more;) {
+      more = false;
+      std::vector<std::string> cur(keepTheoryGens.begin(),
+                                   keepTheoryGens.end());
+      for (const std::string &name : cur) {
+        auto it = metaItems_.find(name);
+        if (it == metaItems_.end())
+          continue;
+        size_t before = keepTheoryGens.size();
+        collectMetaRefs(*it->second);
+        if (keepTheoryGens.size() != before)
+          more = true;
+      }
+    }
     std::vector<NodePtr> kept;
-    for (NodePtr &item : program_.kids)
+    for (NodePtr &item : program_.kids) {
+      bool theoryGen = isMetaItem(*item) &&
+                       (keepTheoryGens.count(item->text) ||
+                        item->flags.find("theory_gen") != std::string::npos);
+      if (theoryGen && item->flags.find("theory_gen") == std::string::npos)
+        item->flags += item->flags.empty() ? "theory_gen" : " theory_gen";
       // A concept stays: the compiler checks types against it (ADR 0034).
       // So does a type-level metaprogram, which types and `where`
-      // predicates call (ADR 0035).
+      // predicates call (ADR 0035), and a theory generator a generic type's
+      // `with` clause names (ADR 0088).
       if (!isMetaItem(*item) || syntax::isConceptItem(*item) ||
-          syntax::isTypeLevelMetaItem(*item))
+          syntax::isTypeLevelMetaItem(*item) || theoryGen)
         kept.push_back(std::move(item));
+    }
     program_.kids = std::move(kept);
   }
 
@@ -448,22 +495,24 @@ class Expander {
          walk(*item);
    }
 
-  void declare(const Node &program) {
-    for (const NodePtr &item : program.kids) {
-      if (item->kind == NodeKind::MetaOperator) {
-        if (item->kids[1]->kind != NodeKind::None) {
-          diags_.error(item->loc, "operators declared for a type are not "
-                                  "supported yet");
-          continue;
-        }
-        operators_[item->text] = item.get();
-        closures_.erase(item->text);
-      } else if (isMetaItem(*item)) {
-        interp_.define(*item);
-        metaItems_[item->text] = item.get();
-      }
-    }
-  }
+   void declare(const Node &program, bool isPrelude) {
+     for (const NodePtr &item : program.kids) {
+       if (item->kind == NodeKind::MetaOperator) {
+         if (item->kids[1]->kind != NodeKind::None) {
+           diags_.error(item->loc, "operators declared for a type are not "
+                                   "supported yet");
+           continue;
+         }
+         operators_[item->text] = item.get();
+         closures_.erase(item->text);
+       } else if (isMetaItem(*item)) {
+         interp_.define(*item);
+         metaItems_[item->text] = item.get();
+         if (isPrelude)
+           preludeMeta_.insert(item->text);
+       }
+     }
+   }
 
   void produced(const std::string &who, SourceLoc at) {
     if (producers_.empty()) producerLoc_ = at;
@@ -607,9 +656,11 @@ class Expander {
   // `let theory T = gen args`: runs the metaprogram `gen`, which must be
   // total and pure, since what it returns becomes hypotheses of proofs
   // (ADR 0035, ADR 0036). It returns one theory, under any name, and any
-  // number of models of it and other items. The theory is named T and
-  // the models' theory is T. One argument tuple builds one theory: a
-  // second `let theory U` with the same call names the same theory.
+  // number of models of it and other items. The instance is named after
+  // the metaprogram and its arguments, `gen<args>` (or `M.gen<args>` for
+  // a module's metaprogram), wherever it is built, so two modules that
+  // build the same instance agree on its items and SMT symbols (ADR 0088).
+  // `T` aliases that canonical name.
   bool runTheoryCall(const Node &item, std::vector<NodePtr> &out) {
     const Node &call = *item.kids[0];
     const Node &head = call.kind == NodeKind::Apply ? *call.kids[0] : call;
@@ -624,13 +675,16 @@ class Expander {
                              "terminate and be pure, but " + *why);
       return false;
     }
-    // The instance: the generator and its arguments, as written.
-    std::string key = instanceKey(call);
-    if (auto it = instances_.find(key); it != instances_.end()) {
-      auto alias = makeNode(NodeKind::Theory, item.loc, item.text);
-      alias->flags = "alias";
-      alias->add(makeNode(NodeKind::TypeName, item.loc, it->second));
-      out.push_back(std::move(alias));
+    bool simpleArgs = true;
+    std::string canonical = canonicalTheoryName(call, simpleArgs);
+    bool isAnonymous = item.text == "#type_theory";
+    if (auto it = instances_.find(canonical); it != instances_.end()) {
+      if (!isAnonymous && item.text != it->second) {
+        auto alias = makeNode(NodeKind::Theory, item.loc, item.text);
+        alias->flags = "alias";
+        alias->add(makeNode(NodeKind::TypeName, item.loc, it->second));
+        out.push_back(std::move(alias));
+      }
       produced(who, item.loc);
       return true;
     }
@@ -661,8 +715,10 @@ class Expander {
           return false;
         }
         built = g->text;
-        g->text = item.text;
+        g->text = canonical;
         g->loc = item.loc;
+        if (g->flags.find("generated") == std::string::npos)
+          g->flags += g->flags.empty() ? "generated" : " generated";
         // `let theory T @solver(...) = gen args` (ADR 0036, step 6).
         if (item.kids.size() > 1 && item.kids[1]->kind == NodeKind::Attrs)
           syntax::applyTheoryAttrs(*g, *item.kids[1]);
@@ -672,13 +728,88 @@ class Expander {
                              "= sig ... end'");
       return false;
     }
+    std::string argsSuffix;
+    if (simpleArgs) {
+      size_t lt = canonical.find('<');
+      if (lt != std::string::npos)
+        argsSuffix = canonical.substr(lt);
+    }
     for (NodePtr &g : items)
       if (g->kind == NodeKind::Model && !g->kids.empty() &&
-          g->kids[0]->text == built)
-        g->kids[0]->text = item.text;
-    instances_[key] = item.text;
+          g->kids[0]->text == built) {
+        g->kids[0]->text = canonical;
+        // Disambiguate a generated model's name by its instance's arguments
+        // so multiple instances of one generator can live in the same module.
+        if (!argsSuffix.empty() && g->text.find('<') == std::string::npos)
+          g->text += argsSuffix;
+      }
+    instances_[canonical] = canonical;
     for (NodePtr &g : items) out.push_back(std::move(g));
+    if (!isAnonymous && item.text != canonical) {
+      auto alias = makeNode(NodeKind::Theory, item.loc, item.text);
+      alias->flags = "alias";
+      alias->add(makeNode(NodeKind::TypeName, item.loc, canonical));
+      out.push_back(std::move(alias));
+    }
     return true;
+  }
+
+  static std::string fnv1aHex(const std::string &s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(8, '0');
+    for (int i = 7; i >= 0; --i) {
+      out[i] = kHex[h & 0xf];
+      h >>= 4;
+    }
+    return out;
+  }
+
+  static std::string formatTheoryArg(const Node &n, bool &simpleArgs) {
+    switch (n.kind) {
+    case NodeKind::Name:
+    case NodeKind::TypeName:
+    case NodeKind::IntLit:
+    case NodeKind::FloatLit:
+    case NodeKind::BoolLit:
+    case NodeKind::StringLit:
+      return n.text;
+    case NodeKind::TypeInst: {
+      std::string out = n.text + "<";
+      for (size_t i = 0; i < n.kids.size(); ++i)
+        out += (i ? ", " : "") + formatTheoryArg(*n.kids[i], simpleArgs);
+      return out + ">";
+    }
+    case NodeKind::TypeApp: {
+      std::string out;
+      for (size_t i = 0; i < n.kids.size(); ++i)
+        out += (i ? " " : "") + formatTheoryArg(*n.kids[i], simpleArgs);
+      return out;
+    }
+    default:
+      simpleArgs = false;
+      return "#" + fnv1aHex(instanceKey(n));
+    }
+  }
+
+  std::string canonicalTheoryName(const Node &call, bool &simpleArgs) const {
+    const Node &head = call.kind == NodeKind::Apply ? *call.kids[0] : call;
+    std::string gen = head.text;
+    // Qualify a module's own theory generator with its module name so the
+    // defining module and every importer agree on the same instance name.
+    if (gen.find('.') == std::string::npos && !moduleName_.empty() &&
+        !preludeMeta_.count(gen))
+      gen = moduleName_ + "." + gen;
+    if (call.kind != NodeKind::Apply || call.kids.size() <= 1)
+      return gen;
+    std::string out = gen + "<";
+    for (size_t i = 1; i < call.kids.size(); ++i)
+      out += (i > 1 ? ", " : "") + formatTheoryArg(*call.kids[i], simpleArgs);
+    return out + ">";
   }
 
   static std::string instanceKey(const Node &n) {
@@ -1166,7 +1297,9 @@ class Expander {
   // Each lifted payload record, by its name; the program owns it.
   std::map<std::string, Node *> lifted_;
   // Theory-building metaprograms (ADR 0036): every `let meta`, for the
-  // totality check, and each instance built, by its call.
+  // totality check, and each instance built, by its canonical name.
+  std::string moduleName_;
+  std::set<std::string> preludeMeta_;
   std::map<std::string, const Node *> metaItems_;
   std::map<std::string, std::string> instances_;
 };
