@@ -657,6 +657,45 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# lower_tensor.pia, a tensor matmul bufferised in place into its moved
+# destination (ADR 0074, step 3b), run from C through `run`: once from its
+# MLIR form, and once from its Pia body (--lower=off).
+genrule(
+    name = "lower_tensor_obj",
+    srcs = ["lower_tensor.pia"],
+    outs = ["lower_tensor.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_tensor_run_test",
+    srcs = [
+        "lower_tensor_test.c",
+        ":lower_tensor_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+genrule(
+    name = "lower_tensor_body_obj",
+    srcs = ["lower_tensor.pia"],
+    outs = ["lower_tensor_body.o"],
+    cmd = "$(location //tools/piac) --emit=obj --lower=off " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_tensor_body_run_test",
+    srcs = [
+        "lower_tensor_test.c",
+        ":lower_tensor_body_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # lower_meta.pia, the same matmul with its MLIR computed by a metaprogram
 # (ADR 0065, step 2), run from the same C harness.
 genrule(

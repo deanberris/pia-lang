@@ -11414,12 +11414,13 @@ class Gen {
       resultLowering = nullptr;
     if (sig.result && !isUnit(sig.result) && !mlir::isa<IntType>(sig.result) &&
         !isBool(sig.result) && !mlir::isa<mlir::FloatType>(sig.result) &&
-        !resultLowering) {
+        !typeLowering(sig.result)) {
       fail(attr, "a lowered function returns unit, an integer, a float, a "
-                 "bool or a value of a type that lowers to a vector; '" +
+                 "bool or a value of a type with @lower; '" +
                      name + "' returns " + typeName(sig.result));
       return false;
     }
+    bool definesResult = false;
     std::string text = unescapeString(attr.kids[0]->text);
     auto isNameChar = [](char c) {
       return std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
@@ -11447,6 +11448,7 @@ class Gen {
                          name + "' returns unit");
           return false;
         }
+        definesResult = true;
         i = end - 1;
         continue;
       }
@@ -11524,6 +11526,60 @@ class Gen {
                      name + "' returns " + typeName(sig.result));
       return false;
     }
+    // A value of a lowered type is returned in its destination, a `moved
+    // mutable` parameter of the same type, which the caller gave up and
+    // the lowering writes in place (ADR 0074, section 4). A vector is the
+    // exception: it is a value, returned whole (ADR 0087).
+    std::optional<size_t> dest;
+    if (const sema::TypeResolver::TypeLowering *rl =
+            sig.result ? typeLowering(sig.result) : nullptr;
+        rl && !rl->vector) {
+      for (size_t i = 0; i < sig.params.size(); ++i) {
+        const sema::Param &p = sig.params[i];
+        if (p.type != sig.result || !sema::hasModifier(p.modifiers, "moved") ||
+            !sema::hasModifier(p.modifiers, "mutable"))
+          continue;
+        if (dest) {
+          fail(attr, "'" + name + "' has two 'moved mutable' parameters of " +
+                         typeName(sig.result) +
+                         ", so its lowering has no one destination for its "
+                         "result");
+          return false;
+        }
+        dest = i;
+      }
+      if (!dest) {
+        fail(attr, "'" + name + "' returns " + typeName(sig.result) +
+                       ", which a lowering writes into its destination, a "
+                       "'moved mutable' parameter of that type; '" +
+                       name + "' has none (ADR 0074, section 4)");
+        return false;
+      }
+      auto rt = mlir::cast<RecordType>(sig.result);
+      if (!mlir::isa<SliceType>(rt.getFieldTypes()[rl->fieldIndex])) {
+        fail(attr, "the elements of " + typeName(sig.result) +
+                       " are an array, which is part of the value and is "
+                       "copied; give it a slice field, as in 'data : "
+                       "borrowed(r) mutable [t]', for the lowering to write "
+                       "its destination in place");
+        return false;
+      }
+      if (rl->tensor && !definesResult) {
+        fail(attr, "'" + name + "' returns a tensor, " + typeName(sig.result) +
+                       ", so its lowering gives it as '$result', which "
+                       "codegen writes into '" +
+                       sig.params[*dest].name + "' (ADR 0074, section 4)");
+        return false;
+      }
+      if (!rl->tensor && definesResult) {
+        fail(attr, "'" + name + "' returns a memref, " + typeName(sig.result) +
+                       ", which its lowering writes "
+                       "through '$" +
+                       sig.params[*dest].name +
+                       "' rather than giving it as '$result'");
+        return false;
+      }
+    }
     fn->setAttr("pia.lower", b_.getStringAttr(text));
     // As text: the printed IR leaves locations out, so a location attribute
     // would print as an alias nothing defines.
@@ -11535,6 +11591,8 @@ class Gen {
       fn.setArgAttr(i, "pia.lower_name", b_.getStringAttr(sig.params[i].name));
       if (llvm::is_contained(through, i))
         fn.setArgAttr(i, "pia.lower_threaded", b_.getUnitAttr());
+      if (dest == i)
+        fn.setArgAttr(i, "pia.lower_dest", b_.getUnitAttr());
       if (const sema::TypeResolver::TypeLowering *tl =
               typeLowering(sig.params[i].type))
         if (!markTypeLowering(sig.params[i], *tl, fn, i))
@@ -11566,6 +11624,8 @@ class Gen {
       view.push_back(b_.getNamedAttr("element", b_.getStringAttr(tl.element)));
     if (tl.vector)
       view.push_back(b_.getNamedAttr("vector", b_.getUnitAttr()));
+    if (tl.tensor)
+      view.push_back(b_.getNamedAttr("tensor", b_.getUnitAttr()));
     return b_.getDictionaryAttr(view);
   }
 

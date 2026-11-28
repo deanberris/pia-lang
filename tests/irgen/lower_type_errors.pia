@@ -1,8 +1,8 @@
-(* What `@lower` on a type refuses (ADR 0074, step 3a): no field, a field
-   that is not a buffer of scalars, a tensor (step 3b), a '?' extent, a
-   shape that does not match the array, a type that is not a ranked
-   memref, a layout, extent fields, and a splice that is not a value
-   parameter or the elements' type.
+(* What `@lower` on a type refuses (ADR 0074, step 3): no field, a field
+   that is not a buffer of scalars, a '?' extent, a shape that does not
+   match the array, a type that is not a ranked memref or tensor, a
+   layout, extent fields, and a splice that is not a value parameter or
+   the elements' type.
 // RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
 *)
 @trusted
@@ -19,9 +19,9 @@ let a2 = type { data : [u8; 4] } @lower("memref<2x2xi8>", bytes)
 *)
 let a3 = type { n : u8 } @lower("memref<1xi8>", n)
 
-(* CHECK-DAG: lower_type_errors.pia:[[@LINE+2]]:34: error: a type lowers to a memref for now; tensors come with value-returning lowerings and bufferisation (ADR 0074, step 3b)
+(* CHECK-DAG: lower_type_errors.pia:[[@LINE+2]]:34: error: @lower on 'a4' names 'tensor<?x2xi8>'; a '?' extent, fixed at run time, is not built yet
 *)
-let a4 = type { data : [u8; 4] } @lower("tensor<2x2xi8>", data)
+let a4 = type { data : [u8; 4] } @lower("tensor<?x2xi8>", data)
 
 (* CHECK-DAG: lower_type_errors.pia:[[@LINE+2]]:34: error: @lower on 'a5' names 'memref<?x2xi8>'; a '?' extent, fixed at run time, is not built yet
 *)
@@ -31,7 +31,7 @@ let a5 = type { data : [u8; 4] } @lower("memref<?x2xi8>", data)
 *)
 let a6 = type { data : [u8; 4] } @lower("memref<3x2xi8>", data)
 
-(* CHECK-DAG: lower_type_errors.pia:[[@LINE+2]]:34: error: @lower on 'a7' names 'llvm.ptr'; a type lowers to a ranked memref, as in 'memref<4x4xi8>', or to a vector, as in 'vector<4xf32>'
+(* CHECK-DAG: lower_type_errors.pia:[[@LINE+2]]:34: error: @lower on 'a7' names 'llvm.ptr'; a type lowers to a ranked memref or tensor, as in 'memref<4x4xi8>', or to a vector, as in 'vector<4xf32>'
 *)
 let a7 = type { data : [u8; 4] } @lower("llvm.ptr", data)
 
@@ -45,7 +45,7 @@ let v1 = type { data : [u8] } @lower("vector<4xi8>", data)
 *)
 let v2 = type { data : [u8; 4] } @lower("vector<2x2xi8>", data)
 
-(* CHECK-DAG: lower_type_errors.pia:[[@LINE+2]]:34: error: @lower on 'a8' names 'memref<4xi8,strided<[1]>>'; a type lowers to a ranked memref of static extents with the identity layout, as in 'memref<4x4xi8>'
+(* CHECK-DAG: lower_type_errors.pia:[[@LINE+2]]:34: error: @lower on 'a8' names 'memref<4xi8,strided<[1]>>'; a type lowers to a ranked memref or tensor of static extents with the identity layout, as in 'memref<4x4xi8>'
 *)
 let a8 = type { data : [u8; 4] } @lower("memref<4xi8, strided<[1]>>", data)
 

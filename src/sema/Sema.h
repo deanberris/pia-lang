@@ -207,6 +207,9 @@ class TypeResolver {
     // `vector<...>` (ADR 0087): a value, loaded whole where a lowering
     // splices it, rather than a view of its buffer.
     bool vector = false;
+    // A `tensor<...>`, which a lowering splices as a tensor of the
+    // buffer's view, rather than a `memref<...>` (ADR 0074, step 3b).
+    bool tensor = false;
   };
   void lowerType(const std::string &record, TypeLowering l) {
     lowerings_[record] = std::move(l);
