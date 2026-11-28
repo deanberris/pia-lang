@@ -1348,6 +1348,11 @@ class Encoder {
     return assertTerm(implies(pathCondition(), t));
   }
 
+  // What a goal before the target assumes, when not its own term: an
+  // invariant on entry is proved with its loads' ranges as hypotheses but
+  // assumed as written, so the queries after it are the same as without.
+  Value assumeAs_;
+
   // Registers goal number `counter_`. In the listing walk it records the
   // goal; in a query it asserts the negation at the target and assumes
   // the goal everywhere before it.
@@ -1359,11 +1364,11 @@ class Encoder {
       Goal g{kind, op, std::move(claim)};
       g.byIntervals = byIntervals;
       goals_.push_back(std::move(g));
-      assume(term);
+      assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     if (index != target_) {
-      assume(term);
+      assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     for (auto &[label, value] : witnesses) {
@@ -3404,7 +3409,7 @@ class Encoder {
   bool clampLoads_ = false;
   int clampDepth_ = 0;
   llvm::SmallVector<Value> loadRanges_;
-  Value demandInvariant(Value p, Demand &d) {
+  Value demandInvariant(Value p, Demand &d, Value &plain) {
     bool saved = clampLoads_;
     int savedDepth = clampDepth_;
     auto savedRanges = std::move(loadRanges_);
@@ -3414,6 +3419,7 @@ class Encoder {
     Value t = demandPredicate(p, d);
     clampLoads_ = saved;
     clampDepth_ = savedDepth;
+    plain = t;
     if (t)
       for (Value r : loadRanges_)
         t = implies(r, t);
@@ -3519,8 +3525,12 @@ class Encoder {
 
     for (auto inv : invariants) {
       Demand d = at(lb, inits, forOp.getInitArgs());
+      Value plain;
+      Value t = demandInvariant(inv.getPredicate(), d, plain);
+      assumeAs_ = plain;
       goal(ObligationKind::invariant, inv, "the loop invariant holds on entry",
-           demandInvariant(inv.getPredicate(), d), false);
+           t, false);
+      assumeAs_ = {};
       if (done_) return false;
     }
 
@@ -3654,8 +3664,12 @@ class Encoder {
 
     for (auto inv : invariants) {
       Demand d = at(inits);
+      Value plain;
+      Value t = demandInvariant(inv.getPredicate(), d, plain);
+      assumeAs_ = plain;
       goal(ObligationKind::invariant, inv, "the loop invariant holds on entry",
-           demandInvariant(inv.getPredicate(), d), false);
+           t, false);
+      assumeAs_ = {};
       if (done_) return false;
     }
 
