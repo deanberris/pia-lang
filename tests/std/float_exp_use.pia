@@ -1,0 +1,24 @@
+(* Pia.Float.Exp through its interface (ADR 0088): the interface exports
+   the theory RealExp, modelled in Lean by Mathlib's Real.exp, and states
+   exp's error against RealExp.rexp. A caller proves from both and trusts
+   nothing: exp x is at least 1 + x, less exp's error, by the axiom
+   lower, which Mathlib proves.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Float/Exp.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Float.Exp.Exp.piai
+// RUN: piac --verify --trust-report --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Float.Exp.Exp
+
+(* exp x is at least 1 + x, less its error, from the axiom lower.
+// CHECK: 0 trusted items
+// CHECK: float_exp_use.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds
+*)
+let above (x : f32) : f32
+  requires finite x && -1.0 <= to_real x && to_real x <= 0.0
+  ensures to_real result >= 0.9999999 * (1.0 + to_real x) - 1.0e-44
+= Pia.Float.Exp.exp x
+
+(*
+// IFACE: {{^}}  let theory RealExp @modelled{{$}}
+// IFACE: {{^}}  let axiom lower (x : real) ensures 1.0 + x <= rexp x{{$}}
+*)
