@@ -107,7 +107,7 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 | --- | --- | --- | --- |
 | K1 | `matvec` with its γₙ tolerance and bounds lemmas | S | done: `Pia.Float.Matvec.matvec` |
 | K2 | `rmsnorm`, `softmax` (max-subtracted, probabilities in `[0, 1]`, sum within tolerance of 1), `silu`/SwiGLU, residual add | M | done (`Pia.Float.Nn`): softmax in [0, 1] summing to within 5γₙ of 1, sigmoid, SiLU, rmsnorm finite and bounded; rmsnorm's normalisation waits on a real contract for `sqrt` |
-| K3 | `rope` and grouped-query attention over a KV cache | M | needs X3, K1, K2 |
+| K3 | `rope` and grouped-query attention over a KV cache | M | done (`Pia.Float.Attention`): `rope_freq`, `rope_vec`, `rope`, `kv_store`, `gqa_attention`, proved finite and bounded independent of sequence length, differential-tested against `run.c` |
 | M1 | `Pia.Format.Safetensors`, proved total, and `tools/llm/export.py` | M | integer-only, can start now |
 | M2 | Tokenizer: `tok512` vocabulary loader, BPE encode, decode, the round trip | M | integer-only, can start now |
 | M3 | Sampling: argmax, temperature, top-p, xorshift | S | done: `Pia.Llm.Sample` |

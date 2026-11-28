@@ -9,6 +9,7 @@ package(default_visibility = ["//visibility:public"])
 
 # Its tests read the source, to write its interfaces.
 exports_files([
+    "Attention.pia",
     "Error.pia",
     "Exp.pia",
     "Matvec.pia",
@@ -78,6 +79,22 @@ pia_library(
     deps = [
         ":error",
         ":exp",
+        "//lib/Pia:math",
+    ],
+)
+
+# RoPE, KV cache storage, and grouped-query attention (ADR 0067, K3):
+# tests/std/float_attention.pia checks its goals and interface, and
+# tests/std/float_attention_run_test.c compares against llama2.c's run.c.
+pia_library(
+    name = "attention",
+    src = "Attention.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":error",
+        ":exp",
+        ":nn",
+        ":trig",
         "//lib/Pia:math",
     ],
 )
