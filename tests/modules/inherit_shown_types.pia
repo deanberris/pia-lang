@@ -1,0 +1,69 @@
+(* Transparent ("shown") type definitions in a module's claimed interfaces are
+   brought into the module automatically, so the module body need not repeat
+   them (#602). Covers records, variants, generic types, `where` refinements,
+   `let rec` recursive sum types, multiple interfaces showing the same type,
+   and emitting + importing the resulting interface artifact.
+// RUN: mkdir -p %t
+// RUN: piac --verify %s | FileCheck %s
+// RUN: piac --emit=interface -o %t %s
+// RUN: FileCheck --check-prefix=IFACE %s < %t/InheritTypes.Core.piai
+// RUN: piac --verify --iface-path=%t %S/Inputs/inherit_shown_types_use.pia | FileCheck --check-prefix=USE %s
+*)
+
+module InheritTypes : Core, Extra
+
+interface Core = sig
+  let point = type { x : u32; y : u32 }
+  let tag = type | Red | Blue
+  let pair = let (a : type) => type { lo : a; hi : a }
+  let bounded = type { n : u32 } where n <= 100
+  let box = let (t : type) => type { slot : [t] }
+  let rec cons_cell = type { head : u32; tail : box nat_list }
+  let rec nat_list = type | Nil | Cons of cons_cell
+
+  let mk_point : (x : u32) -> (y : u32) -> point
+    ensures result.x = x && result.y = y
+  let flip : (t : tag) -> tag
+  let mk_bounded : (v : int{0..100}) -> bounded
+    ensures result.n = v
+end
+
+interface Extra = sig
+  (* Claiming two interfaces that show the exact same type works. *)
+  let point = type { x : u32; y : u32 }
+  (* Abstract types still require a concrete definition in the module body. *)
+  let secret : type
+  let origin : (k : u32) -> point
+    ensures result.x = 0 && result.y = 0
+  let wrap_secret : (v : u32) -> secret
+end
+
+let secret = type { inner : u32 }
+
+let mk_point (x : u32) (y : u32) : point = { x = x; y = y }
+
+let flip (t : tag) : tag
+= match t with
+  | Red -> Blue
+  | Blue -> Red
+
+let mk_bounded (v : int{0..100}) : bounded = { n = v }
+
+let wrap_secret (v : u32) : secret = { inner = v }
+
+let origin (k : u32) : point = let _ = k in { x = 0; y = 0 }
+
+let swap_pair (p : pair u32) : pair u32
+  ensures result.lo = p.hi && result.hi = p.lo
+= { lo = p.hi; hi = p.lo }
+
+(*
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+// IFACE: module InheritTypes
+// IFACE: interface Core = sig
+// IFACE:   let point = type
+// IFACE:   let tag = type
+// IFACE:   let pair = let
+// IFACE:   let bounded = type
+// USE: {{[0-9]+}} proved, 0 failed, 0 skipped
+*)

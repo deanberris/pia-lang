@@ -141,29 +141,6 @@ interface Llama = sig
       | Err _ -> true)
 end
 
-let config = type {
-  dim : usize;
-  hidden_dim : usize;
-  n_layers : usize;
-  n_heads : usize;
-  n_kv_heads : usize;
-  vocab_size : usize;
-  seq_len : usize;
-  shared_classifier : bool
-}
-
-let parsed_model = type { cfg : config; layout : ST.layout }
-
-let llama_error = type
-  | BadSafetensors
-  | MissingMetadata
-  | BadConfig
-  | MissingTensor
-  | BadTensorShape
-  | BadWeightValue
-  | BadBufferSize
-  | ActivationOverflow
-
 let spec valid_config (c : config) : bool @opaque
 = if 0 < c.dim && c.dim <= 65536
      && 0 < c.hidden_dim && c.hidden_dim <= 65536

@@ -1268,4 +1268,92 @@ void inheritInterfaceContracts(Node &program, Diagnostics &diags) {
   }
 }
 
+bool inheritInterfaceTypes(Node &program, Diagnostics &diags) {
+  const Node *header = nullptr;
+  std::map<std::string, size_t> ifaceIndex;
+  std::set<std::string> definedTypes;
+  for (size_t i = 0; i < program.kids.size(); ++i) {
+    const Node &item = *program.kids[i];
+    if (item.kind == N::ModuleHeader)
+      header = &item;
+    else if (item.kind == N::Interface)
+      ifaceIndex.emplace(item.text, i);
+    else if (item.kind == N::LetItem && item.kids.size() >= 4) {
+      const Node &v = *item.kids[3];
+      bool isType =
+          v.kind == N::TypeValue || (v.kind == N::Lambda && !v.kids.empty() &&
+                                     v.kids.back()->kind == N::TypeValue);
+      if (isType)
+        definedTypes.insert(item.text);
+    }
+  }
+  if (!header || header->kids.size() < 2)
+    return false;
+
+  struct ShownType {
+    size_t ifacePos;
+    std::string ifaceName;
+    const Node *sigType;
+  };
+  std::map<std::string, ShownType> seen;
+  std::set<std::string> conflicting;
+  std::vector<std::string> order;
+  std::set<std::string> claimed;
+  for (const NodePtr &path : header->kids[1]->kids) {
+    auto it = ifaceIndex.find(path->text);
+    if (it == ifaceIndex.end() || !claimed.insert(path->text).second)
+      continue;
+    const Node &iface = *program.kids[it->second];
+    for (const NodePtr &k : iface.kids) {
+      if (k->kind != N::SigType || k->kids.empty())
+        continue;
+      if (definedTypes.count(k->text))
+        continue;
+      auto prev = seen.find(k->text);
+      if (prev == seen.end()) {
+        seen.emplace(k->text, ShownType{it->second, iface.text, k.get()});
+        order.push_back(k->text);
+      } else if (!conflicting.count(k->text)) {
+        const Node &first = *prev->second.sigType;
+        if (first.flags != k->flags ||
+            !sameShape(*first.kids[0], *k->kids[0])) {
+          diags.error(k->loc, "the interfaces '" + prev->second.ifaceName +
+                                  "' and '" + iface.text +
+                                  "' define the type '" + k->text +
+                                  "' differently");
+          conflicting.insert(k->text);
+        }
+      }
+    }
+  }
+  if (order.empty())
+    return false;
+
+  // Group synthesized types by the interface that defines them, preserving
+  // declaration order within each interface so later types can name earlier
+  // ones, and insert each group right after its interface.
+  std::map<size_t, std::vector<NodePtr>> byIface;
+  bool added = false;
+  for (const std::string &name : order) {
+    if (conflicting.count(name))
+      continue;
+    const ShownType &st = seen.at(name);
+    const Node &sig = *st.sigType;
+    auto item = makeNode(N::LetItem, sig.loc, sig.text);
+    item->flags = sig.flags;
+    item->add(makeNode(N::Params, sig.loc));
+    item->add(makeNode(N::None, sig.loc));
+    item->add(makeNode(N::Contracts, sig.loc));
+    item->add(clone(*sig.kids[0]));
+    byIface[st.ifacePos].push_back(std::move(item));
+    added = true;
+  }
+  for (auto it = byIface.rbegin(); it != byIface.rend(); ++it) {
+    auto pos = program.kids.begin() + static_cast<ptrdiff_t>(it->first + 1);
+    program.kids.insert(pos, std::make_move_iterator(it->second.begin()),
+                        std::make_move_iterator(it->second.end()));
+  }
+  return added;
+}
+
 }  // namespace pia::syntax

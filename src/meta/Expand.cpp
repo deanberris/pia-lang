@@ -11,6 +11,7 @@
 
 #include "meta/Interpreter.h"
 #include "meta/Totality.h"
+#include "syntax/Interfaces.h"
 #include "syntax/Parser.h"
 
 namespace pia::meta {
@@ -195,6 +196,15 @@ class Expander {
       bool changed = runPass();
       if (diags_.errors().size() != errors) break;
       if (!changed) {
+        // Bring in transparent types shown in claimed interfaces once
+        // metaprograms have generated any types of their own (#602). If any
+        // were added, run another pass so aliases, distinct types and waiting
+        // metaprograms (such as @derive) see them.
+        bool added = syntax::inheritInterfaceTypes(program_, diags_);
+        if (diags_.errors().size() != errors)
+          break;
+        if (added)
+          continue;
         for (const Waiting &w : waiting_)
           diags_.error(w.loc, w.what + " needs the type '" + w.type +
                                   "', which is never defined");

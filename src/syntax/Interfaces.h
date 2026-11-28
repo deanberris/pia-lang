@@ -82,6 +82,13 @@ std::vector<InheritedContract> inheritedContracts(const Node &program,
 // written there. A `decreases` measure alone is not a contract.
 void inheritInterfaceContracts(Node &program, Diagnostics &diags);
 
+// Brings every transparent ("shown") type definition (`let T = type ...`) from
+// the module's claimed interfaces into `program` when the module body does not
+// already define `T` (#602). Abstract types (`let T : type`) still require a
+// concrete definition in the module body. Returns true if any type was added.
+// Idempotent.
+bool inheritInterfaceTypes(Node &program, Diagnostics &diags);
+
 }  // namespace pia::syntax
 
 #endif  // PIA_SYNTAX_INTERFACES_H
