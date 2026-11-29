@@ -438,7 +438,7 @@ conn.pia:11:3: proved: the postcondition holds [smt]
 conn.pia:16:3: failed: the postcondition holds
   counterexample in the model 'conn_states': c.tag = 0
 ...
-conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'Conn.close_from_Draining' [smt]
+conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #dedff1b9>.close_from_Draining' [smt]
 10 proved, 1 failed, 0 skipped
 ```
 
@@ -831,7 +831,9 @@ let lemma small (r : G.Gauge.reading) : unit
 = ()
 ```
 
-A modelled theory needs nothing more: its axioms are facts a model proved, and the importer's `--trust-report` lists none of them. A trusted theory needs `import M.I trusting`. Without it the import is an error that names the axioms, and with it they are trusted items in the importer's report. A theory that names a type of its module must have that type listed by the interface too, as an exported generic must. [tests/modules/theories.pia](../tests/modules/theories.pia) has both kinds, and [theory_trust_errors.pia](../tests/modules/theory_trust_errors.pia) and [theory_export_errors.pia](../tests/modules/theory_export_errors.pia) the mistakes. A theory that a metaprogram builds, such as `machine`'s, crosses modules as the exported metaprogram, which the importer applies (ADR 0088, step 2, not built yet).
+A modelled theory needs nothing more: its axioms are facts a model proved, and the importer's `--trust-report` lists none of them. A trusted theory needs `import M.I trusting`. Without it the import is an error that names the axioms, and with it they are trusted items in the importer's report. A theory that names a type of its module must have that type listed by the interface too, as an exported generic must. An interface's contracts can name the theory's items, `T.f x`, which importers see as `M.T.f x`: `Pia.Float.Exp`'s `exp` states its error against `RealExp.rexp`, and a caller proves from that and `RealExp`'s axioms ([float_exp_use.pia](../tests/std/float_exp_use.pia)). [tests/modules/theories.pia](../tests/modules/theories.pia) has both kinds, and [theory_trust_errors.pia](../tests/modules/theory_trust_errors.pia) and [theory_export_errors.pia](../tests/modules/theory_export_errors.pia) the mistakes.
+
+A theory built by a metaprogram crosses modules as the exported metaprogram (`let meta gen : list`), which each importer applies with `let theory T = M.gen args` (ADR 0088, section 3). The importer gets both the theory and its model and proves the model's obligations itself, so nothing is trusted. The generated instance is named canonically after the metaprogram and its arguments, `M.gen<args>`, wherever it is built, so two modules that build the same instance share its sorts, abstract functions and SMT symbols and their proofs combine. A generic type can attach a theory-building metaprogram with `with`, as in `let pack = let (t : type) (k : usize) => type { lanes : [t; k] } with lane_theory t k`: each concrete instance of the type builds the corresponding `M.lane_theory<t, k>` instance once per module, and functions generic over the type can refer to `M.lane_theory<t, k>.vec` and `M.lane_theory<t, k>.at` for their instance's `t` and `k` ([tests/modules/theory_instances.pia](../tests/modules/theory_instances.pia)).
 
 ## Writing a theory
 

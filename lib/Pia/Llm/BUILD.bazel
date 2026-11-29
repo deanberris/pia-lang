@@ -1,14 +1,18 @@
 load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
-# Pia.Llm (ADR 0067): the parts of the 0.1.0 language model that need no
-# floats. Each module is proved and compiled on its own, and importers
-# build against its interface artifacts.
+# Pia.Llm (ADR 0067): the 0.1.0 language model modules. Each module is
+# proved and compiled on its own, and importers build against its
+# interface artifacts.
 
 package(default_visibility = ["//visibility:public"])
 
 # Its tests read the source, to prove it and to write its interfaces.
-exports_files(["Tokenizer.pia"])
+exports_files([
+    "Llama.pia",
+    "Sample.pia",
+    "Tokenizer.pia",
+])
 
 # llama2.c's tokenizer: tests/std/tokenizer.pia checks its goals;
 # tests/std/tokenizer_edges.pia and :tokenizer_run test it through its
@@ -17,4 +21,35 @@ pia_library(
     name = "tokenizer",
     src = "Tokenizer.pia",
     target_compatible_with = PIA_TARGETS,
+)
+
+# llama2.c's sampler (ADR 0067, M3): xorshift64*, argmax, temperature
+# scaling, multinomial and top-p sampling. tests/std/llm_sample.pia checks
+# its goals and :llm_sample_run_test checks it against run.c.
+pia_library(
+    name = "sample",
+    src = "Sample.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Float:nn",
+    ],
+)
+
+# Llama 2 transformer inference engine (ADR 0067, M4): safetensors config
+# and weight loading, full forward pass, and autoregressive generation.
+pia_library(
+    name = "llama",
+    src = "Llama.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":sample",
+        "//lib/Pia/Float:attention",
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Float:matvec",
+        "//lib/Pia/Float:nn",
+        "//lib/Pia/Format:safetensors",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:spec",
+    ],
 )

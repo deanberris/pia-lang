@@ -2,7 +2,7 @@ load("@rules_cc//cc:defs.bzl", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
 load("//tools/piac:pia.bzl", "pia_binary", "pia_library")
-load("//tools/piac:targets.bzl", "PIA_TARGETS", "PIAC_TARGET_FLAGS")
+load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
 # The goal reports of the library modules, written by the build that
 # proved them (pia_library's `report` output group, `<name>.goals`). A
@@ -41,10 +41,12 @@ filegroup(
         "//lib/Pia/Core:ratio",
         "//lib/Pia/Core:result",
         "//lib/Pia/Core:utf8",
+        "//lib/Pia/Float:attention",
         "//lib/Pia/Float:error",
         "//lib/Pia/Float:exp",
         "//lib/Pia/Float:matvec",
         "//lib/Pia/Float:nn",
+        "//lib/Pia/Float:trig",
         "//lib/Pia/Format:safetensors",
         "//lib/Pia/Image/Gif:decode",
         "//lib/Pia/Image/Gif:encode",
@@ -55,6 +57,8 @@ filegroup(
         "//lib/Pia/Image/Gif:spec",
         "//lib/Pia/Image:bits",
         "//lib/Pia/Image:raster",
+        "//lib/Pia/Llm:llama",
+        "//lib/Pia/Llm:sample",
         "//lib/Pia/Llm:tokenizer",
         "//lib/Pia/Mem:alloc",
         "//lib/Pia/Mem:box",
@@ -73,6 +77,8 @@ filegroup(
     output_group = "report",
     target_compatible_with = PIA_TARGETS,
 )
+
+exports_files(["Inputs/tok512.bin"])
 
 # The library's tests (ADR 0040, section 11): for each module, a lit test of
 # its goal counts and interfaces, an importer that proves its edge cases
@@ -101,10 +107,12 @@ lit_tests(
         "//lib/Pia/Test:Gen.pia",
         "//lib/Pia/Core:Result.pia",
         "//lib/Pia/Core:Utf8.pia",
+        "//lib/Pia/Float:Attention.pia",
         "//lib/Pia/Float:Error.pia",
         "//lib/Pia/Float:Exp.pia",
         "//lib/Pia/Float:Matvec.pia",
         "//lib/Pia/Float:Nn.pia",
+        "//lib/Pia/Float:Trig.pia",
         "//lib/Pia/Core/Algo:BinarySearch.pia",
         "//lib/Pia/Core/Algo:Heap.pia",
         "//lib/Pia/Core/Algo:Merge.pia",
@@ -136,6 +144,8 @@ lit_tests(
         "//lib/Pia/Image/Gif:Quantise.pia",
         "//lib/Pia/Image/Gif:Ref.pia",
         "//lib/Pia/Image/Gif:Spec.pia",
+        "//lib/Pia/Llm:Llama.pia",
+        "//lib/Pia/Llm:Sample.pia",
         "//lib/Pia/Llm:Tokenizer.pia",
         "//lib/Pia/Mem:Alloc.pia",
         "//lib/Pia/Mem:Box.pia",
@@ -626,7 +636,8 @@ sh_test(
     target_compatible_with = PIA_TARGETS,
 )
 
-# Pia.Math's sqrt, lowered and in software, against C's sqrtf bit for bit.
+# Pia.Math's sqrt, lowered and in software, against C's sqrtf and sqrt bit
+# for bit.
 cc_test(
     name = "math_sqrt_test",
     srcs = [
@@ -955,6 +966,27 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# Pia.Llm.Sample differential run test against llama2.c's run.c (ADR 0067, M3).
+pia_library(
+    name = "llm_sample_run",
+    src = "Inputs/llm_sample_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Llm:sample",
+    ],
+)
+
+cc_test(
+    name = "llm_sample_run_test",
+    srcs = [
+        "Inputs/llm_sample_run_main.c",
+        ":llm_sample_run",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # Pia.Text.Json.Dom run from C: parse into cells the test lends, count the
 # document's values, and each kind of error (ADR 0045, step 6).
 pia_library(
@@ -1095,22 +1127,48 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
-# Pia.Float.Exp's exp against libm's (ADR 0067, X2): its accuracy is
-# measured here, since the proof bounds only its range.
-genrule(
-    name = "float_exp_obj",
-    srcs = ["//lib/Pia/Float:Exp.pia"],
-    outs = ["float_exp.o"],
-    cmd = "$(location //tools/piac) --emit=obj -O2 " + PIAC_TARGET_FLAGS + " -o $@ $<",
-    target_compatible_with = PIA_TARGETS,
-    tools = ["//tools/piac"],
-)
-
+# Pia.Float.Exp's exp against libm's (ADR 0067, X2): the proof bounds its
+# error by 1e-7 of the real exp, and this checks the compiled code meets
+# that bound and measures how close it comes.
 cc_test(
     name = "float_exp_run_test",
     srcs = [
         "float_exp_run_test.c",
-        ":float_exp_obj",
+        "//lib/Pia/Float:exp",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Float.Trig's sin and cos against libm's (ADR 0067, X3): the proof
+# bounds each error by 1e-7 of the real function, and this checks the
+# compiled code across [-65536, 65536] and every RoPE angle.
+cc_test(
+    name = "float_trig_run_test",
+    srcs = [
+        "float_trig_run_test.c",
+        "//lib/Pia/Float:trig",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Float.Attention differential test against llama2.c's run.c (ADR 0067, K3).
+pia_library(
+    name = "float_attention_run",
+    src = "Inputs/float_attention_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Float:attention",
+        "//lib/Pia/Float:error",
+    ],
+)
+
+cc_test(
+    name = "float_attention_run_test",
+    srcs = [
+        "Inputs/float_attention_run_main.c",
+        ":float_attention_run",
     ],
     linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,

@@ -24,6 +24,9 @@ struct Options {
   bool live = false;
   // Hermetic lookup options for `@embed` byte access in `let meta` (ADR 0070).
   syntax::EmbedOptions embeds;
+  // Set when re-running expansion on an already-expanded program to build
+  // theories synthesized for generic types' `with` clauses (ADR 0088).
+  bool reexpand = false;
 };
 
 // Expands `program` in place. Reports each failure to `diags` and returns

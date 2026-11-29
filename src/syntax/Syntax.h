@@ -42,7 +42,7 @@ namespace pia::syntax {
   X(Adapter)       /* text=name; concept type, item* */                      \
   X(Theory)        /* text=name; SortItem|LetItem* (ADR 0036) */            \
   X(SortItem)      /* text=name; abbreviated type? */                        \
-  X(Model)         /* text=name; TypeName theory, SortItem|LetItem* */       \
+  X(Model)         /* text=name; TypeName theory, SortItem|LetItem*|ByLean */\
   X(FileAttr)      /* text=name: `@trusted` on its own line, for the file */ \
   X(Paths)         /* Path* */                                               \
   X(Path)          /* text=A.B.C */                                          \
@@ -79,7 +79,7 @@ namespace pia::syntax {
   X(ArrowType)     /* Domain, result, Contracts? (innermost, ADR 0044) */    \
   X(Domain)        /* text=parameter name or empty; Modifiers, type, where? */ \
   X(TypeApp)       /* head, argument* */                                     \
-  X(TypeValue)     /* body, Attrs, where-predicate? */                       \
+  X(TypeValue)     /* body, Attrs, where-predicate?, with-theory? */         \
   X(Variants)      /* Ctor* */                                               \
   X(Ctor)          /* text=name; payload? */                                 \
   /* expressions */                                                          \

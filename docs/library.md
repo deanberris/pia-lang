@@ -24,7 +24,7 @@ The vocabulary types, concepts and algorithms that everything else is built from
 | [`Pia.Core.Charconv`](../lib/Pia/Core/Charconv.pia) | `from_chars` and `to_chars` for integers in bases 2 to 36, with the round trip proved |
 | [`Pia.Core.Digits`](../lib/Pia/Core/Digits.pia) | The facts about digit strings that formatting and parsing proofs need, as lemmas |
 | [`Pia.Fn`](../lib/Pia/Fn.pia) | Laws of function arguments, such as `strict_weak_order` and `sorted`, that a higher-order function states as preconditions ([ADR 0044](adr/0044-function-values-and-lambdas.md)) |
-| [`Pia.Math`](../lib/Pia/Math.pia) | `sqrt` on `f32`, proved correctly rounded over its bits and compiled to the hardware instruction by `@lower` ([ADR 0078](adr/0078-pia-lib-ops-with-proved-substitutions.md)) |
+| [`Pia.Math`](../lib/Pia/Math.pia) | `sqrt` on `f32` and `f64`, proved correctly rounded over its bits and compiled to the hardware instruction by `@lower` ([ADR 0078](adr/0078-pia-lib-ops-with-proved-substitutions.md)) |
 | [`Pia.Time`](../lib/Pia/Time.pia) | C++'s `<chrono>` durations, as types a metaprogram makes over a ratio |
 | [`Pia.Test.Gen`](../lib/Pia/Test/Gen.pia) | Tests generated from a function's contract: boundary values, pairwise rows, and a specification check and an oracle per case ([ADR 0056](adr/0056-tests-generated-from-contracts-and-theories.md), [meta](meta.md#tests-from-contracts)) |
 
@@ -33,9 +33,11 @@ The vocabulary types, concepts and algorithms that everything else is built from
 | Module | What it gives |
 |---|---|
 | [`Pia.Float.Error`](../lib/Pia/Float/Error.pia) | Rounding error bounds for `f32` sums and dot products: exact sums as spec functions, γₙ, step lemmas for loops, and the kernels `sum` and `dot` proved finite and within their bound ([ADR 0038](adr/0038-float-kernels-against-real-theories.md), [verifier](verifier.md#floats-as-reals)) |
-| [`Pia.Float.Exp`](../lib/Pia/Float/Exp.pia) | `exp` for `f32` on `x <= 0`, proved finite, in `[0, 1]` and at least 0.25 near 0, for softmax and SiLU; within 2.5e-7 relative of libm's, measured ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.Exp`](../lib/Pia/Float/Exp.pia) | `exp` for `f32` on `x <= 0`, for softmax and SiLU, proved within 1e-7 relative of the real exp (Mathlib's `Real.exp`, through a theory modelled in Lean), and finite, in `[0, 1]` and at least 0.25 near 0; its interface exports the theory `RealExp`, modelled, and states the error against `RealExp.rexp`, so callers prove from it; within 5.95e-8 of libm's, measured ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.Trig`](../lib/Pia/Float/Trig.pia) | `sin` and `cos` for `f32` on `|x| <= 65536`, for RoPE, proved within 1e-7 of the real functions (Mathlib's `Real.sin` and `Real.cos`, through `RealTrig` modelled in Lean) and finite in `[-1, 1]`; its interface exports `RealTrig`, modelled, with bounds and the Pythagorean identity ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 | [`Pia.Float.Nn`](../lib/Pia/Float/Nn.pia) | A transformer's activations: `softmax` with every output in `[0, 1]` and their sum within 5γₙ of 1, `sigmoid` in `[0, 1]`, `silu` no larger than its input, and `rmsnorm`'s outputs finite and bounded ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 | [`Pia.Float.Matvec`](../lib/Pia/Float/Matvec.pia) | A matrix-vector product over a row-major `f32` matrix, each output proved finite and within `dot`'s bound of its row's exact dot product, as the opaque `row_ok` ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.Attention`](../lib/Pia/Float/Attention.pia) | Rotary position embeddings (`rope_freq`, `rope_vec`, `rope`), KV cache storage (`kv_store`), and grouped-query attention (`gqa_attention`) over a KV cache, proved finite and bounded independent of sequence length ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 
 ### Algorithms
 
@@ -81,6 +83,8 @@ Allocators, boxes and vectors, with no garbage collector and every allocation fa
 | [`Pia.Text.Json.Shape`](../lib/Pia/Text/Json/Shape.pia) | Checks that a JSON DOM has the shape of a type, and builds that type from it, with `@derive(json_dom)` ([JSON](json.md)) |
 | [`Pia.Format.Safetensors`](../lib/Pia/Format/Safetensors.pia) | The safetensors container that model weights come in, read from a file's bytes and proved total and safe on every input ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
 | [`Pia.Llm.Tokenizer`](../lib/Pia/Llm/Tokenizer.pia) | llama2.c's byte-pair tokenizer, read from its `tokenizer.bin` and proved ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
+| [`Pia.Llm.Sample`](../lib/Pia/Llm/Sample.pia) | llama2.c's token sampler: xorshift64* PRNG, `argmax`, temperature scaling, multinomial and top-p sampling, proved in bounds and support-preserving ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
+| [`Pia.Llm.Llama`](../lib/Pia/Llm/Llama.pia) | llama2.c's Llama 2 transformer: safetensors config & weight validation, `zero_cache`, `forward` (RMSNorm, RoPE, GQA, SwiGLU, residual, classifier), and autoregressive `generate`, proved finite and in bounds ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
 
 ## Compression and images
 

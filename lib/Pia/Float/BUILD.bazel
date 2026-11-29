@@ -1,3 +1,4 @@
+load("//tools/lean:lean.bzl", "pia_lean_proof")
 load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
@@ -8,10 +9,12 @@ package(default_visibility = ["//visibility:public"])
 
 # Its tests read the source, to write its interfaces.
 exports_files([
+    "Attention.pia",
     "Error.pia",
     "Exp.pia",
     "Matvec.pia",
     "Nn.pia",
+    "Trig.pia",
 ])
 
 # Rounding error bounds for f32 sums and dot products (ADR 0038, step 3):
@@ -33,11 +36,37 @@ pia_library(
     deps = [":error"],
 )
 
-# exp for f32 on x <= 0 (ADR 0067, X2): tests/std/float_exp.pia checks
-# its goals, and tests/std/float_exp_run_test.c runs it against libm.
+# exp for f32 on x <= 0 (ADR 0067, X2), proved within 1e-7 of the real
+# exp: exp_proof checks ExpProofs.lean, the Lean model of its theory, with
+# Mathlib. tests/std/float_exp.pia checks its goals, and
+# tests/std/float_exp_run_test.c runs it against libm.
+pia_lean_proof(
+    name = "exp_proof",
+    src = "Exp.pia",
+    mathlib = "@mathlib//:oleans",
+    proofs = "ExpProofs.lean",
+)
+
 pia_library(
     name = "exp",
     src = "Exp.pia",
+    lean_receipts = [":exp_proof"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# sin and cos for f32 on |x| <= 65536 (ADR 0067, X3), proved within 1e-7
+# of Real.sin and Real.cos: trig_proof checks TrigProofs.lean with Mathlib.
+pia_lean_proof(
+    name = "trig_proof",
+    src = "Trig.pia",
+    mathlib = "@mathlib//:oleans",
+    proofs = "TrigProofs.lean",
+)
+
+pia_library(
+    name = "trig",
+    src = "Trig.pia",
+    lean_receipts = [":trig_proof"],
     target_compatible_with = PIA_TARGETS,
 )
 
@@ -50,6 +79,22 @@ pia_library(
     deps = [
         ":error",
         ":exp",
+        "//lib/Pia:math",
+    ],
+)
+
+# RoPE, KV cache storage, and grouped-query attention (ADR 0067, K3):
+# tests/std/float_attention.pia checks its goals and interface, and
+# tests/std/float_attention_run_test.c compares against llama2.c's run.c.
+pia_library(
+    name = "attention",
+    src = "Attention.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":error",
+        ":exp",
+        ":nn",
+        ":trig",
         "//lib/Pia:math",
     ],
 )

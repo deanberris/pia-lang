@@ -1,0 +1,334 @@
+(* Pia.Float.Trig: sin and cos for f32 on |x| <= 65536 (ADR 0067, X3),
+   covering every rotary position embedding angle (seq_len up to 65536)
+   and negative angles as well.
+
+   Both functions reduce x by k * (pi / 2), k = round(x / (pi / 2)), in
+   f64 to a remainder r with |r| <= 0.80, evaluate the degree-9 sin and
+   degree-10 cos Taylor polynomials in u = r^2 in f64, apply the quadrant
+   sign/swap for k mod 4, round once to f32, and clamp to [-1, 1].
+   Both are proved within 1e-7 (absolute) of RealTrig.rsin and
+   RealTrig.rcos, whose Lean model is Mathlib's Real.sin and Real.cos
+   (TrigProofs.lean, ADR 0061), so nothing is trusted. The interface
+   exports RealTrig, modelled, the Pythagorean lemma `pythag`, and both
+   accuracy and range bounds (ADR 0088). *)
+module Pia.Float.Trig : Trig
+
+interface Trig = sig
+  let spec rabs : (x : real) -> real
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let spec sq : (r : real) -> real
+  let spec tsin : (r : real) -> real
+  let spec tcos : (r : real) -> real
+  let spec qsin : (q : int) -> (s : real) -> (c : real) -> real
+  let spec qcos : (q : int) -> (s : real) -> (c : real) -> real
+  let theory RealTrig
+  let lemma pythag : (x : real) -> unit
+    ensures RealTrig.rsin x * RealTrig.rsin x + RealTrig.rcos x * RealTrig.rcos x = 1.0
+  let sin : (x : f32) -> f32
+    requires finite x && near (to_real x) 0.0 65536.0
+    ensures finite result && -1.0 <= to_real result && to_real result <= 1.0
+    ensures near (to_real result) (RealTrig.rsin (to_real x)) 1.0e-7
+  let cos : (x : f32) -> f32
+    requires finite x && near (to_real x) 0.0 65536.0
+    ensures finite result && -1.0 <= to_real result && to_real result <= 1.0
+    ensures near (to_real result) (RealTrig.rcos (to_real x)) 1.0e-7
+end
+
+(* |x|, |x - c| <= b, and r^2 over reals. *)
+let spec rabs (x : real) : real = if x >= 0.0 then x else 0.0 - x
+let spec near (x : real) (c : real) (b : real) : bool = x - c <= b && c - x <= b
+let spec sq (r : real) : real @opaque = r * r
+
+(* Quadrant rotation of (sin r, cos r) by q * (pi / 2) for q in 0..3. *)
+let spec qsin (q : int) (s : real) (c : real) : real @opaque =
+  if q = 0 then s else if q = 1 then c else if q = 2 then 0.0 - s else 0.0 - c
+
+let spec qcos (q : int) (s : real) (c : real) : real @opaque =
+  if q = 0 then c else if q = 1 then 0.0 - s else if q = 2 then 0.0 - c else s
+
+(* Degree-9 Taylor polynomial of sin and degree-10 Taylor polynomial of cos
+   at 0, written in Horner form over sq r. Marked @opaque so goals that
+   only pass them along do not expand high-degree polynomials. *)
+let spec tsin (r : real) : real @opaque =
+  r * (1.0 + sq r * ((0.0 - 1.0 / 6.0) + sq r * (1.0 / 120.0 + sq r * ((0.0 - 1.0 / 5040.0) + sq r * (1.0 / 362880.0)))))
+
+let spec tcos (r : real) : real @opaque =
+  1.0 + sq r * ((0.0 - 0.5) + sq r * (1.0 / 24.0 + sq r * ((0.0 - 1.0 / 720.0) + sq r * (1.0 / 40320.0 + sq r * (0.0 - 1.0 / 3628800.0)))))
+
+(* The real sin and cos, as a theory: Lean models it with Mathlib's
+   Real.sin and Real.cos and proves every axiom (TrigProofs.lean).
+   The quadratic Pythagorean axiom is triggered on norm2 x so it fires
+   only when a caller invokes `pythag`, keeping linear goals fast. *)
+let theory RealTrig = sig
+  let spec rsin : (x : real) -> real
+  let spec rcos : (x : real) -> real
+  let spec qval : (m : int) -> (q : int) -> real
+  let spec norm2 : (x : real) -> real
+  let axiom qval_def (m : int) (q : int)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4
+    ensures qval m q = real (4 * m + q) * 1.5707963267948966
+  let axiom bounds (x : real)
+    ensures -1.0 <= rsin x && rsin x <= 1.0 && -1.0 <= rcos x && rcos x <= 1.0
+  let axiom pythag_ax (x : real) @trigger(norm2 x)
+    ensures norm2 x = rsin x * rsin x + rcos x * rcos x && norm2 x = 1.0
+  let axiom taylor_sin (r : real)
+    requires -0.80 <= r && r <= 0.80
+    ensures near (rsin r) (tsin r) 3.0e-9
+  let axiom taylor_cos (r : real)
+    requires -0.80 <= r && r <= 0.80
+    ensures near (rcos r) (tcos r) 1.0e-9
+  let axiom reduce_sin (x : real) (m : int) (q : int) (r : real) @trigger(rsin x, rsin r, qval m q)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - qval m q) 1.0e-10
+    ensures near (rsin x) (qsin q (rsin r) (rcos r)) 1.0e-9
+  let axiom reduce_cos (x : real) (m : int) (q : int) (r : real) @trigger(rcos x, rcos r, qval m q)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - qval m q) 1.0e-10
+    ensures near (rcos x) (qcos q (rsin r) (rcos r)) 1.0e-9
+end
+
+let model reals : RealTrig = by lean TrigProofs.reals
+
+let lemma pythag (x : real) : unit
+= assert RealTrig.norm2 x = 1.0
+
+let sq_f64 (r : f64) : f64
+  requires finite r && -0.80 <= to_real r && to_real r <= 0.80
+  ensures finite result && 0.0 <= sq (to_real r) && sq (to_real r) <= 0.64
+  ensures near (to_real result) (sq (to_real r)) 2.0e-16
+  with sq
+= r * r
+
+(* One Horner step in f64 as a standalone function so each step proves
+   isolated from the rest of the polynomial chain. *)
+let lemma hstep_mul (u : real) (U : real) (q : real) (Q : real) (e : real) (t : real) : unit
+  requires 0.0 <= U && U <= 0.64 && near u U 2.0e-16
+  requires near q Q e && 0.0 <= e && e <= 1.0e-13 && -3.0 <= Q && Q <= 3.0
+  requires near t (u * q) (eps f64 * rabs (u * q) + tiny f64)
+  ensures near t (U * Q) (0.65 * e + 2.0e-15)
+  ensures -2.0 <= U * Q && U * Q <= 2.0
+= ()
+
+let lemma hstep_add (t : real) (UQ : real) (et : real) (c : real) (C : real) (s : real) : unit
+  requires near t UQ et && 0.0 <= et && et <= 1.0e-13
+  requires -2.0 <= UQ && UQ <= 2.0 && -1.0 <= C && C <= 1.0 && near c C 2.0e-16
+  requires near s (c + t) (eps f64 * rabs (c + t) + tiny f64)
+  ensures near s (C + UQ) (et + 1.5e-15)
+  ensures -3.0 <= C + UQ && C + UQ <= 3.0
+= ()
+
+let horner_step (u : f64) (U : real) (q : f64) (Q : real) (e : real) (c : f64) (C : real) : f64
+  requires finite u && finite q && finite c
+  requires 0.0 <= U && U <= 0.64 && near (to_real u) U 2.0e-16
+  requires near (to_real q) Q e && 0.0 <= e && e <= 1.0e-13
+  requires -3.0 <= Q && Q <= 3.0 && -1.0 <= C && C <= 1.0 && near (to_real c) C 2.0e-16
+  ensures finite result
+  ensures near (to_real result) (C + U * Q) (0.65 * e + 3.5e-15)
+  ensures -3.0 <= C + U * Q && C + U * Q <= 3.0
+= let t = u * q in
+  let s = c + t in
+  hstep_mul (to_real u) U (to_real q) Q e (to_real t);
+  hstep_add (to_real t) (U * Q) (0.65 * e + 2.0e-15) (to_real c) C (to_real s);
+  s
+
+let mul_r (r : f64) (q : f64) (Q : real) (e : real) : f64
+  requires finite r && finite q && -0.80 <= to_real r && to_real r <= 0.80
+  requires near (to_real q) Q e && 0.0 <= e && e <= 1.0e-13 && -3.0 <= Q && Q <= 3.0
+  ensures finite result && near (to_real result) (to_real r * Q) (0.80 * e + 1.0e-15)
+= r * q
+
+(* tsin r in f64, within 2e-14 of its exact value. *)
+let poly_sin (r : f64) : f64
+  requires finite r && -0.80 <= to_real r && to_real r <= 0.80
+  ensures finite result && near (to_real result) (tsin (to_real r)) 2.0e-14
+  with tsin
+= let u = sq_f64 r in
+  let q4 : f64 = 2.7557319223985893e-6 in
+  let c3 : f64 = -0.0001984126984126984 in
+  let q3 = horner_step u (sq (to_real r)) q4 (1.0 / 362880.0) 1.0e-20 c3 (0.0 - 1.0 / 5040.0) in
+  let c2 : f64 = 0.008333333333333333 in
+  let q2 = horner_step u (sq (to_real r)) q3 ((0.0 - 1.0 / 5040.0) + sq (to_real r) * (1.0 / 362880.0)) (0.65 * 1.0e-20 + 3.5e-15) c2 (1.0 / 120.0) in
+  let c1 : f64 = -0.16666666666666666 in
+  let q1 = horner_step u (sq (to_real r)) q2 (1.0 / 120.0 + sq (to_real r) * ((0.0 - 1.0 / 5040.0) + sq (to_real r) * (1.0 / 362880.0))) (0.65 * (0.65 * 1.0e-20 + 3.5e-15) + 3.5e-15) c1 (0.0 - 1.0 / 6.0) in
+  let c0 : f64 = 1.0 in
+  let q0 = horner_step u (sq (to_real r)) q1 ((0.0 - 1.0 / 6.0) + sq (to_real r) * (1.0 / 120.0 + sq (to_real r) * ((0.0 - 1.0 / 5040.0) + sq (to_real r) * (1.0 / 362880.0)))) (0.65 * (0.65 * (0.65 * 1.0e-20 + 3.5e-15) + 3.5e-15) + 3.5e-15) c0 1.0 in
+  mul_r r q0 (1.0 + sq (to_real r) * ((0.0 - 1.0 / 6.0) + sq (to_real r) * (1.0 / 120.0 + sq (to_real r) * ((0.0 - 1.0 / 5040.0) + sq (to_real r) * (1.0 / 362880.0))))) (0.65 * (0.65 * (0.65 * (0.65 * 1.0e-20 + 3.5e-15) + 3.5e-15) + 3.5e-15) + 3.5e-15)
+
+(* tcos r in f64, within 2e-14 of its exact value. *)
+let poly_cos (r : f64) : f64
+  requires finite r && -0.80 <= to_real r && to_real r <= 0.80
+  ensures finite result && near (to_real result) (tcos (to_real r)) 2.0e-14
+  with tcos
+= let u = sq_f64 r in
+  let q5 : f64 = -2.755731922398589e-7 in
+  let c4 : f64 = 2.48015873015873e-5 in
+  let q4 = horner_step u (sq (to_real r)) q5 (0.0 - 1.0 / 3628800.0) 1.0e-20 c4 (1.0 / 40320.0) in
+  let c3 : f64 = -0.001388888888888889 in
+  let q3 = horner_step u (sq (to_real r)) q4 (1.0 / 40320.0 + sq (to_real r) * (0.0 - 1.0 / 3628800.0)) (0.65 * 1.0e-20 + 3.5e-15) c3 (0.0 - 1.0 / 720.0) in
+  let c2 : f64 = 0.041666666666666664 in
+  let q2 = horner_step u (sq (to_real r)) q3 ((0.0 - 1.0 / 720.0) + sq (to_real r) * (1.0 / 40320.0 + sq (to_real r) * (0.0 - 1.0 / 3628800.0))) (0.65 * (0.65 * 1.0e-20 + 3.5e-15) + 3.5e-15) c2 (1.0 / 24.0) in
+  let c1 : f64 = -0.5 in
+  let q1 = horner_step u (sq (to_real r)) q2 (1.0 / 24.0 + sq (to_real r) * ((0.0 - 1.0 / 720.0) + sq (to_real r) * (1.0 / 40320.0 + sq (to_real r) * (0.0 - 1.0 / 3628800.0)))) (0.65 * (0.65 * (0.65 * 1.0e-20 + 3.5e-15) + 3.5e-15) + 3.5e-15) c1 (0.0 - 0.5) in
+  let c0 : f64 = 1.0 in
+  horner_step u (sq (to_real r)) q1 ((0.0 - 0.5) + sq (to_real r) * (1.0 / 24.0 + sq (to_real r) * ((0.0 - 1.0 / 720.0) + sq (to_real r) * (1.0 / 40320.0 + sq (to_real r) * (0.0 - 1.0 / 3628800.0))))) (0.65 * (0.65 * (0.65 * (0.65 * 1.0e-20 + 3.5e-15) + 3.5e-15) + 3.5e-15) + 3.5e-15) c0 1.0
+
+(* k = round(x / (pi / 2)), for |x| <= 65536. *)
+let quadrant_k (x : f32) : int{-41800..41800}
+  requires finite x && near (to_real x) 0.0 65536.0
+  ensures near (real (int result)) (to_real x * 0.6366197723675814) 0.501
+= let d = f64 x in
+  let inv : f64 = 0.6366197723675814 in
+  let q = d * inv in
+  assert near (to_real q) (to_real x * 0.6366197723675814) 1.0e-8;
+  let y = if q >= 0.0 then q + 0.5 else q - 0.5 in
+  assert -41799.0 <= to_real y && to_real y <= 41799.0;
+  let k : i32 = i32 y in
+  assert -41799 <= int k && int k <= 41799;
+  k
+
+(* r = x - k * (pi / 2), in f64, within 1e-10 of its exact value and in [-0.80, 0.80]. *)
+let remainder (x : f32) (k : int{-41800..41800}) : f64
+  requires finite x && near (to_real x) 0.0 65536.0
+  requires near (real (int k)) (to_real x * 0.6366197723675814) 0.501
+  ensures finite result && -0.80 <= to_real result && to_real result <= 0.80
+  ensures near (to_real result) (to_real x - real (int k) * 1.5707963267948966) 1.0e-10
+= let d = f64 x in
+  let kf = f64 k in
+  let hp : f64 = 1.5707963267948966 in
+  assert near (to_real kf) (real (int k)) 1.0e-11;
+  let prod = kf * hp in
+  assert near (to_real prod) (real (int k) * 1.5707963267948966) 2.0e-11;
+  d - prod
+
+(* Clamping to [-1, 1] moves a value only toward X in [-1, 1]. *)
+let clamp11 (v : f32) : f32
+  requires finite v
+  ensures finite result && -1.0 <= to_real result && to_real result <= 1.0
+  ensures -1.0 <= to_real v && to_real v <= 1.0 ==> to_real result = to_real v
+  ensures to_real v > 1.0 ==> to_real result = 1.0
+  ensures to_real v < -1.0 ==> to_real result = -1.0
+= if v > 1.0 then 1.0 else if v < -1.0 then -1.0 else v
+
+let lemma clamp_near (v : real) (w : real) (X : real) (b : real) : unit
+  requires -1.0 <= X && X <= 1.0 && near v X b
+  requires -1.0 <= v && v <= 1.0 ==> w = v
+  requires v > 1.0 ==> w = 1.0
+  requires v < -1.0 ==> w = -1.0
+  ensures near w X b
+= ()
+
+(* Combine reduction, Taylor, f64 polynomial and final f32 rounding errors. *)
+let lemma assemble (X : real) (Q : real) (p : real) (v : real) : unit
+  requires -1.0 <= X && X <= 1.0
+  requires near X Q 1.0e-9
+  requires near Q p 4.0e-9
+  requires near v p (eps f32 * rabs p + tiny f32)
+  ensures near v X 1.0e-7
+= ()
+
+(* Theory facts at one point, each a small standalone goal. *)
+let lemma at_taylor_sin (r : real) : unit
+  requires -0.80 <= r && r <= 0.80
+  ensures near (RealTrig.rsin r) (tsin r) 3.0e-9
+= ()
+
+let lemma at_taylor_cos (r : real) : unit
+  requires -0.80 <= r && r <= 0.80
+  ensures near (RealTrig.rcos r) (tcos r) 1.0e-9
+= ()
+
+let lemma at_qval (m : int) (q : int) : unit
+  requires -10500 <= m && m <= 10500 && 0 <= q && q < 4
+  ensures RealTrig.qval m q = real (4 * m + q) * 1.5707963267948966
+= ()
+
+let lemma at_reduce_sin (x : real) (m : int) (q : int) (r : real) : unit
+  requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - RealTrig.qval m q) 1.0e-10
+  ensures near (RealTrig.rsin x) (qsin q (RealTrig.rsin r) (RealTrig.rcos r)) 1.0e-9
+  ensures -1.0 <= RealTrig.rsin x && RealTrig.rsin x <= 1.0
+= ()
+
+let lemma at_reduce_cos (x : real) (m : int) (q : int) (r : real) : unit
+  requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - RealTrig.qval m q) 1.0e-10
+  ensures near (RealTrig.rcos x) (qcos q (RealTrig.rsin r) (RealTrig.rcos r)) 1.0e-9
+  ensures -1.0 <= RealTrig.rcos x && RealTrig.rcos x <= 1.0
+= ()
+
+(* Evaluate the quadrant-selected Taylor polynomial in f64. *)
+let eval_sin (r : f64) (q : int{0..3}) : f64
+  requires finite r && -0.80 <= to_real r && to_real r <= 0.80
+  ensures finite result
+  ensures near (qsin (int q) (RealTrig.rsin (to_real r)) (RealTrig.rcos (to_real r))) (to_real result) 4.0e-9
+  with qsin
+= if q = 0 then (
+    let ps = poly_sin r in
+    at_taylor_sin (to_real r);
+    ps)
+  else if q = 1 then (
+    let pc = poly_cos r in
+    at_taylor_cos (to_real r);
+    pc)
+  else if q = 2 then (
+    let ps = poly_sin r in
+    at_taylor_sin (to_real r);
+    -ps)
+  else (
+    let pc = poly_cos r in
+    at_taylor_cos (to_real r);
+    -pc)
+
+let eval_cos (r : f64) (q : int{0..3}) : f64
+  requires finite r && -0.80 <= to_real r && to_real r <= 0.80
+  ensures finite result
+  ensures near (qcos (int q) (RealTrig.rsin (to_real r)) (RealTrig.rcos (to_real r))) (to_real result) 4.0e-9
+  with qcos
+= if q = 0 then (
+    let pc = poly_cos r in
+    at_taylor_cos (to_real r);
+    pc)
+  else if q = 1 then (
+    let ps = poly_sin r in
+    at_taylor_sin (to_real r);
+    -ps)
+  else if q = 2 then (
+    let pc = poly_cos r in
+    at_taylor_cos (to_real r);
+    -pc)
+  else (
+    let ps = poly_sin r in
+    at_taylor_sin (to_real r);
+    ps)
+
+let sin (x : f32) : f32
+= let k = quadrant_k x in
+  let r = remainder x k in
+  let ki : i32 = k in
+  let k_shift : i32 = ki + 42000 in
+  let m_shift : i32 = k_shift / 4 in
+  let q : int{0..3} = k_shift - 4 * m_shift in
+  let m : i32 = m_shift - 10500 in
+  assert int k = 4 * int m + int q && -10500 <= int m && int m <= 10500;
+  at_qval (int m) (int q);
+  let p = eval_sin r q in
+  at_reduce_sin (to_real x) (int m) (int q) (to_real r);
+  let v = f32 p in
+  assemble (RealTrig.rsin (to_real x)) (qsin (int q) (RealTrig.rsin (to_real r)) (RealTrig.rcos (to_real r))) (to_real p) (to_real v);
+  let w = clamp11 v in
+  clamp_near (to_real v) (to_real w) (RealTrig.rsin (to_real x)) 1.0e-7;
+  w
+
+let cos (x : f32) : f32
+= let k = quadrant_k x in
+  let r = remainder x k in
+  let ki : i32 = k in
+  let k_shift : i32 = ki + 42000 in
+  let m_shift : i32 = k_shift / 4 in
+  let q : int{0..3} = k_shift - 4 * m_shift in
+  let m : i32 = m_shift - 10500 in
+  assert int k = 4 * int m + int q && -10500 <= int m && int m <= 10500;
+  at_qval (int m) (int q);
+  let p = eval_cos r q in
+  at_reduce_cos (to_real x) (int m) (int q) (to_real r);
+  let v = f32 p in
+  assemble (RealTrig.rcos (to_real x)) (qcos (int q) (RealTrig.rsin (to_real r)) (RealTrig.rcos (to_real r))) (to_real p) (to_real v);
+  let w = clamp11 v in
+  clamp_near (to_real v) (to_real w) (RealTrig.rcos (to_real x)) 1.0e-7;
+  w

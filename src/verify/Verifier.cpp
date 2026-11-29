@@ -191,14 +191,24 @@ bool insideQuantifier(Operation *op) {
 }
 
 // A symbol as an SMT-LIB simple symbol: a concept's requirement in a
-// generic proof is `Function<f, t, bool>.apply`, and a comma or a space
-// would end it.
+// generic proof is `Function<f, t, bool>.apply`, and a generated theory
+// instance is `M.gen<f32, 4>.vec`; commas, spaces or quotes would end it.
 std::string smtSymbol(llvm::StringRef name) {
   std::string out;
   for (char c : name) {
     if (c == ' ') continue;
     // A function parameter's stand-in type, `p#type` (ADR 0044, step 6).
-    out += c == ',' ? '.' : c == '#' ? '!' : c == ':' ? '$' : c;
+    if (c == ',')
+      out += '.';
+    else if (c == '#')
+      out += '!';
+    else if (c == ':')
+      out += '$';
+    else if (std::isalnum(static_cast<unsigned char>(c)) ||
+             std::strchr("~!@$%^&*_-+=<>.?/", c))
+      out += c;
+    else
+      out += '_';
   }
   return out;
 }
@@ -723,8 +733,9 @@ class Encoder {
     if (mlir::isa<RealType>(t)) return realType();
     // A theory's sort is an uninterpreted SMT sort of the same name.
     if (auto so = mlir::dyn_cast<SortType>(t)) {
-      sorts_.insert(so.getName().str());
-      return mlir::smt::SortType::get(ctx_, so.getName());
+      std::string name = smtSymbol(so.getName());
+      sorts_.insert(name);
+      return mlir::smt::SortType::get(ctx_, name);
     }
     // A type parameter in a generic's proof (ADR 0043) is a record with no
     // fields, which ScalarizeRecords leaves there: an uninterpreted sort.
@@ -2837,6 +2848,14 @@ class Encoder {
       Value down = andOf(realLe(x, n), realLt(n, realAdd(x, one)));
       define(implies(andOf(floatFinite(in[0], w), inRange(t, c.getType())),
                      ite(realLe(zero, x), up, down)));
+      // A float strictly between lo - 1 and hi + 1 truncates into the
+      // range, as IEEE 754 says: the conversion goal proves that, and
+      // without this the truncation, an uninterpreted function, would be
+      // in range only when the goal had already said so in its terms.
+      define(
+          implies(andOf(floatFinite(in[0], w),
+                        floatFits(in[0], c.getInput().getType(), c.getType())),
+                  inRange(t, c.getType())));
       return;
     }
   }
@@ -5956,8 +5975,16 @@ bool canIntBlast(const std::string &script) {
   // a sub-slice was passed to Pia.Float.Error.sum
   // (tests/std/float_error_use.pia, `row_total`). Other goals over reals,
   // such as Pia.Time's ratios, keep the solver they had.
-  if (script.find("(bv2int ") != std::string::npos &&
-      script.find(".to_real") != std::string::npos)
+  //
+  // A goal with no reals at all that converts to `int`, as a spec over
+  // unbounded integers does (Pia.Math's f64 root, whose square needs 106
+  // bits), has the same trouble: `int r = 4 * int s + 1` on a u64 did not
+  // finish in two minutes under bit-blasting and is immediate int-blasted.
+  // Quantified ones stay with the bit-blaster here too: int-blasting
+  // tests/verify/spec_locals.pia's made it 14 times slower.
+  bool converts = script.find("(bv2int ") != std::string::npos;
+  if (converts && (script.find(".to_real") != std::string::npos ||
+                   script.find("Real") == std::string::npos))
     return true;
   return multipliesVariables(script);
 }
@@ -6430,7 +6457,9 @@ bool selects(const std::string &spec, const std::string &where,
   }
   if (s.contains(':'))
     return where == spec || llvm::StringRef(where).starts_with(spec + ":");
-  return function == spec;
+  // An overload's symbol is its name and parameter types, as `sqrt(f32)`;
+  // its plain name selects every overload, and the symbol only that one.
+  return function == spec || llvm::StringRef(function).starts_with(spec + "(");
 }
 
 bool isContractGoal(contract::ObligationKind kind) {

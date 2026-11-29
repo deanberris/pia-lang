@@ -44,6 +44,17 @@ def Pia_Dialect : Dialect {
       return ::llvm::StringLiteral("pia.length_of");
     }
 
+    /// Where a parameter or result holds a variant of two constructors
+    /// whose one payload is a function reference, `option op`: pairs of
+    /// the tag's leaf, in scalarized order, and the tag of the constructor
+    /// with the payload, `{pia.one_address = array<i64: 0, 1>}`. Once
+    /// records are scalarized, each such tag's leaf has the tag itself,
+    /// `{pia.one_address = 1 : i64}`, and the reference's leaf follows. The C entry point passes the pair as one address,
+    /// zero for the other constructor (ADR 0071, amendment of 2026-11-28).
+    static constexpr ::llvm::StringLiteral getOneAddressAttrName() {
+      return ::llvm::StringLiteral("pia.one_address");
+    }
+
     /// The unit attribute on a field buffer's load, store or slice after
     /// the first, when a buffer of records is split into one buffer per
     /// field: every copy has the same index and the same length, so the
@@ -733,12 +744,16 @@ def Pia_BoxHoldsOp : Pia_Op<"box_holds", [Pure]> {
     of `descriptor`, the constant describing one type under the concept.
     Descriptors are link-once, so every module that boxes the type agrees
     on the address. The verifier never looks inside: the function is a
-    proxy, and its result is an uninterpreted function of the box.
+    proxy, and its result is an uninterpreted function of the box. With
+    `entries`, the descriptor is the concept's empty control block, which
+    has that many entries (`is_full` asks for it).
   }];
-  let arguments = (ins StrAttr:$descriptor, Variadic<AnyType>:$box);
+  let arguments = (ins StrAttr:$descriptor, OptionalAttr<I64Attr>:$entries,
+                       Variadic<AnyType>:$box);
   let results = (outs I1:$result);
   let assemblyFormat = [{
-    $descriptor `(` $box `)` attr-dict `:` functional-type($box, $result)
+    $descriptor (`entries` $entries^)? `(` $box `)` attr-dict `:`
+    functional-type($box, $result)
   }];
 }
 

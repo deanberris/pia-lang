@@ -400,6 +400,11 @@ bool TypeResolver::plainElement(mlir::Type elem, syntax::SourceLoc at) {
   return true;
 }
 
+namespace {
+mlir::Type functionReferenceType(const Node &arrow, TypeResolver &types,
+                                 syntax::Diagnostics &diags);
+} // namespace
+
 mlir::Type TypeResolver::resolve(const Node &type) {
   switch (type.kind) {
     case NodeKind::Annot:  // `(borrowed(m) [u8])` in a result type (#70)
@@ -578,6 +583,72 @@ mlir::Type TypeResolver::resolve(const Node &type) {
       if (!elem) return {};
       if (!plainElement(elem, type.kids[0]->loc)) return {};
       return SliceType::get(&ctx_, elem);
+    }
+    case NodeKind::ArrowType: {
+      // `option (u8 -> u8)`: a bare arrow as a type is a function reference
+      // with no contract (ADR 0071). A contract would be lost here, since
+      // arrows with different contracts share one type, so it goes on a
+      // distinct arrow type instead (the amendment of 2026-11-28).
+      for (const Node *a = &type; a->kind == NodeKind::ArrowType;
+           a = a->kids[1].get())
+        if (a->kids.size() > 2) {
+          diags_.error(a->kids[2]->loc,
+                       "an arrow in a type takes no contract; name it with "
+                       "'let op = type (x : u8) -> u8 requires ...' and use "
+                       "'op' (ADR 0071)");
+          return {};
+        }
+      mlir::Type t = functionReferenceType(type, *this, diags_);
+      if (t && !bareArrows_.count(t.getAsOpaquePointer()))
+        bareArrows_[t.getAsOpaquePointer()] = &type;
+      return t;
+    }
+    case NodeKind::Field: {
+      // A sort of a generated theory instance: `lanes_theory<f32, 4>.vec`
+      // or `M.lanes_theory<t, k>.vec` (ADR 0088, section 3).
+      if (type.kids.size() == 1 && type.kids[0]->kind == NodeKind::TypeInst) {
+        const Node &inst = *type.kids[0];
+        std::string args;
+        for (size_t i = 0; i < inst.kids.size(); ++i) {
+          const Node &a = *inst.kids[i];
+          std::string piece;
+          if (a.kind == NodeKind::IntLit) {
+            piece = a.text;
+          } else if (a.kind == NodeKind::StringLit ||
+                     a.kind == NodeKind::BoolLit ||
+                     a.kind == NodeKind::FloatLit) {
+            piece = a.text;
+          } else if (a.kind == NodeKind::TypeName && valueParam(a.text)) {
+            piece = llvm::toString(valueParam(a.text)->value, 10, true);
+          } else if (a.kind == NodeKind::Name && valueParam(a.text)) {
+            piece = llvm::toString(valueParam(a.text)->value, 10, true);
+          } else {
+            mlir::Type rt = resolve(a);
+            if (!rt)
+              return {};
+            if (onStandIn_ && onStandIn_(rt))
+              return {};
+            auto single = mlir::dyn_cast<IntType>(rt);
+            if (single && single.getLo() == single.getHi())
+              piece = llvm::toString(single.getLo(), 10, true);
+            else
+              piece = typeName(rt);
+          }
+          args += (i ? ", " : "") + piece;
+        }
+        std::string suffix = "<" + args + ">." + type.text;
+        if (mlir::Type found = named(inst.text + suffix))
+          return found;
+        if (inst.text.find('.') == std::string::npos && !moduleName_.empty())
+          if (mlir::Type found = named(moduleName_ + "." + inst.text + suffix))
+            return found;
+        diags_.error(type.loc, "unknown type '" + inst.text + suffix + "'");
+        return {};
+      }
+      diags_.error(type.loc, std::string("the type form '") +
+                                 syntax::nodeKindName(type.kind) +
+                                 "' is not supported yet");
+      return {};
     }
     default:
       diags_.error(type.loc, std::string("the type form '") +
@@ -1340,6 +1411,8 @@ mlir::Type TypeResolver::instantiate(const std::string &name,
   if (auto r = mlir::dyn_cast<RecordType>(t); r && r.getName() == key)
     instanceOf_.try_emplace(
         t, Instance{name, std::vector<mlir::Type>(args.begin(), args.end())});
+  if (g->value->kids.size() > 3 && onTypeTheory_)
+    onTypeTheory_(*g, args, at);
   return t;
 }
 
@@ -1973,6 +2046,10 @@ std::map<std::string, FuncSig> collectSignatures(const Node &program,
     // Type-level metaprograms run in IRGen, when a type or a `where`
     // predicate calls them (ADR 0035).
     if (syntax::isTypeLevelMetaItem(*item) && adapter.empty()) continue;
+    // Theory-building metaprograms kept for generic type `with` clauses run
+    // before IRGen flattens theories (ADR 0088, section 3).
+    if (item->flags.find("theory_gen") != std::string::npos && adapter.empty())
+      continue;
     if (const Node *embedAttr = syntax::findEmbedAttr(*item)) {
       if (!adapter.empty()) {
         diags.error(embedAttr->loc, "@embed is not allowed inside an adapter");

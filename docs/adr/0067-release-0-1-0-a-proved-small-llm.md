@@ -98,8 +98,8 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 | # | PR | Size | Status |
 | --- | --- | --- | --- |
 | X1 | `sqrt` as a builtin IEEE operation, and `rsqrt` as `1 / sqrt` with its error | S | needs F1, F3 |
-| X2 | `exp` for f32: reduction by `ln 2`, a degree-6 polynomial, scaling through the exponent bits; finite on `x <= 88.7`, error bound against a real `exp` theory whose model and polynomial lemma are proved in Lean | M | done for `x <= 0` (`Pia.Float.Exp.exp`, what softmax and a stable SiLU need): proved finite and in [0, 1]; its error is measured (2.5e-7 relative), and the Lean-proved bound waits on Mathlib |
-| X3 | `sin` and `cos` for f32 on the range RoPE uses (`|x| <= seq_len`), the same way | M | needs X2's machinery |
+| X2 | `exp` for f32: reduction by `ln 2`, a degree-6 polynomial, scaling through the exponent bits; finite on `x <= 88.7`, error bound against a real `exp` theory whose model and polynomial lemma are proved in Lean | M | done for `x <= 0` (`Pia.Float.Exp.exp`, what softmax and a stable SiLU need): proved within 1e-7 relative of the real exp, whose theory's Lean model is Mathlib's `Real.exp`, and finite and in [0, 1], all exported through its interface with `RealExp` (ADR 0088); reduction and polynomial in f64, one rounding to f32; measured within 5.95e-8 of libm's |
+| X3 | `sin` and `cos` for f32 on the range RoPE uses (`|x| <= seq_len`), the same way | M | done (`Pia.Float.Trig`, `|x| <= 65536`): proved within 1e-7 of Mathlib's `Real.sin` and `Real.cos` (`RealTrig`, modelled in Lean, 0 trusted) |
 
 **Kernels (`Pia.Nn`) and the model (`Pia.Llm`)**
 
@@ -107,11 +107,11 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 | --- | --- | --- | --- |
 | K1 | `matvec` with its γₙ tolerance and bounds lemmas | S | done: `Pia.Float.Matvec.matvec` |
 | K2 | `rmsnorm`, `softmax` (max-subtracted, probabilities in `[0, 1]`, sum within tolerance of 1), `silu`/SwiGLU, residual add | M | done (`Pia.Float.Nn`): softmax in [0, 1] summing to within 5γₙ of 1, sigmoid, SiLU, rmsnorm finite and bounded; rmsnorm's normalisation waits on a real contract for `sqrt` |
-| K3 | `rope` and grouped-query attention over a KV cache | M | needs X3, K1, K2 |
-| M1 | `Pia.Format.Safetensors`, proved total, and `tools/llm/export.py` | M | integer-only, can start now |
-| M2 | Tokenizer: `tok512` vocabulary loader, BPE encode, decode, the round trip | M | integer-only, can start now |
-| M3 | Sampling: argmax, temperature, top-p, xorshift | S | needs F1 for the probabilities |
-| M4 | `Pia.Llm.Llama`: config, weights, load checks, `forward`, `generate`; `examples/llm/stories.pia` as a command; the differential test against `run.c` | L | needs K1-K3, M1-M3 |
+| K3 | `rope` and grouped-query attention over a KV cache | M | done (`Pia.Float.Attention`): `rope_freq`, `rope_vec`, `rope`, `kv_store`, `gqa_attention`, proved finite and bounded independent of sequence length, differential-tested against `run.c` |
+| M1 | `Pia.Format.Safetensors`, proved total, and `tools/llm/export.py` | M | done: `Pia.Format.Safetensors` + `tools/llm/export.py` |
+| M2 | Tokenizer: `tok512` vocabulary loader, BPE encode, decode, the round trip | M | done: `Pia.Llm.Tokenizer` |
+| M3 | Sampling: argmax, temperature, top-p, xorshift | S | done: `Pia.Llm.Sample` |
+| M4 | `Pia.Llm.Llama`: config, weights, load checks, `forward`, `generate`; `examples/llm/stories.pia` as a command; the differential test against `run.c` | L | done: `Pia.Llm.Llama`, `examples/llm:stories`, `examples/llm:llama_diff_test` |
 
 **Execution**
 

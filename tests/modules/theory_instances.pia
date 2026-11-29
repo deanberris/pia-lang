@@ -1,0 +1,63 @@
+(* Generated theory instances across modules (ADR 0088, step 2):
+   1. Lib.Bounded exports `bounded` and `lane_theory` (theory-building
+      metaprograms) and `pack t k`, a generic type with `with lane_theory t k`.
+   2. Mod.Use builds `Lib.Bounded.bounded<10>` and exports `doubled` over it.
+   3. This module builds `Lib.Bounded.bounded<10>` independently; both modules
+      share the canonical name `Lib.Bounded.bounded<10>` and its SMT symbols,
+      so `U.doubled r <= 20` proves with 0 trusted items.
+   4. Forming `B.pack u8 4` and `B.pack i32 8` builds `Lib.Bounded.lane_theory<u8, 4>`
+      and `Lib.Bounded.lane_theory<i32, 8>` with their models, and a generic
+      function over `B.pack t k` uses `B.lane_theory<t, k>` for each instance.
+// RUN: piac --verify --no-lint --trust-report %S/Inputs/bounded_theory.pia | FileCheck --check-prefix=DEF %s
+// RUN: piac --emit=interface -o %t %S/Inputs/bounded_theory.pia
+// RUN: piac --emit=interface -o %t %S/Inputs/bounded_user.pia
+// RUN: piac --verify --no-lint --trust-report --iface-path=%t %S/Inputs/bounded_user.pia | FileCheck --check-prefix=USER %s
+// RUN: piac --verify --no-lint --trust-report --iface-path=%t %s | FileCheck %s
+*)
+import Lib.Bounded.Bounded as B
+import Mod.Use.Use as U
+
+let theory MyTen = B.bounded 10
+
+(* Combines Mod.Use's `doubled` with this module's `MyTen` axiom: both built
+   `Lib.Bounded.bounded<10>`, so their sorts and functions are the same. *)
+let lemma combined (r : MyTen.reading) : unit
+  ensures U.doubled r <= 20
+= ()
+
+(* Generic function over `B.pack t k` using `B.lane_theory<t, k>`'s sort and ops. *)
+let lemma check_fill (t : type) (p : B.pack t k) (v : B.lane_theory<t, k>.vec) (x : t) : unit
+  requires k > 0 && x = x
+  ensures B.lane_theory<t, k>.at (B.lane_theory<t, k>.fill x) 0 = x
+= ()
+
+(* Type-level metaprogram computing the width argument dynamically. *)
+let meta dyn_width (t : type) : usize = 4
+
+let use_both (a : B.pack u8 4) (b : B.pack i32 8) (c : B.pack f32 (dyn_width f32))
+             (va : B.lane_theory<u8, 4>.vec) (vb : B.lane_theory<i32, 8>.vec)
+             (vc : B.lane_theory<f32, 4>.vec) (x : u8) (y : i32) (z : f32) : unit
+  requires z = z
+  ensures B.lane_theory<u8, 4>.at (B.lane_theory<u8, 4>.fill x) 3 = x
+  ensures B.lane_theory<i32, 8>.at (B.lane_theory<i32, 8>.fill y) 7 = y
+  ensures B.lane_theory<f32, 4>.at (B.lane_theory<f32, 4>.fill z) 2 = z
+= check_fill a va x;
+  check_fill b vb y;
+  check_fill c vc z
+
+(*
+// DEF: 0 trusted items
+// DEF: proved: the model 'arr<u8, 4>' meets the axiom 'Lib.Bounded.lane_theory<u8, 4>.fill_at'
+// DEF: 0 failed, 0 skipped
+
+// USER: 0 trusted items
+// USER: proved: the model 'ints<10>' meets the axiom 'Lib.Bounded.bounded<10>.small'
+// USER: 0 failed, 0 skipped
+
+// CHECK: 0 trusted items
+// CHECK: proved: the model 'ints<10>' meets the axiom 'Lib.Bounded.bounded<10>.small'
+// CHECK: proved: the model 'arr<u8, 4>' meets the axiom 'Lib.Bounded.lane_theory<u8, 4>.fill_at'
+// CHECK: proved: the model 'arr<i32, 8>' meets the axiom 'Lib.Bounded.lane_theory<i32, 8>.fill_at'
+// CHECK: proved: the model 'arr<f32, 4>' meets the axiom 'Lib.Bounded.lane_theory<f32, 4>.fill_at'
+// CHECK: 0 failed, 0 skipped
+*)

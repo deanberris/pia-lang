@@ -84,9 +84,75 @@ void qualify(Node &n, const Theory &t, syntax::Diagnostics &diags) {
   for (NodePtr &k : n.kids) qualify(*k, t, diags);
 }
 
-// `T.x` outside or inside a theory: a Field of the theory's name.
+// `T.x` outside or inside a theory: a Field of the theory's name, or a
+// concrete generated instance `M.gen<args>.x` (ADR 0088, section 3).
 void resolveQualified(Node &n, const std::map<std::string, Theory> &theories,
+                      const std::string &moduleName,
                       syntax::Diagnostics &diags) {
+  auto lookupInstance = [&](const std::string &gen,
+                            const std::string &args) -> const Theory * {
+    std::string direct = gen + "<" + args + ">";
+    if (auto it = theories.find(direct); it != theories.end())
+      return &it->second;
+    if (gen.find('.') == std::string::npos && !moduleName.empty()) {
+      auto it = theories.find(moduleName + "." + direct);
+      if (it != theories.end())
+        return &it->second;
+    }
+    return nullptr;
+  };
+  auto simpleArgs = [](const Node &parent, size_t start,
+                       std::string &out) -> bool {
+    out.clear();
+    for (size_t i = start; i < parent.kids.size(); ++i) {
+      const Node &a = *parent.kids[i];
+      if (a.kind != NodeKind::Name && a.kind != NodeKind::TypeName &&
+          a.kind != NodeKind::IntLit && a.kind != NodeKind::FloatLit &&
+          a.kind != NodeKind::BoolLit && a.kind != NodeKind::StringLit)
+        return false;
+      out += (i > start ? ", " : "") + a.text;
+    }
+    return parent.kids.size() > start;
+  };
+  std::function<std::string(const Node &)> dotted =
+      [&](const Node &e) -> std::string {
+    if (e.kind == NodeKind::Name)
+      return e.text;
+    if (e.kind == NodeKind::Field && e.kids.size() == 1) {
+      std::string b = dotted(*e.kids[0]);
+      return b.empty() ? "" : b + "." + e.text;
+    }
+    return "";
+  };
+  if (n.kind == NodeKind::Field && n.kids.size() == 1 &&
+      n.kids[0]->kind == NodeKind::TypeInst) {
+    std::string args;
+    if (simpleArgs(*n.kids[0], 0, args))
+      if (const Theory *t = lookupInstance(n.kids[0]->text, args)) {
+        if (!t->members.count(n.text))
+          diags.error(n.loc,
+                      "the theory '" + t->name + "' has no '" + n.text + "'");
+        n.kind = NodeKind::TypeName;
+        n.text = t->name + "." + n.text;
+        n.kids.clear();
+        return;
+      }
+  }
+  if (n.kind == NodeKind::Field && n.kids.size() == 1 &&
+      n.kids[0]->kind == NodeKind::Instantiate && !n.kids[0]->kids.empty()) {
+    std::string gen = dotted(*n.kids[0]->kids[0]);
+    std::string args;
+    if (!gen.empty() && simpleArgs(*n.kids[0], 1, args))
+      if (const Theory *t = lookupInstance(gen, args)) {
+        if (!t->members.count(n.text))
+          diags.error(n.loc,
+                      "the theory '" + t->name + "' has no '" + n.text + "'");
+        n.kind = NodeKind::Name;
+        n.text = t->name + "." + n.text;
+        n.kids.clear();
+        return;
+      }
+  }
   if (n.kind == NodeKind::Field && n.kids.size() == 1 &&
       n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty()) {
     auto it = theories.find(n.kids[0]->text);
@@ -112,7 +178,8 @@ void resolveQualified(Node &n, const std::map<std::string, Theory> &theories,
         n.text = it->second.name + "." + member;  // an alias's target
     }
   }
-  for (NodePtr &k : n.kids) resolveQualified(*k, theories, diags);
+  for (NodePtr &k : n.kids)
+    resolveQualified(*k, theories, moduleName, diags);
 }
 
 bool hasFlag(const Node &item, const std::string &flag) {
@@ -252,8 +319,12 @@ void flattenTheories(Node &program, syntax::Diagnostics &diags,
       info->importModelled.insert(t.name);
     if (imported && info && hasFlag(*item, "trusting"))
       info->trusting.emplace_back(t.name, item->loc);
+    // A theory built by a metaprogram (ADR 0088) is named qualified, as
+    // `T.x` or `M.gen<args>.x`, so its members do not clash with top-level
+    // items such as `Pia.Simd`'s runtime functions of the same names.
+    bool generated = hasFlag(*item, "generated");
     for (const NodePtr &m : item->kids) {
-      if (builtin || imported)
+      if (builtin || imported || generated)
         break;
       std::string what;
       if (topLevel.count(m->text) || theories.count(m->text))
@@ -332,6 +403,36 @@ void flattenTheories(Node &program, syntax::Diagnostics &diags,
   // theory's, becomes a lemma the model must prove (ADR 0036).
   for (NodePtr &model : models) {
     Theory &t = theories.at(model->kids[0]->text);
+    // `let model m : T = by lean N` (ADR 0061, section 2): Lean gives the
+    // sorts and functions and proves every axiom of them, so the model is
+    // one fact, that T's structure in Lean has a value, which the lemma
+    // `m` stands for: its receipt is checked like any Lean lemma's, and
+    // piac --emit=lean writes its statement. Nothing of the model is in
+    // Pia, so a failed goal has no model to find a counterexample in.
+    if (model->flags == "lean") {
+      syntax::SourceLoc at = model->loc;
+      auto lemma = syntax::makeNode(NodeKind::LetItem, at, model->text);
+      lemma->flags = "lemma";
+      lemma->add(syntax::makeNode(NodeKind::Params, at));
+      auto ret = syntax::makeNode(NodeKind::RetAnnot, at);
+      auto annot = syntax::makeNode(NodeKind::Annot, at);
+      annot->add(syntax::makeNode(NodeKind::Modifiers, at));
+      annot->add(syntax::makeNode(NodeKind::TypeName, at, "unit"));
+      annot->add(syntax::makeNode(NodeKind::None, at));
+      ret->add(std::move(annot));
+      ret->add(syntax::makeNode(NodeKind::Attrs, at));
+      lemma->add(std::move(ret));
+      auto contracts = syntax::makeNode(NodeKind::Contracts, at);
+      auto ensures = syntax::makeNode(NodeKind::Ensures, at);
+      ensures->add(syntax::makeNode(NodeKind::BoolLit, at, "true"));
+      contracts->add(std::move(ensures));
+      lemma->add(std::move(contracts));
+      lemma->add(std::move(model->kids[1]));
+      out.push_back(std::move(lemma));
+      if (info)
+        info->leanModelled[t.name] = model->text;
+      continue;
+    }
     Theory scope;
     scope.name = model->text;
     scope.kind = "model";
@@ -403,8 +504,13 @@ void flattenTheories(Node &program, syntax::Diagnostics &diags,
     }
     if (info) info->modelled[t.name] = model->text;
   }
+  std::string moduleName;
+  for (const NodePtr &item : out)
+    if (item->kind == NodeKind::ModuleHeader)
+      moduleName = item->text;
   program.kids = std::move(out);
-  for (NodePtr &item : program.kids) resolveQualified(*item, theories, diags);
+  for (NodePtr &item : program.kids)
+    resolveQualified(*item, theories, moduleName, diags);
   if (diags.hasErrors() || !info) return;
 
   // Witnesses: each lemma and spec function outside a theory that uses a
