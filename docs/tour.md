@@ -141,7 +141,7 @@ let fma_free (a : f32) (b : f32) (c : f32) : f32
 = a * b + c
 ```
 
-A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. The lemmas for long sums and dot products, `@fp(reassoc)` and the `~= within` form come next.
+A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. Long sums and dot products are in `Pia.Float.Error`; the `~= within` form comes next.
 
 ### Licensed reassociation and FMA
 
@@ -156,7 +156,7 @@ let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
   s
 ```
 
-On an M1 this loop runs as four-lane `fmla` instructions, and on x86-64-v3 as eight-lane `vfmadd` ones; without the licence it is summed in order, one lane at a time. The licence covers the function's own code. Its contracts stay strict, since they are the specification, and a function it calls is strict unless it has a licence of its own. A licensed sum need not give the bits of the strict sum a contract names, so until ADR 0038's error bounds land the prover knows nothing about a licensed operation's result, and a goal about it fails. Index, length and integer goals in the function are proved as anywhere else.
+On an M1 this loop runs as four-lane `fmla` instructions, and on x86-64-v3 as eight-lane `vfmadd` ones; without the licence it is summed in order, one lane at a time. The licence covers the function's own code. Its contracts stay strict, since they are the specification, and a function it calls is strict unless it has a licence of its own. A licensed sum need not give the bits of the strict sum a contract names, so bit-exact claims about it fail; with `to_real`, the prover gives order-free rounding-error and finiteness bounds ([ADR 0038](adr/0038-float-kernels-against-real-theories.md), step 4) that hold for every reassociation and FMA contraction, so tolerance contracts such as `Pia.Float.Error.dot`'s prove on vectorised kernels while unsound cancellation or order-dependent claims still fail. Index, length and integer goals in the function are proved as anywhere else.
 
 ## Arrays and slices
 
