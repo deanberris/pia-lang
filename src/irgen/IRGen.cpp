@@ -15273,6 +15273,9 @@ mlir::OwningOpRef<mlir::ModuleOp> generate(const syntax::Node &programIn,
   if (!claimsOwnInterface(programIn))
     return generateInherited(programIn, filename, ctx, diags, options);
   syntax::NodePtr inherited = syntax::clone(programIn);
+  syntax::inheritInterfaceTypes(*inherited, diags);
+  if (diags.hasErrors())
+    return nullptr;
   syntax::inheritInterfaceContracts(*inherited, diags);
   if (diags.hasErrors())
     return nullptr;

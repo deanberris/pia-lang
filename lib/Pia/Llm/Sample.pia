@@ -88,10 +88,6 @@ interface Sample = sig
     ensures result < len logits
 end
 
-let rng = type { state : u64 }
-
-let prob_index = type { prob : f32; index : usize }
-
 let xorshift_state (s : u64) : u64 @overflow(wrap)
 = let a : u64 = s ^ (s >> 12) in
   let b : u64 = a ^ (a << 25) in
