@@ -2776,19 +2776,257 @@ class Encoder {
   // The facts of a float operation `op` with operands `in` and result
   // `r`, when floats have real values.
   // An operation under `@fp(reassoc)` or `@fp(contract)` (ADR 0012).
-  static bool licensed(Operation *op) {
+  static mlir::arith::FastMathFlags fastMath(Operation *op) {
     auto fm = op->getAttrOfType<mlir::arith::FastMathFlagsAttr>("fastmath");
-    return fm && fm.getValue() != mlir::arith::FastMathFlags::none;
+    return fm ? fm.getValue() : mlir::arith::FastMathFlags::none;
+  }
+  static bool licensed(Operation *op) {
+    return fastMath(op) != mlir::arith::FastMathFlags::none;
+  }
+  static bool hasReassoc(Operation *op) {
+    return mlir::arith::bitEnumContainsAll(fastMath(op),
+                                           mlir::arith::FastMathFlags::reassoc);
+  }
+  static bool hasContract(Operation *op) {
+    return mlir::arith::bitEnumContainsAll(
+        fastMath(op), mlir::arith::FastMathFlags::contract);
+  }
+
+  // Whether `op` is erased at runtime (contracts, spec-only real/int ops,
+  // lemma/spec calls, or pure ops feeding only ghost ops).
+  bool isGhostOp(Operation *op, unsigned depth = 6) {
+    if (!op)
+      return false;
+    if (isContractSink(op) || insideQuantifier(op))
+      return true;
+    if (op->getParentOfType<contract::InvariantOp>() ||
+        op->getParentOfType<contract::RequiresOp>() ||
+        op->getParentOfType<contract::EnsuresOp>() ||
+        op->getParentOfType<contract::AssertOp>() ||
+        op->getParentOfType<contract::AssumeOp>() ||
+        op->getParentOfType<contract::DecreasesOp>())
+      return true;
+    if (mlir::isa<ExactConvertOp, ExactAddOp, ExactSubOp, ExactMulOp,
+                  ExactDivOp, ExactCmpOp>(op))
+      return true;
+    if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
+      if (auto callee =
+              module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
+        if (callee->hasAttr("pia.lemma") || callee->hasAttr("pia.spec") ||
+            callee->hasAttr("pia.spec_from"))
+          return true;
+      return false;
+    }
+    if (depth == 0 || op->getNumResults() == 0)
+      return false;
+    // Pure value-only ops (e.g. ToBitsOp, pia.band/cmp in `finite`) whose every
+    // user is ghost are themselves ghost.
+    if (!mlir::isa<ToBitsOp, BAndOp, BOrOp, BXorOp, CmpOp, mlir::arith::AndIOp,
+                   mlir::arith::OrIOp, mlir::arith::CmpIOp,
+                   mlir::arith::XOrIOp>(op))
+      return false;
+    bool anyUse = false;
+    for (Value res : op->getResults()) {
+      for (Operation *user : res.getUsers()) {
+        anyUse = true;
+        if (!isGhostOp(user, depth - 1))
+          return false;
+      }
+    }
+    return anyUse;
+  }
+
+  // Whether `v` has at most one non-ghost user (`only`).
+  bool hasOnlyRuntimeUser(Value v, Operation *only) {
+    for (Operation *user : v.getUsers()) {
+      if (user == only || isGhostOp(user))
+        continue;
+      return false;
+    }
+    return true;
+  }
+
+  // Whether `mulOp` is isolated from other MulFOp/DivFOp ops so `@fp(reassoc)`
+  // cannot reassociate it across a product chain.
+  bool isIsolatedProduct(Operation *op) {
+    for (Value operand : op->getOperands())
+      if (Operation *def = operand.getDefiningOp())
+        if (mlir::isa<mlir::arith::MulFOp, mlir::arith::DivFOp>(def))
+          return false;
+    for (Operation *user : op->getResult(0).getUsers()) {
+      if (isGhostOp(user))
+        continue;
+      if (mlir::isa<mlir::arith::MulFOp, mlir::arith::DivFOp>(user))
+        return false;
+    }
+    return true;
   }
 
   void floatFacts(Operation *op, llvm::ArrayRef<Value> in, Value r) {
-    // A licensed result may be reordered or fused away, so one rounding of
-    // its operands is not a fact about it; its value stays unknown.
-    if (!floatReals_ || licensed(op))
+    if (!floatReals_)
       return;
     if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp,
                   mlir::arith::DivFOp>(op)) {
       unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      // 1. Order-free `@fp(reassoc)` loop reduction (ADR 0038, step 4):
+      // Higham's order-free decomposition perturbs each term by up to
+      // gamma_k = 1.01 * k * eps (valid for 101 * k * eps <= 1) and checks
+      // finiteness via `n * |term|` so no reassociation can overflow.
+      if (auto it = reassocReductions_.find(op);
+          it != reassocReductions_.end() && quantifierDepth_ == 0) {
+        const ReassocReduction &red = it->second;
+        Value accVal = in[red.accIdx];
+        unsigned otherIdx = 1 - red.accIdx;
+        Value otherVal = in[otherIdx];
+        Value otherMlir = op->getOperand(otherIdx);
+        Value eTerm;
+        Value pre;
+        Value k = red.count;
+        Value tinyCoeff = realConst("1");
+        if (auto mulOp = otherMlir.getDefiningOp<mlir::arith::MulFOp>();
+            mulOp && hasContract(op) && hasContract(mulOp)) {
+          Value lhsT = env_.lookup(mulOp.getLhs());
+          Value rhsT = env_.lookup(mulOp.getRhs());
+          if (lhsT && rhsT) {
+            eTerm = realMul(floatToReal(lhsT, w), floatToReal(rhsT, w));
+            pre = andOf(floatFinite(accVal, w),
+                        andOf(floatFinite(lhsT, w), floatFinite(rhsT, w)));
+            k = realAdd(red.count, realConst("1"));
+            tinyCoeff = realConst("2");
+          }
+        }
+        if (!eTerm) {
+          eTerm = floatToReal(otherVal, w);
+          pre = andOf(floatFinite(accVal, w), floatFinite(otherVal, w));
+        }
+        Value eps = floatEps(w);
+        Value tiny = floatTiny(w);
+        Value g = realMul(realMul(realConst("101/100"), k), eps);
+        Value valid = realLe(g, realConst("1/100"));
+        Value onePlusG = realAdd(realConst("1"), g);
+        Value absTerm = realAbs(eTerm);
+        Value stepErr = realAdd(realMul(g, absTerm),
+                                realMul(tinyCoeff, realMul(onePlusG, tiny)));
+        Value exact = red.isSub ? realSub(floatToReal(accVal, w), eTerm)
+                                : realAdd(floatToReal(accVal, w), eTerm);
+        Value rr = floatToReal(r, w);
+        define(implies(andOf(pre, andOf(valid, floatFinite(r, w))),
+                       realLe(realAbs(realSub(rr, exact)), stepErr)));
+        Value totalBound = realAdd(
+            realMul(onePlusG, realMul(red.count, absTerm)),
+            realMul(tinyCoeff, realMul(red.count, realMul(onePlusG, tiny))));
+        define(implies(
+            andOf(pre, andOf(valid, realLt(totalBound, floatOverflow(w)))),
+            floatFinite(r, w)));
+        return;
+      }
+      // 2. Straight-line `@fp(reassoc)` ops:
+      if (hasReassoc(op)) {
+        if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(op) &&
+            quantifierDepth_ == 0) {
+          // Collect leaves of the maximal straight-line `@fp(reassoc)`
+          // additive tree rooted at `op`, counting `k` additions/subtractions.
+          struct Leaf {
+            Value smt;
+            bool neg;
+          };
+          llvm::SmallVector<Leaf> leaves;
+          unsigned kOps = 0;
+          bool ok = true;
+          std::function<void(Value, bool)> collect = [&](Value v, bool neg) {
+            if (!ok || leaves.size() > 64) {
+              ok = false;
+              return;
+            }
+            Operation *def = v.getDefiningOp();
+            if (def && def->getBlock() == op->getBlock() && hasReassoc(def) &&
+                !reassocReductions_.count(def) &&
+                mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(def)) {
+              ++kOps;
+              collect(def->getOperand(0), neg);
+              bool rhsNeg = mlir::isa<mlir::arith::SubFOp>(def) ? !neg : neg;
+              collect(def->getOperand(1), rhsNeg);
+              return;
+            }
+            Value smt = env_.lookup(v);
+            if (!smt) {
+              ok = false;
+              return;
+            }
+            leaves.push_back({smt, neg});
+          };
+          kOps = 1;
+          collect(op->getOperand(0), false);
+          collect(op->getOperand(1), mlir::isa<mlir::arith::SubFOp>(op));
+          if (ok && !leaves.empty() && kOps <= 64) {
+            Value pre = boolConst(true);
+            Value exact = realConst("0");
+            Value absSum = realConst("0");
+            for (const Leaf &lf : leaves) {
+              pre = andOf(pre, floatFinite(lf.smt, w));
+              Value rv = floatToReal(lf.smt, w);
+              exact = lf.neg ? realSub(exact, rv) : realAdd(exact, rv);
+              absSum = realAdd(absSum, realAbs(rv));
+            }
+            Value kReal = realConst(std::to_string(kOps));
+            Value g =
+                realMul(realConst("101/100"), realMul(kReal, floatEps(w)));
+            Value tiny = floatTiny(w);
+            Value err =
+                realAdd(realMul(g, absSum),
+                        realMul(realConst("101/100"), realMul(kReal, tiny)));
+            Value rr = floatToReal(r, w);
+            define(implies(andOf(pre, floatFinite(r, w)),
+                           realLe(realAbs(realSub(rr, exact)), err)));
+            Value bound =
+                realAdd(realMul(realConst("101/100"), absSum),
+                        realMul(realConst(std::to_string(kOps + 1)), tiny));
+            define(implies(andOf(pre, realLt(bound, floatOverflow(w))),
+                           floatFinite(r, w)));
+          }
+          return;
+        }
+        if (mlir::isa<mlir::arith::MulFOp, mlir::arith::DivFOp>(op)) {
+          if (!isIsolatedProduct(op))
+            return;
+          // Fall through to single-op rounding below.
+        } else {
+          return;
+        }
+      }
+      // 3. `@fp(contract)` (FMA contraction without `reassoc`):
+      // When an operand of `+/-` is a contracted `MulFOp` that also has other
+      // runtime uses, its FMA-fused value may differ from the separately
+      // rounded product, so model the fused-or-unfused product with a fresh
+      // effective real `q_eff` within `eps * |a*b| + tiny` of `a*b`.
+      if (hasContract(op) && !hasReassoc(op) &&
+          mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(op) &&
+          quantifierDepth_ == 0) {
+        bool isSub = mlir::isa<mlir::arith::SubFOp>(op);
+        Value pre = andOf(floatFinite(in[0], w), floatFinite(in[1], w));
+        Value vals[2] = {floatToReal(in[0], w), floatToReal(in[1], w)};
+        for (unsigned idx = 0; idx < 2; ++idx) {
+          auto mulOp = op->getOperand(idx).getDefiningOp<mlir::arith::MulFOp>();
+          if (!mulOp || !hasContract(mulOp) ||
+              hasOnlyRuntimeUser(mulOp.getResult(), op))
+            continue;
+          Value lhsT = env_.lookup(mulOp.getLhs());
+          Value rhsT = env_.lookup(mulOp.getRhs());
+          if (!lhsT || !rhsT)
+            return;
+          Value prod = realMul(floatToReal(lhsT, w), floatToReal(rhsT, w));
+          Value qEff = declare(realType(), "", false);
+          Value pPre = andOf(floatFinite(lhsT, w), floatFinite(rhsT, w));
+          Value pErr =
+              realAdd(realMul(floatEps(w), realAbs(prod)), floatTiny(w));
+          define(implies(pPre, realLe(realAbs(realSub(qEff, prod)), pErr)));
+          vals[idx] = qEff;
+          pre = andOf(pre, pPre);
+        }
+        Value e = isSub ? realSub(vals[0], vals[1]) : realAdd(vals[0], vals[1]);
+        roundingFacts(pre, e, r, w);
+        return;
+      }
       Value a = floatToReal(in[0], w), c = floatToReal(in[1], w);
       Value pre = andOf(floatFinite(in[0], w), floatFinite(in[1], w));
       Value e;
@@ -3589,8 +3827,69 @@ class Encoder {
       if (isBuffer(arg))
         freshBuffer(arg);
     havocBuffers(written);
+    // Recognize unit-step additive float reductions under `@fp(reassoc)`
+    // (ADR 0038, step 4): an f32/f64 iter_arg initialized to 0.0 whose only
+    // runtime use in the body is `s + term` (or `s - term`) yielded back.
+    auto savedReductions = reassocReductions_;
+    if (floatReals_ && stepConst && stepConst.value() == 1) {
+      Operation *termOp = body.getTerminator();
+      bool lbIsZero = false;
+      if (auto c = lb.getDefiningOp<mlir::smt::BVConstantOp>())
+        lbIsZero = c.getValue().getValue().isZero();
+      Value tripCount;
+      for (auto [idx, arg] : llvm::enumerate(forOp.getRegionIterArgs())) {
+        if (!mlir::isa<mlir::FloatType>(arg.getType()))
+          continue;
+        auto initC =
+            forOp.getInitArgs()[idx].getDefiningOp<mlir::arith::ConstantOp>();
+        if (!initC)
+          continue;
+        auto initF = mlir::dyn_cast<mlir::FloatAttr>(initC.getValue());
+        if (!initF || !initF.getValue().isZero())
+          continue;
+        if (idx >= termOp->getNumOperands())
+          continue;
+        Value yielded = termOp->getOperand(idx);
+        Operation *redOp = yielded.getDefiningOp();
+        if (!redOp || redOp->getBlock() != &body || !hasReassoc(redOp) ||
+            !mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(redOp))
+          continue;
+        unsigned accIdx = 2;
+        bool isSub = mlir::isa<mlir::arith::SubFOp>(redOp);
+        if (redOp->getOperand(0) == arg)
+          accIdx = 0;
+        else if (!isSub && redOp->getOperand(1) == arg)
+          accIdx = 1;
+        else
+          continue;
+        bool cleanArg = true;
+        for (mlir::OpOperand &u : arg.getUses()) {
+          if (u.getOwner() == redOp)
+            continue;
+          if (!isGhostOp(u.getOwner())) {
+            cleanArg = false;
+            break;
+          }
+        }
+        bool cleanYield = true;
+        for (mlir::OpOperand &u : yielded.getUses()) {
+          if (u.getOwner() == termOp && u.getOperandNumber() == idx)
+            continue;
+          if (!isGhostOp(u.getOwner())) {
+            cleanYield = false;
+            break;
+          }
+        }
+        if (cleanArg && cleanYield) {
+          if (!tripCount)
+            tripCount = toReal(bvToInt(lbIsZero ? ub : bvBin("sub", ub, lb)));
+          reassocReductions_[redOp] = {tripCount, accIdx, isSub};
+        }
+      }
+    }
     llvm::SmallVector<Value> yields;
     bool ok = walkBlock(body, &yields);
+    reassocReductions_ = std::move(savedReductions);
     if (ok) {
       Value next = bvBin("add", i, st);
       for (auto inv : invariants) {
@@ -3637,7 +3936,8 @@ class Encoder {
     // in `spent iterations <= i * m`, and Z3 bit-blasts two products it
     // cannot tell are equal rather than derive `exit = ub` first. Other
     // functions keep the query they had.
-    if (stepConst && stepConst.value() == 1 && fn_->hasAttr("pia.costs")) {
+    if (stepConst && stepConst.value() == 1 &&
+        (fn_->hasAttr("pia.costs") || floatReals_)) {
       // When the bounds' ranges say the loop cannot run backwards, as in
       // `0..n`, it is `exit = ub` whether or not the loop ran, which Z3
       // substitutes.
@@ -5205,6 +5505,15 @@ class Encoder {
   // real value of each float term made outside a quantifier.
   bool floatReals_ = false;
   llvm::DenseMap<Value, Value> floatReal_;
+  // Active `@fp(reassoc)` additive loop reductions (ADR 0038, step 4): maps
+  // each reduction AddFOp/SubFOp inside a unit-step `scf.for` to its trip
+  // count (as a real) and accumulator operand index.
+  struct ReassocReduction {
+    Value count;
+    unsigned accIdx = 0;
+    bool isSub = false;
+  };
+  llvm::DenseMap<Operation *, ReassocReduction> reassocReductions_;
   // Spec functions (ADR 0023, group 5): one uninterpreted function per
   // result, the definitions being unfolded, and definitions made inside a
   // quantifier, which it takes as hypotheses.
