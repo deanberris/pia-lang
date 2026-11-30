@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <vector>
 
 namespace pia::syntax {
 
@@ -224,29 +225,35 @@ bool isCall(const Node &n, const char *f, std::string &arg) {
 
 // The magnitudes a precondition gives its parameters: each tolerance
 // `p ~= c within r`, as the parser wrote it, bounds |p| by |c| + r.
-void magnitudes(const Node &n, std::map<std::string, long double> &out) {
-  if (n.kind != N::Binary || n.text != "&&" || n.kids.size() != 2)
-    return;
-  std::string p, q;
-  const Node &rest = *n.kids[1];
-  if (isCall(*n.kids[0], "finite", p) && rest.kind == N::Binary &&
-      rest.text == "&&" && rest.kids.size() == 2) {
-    const Node &above = *rest.kids[0];
-    if (above.kind == N::Binary && above.text == "<=" &&
-        above.kids[0]->kind == N::Binary && above.kids[0]->text == "-" &&
-        isCall(*above.kids[0]->kids[0], "to_real", q) && q == p) {
-      auto c = number(*above.kids[0]->kids[1]);
-      auto r = number(*above.kids[1]);
-      if (c && r) {
-        long double m = up(std::fabs(*c) + *r);
-        auto it = out.find(p);
-        out[p] = it == out.end() ? m : std::min(it->second, m);
-        return;
+void magnitudes(const Node &root, std::map<std::string, long double> &out) {
+  // Its own stack: a precondition can be a chain of thousands of `&&`.
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node &n = *todo.back();
+    todo.pop_back();
+    if (n.kind != N::Binary || n.text != "&&" || n.kids.size() != 2)
+      continue;
+    std::string p, q;
+    const Node &rest = *n.kids[1];
+    if (isCall(*n.kids[0], "finite", p) && rest.kind == N::Binary &&
+        rest.text == "&&" && rest.kids.size() == 2) {
+      const Node &above = *rest.kids[0];
+      if (above.kind == N::Binary && above.text == "<=" &&
+          above.kids[0]->kind == N::Binary && above.kids[0]->text == "-" &&
+          isCall(*above.kids[0]->kids[0], "to_real", q) && q == p) {
+        auto c = number(*above.kids[0]->kids[1]);
+        auto r = number(*above.kids[1]);
+        if (c && r) {
+          long double m = up(std::fabs(*c) + *r);
+          auto it = out.find(p);
+          out[p] = it == out.end() ? m : std::min(it->second, m);
+          continue;
+        }
       }
     }
+    todo.push_back(n.kids[1].get());
+    todo.push_back(n.kids[0].get());
   }
-  magnitudes(*n.kids[0], out);
-  magnitudes(*n.kids[1], out);
 }
 
 // The float width a function returns, "f32" or "f64", or "".
@@ -283,11 +290,20 @@ NodePtr parseBound(const std::string &text, SourceLoc at, Diagnostics &diags) {
 
 // Replaces the pending tolerances under `slot`; `fn` gives the bound, and
 // `names` the parameters' names as the clause sees them.
-void fill(NodePtr &slot, const Node *fn, const std::vector<std::string> &names,
+void fill(NodePtr &root, const Node *fn, const std::vector<std::string> &names,
           const Node *sig, const std::string &where, Diagnostics &diags) {
-  if (!slot)
-    return;
-  if (isApproxNode(*slot)) {
+  // Its own stack: a postcondition can be a chain of thousands of operators.
+  std::vector<NodePtr *> todo{&root};
+  while (!todo.empty()) {
+    NodePtr &slot = *todo.back();
+    todo.pop_back();
+    if (!slot)
+      continue;
+    if (!isApproxNode(*slot)) {
+      for (auto k = slot->kids.rbegin(); k != slot->kids.rend(); ++k)
+        todo.push_back(&*k);
+      continue;
+    }
     std::string why;
     std::optional<std::string> bound;
     if (!fn)
@@ -297,28 +313,34 @@ void fill(NodePtr &slot, const Node *fn, const std::vector<std::string> &names,
     if (!bound) {
       diags.error(slot->loc, "cannot derive a bound for '~=': " + why +
                                  "; write 'within' and a bound (ADR 0038)");
-      return;
+      continue;
     }
     NodePtr b = parseBound(*bound, slot->loc, diags);
     if (!b)
-      return;
+      continue;
     slot =
         toleranceNode(slot->loc, *slot->kids[0], *slot->kids[1], std::move(b));
-    return;
   }
-  for (NodePtr &k : slot->kids)
-    fill(k, fn, names, sig, where, diags);
 }
 
-void reportPending(const Node &n, Diagnostics &diags) {
-  if (isApproxNode(n)) {
-    diags.error(n.loc, "'~=' without 'within' asks for a derived bound, "
-                       "which only a function's 'ensures' can have; write "
-                       "'within' and a bound (ADR 0038)");
-    return;
+// A walk with its own stack, not a recursion: a body can be a chain of
+// thousands of operators, one node deep each (#642).
+void reportPending(const Node &root, Diagnostics &diags) {
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node &n = *todo.back();
+    todo.pop_back();
+    if (isApproxNode(n)) {
+      diags.error(n.loc, "'~=' without 'within' asks for a derived bound, "
+                         "which only a function's 'ensures' can have; write "
+                         "'within' and a bound (ADR 0038)");
+      continue;
+    }
+    // In reverse, so the errors come out in source order.
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      if (*k)
+        todo.push_back(k->get());
   }
-  for (const NodePtr &k : n.kids)
-    reportPending(*k, diags);
 }
 
 void fillContracts(Node &contracts, const Node *fn,
