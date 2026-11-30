@@ -181,7 +181,7 @@ let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
   V.store ys 0 (V.fma s x y)
 ```
 
-A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
+A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. A loop keeps a running vector in a small array, as `tests/std/Inputs/simd_kernels.pia`'s dot product does: each step loads the `[f32; 4]` of partial sums, `fma`s it and stores it back, and LLVM keeps it in one register, because the verifier cannot yet carry a `simd` value round a loop. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
 
 ```ocaml
 let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
