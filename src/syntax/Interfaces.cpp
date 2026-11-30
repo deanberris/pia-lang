@@ -235,7 +235,8 @@ void qualify(Node &root, const std::string &module,
       // `valid`, which each instance meets, not Pia.Mem.Map.valid.
       std::set<std::string> inner = *params;
       for (const NodePtr &k : n.kids)
-        if (k->kind == N::SigVal) inner.insert(k->text);
+        if (k->kind == N::SigVal)
+          inner.insert(k->text);
       params = &scopes.emplace_back(std::move(inner));
     } else {
       if (n.kind == N::Name && n.flags.empty() && members.count(n.text) &&

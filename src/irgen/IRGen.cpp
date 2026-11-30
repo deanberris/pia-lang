@@ -1548,7 +1548,7 @@ class Gen {
         if (!m) return;
         create<contract::DecreasesOp>(loc(*c), m->value);
       } else if (c->kind == NodeKind::Reveal) {
-        continue;  // Above.
+        continue; // Above.
       } else if (c->kind == NodeKind::Invariant) {
         fail(*c, "'invariant' belongs to a state, which only the REPL "
                  "supports yet (ADR 0031)");
