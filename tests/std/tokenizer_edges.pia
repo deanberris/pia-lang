@@ -18,14 +18,15 @@ let too_few (s : [u8]) (ps : borrowed inout mutable [T.piece]) (count : int{0..2
   | Err _ -> ()
 
 (* Every id is below the vocabulary's size, and <s> is first. *)
-let ids_in_range (s : [u8]) (ps : borrowed inout mutable [T.piece]) (text : [u8])
+let ids_in_range (s : [u8]) (ps : borrowed inout mutable [T.piece]) (table : borrowed inout mutable [u32]) (text : [u8])
     (toks : borrowed inout mutable [u32]) (at : borrowed inout mutable [usize]) (k : usize) : unit
 = match T.load s ps 512 with
   | Err _ -> ()
   | Ok v ->
       if len text > 1'000'000 then ()
       else if len toks >= len text + 3 && len at >= len text + 4 then (
-        let n = T.encode s ps v text true false toks at in
+        T.index s ps v table;
+        let n = T.encode s ps v table text true false toks at in
         assert 1 <= n && toks.[0] = 1;
         if k < n then assert toks.[k] < 512 else ())
       else ()
@@ -38,7 +39,7 @@ let byte_token (s : [u8]) (ps : [T.piece]) (dst : borrowed inout mutable [u8]) (
   assert n = 1 && dst.[0] = b
 
 (* The text comes back. *)
-let back (s : [u8]) (ps : borrowed inout mutable [T.piece]) (text : [u8])
+let back (s : [u8]) (ps : borrowed inout mutable [T.piece]) (table : borrowed inout mutable [u32]) (text : [u8])
     (toks : borrowed inout mutable [u32]) (at : borrowed inout mutable [usize])
     (dst : borrowed inout mutable [u8]) (k : usize) : unit
 = match T.load s ps 512 with
@@ -46,7 +47,8 @@ let back (s : [u8]) (ps : borrowed inout mutable [T.piece]) (text : [u8])
   | Ok v ->
       if len text > 1'000'000 then ()
       else if len toks >= len text + 3 && len at >= len text + 4 && len dst >= len text then (
-        let m = T.round_trip s ps v text toks at dst in
+        T.index s ps v table;
+        let m = T.round_trip s ps v table text toks at dst in
         assert m = len text;
         if k < len text then assert dst.[k] = text.[k] else ())
       else ()
@@ -54,5 +56,5 @@ let back (s : [u8]) (ps : borrowed inout mutable [T.piece]) (text : [u8])
 (*
 // CHECK-NOT: warning
 // CHECK-NOT: failed
-// CHECK: 16 proved, 0 failed, 0 skipped
+// CHECK: 18 proved, 0 failed, 0 skipped
 *)

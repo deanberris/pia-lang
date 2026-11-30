@@ -1,0 +1,12 @@
+(* A module whose function another module calls in a loop
+   (tests/modules/link_unit.pia). *)
+module Calc.Twice : Twice
+
+interface Twice = sig
+  let twice : (x : u32) -> u64
+    ensures result = 2 * x
+end
+
+let twice (x : u32) : u64
+= let y : u64 = x in
+  y + y

@@ -22,8 +22,15 @@ interface StoriesApi @abi(c) = sig
       steps tokens, writing the emitted token count to out_n.[0]. With
       gpu <> 0 every matrix-vector product runs on the GPU
       (Pia.Float.MatvecGpu), and -11 says the GPU could not run one.
-      Returns 0 on success or a negative error code. *)
-  let pia_stories_generate : (model_file : [u8]) -> (prompt_tokens : [u32]) -> (n_prompt : usize) -> (steps : usize) -> (temperature : f32) -> (topp : f32) -> (seed : u64) -> (gpu : u8) -> (ts : borrowed inout mutable [ST.tensor]) -> (tok_emb : borrowed inout mutable [f32]) -> (rms_att : borrowed inout mutable [f32]) -> (wq : borrowed inout mutable [f32]) -> (wk : borrowed inout mutable [f32]) -> (wv : borrowed inout mutable [f32]) -> (wo : borrowed inout mutable [f32]) -> (rms_ffn : borrowed inout mutable [f32]) -> (w1 : borrowed inout mutable [f32]) -> (w2 : borrowed inout mutable [f32]) -> (w3 : borrowed inout mutable [f32]) -> (rms_final : borrowed inout mutable [f32]) -> (wcls : borrowed inout mutable [f32]) -> (x : borrowed inout mutable [f32]) -> (xb : borrowed inout mutable [f32]) -> (xb2 : borrowed inout mutable [f32]) -> (hb : borrowed inout mutable [f32]) -> (hb2 : borrowed inout mutable [f32]) -> (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (v : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (key_cache : borrowed inout mutable [f32]) -> (value_cache : borrowed inout mutable [f32]) -> (logits : borrowed inout mutable [f32]) -> (sample_scaled : borrowed inout mutable [f32]) -> (sample_probs : borrowed inout mutable [f32]) -> (sample_exp : borrowed inout mutable [f32]) -> (sample_buf : borrowed inout mutable [S.prob_index]) -> (out_tokens : borrowed inout mutable [u32]) -> (out_n : borrowed inout mutable [u64]) -> i32
+      With mapped <> 0 the weight buffers are the caller's mapping of
+      model_file at pia_stories_offsets' offsets, and are checked in place
+      rather than loaded. Returns 0 on success or a negative error code. *)
+  let pia_stories_generate : (model_file : [u8]) -> (prompt_tokens : [u32]) -> (n_prompt : usize) -> (steps : usize) -> (temperature : f32) -> (topp : f32) -> (seed : u64) -> (gpu : u8) -> (mapped : u8) -> (ts : borrowed inout mutable [ST.tensor]) -> (tok_emb : borrowed inout mutable [f32]) -> (rms_att : borrowed inout mutable [f32]) -> (wq : borrowed inout mutable [f32]) -> (wk : borrowed inout mutable [f32]) -> (wv : borrowed inout mutable [f32]) -> (wo : borrowed inout mutable [f32]) -> (rms_ffn : borrowed inout mutable [f32]) -> (w1 : borrowed inout mutable [f32]) -> (w2 : borrowed inout mutable [f32]) -> (w3 : borrowed inout mutable [f32]) -> (rms_final : borrowed inout mutable [f32]) -> (wcls : borrowed inout mutable [f32]) -> (x : borrowed inout mutable [f32]) -> (xb : borrowed inout mutable [f32]) -> (xb2 : borrowed inout mutable [f32]) -> (hb : borrowed inout mutable [f32]) -> (hb2 : borrowed inout mutable [f32]) -> (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (v : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (key_cache : borrowed inout mutable [f32]) -> (value_cache : borrowed inout mutable [f32]) -> (logits : borrowed inout mutable [f32]) -> (sample_scaled : borrowed inout mutable [f32]) -> (sample_probs : borrowed inout mutable [f32]) -> (sample_exp : borrowed inout mutable [f32]) -> (sample_buf : borrowed inout mutable [S.prob_index]) -> (out_tokens : borrowed inout mutable [u32]) -> (out_n : borrowed inout mutable [u64]) -> i32
+
+  (** The byte offsets in model_file of the 12 weights, as
+      Pia.Llm.Llama.weight_offsets gives them, into offs.[0..12]: 0 when
+      they can be used in place, 1 when the caller must copy them. *)
+  let pia_stories_offsets : (model_file : [u8]) -> (ts : borrowed inout mutable [ST.tensor]) -> (offs : borrowed inout mutable [u64]) -> i32
 
   (** Loads a safetensors model into weight buffers and runs a forward pass
       sequence over tokens.[0..n_steps], writing the final step's logits into
@@ -71,7 +78,56 @@ let tokens_in_vocab (tokens : [u32]) (n : usize) (vocab_size : usize) : bool
   done;
   ok
 
-let pia_stories_generate (model_file : [u8]) (prompt_tokens : [u32]) (n_prompt : usize) (steps : usize) (temperature : f32) (topp : f32) (seed : u64) (gpu : u8) (ts : borrowed inout mutable [ST.tensor]) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) (sample_scaled : borrowed inout mutable [f32]) (sample_probs : borrowed inout mutable [f32]) (sample_exp : borrowed inout mutable [f32]) (sample_buf : borrowed inout mutable [S.prob_index]) (out_tokens : borrowed inout mutable [u32]) (out_n : borrowed inout mutable [u64]) : i32
+(* The C driver's clock (main.c): called after each token, so the time of
+   the first gives run.c's rate from the same run as the whole time. *)
+let stories_tick (pos : usize) : unit ensures true = extern "stories_tick"
+
+(* Pia.Llm.Llama.generate's loop, with stories_tick after each token. *)
+let generate_ticked (gpu : bool) (cfg : L.config) (prompt : [u32]) (n_prompt : usize) (steps : usize) (temperature : f32) (topp : f32) (r : borrowed inout mutable S.rng) (tok_emb : [f32]) (rms_att : [f32]) (wq : [f32]) (wk : [f32]) (wv : [f32]) (wo : [f32]) (rms_ffn : [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (rms_final : [f32]) (wcls : [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) (sample_scaled : borrowed inout mutable [f32]) (sample_probs : borrowed inout mutable [f32]) (sample_exp : borrowed inout mutable [f32]) (sample_buf : borrowed inout mutable [S.prob_index]) (out_tokens : borrowed inout mutable [u32]) : result usize L.llama_error
+  requires L.valid_config cfg && 0 < n_prompt && n_prompt <= len prompt
+  requires forall (i in 0..n_prompt). prompt.[i] < cfg.vocab_size
+  requires 0 < steps && steps <= cfg.seq_len && steps <= len out_tokens
+  requires len sample_scaled = cfg.vocab_size && len sample_probs = cfg.vocab_size && len sample_exp = cfg.vocab_size && len sample_buf = cfg.vocab_size
+  requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
+  requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
+  requires L.bounded_vec tok_emb 100.0 && L.bounded_vec rms_att 100.0
+  requires L.bounded_vec wq 100.0 && L.bounded_vec wk 100.0 && L.bounded_vec wv 100.0 && L.bounded_vec wo 100.0
+  requires L.bounded_vec rms_ffn 100.0 && L.bounded_vec w1 100.0 && L.bounded_vec w2 100.0 && L.bounded_vec w3 100.0
+  requires L.bounded_vec rms_final 100.0 && L.bounded_vec wcls 100.0
+  ensures (match result with
+    | Ok n -> n <= steps && (forall (i in 0..n). out_tokens.[i] < cfg.vocab_size)
+    | Err _ -> true)
+= L.valid_vocab_bounds cfg;
+  L.zero_cache key_cache 2.1e11;
+  L.zero_cache value_cache 1.0e11;
+  let token : mutable usize = prompt.[0] in
+  let emitted : mutable usize = 0 in
+  let done_gen : mutable bool = false in
+  let err_flag : mutable bool = false in
+  let err_val : mutable L.llama_error = ActivationOverflow in
+  for pos in 0..steps
+    invariant token < cfg.vocab_size
+    invariant emitted <= pos && emitted <= steps
+    invariant forall (i in 0..emitted). out_tokens.[i] < cfg.vocab_size
+    invariant L.bounded_vec key_cache 2.1e11 && L.bounded_vec value_cache 1.0e11
+  do
+    if done_gen = false && err_flag = false then (
+      match L.forward gpu cfg token pos tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits with
+      | Err e -> err_flag <- true; err_val <- e
+      | Ok ->
+          let next : usize =
+            if pos + 1 < n_prompt then prompt.[pos + 1]
+            else L.sample_b logits sample_scaled sample_probs sample_exp sample_buf temperature topp r in
+          out_tokens.[emitted] <- next;
+          emitted <- emitted + 1;
+          token <- next;
+          stories_tick pos;
+          if pos + 1 >= n_prompt && next = 1 then done_gen <- true else ()
+    ) else ()
+  done;
+  if err_flag then Err err_val else Ok emitted
+
+let pia_stories_generate (model_file : [u8]) (prompt_tokens : [u32]) (n_prompt : usize) (steps : usize) (temperature : f32) (topp : f32) (seed : u64) (gpu : u8) (mapped : u8) (ts : borrowed inout mutable [ST.tensor]) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) (sample_scaled : borrowed inout mutable [f32]) (sample_probs : borrowed inout mutable [f32]) (sample_exp : borrowed inout mutable [f32]) (sample_buf : borrowed inout mutable [S.prob_index]) (out_tokens : borrowed inout mutable [u32]) (out_n : borrowed inout mutable [u64]) : i32
 = if len out_n < 1 then -7
   else if n_prompt = 0 || n_prompt > len prompt_tokens then -7
   else if (temperature = 0.0 || (temperature >= 2.0e-6 && temperature <= 5.0e5)) = false then -9
@@ -85,15 +141,27 @@ let pia_stories_generate (model_file : [u8]) (prompt_tokens : [u32]) (n_prompt :
         else if len sample_scaled <> cfg.vocab_size || len sample_probs <> cfg.vocab_size || len sample_exp <> cfg.vocab_size || len sample_buf <> cfg.vocab_size then -7
         else if tokens_in_vocab prompt_tokens n_prompt cfg.vocab_size = false then -10
         else (
-          match L.load_weights model_file ts pm.layout.count cfg tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls with
+          let loaded : result unit L.llama_error =
+            if mapped <> 0 then L.check_weights tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls
+            else L.load_weights model_file ts pm.layout.count cfg tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls in
+          match loaded with
           | Err e -> err_code e
           | Ok ->
               let rng : mutable S.rng = { state = seed } in
-              match L.generate (gpu <> 0) cfg prompt_tokens n_prompt steps temperature topp rng tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits sample_scaled sample_probs sample_exp sample_buf out_tokens with
+              let cls : [f32] = if cfg.shared_classifier then tok_emb else wcls in
+              match generate_ticked (gpu <> 0) cfg prompt_tokens n_prompt steps temperature topp rng tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final cls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits sample_scaled sample_probs sample_exp sample_buf out_tokens with
               | Err e -> err_code e
               | Ok n_emitted ->
                   out_n.[0] <- n_emitted;
                   0))
+
+let pia_stories_offsets (model_file : [u8]) (ts : borrowed inout mutable [ST.tensor]) (offs : borrowed inout mutable [u64]) : i32
+= if len offs < 12 then -7
+  else (
+    match L.parse_config model_file ts with
+    | Err e -> err_code e
+    | Ok pm ->
+        if L.weight_offsets model_file ts pm.layout.count pm.cfg offs then 0 else 1)
 
 let pia_stories_logits (model_file : [u8]) (tokens : [u32]) (n_steps : usize) (gpu : u8) (ts : borrowed inout mutable [ST.tensor]) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) (x : borrowed inout mutable [f32]) (xb : borrowed inout mutable [f32]) (xb2 : borrowed inout mutable [f32]) (hb : borrowed inout mutable [f32]) (hb2 : borrowed inout mutable [f32]) (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (v : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (key_cache : borrowed inout mutable [f32]) (value_cache : borrowed inout mutable [f32]) (logits : borrowed inout mutable [f32]) : i32
 = match L.parse_config model_file ts with
@@ -110,13 +178,14 @@ let pia_stories_logits (model_file : [u8]) (tokens : [u32]) (n_steps : usize) (g
             L.zero_cache value_cache 1.0e11;
             let err_flag : mutable bool = false in
             let err_val : mutable i32 = 0 in
+            let cls : [f32] = if cfg.shared_classifier then tok_emb else wcls in
             for pos in 0..n_steps
               invariant L.bounded_vec key_cache 2.1e11
               invariant L.bounded_vec value_cache 1.0e11
             do
               if err_flag = false then (
                 let tok : usize = tokens.[pos] in
-                match L.forward (gpu <> 0) cfg tok pos tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final wcls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits with
+                match L.forward (gpu <> 0) cfg tok pos tok_emb rms_att wq wk wv wo rms_ffn w1 w2 w3 rms_final cls x xb xb2 hb hb2 q k v scores probs exp_buf key_cache value_cache logits with
                 | Ok -> ()
                 | Err e -> err_flag <- true; err_val <- err_code e
               ) else ()
