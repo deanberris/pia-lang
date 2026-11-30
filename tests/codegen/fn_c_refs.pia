@@ -3,7 +3,9 @@
    C's own functions, and exports that take a C function or give C one of
    Pia's. fn_c_refs_test.c defines the C side and runs both directions.
    A reference's integers narrower than 32 bits, and its bools, travel as
-   32 bits, as C passes them, so a call through `f$ref` narrows them.
+   32 bits, as C passes them, so a call through `f$ref` narrows them. An
+   `option` of a reference is C's nullable function pointer, passed to an
+   extern and returned by one.
 // RUN: piac --emit=llvm -O2 %s | FileCheck %s
 // RUN: piac --verify --trust-report %s | FileCheck %s --check-prefix=TRUST
 *)
@@ -12,12 +14,14 @@
    CHECK: call {{.*}} @twice_c(ptr
    CHECK-LABEL: define {{.*}}ptr @give(
 
-   TRUST: fn_c_refs.pia:40:1: trusted: that C calls the function reference passed as 'f' to 'twice_c' only as step requires
-   TRUST: fn_c_refs.pia:42:1: trusted: that the function reference 'pick_c' returns meets step
-   TRUST: fn_c_refs.pia:43:1: trusted: that C calls the function reference passed as 'f' to 'apply_s' only as sstep requires
-   TRUST: fn_c_refs.pia:46:1: trusted: that C calls the function reference passed as 'f' to 'test_c' only as pred requires
-   TRUST: fn_c_refs.pia:65:1: trusted: that the function reference C passes as 'f' to 'apply_ext' meets step
-   TRUST: 9 trusted items
+   TRUST: fn_c_refs.pia:46:1: trusted: that C calls the function reference passed as 'f' to 'twice_c' only as step requires
+   TRUST: fn_c_refs.pia:48:1: trusted: that the function reference 'pick_c' returns meets step
+   TRUST: fn_c_refs.pia:49:1: trusted: that C calls the function reference passed as 'f' to 'apply_s' only as sstep requires
+   TRUST: fn_c_refs.pia:52:1: trusted: that C calls the function reference passed as 'f' to 'test_c' only as pred requires
+   TRUST: fn_c_refs.pia:71:1: trusted: that the function reference C passes as 'f' to 'apply_ext' meets step
+   TRUST: fn_c_refs.pia:77:1: trusted: that C calls the function reference passed as 'f' to 'maybe_c' only as option<step> requires
+   TRUST: fn_c_refs.pia:78:1: trusted: that the function reference 'find_c' returns meets option<step>
+   TRUST: 13 trusted items
 *)
 module FnCRefs : Calls
 
@@ -29,6 +33,8 @@ interface Calls @abi(c) = sig
   let check : (x : u8) -> bool
   let apply_ext : (f : step) -> (x : u8) -> u8
   let give : (k : u8) -> step
+  let run_maybe : (pass : bool) -> (x : u8) -> u8
+  let run_found : (k : u8) -> (x : u8) -> u8
 end
 
 let step = type (x : u8) -> u8 requires x < 100 ensures result < 200
@@ -65,3 +71,16 @@ let check (x : u8) : bool = test_c (pred odd) x
 let apply_ext (f : step) (x : u8) : u8 = if x < 100 then f x else x
 
 let give (k : u8) : step = step half
+
+(* An `option` of a reference: NULL for None, both ways. *)
+let option = let (t : type) => type | None | Some of t
+let maybe_c (f : option step) (x : u8) : u8 requires x < 100 ensures true = extern "maybe_c"
+let find_c (k : u8) : option step ensures true = extern "find_c"
+
+let run_maybe (pass : bool) (x : u8) : u8 =
+  if x < 100 then maybe_c (if pass then Some (step half) else None) x else x
+
+let run_found (k : u8) (x : u8) : u8 =
+  match find_c k with
+  | Some f -> if x < 100 then f x else x
+  | None -> 255

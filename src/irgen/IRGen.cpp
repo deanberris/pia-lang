@@ -12350,9 +12350,29 @@ class Gen {
     // pointer (ADR 0071, step 3): C calls back through it, or gives one.
     if (arrowField(t))
       return true;
+    // An `option` of one is C's nullable function pointer.
+    if (oneAddressTag(t))
+      return true;
     if (mlir::isa<ArrayType, SliceType>(t))
       return mlir::isa<IntType>(elementType(t)) || isFloat(elementType(t));
     return false;
+  }
+
+  // The payload of the constructor that holds the reference in an
+  // `option` of one, from the variant down to the reference: each record
+  // type and the name of its one field.
+  std::vector<std::pair<Type, std::string>> oneAddressPath(Type t) {
+    std::vector<std::pair<Type, std::string>> path;
+    unsigned some = *oneAddressTag(t);
+    for (const sema::Ctor *c : types_.ctorsOf(t))
+      if (c->tag == some)
+        path.push_back({t, c->name});
+    Type leaf = mlir::cast<RecordType>(t).getFieldTypes()[1];
+    while (auto r = mlir::dyn_cast<RecordType>(leaf)) {
+      path.push_back({r, r.getFieldNames()[0].str()});
+      leaf = r.getFieldTypes()[0];
+    }
+    return path;
   }
 
   // A C variadic function's arguments after its named ones are promoted
@@ -12413,12 +12433,12 @@ class Gen {
                                 p.name + "' has type " + typeName(p.type));
         return std::nullopt;
       }
-    if (!sig.result ||
-        !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
-          isBool(sig.result) || isFloat(sig.result) || arrowField(sig.result)))
+    if (!sig.result || !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
+                         isBool(sig.result) || isFloat(sig.result) ||
+                         arrowField(sig.result) || oneAddressTag(sig.result)))
       return fail(body, "a foreign function returns unit, an integer, a "
-                        "float, a bool or a function reference of a distinct "
-                        "arrow type for now");
+                        "float, a bool, a function reference of a distinct "
+                        "arrow type or an 'option' of one for now");
     if (variadic_ && !checkVariadic(sig))
       return std::nullopt;
     if (deref_ && !mlir::isa<IntType>(sig.result))
@@ -12430,6 +12450,11 @@ class Gen {
     auto raw = [&](Type t) -> Type {
       if (arrowField(t))
         return mlir::cast<RecordType>(t).getFieldTypes()[0];
+      if (oneAddressTag(t)) {
+        auto [last, field] = oneAddressPath(t).back();
+        auto lr = mlir::cast<RecordType>(last);
+        return lr.getFieldTypes()[*lr.fieldIndex(field)];
+      }
       return t;
     };
     llvm::SmallVector<Type> results;
@@ -12437,8 +12462,22 @@ class Gen {
       results.push_back(raw(sig.result));
     llvm::SmallVector<Value> args;
     for (Value a : entry->getArguments()) {
-      if (std::optional<std::string> f = arrowField(a.getType()))
-        a = create<FieldOp>(l, raw(a.getType()), a, b_.getStringAttr(*f));
+      Type t = a.getType();
+      if (std::optional<std::string> f = arrowField(t))
+        a = create<FieldOp>(l, raw(t), a, b_.getStringAttr(*f));
+      if (std::optional<unsigned> some = oneAddressTag(t)) {
+        auto rt = mlir::cast<RecordType>(t);
+        Value tag = create<FieldOp>(l, rt.getFieldTypes()[0], a,
+                                    b_.getStringAttr("tag"));
+        Value ref = a;
+        for (auto &[rec, field] : oneAddressPath(t)) {
+          auto r = mlir::cast<RecordType>(rec);
+          ref = create<FieldOp>(l, r.getFieldTypes()[*r.fieldIndex(field)], ref,
+                                b_.getStringAttr(field));
+        }
+        a = create<ToOneAddressOp>(l, raw(t), tag, ref,
+                                   b_.getI64IntegerAttr(*some));
+      }
       args.push_back(a);
     }
     auto op = create<ForeignOp>(l, results, b_.getStringAttr(symbol), args);
@@ -12452,6 +12491,22 @@ class Gen {
           create<RecordOp>(l, sig.result, mlir::ValueRange{op.getResult(0)})
               .getResult(),
           sig.result};
+    // C's nullable function pointer: the tag says whether it is `NULL`,
+    // and the reference is the address, which nothing reads when it is.
+    if (std::optional<unsigned> some = oneAddressTag(sig.result)) {
+      auto rt = mlir::cast<RecordType>(sig.result);
+      Value tag = create<FromOneAddressOp>(
+          l, rt.getFieldTypes()[0], op.getResult(0),
+          b_.getI64IntegerAttr(*some), b_.getI64IntegerAttr(1 - *some));
+      std::vector<std::pair<Type, std::string>> path =
+          oneAddressPath(sig.result);
+      Value v = op.getResult(0);
+      for (size_t k = path.size(); k-- > 1;)
+        v = create<RecordOp>(l, path[k].first, mlir::ValueRange{v}).getResult();
+      return TV{
+          create<RecordOp>(l, sig.result, mlir::ValueRange{tag, v}).getResult(),
+          sig.result};
+    }
     return TV{op.getResult(0), sig.result};
   }
 

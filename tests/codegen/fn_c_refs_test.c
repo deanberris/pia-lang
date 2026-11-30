@@ -4,6 +4,7 @@
 // gives, and C calls a Pia function whose address Pia returns.
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -15,6 +16,8 @@ static uint8_t dbl(uint8_t x) { return x * 2; }
 step pick_c(uint8_t k) { return k ? dbl : inc; }
 int16_t apply_s(int16_t (*f)(int16_t), int16_t x) { return f(x); }
 bool test_c(bool (*f)(uint8_t), uint8_t x) { return f(x); }
+uint8_t maybe_c(step f, uint8_t x) { return f ? f(x) : 250; }
+step find_c(uint8_t k) { return k ? inc : NULL; }
 
 uint8_t run_twice(uint8_t x);
 uint8_t run_c(uint8_t k, uint8_t x);
@@ -22,6 +25,8 @@ int16_t neg_all(int16_t x);
 bool check(uint8_t x);
 uint8_t apply_ext(step f, uint8_t x);
 step give(uint8_t k);
+uint8_t run_maybe(bool pass, uint8_t x);
+uint8_t run_found(uint8_t k, uint8_t x);
 
 static int failures = 0;
 
@@ -44,6 +49,12 @@ int main(void) {
     EXPECT(apply_ext(give(0), x) == (x < 100 ? x / 2 : x),
            "apply_ext(give(0), %d)", x);
     EXPECT(give(0)(x) == x / 2, "give(0)(%d)", x);
+    EXPECT(run_maybe(true, x) == (x < 100 ? x / 2 : x), "run_maybe(true, %d)",
+           x);
+    EXPECT(run_maybe(false, x) == (x < 100 ? 250 : x), "run_maybe(false, %d)",
+           x);
+    EXPECT(run_found(1, x) == (x < 100 ? x + 1 : x), "run_found(1, %d)", x);
+    EXPECT(run_found(0, x) == 255, "run_found(0, %d)", x);
   }
   for (int x = -1200; x < 1200; ++x)
     EXPECT(neg_all(x) == (x > -1000 && x < 1000 ? -x : x), "neg_all(%d)", x);

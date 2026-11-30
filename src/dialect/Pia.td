@@ -773,6 +773,36 @@ def Pia_EnvReferenceOp : Pia_Op<"env_reference"> {
   }];
 }
 
+def Pia_ToOneAddressOp : Pia_Op<"to_one_address", [Pure]> {
+  let summary = "an `option` of a function reference as one address";
+  let description = [{
+    An `option` of a function reference passed to C (ADR 0071, amendment
+    of 2026-11-28): the operands are its tag and its reference, the result
+    the reference when the tag is `some`, and C's `NULL` otherwise.
+  }];
+  let arguments = (ins AnyType:$tag, AnyType:$reference, I64Attr:$some);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    $tag `,` $reference `some` $some attr-dict `:` type($tag) `,`
+    type($reference) `->` type($result)
+  }];
+}
+
+def Pia_FromOneAddressOp : Pia_Op<"from_one_address", [Pure]> {
+  let summary = "an `option` of a function reference C gave, as its tag";
+  let description = [{
+    An `option` of a function reference C returned: the operand is the
+    address, the result the tag, `none` for `NULL` and `some` otherwise;
+    the reference is the address itself.
+  }];
+  let arguments = (ins AnyType:$reference, I64Attr:$some, I64Attr:$none);
+  let results = (outs AnyType:$tag);
+  let assemblyFormat = [{
+    $reference `some` $some `none` $none attr-dict `:` type($reference) `->`
+    type($tag)
+  }];
+}
+
 def Pia_ClosureStoreOp : Pia_Op<"closure_store"> {
   let summary = "a closure stored back at an address `closure_env` gave";
   let description = [{
