@@ -108,9 +108,9 @@ static void addSymbols(llvm::StringRef text, llvm::StringSet<> &out) {
   }
 }
 
-// `script` without the declarations of functions and constants it never
-// uses. The encoder declares every spec function of a module that uses a
-// theory, and the constants of facts a slice left out, and an unused
+// `script` without the declarations of Real-valued functions and constants
+// it never uses. The encoder declares every spec function of a module that
+// uses a theory, and the constants of facts a slice left out, and an unused
 // symbol of sort Real still makes Z3 treat a bit-vector goal as one over
 // reals: `real (c + 1) = real c + 1.0` on a usize cost 33.7M rlimit in
 // Pia.Float.Attention, which imports Pia.Float.Exp's theory, and 3k
@@ -141,7 +141,10 @@ static std::string withoutUnusedSymbols(const std::string &script) {
                                  : rest.take_until([](char c) {
                                      return c == ' ' || c == '(' || c == ')';
                                    });
-      if (!name.empty() && !used.count(name))
+      // Only the Real ones: dropping an unused bit-vector or array
+      // declaration changes nothing they decide but Z3's search, which
+      // made Pia.Compress.Huffman 79% costlier.
+      if (!name.empty() && !used.count(name) && rest.contains(kRealSort))
         continue;
     }
     out.append(line.begin(), line.end());
