@@ -115,7 +115,9 @@ let log : mutable map [segmented] u64 entry = empty arena in      (* B-tree, seg
 
 The words are the constructors of a library variant (`| Ordered | Unordered | Dense | Sparse | Node | Flat | Segmented`), each at most once, in any order, each choice defaulting as in section 1. The metaprogram returns the container's type, so every variant is an ordinary type with ordinary functions, and nothing is chosen at run time.
 
-This needs two things the compiler lacks (the prototype's findings): a type-level metaprogram that returns an instance of a generic type, and one that takes a list literal of constructors as an argument in a type. Both are general features of ADR 0035's metaprograms, not container builtins. A map literal, `[1 => 10; 2 => 20]`, fills whichever map the context expects, and `[a; b]` fills a set, each through its allocator and failing with `oom` like any growth (step 8).
+This needs two things the compiler lacks (the prototype's findings): a type-level metaprogram that returns an instance of a generic type, and one that takes a list literal of constructors as an argument in a type. Both are general features of ADR 0035's metaprograms, not container builtins. A map literal, `[1 => 10; 2 => 20]`, makes whichever map the context expects, and `[a; b]` makes a set (step 8).
+
+The literal exists for speed, which a call of `from_entries` cannot match (Dean, 2026-11-30: "The only advantage of the dedicated map syntax is pre-hashing keys and static layout which will always beat runtime generation"). Its keys are constants, so the compiler builds the whole container at compile time: it hashes and places every key of a hash table, sorts a flat map, and lays out a B-tree's nodes. It proves the container's invariant and its model there, and emits the result as static data, so at run time there is no hashing, no sorting, no allocation and no `oom`. A literal whose keys are not all constants is built at run time, as `from_entries` would build it.
 
 ### 5. Speed is measured against C++ and Rust
 
@@ -132,7 +134,7 @@ Each step is one issue labelled `release: 0.1.1`, except steps 3 and 8, the synt
 5. **Unordered sparse map and set, node and flat.** ([#664](https://github.com/deanberris/pia-lang/issues/664)) Sparse groups ranked by `popcount`, from `Pia.Core.Bit`.
 6. **Segmented storage.** ([#665](https://github.com/deanberris/pia-lang/issues/665)) A segmented pool, and the segmented variant of every container, including linear hashing for the flat tables.
 7. **Benchmarks** ([#666](https://github.com/deanberris/pia-lang/issues/666)) against the libraries in section 5, as a report.
-8. **Map and set literals, in 0.2.0** ([#669](https://github.com/deanberris/pia-lang/issues/669)): `[k => v; ...]` and `[a; b]`, built into whichever container the expected type names.
+8. **Map and set literals, in 0.2.0** ([#669](https://github.com/deanberris/pia-lang/issues/669)): `[k => v; ...]` and `[a; b]`. With constant keys, the container is hashed, laid out and proved at compile time and emitted as static data (section 4).
 
 Steps 2 and 4 to 6 can go in any order after step 1. Steps 3 and 8 follow in 0.2.0.
 
