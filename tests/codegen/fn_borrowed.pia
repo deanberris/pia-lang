@@ -1,0 +1,61 @@
+(* Borrowed function references (ADR 0071, section 4), compiled and run
+   from C by fn_borrowed_test.c. `call_op` and `call_bare` each have one
+   instance, which calls through the reference's code with its closure's
+   address. A lambda that captures is stored in its maker's frame for the
+   call, a scalar and a borrowed buffer alike, and one that captures
+   nothing passes 0.
+// RUN: piac --emit=llvm -O0 %s | FileCheck %s
+*)
+
+(* CHECK-LABEL: define internal i8 @call_op(ptr %0, i64 %1, i8 %2)
+   CHECK-LABEL: define {{.*}}@"__pia$FnBorrowed$m1"(
+   CHECK: call i8 @call_op(ptr @"succ@{{[^"]*}}$borrowed#op$ref", i64 0,
+   CHECK-LABEL: define {{.*}}@"__pia$FnBorrowed$m5"(
+   CHECK: alloca [1 x i64]
+   CHECK: ptrtoint ptr
+   CHECK: call i8 @call_op(
+   CHECK-LABEL: define {{.*}}@"__pia$FnBorrowed$total"(
+   CHECK: alloca [3 x i64]
+   CHECK-LABEL: define internal i8 @"borrowed#op@call"(ptr %0, i64 %1, i8 %2)
+   CHECK: call i32 %0(i64 %1, i32
+*)
+module FnBorrowed : Run
+
+interface Run @abi(c) = sig
+  let m1 : (y : u8) -> u8
+  let m4 : (y : u8) -> u8
+  let m5 : (y : u8) -> (k : u8) -> u8
+  let m6 : (y : u8) -> (k : u8) -> u8
+  let total : (xs : [u8]) -> (k : u8) -> u32
+end
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = x + 1
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+let call_op (f : borrowed op) (y : u8) : u8 requires y < 100 ensures result > y = f y
+let call_bare (f : borrowed (u8 -> u8)) (y : u8) : u8 = f y
+
+let m1 (y : u8) : u8 = if y < 100 then call_op (op succ) y else 0
+let m4 (y : u8) : u8 = call_bare (let (x : u8) : u8 => x / 3) y
+let m5 (y : u8) (k : u8) : u8 =
+  if y < 100 then
+    call_op (let [k] (x : u8) : u8 requires x < 200 ensures result > x =>
+             if x < k then x + 2 else x + 1) y
+  else 0
+let m6 (y : u8) (k : u8) : u8 = call_bare (let [k] (x : u8) : u8 => if x < k then x else k) y
+
+(* A closure that borrows a buffer: the reference carries its address and length. *)
+let sum_with (f : borrowed (usize -> u32)) (n : usize) : u32 =
+  let s : mutable u32 = 0 in
+  let i : mutable usize = 0 in
+  while i < n invariant i <= n decreases n - i do
+    let v = f i in
+    s <- (if s < 1000000 && v < 1000 then s + v else s);
+    i <- i + 1
+  done;
+  s
+
+let widen (x : u8) : u32 = x
+
+let total (xs : [u8]) (k : u8) : u32 =
+  sum_with (let [borrowed xs, k] (i : usize) : u32 =>
+              if i < len xs then widen xs.[i] + widen k else 0) (len xs)
