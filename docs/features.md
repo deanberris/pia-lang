@@ -29,6 +29,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | softmax summing to within 5γₙ of 1, SiLU and rmsnorm, proved finite and bounded (`Pia.Float.Nn`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_nn](../tests/std/float_nn.pia) |
 | Error bounds of matrix-vector products, one opaque fact per row (`Pia.Float.Matvec`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_matvec](../tests/std/float_matvec.pia) |
 | A matrix-vector product on the GPU, one thread per row, with its error bound proved from the GPU's float model (`Pia.Float.MatvecGpu`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_matvec_gpu_use](../tests/std/float_matvec_gpu_use.pia), [matvec_gpu](../tests/gpu/matvec_gpu.pia) on the GPU |
+| The Llama 2 engine with its matrix-vector products on the GPU (`gpu` of `Pia.Llm.Llama`'s `forward` and `generate`, `-g 1` of `examples/llm:stories`) | [llm](llm.md#on-the-gpu) | [llm_llama](../tests/std/llm_llama.pia), [llama_diff_test](../examples/llm/llama_diff_test.c) on the GPU |
 | Licensed reassociation and FMA, `@fp(reassoc, contract)`, with order-free rounding bounds | [tour](tour.md#licensed-reassociation-and-fma), [verifier](verifier.md#floats-as-reals), [codegen](codegen.md) | [fp_licence](../tests/verify/fp_licence.pia), [fp_reassoc_bounds](../tests/verify/fp_reassoc_bounds.pia) |
 
 ## Contracts and proofs
