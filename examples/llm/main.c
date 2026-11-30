@@ -113,7 +113,13 @@ static uint8_t *map_entire_file(const char *path, uint64_t *out_len) {
     close(fd);
     return NULL;
   }
-  void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  // The whole checkpoint is read once, in order, so ask for it all now:
+  // one fault per page of a 60 MB file costs more than reading it.
+  int flags = MAP_PRIVATE;
+#ifdef MAP_POPULATE
+  flags |= MAP_POPULATE;
+#endif
+  void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, flags, fd, 0);
   close(fd);
   if (p == MAP_FAILED) {
     fprintf(stderr, "error: cannot map '%s'\n", path);
@@ -121,6 +127,32 @@ static uint8_t *map_entire_file(const char *path, uint64_t *out_len) {
   }
   *out_len = (uint64_t)st.st_size;
   return (uint8_t *)p;
+}
+
+// One zeroed block for every weight, so that copying the checkpoint in
+// faults its pages in large steps rather than one 4 KiB page at a time:
+// huge pages where Linux allows them, and prefaulted in one call. Without
+// it, the copy spent more time in the kernel than run.c's whole startup.
+static void *map_weights(size_t bytes, void **base, size_t *base_len) {
+  size_t huge = (size_t)2 << 20;
+  size_t len = (bytes + huge - 1) / huge * huge + huge;
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (p == MAP_FAILED) {
+    fprintf(stderr, "error: out of memory (%zu bytes)\n", bytes);
+    exit(1);
+  }
+  *base = p;
+  *base_len = len;
+  // Start at a 2 MiB boundary so that every huge page is whole.
+  uint8_t *start = (uint8_t *)(((uintptr_t)p + huge - 1) & ~(uintptr_t)(huge - 1));
+#ifdef MADV_HUGEPAGE
+  madvise(start, len - (size_t)(start - (uint8_t *)p), MADV_HUGEPAGE);
+#endif
+#ifdef MADV_POPULATE_WRITE
+  madvise(start, bytes, MADV_POPULATE_WRITE);
+#endif
+  return start;
 }
 
 static void *xcalloc(size_t count, size_t elem_size) {
@@ -274,18 +306,33 @@ int main(int argc, char **argv) {
   uint64_t wcls_len = cfg[7] ? 0 : vocab_size * dim;
   uint64_t cache_len = n_layers * seq_len * kv_dim;
 
-  float *tok_emb = (float *)xcalloc(tok_emb_len, sizeof(float));
-  float *rms_att = (float *)xcalloc(rms_att_len, sizeof(float));
-  float *wq = (float *)xcalloc(wq_len, sizeof(float));
-  float *wk = (float *)xcalloc(wk_len, sizeof(float));
-  float *wv = (float *)xcalloc(wv_len, sizeof(float));
-  float *wo = (float *)xcalloc(wo_len, sizeof(float));
-  float *rms_ffn = (float *)xcalloc(rms_ffn_len, sizeof(float));
-  float *w1 = (float *)xcalloc(w1_len, sizeof(float));
-  float *w2 = (float *)xcalloc(w2_len, sizeof(float));
-  float *w3 = (float *)xcalloc(w3_len, sizeof(float));
-  float *rms_final = (float *)xcalloc(rms_final_len, sizeof(float));
-  float *wcls = (float *)xcalloc(wcls_len, sizeof(float));
+  // Each tensor starts on a 64-byte line, so the arena keeps the alignment
+  // the separate allocations had.
+  uint64_t lens[12] = {tok_emb_len, rms_att_len, wq_len, wk_len,
+                       wv_len,      wo_len,      rms_ffn_len, w1_len,
+                       w2_len,      w3_len,      rms_final_len, wcls_len};
+  uint64_t offs[12];
+  uint64_t arena_len = 0;
+  for (int t = 0; t < 12; ++t) {
+    offs[t] = arena_len;
+    arena_len += (lens[t] + 15) / 16 * 16;
+  }
+  size_t arena_bytes = (size_t)(arena_len > 0 ? arena_len : 1) * sizeof(float);
+  void *arena_base = NULL;
+  size_t arena_map_len = 0;
+  float *arena = (float *)map_weights(arena_bytes, &arena_base, &arena_map_len);
+  float *tok_emb = arena + offs[0];
+  float *rms_att = arena + offs[1];
+  float *wq = arena + offs[2];
+  float *wk = arena + offs[3];
+  float *wv = arena + offs[4];
+  float *wo = arena + offs[5];
+  float *rms_ffn = arena + offs[6];
+  float *w1 = arena + offs[7];
+  float *w2 = arena + offs[8];
+  float *w3 = arena + offs[9];
+  float *rms_final = arena + offs[10];
+  float *wcls = arena + offs[11];
 
   float *x = (float *)xcalloc(dim, sizeof(float));
   float *xb = (float *)xcalloc(dim, sizeof(float));
@@ -394,18 +441,7 @@ int main(int argc, char **argv) {
   free(xb2);
   free(xb);
   free(x);
-  free(wcls);
-  free(rms_final);
-  free(w3);
-  free(w2);
-  free(w1);
-  free(rms_ffn);
-  free(wo);
-  free(wv);
-  free(wk);
-  free(wq);
-  free(rms_att);
-  free(tok_emb);
+  munmap(arena_base, arena_map_len);
   free(at_buf);
   free(tok_buf);
   free(p_key);
