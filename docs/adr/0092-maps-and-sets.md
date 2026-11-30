@@ -28,7 +28,7 @@ A prototype with the latest prebuilt `piac` (2026-11-30, `/mnt/project-files/con
 - **Insertion with a shift proves, except sortedness.** Shifting `ks.[p .. n]` right and writing `x` at `p` proved every frame, but `ensures sorted ks (n + 1)`, stated as "every earlier key is less than every later one", gave up after 6 minutes. Sortedness needs a cheaper form, below.
 - **Generic recursive types are not supported** (docs/tour.md), so a B-tree cannot be a `let rec` over `k` and `v` yet. Nodes in a pool, named by index, need no recursion.
 - **A type-level metaprogram cannot name a generic type or take a list of words.** `let meta pick (k : type) (v : type) : type = btree_map k v` fails with "unknown name 'btree_map' in a metaprogram", and `map [] u32 u64` with "only a generic type can take type arguments".
-- **A buffer of records with fixed-array fields cannot be indexed.** `m.nodes.[0].keys.[3]` fails its bounds goal even under `requires len m.nodes > 0`: the per-field buffers' lengths are not tied to the record buffer's. A struct-of-arrays pool avoids it, and it is filed as a bug.
+- **A buffer of records with fixed-array fields cannot be indexed.** `m.nodes.[0].keys.[3]` fails its bounds goal even under `requires len m.nodes > 0`: the per-field buffers' lengths are not tied to the record buffer's. A struct-of-arrays pool avoids it, and it is filed as a bug ([#667](https://github.com/deanberris/pia-lang/issues/667)).
 - **A generic record over a type parameter is proved per instance** (ADR 0043, step 1 as built), so a function that takes a `flat_map k v` is re-proved for each `k` and `v`. A function over slices of `k` is proved once.
 
 ## Decision
@@ -112,13 +112,13 @@ The containers join the codegen benchmarks of [ADR 0075](0075-codegen-benchmarks
 
 Each step is one issue labelled `release: 0.1.1`, one PR, proved in full, with its `docs/library.md` row, `docs/cpp-std.md` status, a tested example on the site and the skill pack updated.
 
-1. **Concepts and the flat ordered map and set.** `Map`, `Set` and the model in `Pia.Mem.Map`; the sorted-run kernels, proved once; `flat_map` and `flat_set` over two vectors; how the allocator serves several element types.
-2. **The B-tree map and set**, the default: struct-of-arrays node pool, insert with split, erase with merge or borrow, cursors, ordered and range walks.
-3. **The builder.** Compiler: type-level metaprograms that return generic type instances and take a list of words in a type; then `map [...]` and `set [...]` in `Pia.Mem.Map`.
-4. **Unordered dense map and set, node and flat.** The tokenizer's probe lifted to a generic kernel over `Hash k`, with "absent" proved, backward-shift erase, and growth.
-5. **Unordered sparse map and set, node and flat.** Sparse groups ranked by `popcount`, from `Pia.Core.Bit`.
-6. **Segmented storage.** A segmented pool, and the segmented variant of every container, including linear hashing for the flat tables.
-7. **Benchmarks** against the libraries in section 5, as a report.
+1. **Concepts and the flat ordered map and set.** ([#660](https://github.com/deanberris/pia-lang/issues/660)) `Map`, `Set` and the model in `Pia.Mem.Map`; the sorted-run kernels, proved once; `flat_map` and `flat_set` over two vectors; how the allocator serves several element types.
+2. **The B-tree map and set** ([#661](https://github.com/deanberris/pia-lang/issues/661)), the default: struct-of-arrays node pool, insert with split, erase with merge or borrow, cursors, ordered and range walks.
+3. **The builder.** ([#662](https://github.com/deanberris/pia-lang/issues/662)) Compiler: type-level metaprograms that return generic type instances and take a list of words in a type; then `map [...]` and `set [...]` in `Pia.Mem.Map`.
+4. **Unordered dense map and set, node and flat.** ([#663](https://github.com/deanberris/pia-lang/issues/663)) The tokenizer's probe lifted to a generic kernel over `Hash k`, with "absent" proved, backward-shift erase, and growth.
+5. **Unordered sparse map and set, node and flat.** ([#664](https://github.com/deanberris/pia-lang/issues/664)) Sparse groups ranked by `popcount`, from `Pia.Core.Bit`.
+6. **Segmented storage.** ([#665](https://github.com/deanberris/pia-lang/issues/665)) A segmented pool, and the segmented variant of every container, including linear hashing for the flat tables.
+7. **Benchmarks** ([#666](https://github.com/deanberris/pia-lang/issues/666)) against the libraries in section 5, as a report.
 8. **A map literal**, if Dean wants one: `[k => v; ...]`, built into whichever map the expected type names.
 
 Steps 2 and 4 to 6 can go in any order after step 1, and step 3 can go in parallel with them.
