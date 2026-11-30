@@ -163,6 +163,18 @@ class TypeResolver {
     auto it = bareArrows_.find(t.getAsOpaquePointer());
     return it == bareArrows_.end() ? nullptr : it->second;
   }
+  // `(f : borrowed op)` or `(f : borrowed (u8 -> u8))`, a reference that
+  // may hold a closure (ADR 0071, section 4): a record of two words,
+  // `code`, which takes the closure's address before the arrow's
+  // arguments, and `env`, that address, or 0 for a function that captures
+  // nothing. Null when `ref` is not a function reference type. `arrow` is
+  // the arrow type written for a bare `ref`.
+  mlir::Type borrowedReference(mlir::Type ref, const syntax::Node *arrow);
+  // The arrow a borrowed reference type was made for, or null.
+  const syntax::Node *borrowedArrow(mlir::Type t) const {
+    auto it = borrowedArrows_.find(t.getAsOpaquePointer());
+    return it == borrowedArrows_.end() ? nullptr : it->second;
+  }
   const syntax::Node *fieldArrow(const std::string &record,
                                  const std::string &field) const {
     auto it = fieldArrows_.find({record, field});
@@ -207,6 +219,9 @@ class TypeResolver {
     // `vector<...>` (ADR 0087): a value, loaded whole where a lowering
     // splices it, rather than a view of its buffer.
     bool vector = false;
+    // A `tensor<...>`, which a lowering splices as a tensor of the
+    // buffer's view, rather than a `memref<...>` (ADR 0074, step 3b).
+    bool tensor = false;
   };
   void lowerType(const std::string &record, TypeLowering l) {
     lowerings_[record] = std::move(l);
@@ -214,6 +229,20 @@ class TypeResolver {
   const TypeLowering *lowering(const std::string &record) const {
     auto it = lowerings_.find(record);
     return it == lowerings_.end() ? nullptr : &it->second;
+  }
+  // `@fp(reassoc, contract)` on a type of one float field, such as `let
+  // fast = let (t : type) => type t @fp(reassoc, contract)` (ADR 0012):
+  // `+ - * /` on its values are float operations carrying the licence's
+  // fast-math flags, as in a function with that `@fp`, so the verifier's
+  // order-free bounds (ADR 0038, step 4) prove them. The flags are
+  // kReassoc and kContract; 0 for an unlicensed type.
+  static constexpr unsigned kReassoc = 1, kContract = 2;
+  void licenseFloats(const std::string &record, unsigned flags) {
+    licences_[record] = flags;
+  }
+  unsigned floatLicence(const std::string &record) const {
+    auto it = licences_.find(record);
+    return it == licences_.end() ? 0 : it->second;
   }
   mlir::Type named(const std::string &name) const {
     auto it = named_.find(name);
@@ -386,8 +415,10 @@ class TypeResolver {
   std::map<std::pair<std::string, std::string>, const syntax::Node *>
       fieldArrows_;
   std::map<const void *, const syntax::Node *> bareArrows_;
+  std::map<const void *, const syntax::Node *> borrowedArrows_;
   std::map<std::string, ValueArgs> valueArgs_; // by instance, `vec<u8, 4>`
   std::map<std::string, TypeLowering> lowerings_; // by record name
+  std::map<std::string, unsigned> licences_;      // by record name
   ValueArgs values_; // the value parameters of the body being built
   std::set<std::string> rangeParams_;
   std::map<std::string, Ctor> ctors_;

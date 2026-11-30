@@ -1013,13 +1013,6 @@ bool lowerRecord(const std::string &name, const Node &attr,
   }
 
   llvm::StringRef rest(spliced);
-  if (rest.starts_with("tensor<")) {
-    diags.error(attr.loc,
-                "a type lowers to a memref for now; tensors come with "
-                "value-returning lowerings and bufferisation (ADR 0074, "
-                "step 3b)");
-    return false;
-  }
   // A `vector` is a value (ADR 0087): its lanes are part of it, so they
   // are an array, never a loan.
   bool vector = rest.consume_front("vector<");
@@ -1031,15 +1024,20 @@ bool lowerRecord(const std::string &name, const Node &attr,
                                        typeName(buffer));
     return false;
   }
-  if ((!vector && !rest.consume_front("memref<")) || !rest.consume_back(">")) {
+  // A tensor is a value, which a lowering reads as a tensor of its
+  // buffer's view, and writes only as a destination (ADR 0074, step 3b).
+  bool tensor = !vector && rest.consume_front("tensor<");
+  if ((!vector && !tensor && !rest.consume_front("memref<")) ||
+      !rest.consume_back(">")) {
     diags.error(attr.loc, "@lower on '" + name + "' names '" + shown +
-                              "'; a type lowers to a ranked memref, as "
-                              "in 'memref<4x4xi8>', or to a vector, as in "
-                              "'vector<4xf32>'");
+                              "'; a type lowers to a ranked memref or "
+                              "tensor, as in 'memref<4x4xi8>', or to a "
+                              "vector, as in 'vector<4xf32>'");
     return false;
   }
   TypeResolver::TypeLowering l;
   l.vector = vector;
+  l.tensor = tensor;
   l.field = field;
   l.fieldIndex = index;
   l.text = shown;
@@ -1073,8 +1071,9 @@ bool lowerRecord(const std::string &name, const Node &attr,
   if (l.extents.empty() || rest.empty() || rest.contains(',')) {
     diags.error(attr.loc,
                 "@lower on '" + name + "' names '" + shown +
-                    "'; a type lowers to a ranked memref of static extents "
-                    "with the identity layout, as in 'memref<4x4xi8>'");
+                    "'; a type lowers to a ranked memref or tensor of static "
+                    "extents with the identity layout, as in "
+                    "'memref<4x4xi8>'");
     return false;
   }
   if (vector && l.extents.size() != 1) {
@@ -1094,6 +1093,45 @@ bool lowerRecord(const std::string &name, const Node &attr,
   }
   types.lowerType(name, std::move(l));
   return true;
+}
+
+// `@fp(reassoc)`, `@fp(contract)` or both on a type (ADR 0012): a type of
+// one float field, which a distinct type over f32 or f64 is, whose `+ - *
+// /` carry the licence. In a generic type's definition the field is a
+// type parameter, a record of no fields, and each instance is checked.
+static bool licenseRecord(const std::string &name, const Node &attr,
+                          llvm::ArrayRef<mlir::StringAttr> names,
+                          llvm::ArrayRef<mlir::Type> fieldTypes,
+                          TypeResolver &types, syntax::Diagnostics &diags) {
+  unsigned flags = 0;
+  bool ok = !attr.kids.empty();
+  for (const syntax::NodePtr &k : attr.kids) {
+    if (k->kind == NodeKind::Name && k->text == "reassoc")
+      flags |= TypeResolver::kReassoc;
+    else if (k->kind == NodeKind::Name && k->text == "contract")
+      flags |= TypeResolver::kContract;
+    else
+      ok = false;
+  }
+  if (!ok) {
+    diags.error(attr.loc, "@fp takes reassoc, contract or both, as in "
+                          "@fp(reassoc, contract)");
+    return false;
+  }
+  if (names.size() == 1) {
+    if (auto stand = mlir::dyn_cast<RecordType>(fieldTypes[0]);
+        stand && stand.getFieldNames().empty())
+      return true;
+    if (mlir::isa<mlir::FloatType>(fieldTypes[0])) {
+      types.licenseFloats(name, flags);
+      return true;
+    }
+  }
+  diags.error(attr.loc, "@fp on a type licenses the arithmetic of one float, "
+                        "as in 'let fast = let (t : type) => type t "
+                        "@fp(reassoc, contract)'; '" +
+                            name + "' is not a type of one f32 or f64");
+  return false;
 }
 
 // The function type a function reference field holds at run time
@@ -1155,9 +1193,14 @@ static mlir::Type buildType(const std::string &name, const Node &value,
   // `@linear` (#56) is read by IRGen; `@derive` is expanded before this.
   // `@lower` is read once the record is built.
   const Node *lower = nullptr;
+  const Node *fp = nullptr;
   for (const syntax::NodePtr &attr : value.kids[1]->kids) {
     if (attr->text == "lower" && body.kind == NodeKind::RecordType) {
       lower = attr.get();
+      continue;
+    }
+    if (attr->text == "fp") {
+      fp = attr.get();
       continue;
     }
     if (attr->text == "lower")
@@ -1250,6 +1293,10 @@ static mlir::Type buildType(const std::string &name, const Node &value,
   if (!refined.empty()) types.refine(name, std::move(refined));
   if (lower && !lowerRecord(name, *lower, names, fieldTypes, types, diags))
     return {};
+  // A wrong licence is reported, and the type is still the record, so
+  // its uses say nothing more.
+  if (fp)
+    licenseRecord(name, *fp, names, fieldTypes, types, diags);
   return RecordType::get(ctx, name, names, fieldTypes, spec);
 }
 
@@ -1857,9 +1904,45 @@ bool isTypeParam(const Node &p) {
 }
 
 bool isFunctionParam(const Node &p) {
+  // `(f : borrowed (u8 -> u8))` takes a reference, so the function has
+  // one instance for every argument (ADR 0071, section 2).
   return p.kind == NodeKind::Param && !p.kids.empty() &&
          p.kids[0]->kind == NodeKind::Annot &&
-         p.kids[0]->kids[1]->kind == NodeKind::ArrowType;
+         p.kids[0]->kids[1]->kind == NodeKind::ArrowType &&
+         !hasModifier(p.kids[0]->kids[0]->text, "borrowed");
+}
+
+mlir::Type TypeResolver::borrowedReference(mlir::Type ref, const Node *arrow) {
+  auto ft = mlir::dyn_cast_or_null<mlir::FunctionType>(ref);
+  std::string name;
+  if (auto rt = mlir::dyn_cast_or_null<RecordType>(ref)) {
+    // A distinct arrow type is a record of one `raw#` field.
+    if (rt.getFieldNames().size() != 1 ||
+        !rt.getFieldNames()[0].getValue().starts_with("raw#"))
+      return {};
+    ft = mlir::dyn_cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    arrow = fieldArrow(rt.getName().str(), rt.getFieldNames()[0].str());
+    name = rt.getName().str();
+  }
+  if (!ft || !arrow)
+    return {};
+  // Every bare arrow of one function type says the same, nothing, so they
+  // share one borrowed type.
+  if (name.empty()) {
+    for (mlir::Type in : ft.getInputs())
+      name += typeName(in) + " -> ";
+    name += ft.getNumResults() ? typeName(ft.getResult(0)) : "unit";
+  }
+  llvm::SmallVector<mlir::Type> inputs{usize()};
+  inputs.append(ft.getInputs().begin(), ft.getInputs().end());
+  auto code = mlir::FunctionType::get(&ctx_, inputs, ft.getResults());
+  mlir::MLIRContext *ctx = &ctx_;
+  llvm::SmallVector<mlir::StringAttr> names{mlir::StringAttr::get(ctx, "code"),
+                                            mlir::StringAttr::get(ctx, "env")};
+  llvm::SmallVector<mlir::Type> fieldTypes{code, usize()};
+  mlir::Type t = RecordType::get(ctx, "borrowed#" + name, names, fieldTypes);
+  borrowedArrows_.emplace(t.getAsOpaquePointer(), arrow);
+  return t;
 }
 
 mlir::Type TypeResolver::rangeType() {
@@ -1938,6 +2021,11 @@ bool resolveSignature(FuncSig &sig, TypeResolver &types,
       ok = false;
       continue;
     }
+    // `(f : borrowed op)` may hold a closure (ADR 0071, section 4).
+    if (hasModifier(param.modifiers, "borrowed"))
+      if (mlir::Type b =
+              types.borrowedReference(param.type, annot.kids[1].get()))
+        param.type = b;
     if (types.isUnit(param.type)) {
       diags.error(p->loc, "a parameter cannot have type unit");
       ok = false;

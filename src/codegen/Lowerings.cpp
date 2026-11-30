@@ -15,16 +15,24 @@
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Transforms/BufferizableOpInterfaceImpl.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Bufferization/Transforms/BufferizableOpInterfaceImpl.h"
+#include "mlir/Dialect/Bufferization/Transforms/Bufferize.h"
+#include "mlir/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.h"
+#include "mlir/Dialect/Bufferization/Transforms/OneShotAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/Linalg/Transforms/AllInterfaces.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
+#include "mlir/Dialect/Tensor/Transforms/SubsetOpInterfaceImpl.h"
 #include "mlir/Dialect/Transform/IR/TransformDialect.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -50,6 +58,7 @@ constexpr llvm::StringLiteral kThreaded = "pia.lower_threaded";
 // A function whose result lowers to a vector (ADR 0087): the view of the
 // buffer its result is stored into.
 constexpr llvm::StringLiteral kResultView = "pia.lower_result_view";
+constexpr llvm::StringLiteral kDest = "pia.lower_dest";
 constexpr llvm::StringLiteral kLowered = "pia.lowered";
 // A function whose body is now its lowering, which a `pia_lib.call` of it
 // may substitute (ADR 0078).
@@ -97,14 +106,19 @@ struct View {
   std::string ops;   // on one line, each followed by a space
   std::string value; // the view's SSA name
   mlir::Type type;
+  // For a type that lowers to a tensor, `value` and `type` are the tensor
+  // of the view, and these the memref it is of, which bufferisation
+  // writes in place for a destination (ADR 0074, step 3b).
+  std::string memref;
+  mlir::Type memrefType;
 };
 
 // The view of argument `i` with the shape of its type's `@lower`. An array
 // is a static memref with the identity layout, which `expand_shape` gives
 // the shape; a slice may start part way into its storage, so it is cast to
 // its length, which the body proved, and its view keeps a dynamic offset.
-mlir::FailureOr<View> viewOf(mlir::func::FuncOp f, unsigned i,
-                             mlir::DictionaryAttr d) {
+mlir::FailureOr<View> memrefViewOf(mlir::func::FuncOp f, unsigned i,
+                                   mlir::DictionaryAttr d) {
   mlir::MLIRContext *ctx = f.getContext();
   mlir::Location at =
       locationOf(ctx, d.getAs<mlir::StringAttr>("at").getValue(), f.getLoc());
@@ -196,6 +210,27 @@ mlir::FailureOr<View> viewOf(mlir::func::FuncOp f, unsigned i,
   return v;
 }
 
+// The view of argument `i` as its lowering splices it: the memref view,
+// or for a type that lowers to a tensor, a tensor of it. The tensor is
+// `restrict`, the only tensor of its buffer, and only a destination's is
+// `writable`, so bufferisation writes no input in place and copies one
+// instead, which lowerOne refuses (ADR 0074, section 4).
+mlir::FailureOr<View> viewOf(mlir::func::FuncOp f, unsigned i,
+                             mlir::DictionaryAttr d) {
+  mlir::FailureOr<View> v = memrefViewOf(f, i, d);
+  if (mlir::failed(v) || !d.get("tensor"))
+    return v;
+  auto m = mlir::cast<mlir::MemRefType>(v->type);
+  v->memref = v->value;
+  v->memrefType = v->type;
+  v->type = mlir::RankedTensorType::get(m.getShape(), m.getElementType());
+  v->value = "%pia_tensor" + std::to_string(i);
+  v->ops += v->value + " = bufferization.to_tensor " + v->memref + " restrict" +
+            (f.getArgAttr(i, kDest) ? " writable" : "") + " : " +
+            printed(v->memrefType) + " to " + printed(v->type) + " ";
+  return v;
+}
+
 // A lowering after splicing: the text, and the views it uses, which go
 // before it.
 struct Spliced {
@@ -207,6 +242,11 @@ struct Spliced {
   // into, and the store, which follows the text.
   std::optional<unsigned> resultBuffer;
   std::string store;
+  // The argument a value of a lowered type is returned in, and its view.
+  std::optional<unsigned> dest;
+  View destView;
+  // Whether a view is a tensor, so that the wrapper is bufferised.
+  bool tensors = false;
 };
 
 // A vector result (ADR 0087): ArrayResults gave the record result a
@@ -254,6 +294,31 @@ mlir::FailureOr<Spliced> splice(mlir::func::FuncOp f, llvm::StringRef text,
       argOf.emplace(n.getValue().str(), i);
   Spliced out;
   std::map<unsigned, View> views;
+  auto viewFor = [&](unsigned a, mlir::DictionaryAttr d)
+      -> mlir::FailureOr<std::map<unsigned, View>::iterator> {
+    auto v = views.find(a);
+    if (v != views.end())
+      return v;
+    mlir::FailureOr<View> made = viewOf(f, a, d);
+    if (mlir::failed(made))
+      return mlir::failure();
+    out.views += made->ops;
+    out.tensors |= !made->memref.empty();
+    return views.emplace(a, std::move(*made)).first;
+  };
+  // The destination's view comes first: the result is written into it,
+  // and `$result.type` of a tensor is its tensor type.
+  for (unsigned a = 0; a < f.getNumArguments(); ++a) {
+    if (!f.getArgAttr(a, kDest))
+      continue;
+    out.dest = a;
+    if (auto d = f.getArgAttrOfType<mlir::DictionaryAttr>(a, kView)) {
+      auto v = viewFor(a, d);
+      if (mlir::failed(v))
+        return mlir::failure();
+      out.destView = (*v)->second;
+    }
+  }
   for (size_t i = 0; i < text.size(); ++i) {
     if (text[i] != '$') {
       out.text += text[i];
@@ -283,7 +348,11 @@ mlir::FailureOr<Spliced> splice(mlir::func::FuncOp f, llvm::StringRef text,
                << " results in the compiled function";
       i = (type ? end + 5 : end) - 1;
       out.result = true;
-      out.text += type ? printed(f.getResultTypes()[0]) : "%pia_result";
+      if (type)
+        out.text += out.destView.memref.empty() ? printed(f.getResultTypes()[0])
+                                                : printed(out.destView.type);
+      else
+        out.text += "%pia_result";
       continue;
     }
     auto arg = argOf.find(name);
@@ -294,15 +363,10 @@ mlir::FailureOr<Spliced> splice(mlir::func::FuncOp f, llvm::StringRef text,
     unsigned a = arg->second;
     i = (type ? end + 5 : end) - 1;
     if (auto d = f.getArgAttrOfType<mlir::DictionaryAttr>(a, kView)) {
-      auto v = views.find(a);
-      if (v == views.end()) {
-        mlir::FailureOr<View> made = viewOf(f, a, d);
-        if (mlir::failed(made))
-          return mlir::failure();
-        out.views += made->ops;
-        v = views.emplace(a, std::move(*made)).first;
-      }
-      out.text += type ? printed(v->second.type) : v->second.value;
+      auto v = viewFor(a, d);
+      if (mlir::failed(v))
+        return mlir::failure();
+      out.text += type ? printed((*v)->second.type) : (*v)->second.value;
       continue;
     }
     out.text += type ? printed(f.getArgument(a).getType())
@@ -331,6 +395,26 @@ mlir::FailureOr<std::string> wrap(mlir::func::FuncOp f, const Spliced &s,
     out += ")";
   }
   out += " { " + s.views + "\n" + s.text + "\n";
+  // A value of a lowered type is returned in its destination: a tensor
+  // `$result` is written into the destination's buffer, and a memref
+  // lowering wrote it already (ADR 0074, section 4).
+  if (s.dest) {
+    unsigned d = *s.dest;
+    if (ft.getNumResults() != 1 || ft.getResult(0) != ft.getInput(d))
+      return mlir::emitError(at)
+             << "the @lower of '" << f.getSymName()
+             << "' returns its destination, which codegen cannot return "
+                "as it came in";
+    if (s.result)
+      out += "%pia_written = bufferization.materialize_in_destination "
+             "%pia_result in " +
+             s.destView.value + " : (" + printed(s.destView.type) + ", " +
+             printed(s.destView.type) + ") -> " + printed(s.destView.type) +
+             "\n";
+    out += "return %pia_arg" + std::to_string(d) + " : " +
+           printed(ft.getResult(0)) + "\n";
+    return out + "}\n";
+  }
   llvm::SmallVector<unsigned> threaded;
   for (unsigned i = 0; i < ft.getNumInputs(); ++i)
     if (f.getArgAttr(i, kThreaded))
@@ -423,7 +507,7 @@ std::optional<unsigned> argumentOf(mlir::func::FuncOp tmp, mlir::Value v) {
 // `out` or `inout` parameter, or a buffer codegen added, such as an array
 // result's. Other parameters are inputs (ADR 0065, section 1).
 bool writable(mlir::func::FuncOp f, unsigned i) {
-  if (!f.getArgAttr(i, kName))
+  if (!f.getArgAttr(i, kName) || f.getArgAttr(i, kDest))
     return true;
   auto mods = f.getArgAttrOfType<mlir::StringAttr>(
       i, PiaDialect::getModifiersAttrName());
@@ -451,8 +535,10 @@ mlir::LogicalResult checkEffects(mlir::func::FuncOp f, mlir::func::FuncOp tmp,
       return std::nullopt;
     std::optional<unsigned> i = argumentOf(tmp, v);
     // A vector result's buffer is codegen's, and only the store after the
-    // text writes it.
-    if (i && ((resultOnly && f.getArgAttr(*i, kName)) || !writable(f, *i)))
+    // text writes it. A destination is where `$result` goes (ADR 0074,
+    // section 4).
+    if (i && !f.getArgAttr(*i, kDest) &&
+        ((resultOnly && f.getArgAttr(*i, kName)) || !writable(f, *i)))
       return i;
     return std::nullopt;
   };
@@ -570,12 +656,72 @@ mlir::FailureOr<Lowering> lowerOne(mlir::func::FuncOp f) {
     return mlir::failure();
   }
 
+  // The ops the text uses, before bufferisation, which the trust report
+  // lists: `bufferization.to_tensor` says the pass ran, and is trusted as
+  // the rest of the pipeline is (ADR 0074, section 5).
+  std::vector<std::string> ops = opsOf(tmp);
+
+  // Tensors become the buffers they view. One-shot bufferisation writes a
+  // destination in place, and an input is never writable, so any buffer
+  // it adds, or copy it makes, is storage the program did not ask for,
+  // which nothing allocates behind its back (ADR 0074, section 4). What
+  // is left is memref code, which the operand-effect check reads.
+  if (s->tensors) {
+    mlir::bufferization::OneShotBufferizationOptions options;
+    mlir::bufferization::BufferizationState state;
+    mlir::bufferization::BufferizationStatistics stats;
+    // MLIR's first diagnostic, given in the message, at the attribute.
+    std::string first;
+    mlir::LogicalResult done = mlir::success();
+    {
+      mlir::ScopedDiagnosticHandler quiet(ctx, [&](mlir::Diagnostic &d) {
+        if (first.empty() && d.getSeverity() == mlir::DiagnosticSeverity::Error)
+          first = d.str();
+        return mlir::success();
+      });
+      done =
+          mlir::bufferization::runOneShotBufferize(tmp, options, state, &stats);
+    }
+    if (mlir::failed(done)) {
+      mlir::emitError(at) << "the @lower of '" << f.getSymName()
+                          << "' could not be bufferised: " << first;
+      return mlir::failure();
+    }
+    // A result computed in place is written into its destination by a
+    // copy of the buffer onto itself, which does nothing.
+    unsigned copies = 0;
+    tmp.walk([&](mlir::memref::CopyOp c) {
+      if (c.getSource() == c.getTarget())
+        c.erase();
+      else
+        ++copies;
+    });
+    if (stats.numBufferAlloc || copies) {
+      auto count = [](int64_t n, llvm::StringRef one, llvm::StringRef many) {
+        return std::to_string(n) + " " + (n == 1 ? one : many).str();
+      };
+      std::string what =
+          stats.numBufferAlloc
+              ? count(stats.numBufferAlloc, "buffer", "buffers") + " of its own"
+              : std::string();
+      if (copies)
+        what += (what.empty() ? "" : " and ") + count(copies, "copy", "copies");
+      mlir::emitError(at)
+          << "the @lower of '" << f.getSymName() << "' needs " << what
+          << " after bufferisation; a tensor op may write in place only "
+             "into its 'moved mutable' destination, and nothing allocates "
+             "behind the program's back (ADR 0074, section 4)";
+      return mlir::failure();
+    }
+  }
+
   if (mlir::failed(checkEffects(f, tmp, at, s->result)))
     return mlir::failure();
 
   // The views are part of the code, so the hash covers them.
   std::string code = s->views.empty() ? *spliced : s->views + "\n" + *spliced;
-  Lowering l{f.getSymName().str(), where(at), code, sha256(code), opsOf(tmp)};
+  Lowering l{f.getSymName().str(), where(at), code, sha256(code),
+             std::move(ops)};
   // Errors in later passes, such as an op the pipeline cannot lower, point
   // at the attribute rather than at the parser's buffer.
   tmp.walk([&](mlir::Operation *op) { op->setLoc(at); });
@@ -594,6 +740,7 @@ void unmark(mlir::func::FuncOp f) {
     f.removeArgAttr(i, kName);
     f.removeArgAttr(i, kView);
     f.removeArgAttr(i, kThreaded);
+    f.removeArgAttr(i, kDest);
   }
 }
 
@@ -626,6 +773,16 @@ void markLibCalls(mlir::ModuleOp module,
 } // namespace
 
 void loadLoweringDialects(mlir::MLIRContext &ctx) {
+  // How a lowering's tensors become buffers (ADR 0074, step 3b).
+  mlir::DialectRegistry registry;
+  mlir::arith::registerBufferizableOpInterfaceExternalModels(registry);
+  mlir::bufferization::registerBufferizableOpInterfaceExternalModels(registry);
+  mlir::bufferization::func_ext::registerBufferizableOpInterfaceExternalModels(
+      registry);
+  mlir::linalg::registerAllDialectInterfaceImplementations(registry);
+  mlir::tensor::registerBufferizableOpInterfaceExternalModels(registry);
+  mlir::tensor::registerSubsetOpInterfaceExternalModels(registry);
+  ctx.appendDialectRegistry(registry);
   ctx.loadDialect<mlir::affine::AffineDialect, mlir::arith::ArithDialect,
                   mlir::bufferization::BufferizationDialect,
                   mlir::func::FuncDialect, mlir::index::IndexDialect,

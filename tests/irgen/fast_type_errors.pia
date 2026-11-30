@@ -1,0 +1,19 @@
+(* What a licensed float type refuses (ADR 0012): `@fp` licenses the
+   arithmetic of one float, so a type of anything else is an error at the
+   attribute, and a generic one at an instance that is not of a float.
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+
+let fast = let (t : type) => type t @fp(reassoc, contract)
+
+(* CHECK: fast_type_errors.pia:[[@LINE+2]]:22: error: @fp on a type licenses the arithmetic of one float, as in 'let fast = let (t : type) => type t @fp(reassoc, contract)'; 'money' is not a type of one f32 or f64
+*)
+let money = type u32 @fp(reassoc)
+
+(* CHECK: fast_type_errors.pia:[[@LINE+2]]:22: error: @fp takes reassoc, contract or both, as in @fp(reassoc, contract)
+*)
+let loose = type f32 @fp(finite)
+
+(* CHECK: fast_type_errors.pia:7:37: error: @fp on a type licenses the arithmetic of one float, {{.*}}'fast<u8>' is not a type of one f32 or f64
+*)
+let bytes (x : fast u8) : u8 = 0

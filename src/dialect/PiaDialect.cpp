@@ -175,6 +175,14 @@ LogicalResult PiaDialect::verifyRegionArgAttribute(Operation *op, unsigned,
   }
   // `{pia.lower_threaded}`: an `out` or `inout` value a lowering returns
   // as it came in (ADR 0074, section 3).
+  // `{pia.lower_dest}`: the `moved mutable` value a lowering writes its
+  // result into and returns (ADR 0074, section 4).
+  if (attr.getName() == "pia.lower_dest") {
+    if (isa<UnitAttr>(attr.getValue()))
+      return success();
+    return op->emitError() << "'pia.lower_dest' on argument " << argIndex
+                           << " must be a unit attribute";
+  }
   if (attr.getName() == "pia.lower_threaded") {
     if (isa<UnitAttr>(attr.getValue()))
       return success();

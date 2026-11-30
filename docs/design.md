@@ -312,6 +312,8 @@ These become the first test suite.
 
 Tile sizes are compile-time arguments to a metaprogram, so each instance is a separate, fully unrolled function with its own proof. The spec is the naive triple loop, and the generated body must be proved equal to it.
 
+Built so far ([tests/codegen/tiled_matmul.pia](../tests/codegen/tiled_matmul.pia)): `tiled_matmul` with scalar register tiles, a `tm x tn` tile of scalar accumulators that LLVM keeps in registers and vectorises, instantiated for `fast f32` and for wrapping `i32`. Each tile, and its stores, is a generated function of its own, so each nonlinear index bound is proved in a small context. Every goal is proved, and a C harness checks both instances against the naive loops: the i32 one bit for bit, the f32 one within the order-free bound. Equality with the naive spec is not proved yet. The version below, on vector registers, waits for `Pia.Simd` ([#616](https://github.com/deanberris/pia-lang/issues/616)).
+
 ```ocaml
 let meta tiled_matmul
     (name : ident) (t : type where Numeric t)

@@ -687,8 +687,9 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
                CopyLowering, FlattenLowering<BoxPackOp>,
                FlattenLowering<BoxCallOp>, FlattenLowering<BoxHoldsOp>,
                FlattenLowering<BoxUnpackOp>, FlattenLowering<BoxEmptyOp>,
-               FlattenLowering<BoxDropOp>, FlattenLowering<BoxGiveOp>>(types,
-                                                                       ctx);
+               FlattenLowering<BoxDropOp>, FlattenLowering<BoxGiveOp>,
+               FlattenLowering<ClosureEnvOp>, FlattenLowering<ClosureUnpackOp>>(
+      types, ctx);
   mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(
       patterns, types);
   mlir::populateCallOpTypeConversionPattern(patterns, types);
@@ -748,6 +749,7 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
           mlir::NamedAttrList list(d);
           list.erase("pia.lower_view");
           list.erase("pia.lower_name");
+          list.erase("pia.lower_dest");
           d = list.getDictionary(ctx);
         }
         // An `option` of a reference is one address at the C boundary:

@@ -194,6 +194,21 @@ let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
 
 On an M1 this loop runs as four-lane `fmla` instructions, and on x86-64-v3 as eight-lane `vfmadd` ones; without the licence it is summed in order, one lane at a time. The licence covers the function's own code. Its contracts stay strict, since they are the specification, and a function it calls is strict unless it has a licence of its own. A licensed sum need not give the bits of the strict sum a contract names, so bit-exact claims about it fail; with `to_real`, the prover gives order-free rounding-error and finiteness bounds ([ADR 0038](adr/0038-float-kernels-against-real-theories.md), step 4) that hold for every reassociation and FMA contraction, so tolerance contracts such as `Pia.Float.Error.dot`'s prove on vectorised kernels while unsound cancellation or order-dependent claims still fail. Index, length and integer goals in the function are proved as anywhere else.
 
+The licence can belong to a type instead of a function. `@fp` on a distinct type over a float (see [Records](#records)) makes its `+ - * /` float operations that carry the licence wherever they are written, and the prover gives them the same order-free bounds, so a kernel over such values vectorises without an `@fp` of its own. A generic one serves both widths:
+
+```ocaml
+let fast = let (t : type) => type t @fp(reassoc, contract)
+
+let dot_fast (xs : [fast f32]) (ys : [fast f32]) : fast f32
+  requires len xs = len ys
+=
+  let s : mutable fast f32 = fast 0.0f32 in
+  for i in 0..len xs do s <- s + xs.[i] * ys.[i] done;
+  s
+```
+
+`fast x` makes one from a float and `f32 v` takes the float back out, as for any distinct type; `finite v` and `to_real v` read it directly. A literal beside a fast value is of its float type, as in `v * 0.5`, negation is exact and comparisons are IEEE's. `@fp` on a type of anything but one float is an error, and so is `fast u8`.
+
 ## Arrays and slices
 
 `[T; n]` is an array of a fixed length `n`, and `[T]` is a slice whose length is known at run time as `len xs`. Both are indexed with `xs.[i]`, and every index is a goal: `0 <= i < len xs`.
@@ -310,6 +325,8 @@ let longer (a : length) (b : length) : length
   ensures u32 result >= u32 a
 = if u32 a >= u32 b then a else b
 ```
+
+A distinct type can be generic, `let tagged = let (t : type) => type t`, and `tagged x` then makes a `tagged u8` from a u8. A distinct type over a float may carry a float licence, as `fast` does in [Licensed reassociation and FMA](#licensed-reassociation-and-fma).
 
 A length has no operators of its own, so `w * h` is an error rather than a length. Each family of operators is opted into with a derive ([ADR 0064](adr/0064-distinct-types.md)): `ord` compares, `add` gives `+` and `-` between two lengths, `scale` gives `*`, `/` and `%` by a u32 on the right, and `bounds` gives the constants `min_length` and `max_length`. Each is stated in terms of the numbers underneath, and requires that its result fits, so overflow stays the caller's goal:
 
@@ -1046,6 +1063,26 @@ let run (h : option (u8 -> u8)) (y : u8) : u8 =
 
 let start () : option (u8 -> u8) = Some half
 ```
+
+A parameter of a function type is inlined at each call, a specialisation per argument, because that is fast. Write it `borrowed` to take a reference instead, so the function has one instance whatever it is given, and a call through the parameter knows only the arrow's contract. A **borrowed reference** may hold a lambda that captures: it is two words, the code and the closure's address, as C++'s `function_ref` is, and the closure stays in the caller's frame for the call. Whatever is passed is checked against the arrow there:
+
+```ocaml
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+
+let call_op (f : borrowed op) (y : u8) : u8
+  requires y < 100 ensures result > y
+= f y
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+
+let named (y : u8) : u8 requires y < 100 ensures result > y = call_op succ y
+
+let captured (y : u8) (k : u8) : u8 requires y < 100 ensures result > y =
+  call_op (let [k] (x : u8) : u8 requires x < 200 ensures result > x =>
+             if x < k then x + 2 else x + 1) y
+```
+
+A borrowed reference lasts only for the call it is passed to, so it can be called and passed on to another `borrowed` parameter of the same arrow, but not stored. A lambda that writes what it captures, and a stored reference passed for a borrowed one, come later.
 
 A stored reference takes integers, bools, floats and fixed arrays of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator. Copies of a mutable reference into a local, and references whose parameters are slices, come later.
 

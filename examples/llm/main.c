@@ -81,6 +81,8 @@ static const char *error_message(int32_t rc) {
     return "invalid sampling hyperparameter (temperature or top-p)";
   case -10:
     return "invalid tokenizer file or prompt encoding failure";
+  case -11:
+    return "the GPU could not run a matrix-vector product (-g 1)";
   default:
     return "unknown error";
   }
@@ -104,7 +106,9 @@ static void usage(const char *prog) {
           "  -p <float>  top-p in [0, 1], default 0.9\n"
           "  -n <int>    number of steps to run, default 256 (0 = seq_len)\n"
           "  -s <int>    random seed, default time(NULL)\n"
-          "  -i <string> input prompt, default \"\"\n",
+          "  -i <string> input prompt, default \"\"\n"
+          "  -g <0|1>    1 runs the matrix-vector products on the GPU "
+          "(macOS), default 0\n",
           prog);
 }
 
@@ -127,6 +131,7 @@ int main(int argc, char **argv) {
   uint64_t steps = 256;
   uint64_t seed = (uint64_t)time(NULL);
   const char *prompt = "";
+  uint8_t gpu = 0;
 
   for (int i = 3; i < argc; i += 2) {
     if (i + 1 >= argc || argv[i][0] != '-' || strlen(argv[i]) != 2) {
@@ -148,6 +153,9 @@ int main(int argc, char **argv) {
       break;
     case 'i':
       prompt = argv[i + 1];
+      break;
+    case 'g':
+      gpu = strtoull(argv[i + 1], NULL, 10) != 0;
       break;
     default:
       usage(argv[0]);
@@ -261,17 +269,18 @@ int main(int argc, char **argv) {
   double t0 = now_seconds();
   rc = pia_stories_run(
       model_bytes, model_len, tok_bytes, tok_len, (const uint8_t *)prompt,
-      prompt_len, steps, temperature, topp, seed, ts[0], kMaxTensors, ts[1],
-      ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], p_start,
-      vocab_size, p_stop, p_key, tok_buf, tok_buf_len, at_buf, at_buf_len,
-      tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk, wk_len, wv,
-      wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2, w2_len, w3,
-      w3_len, rms_final, rms_final_len, wcls, wcls_len, x, dim, xb, dim, xb2,
-      dim, hb, hidden_dim, hb2, hidden_dim, q, dim, k, kv_dim, v, kv_dim,
-      scores, seq_len, probs, seq_len, exp_buf, seq_len, key_cache, cache_len,
-      value_cache, cache_len, logits, vocab_size, sample_scaled, vocab_size,
-      sample_probs, vocab_size, sample_exp, vocab_size, sbuf_prob, vocab_size,
-      sbuf_idx, out_tokens, steps, out_text, out_text_len, out_counts, 2);
+      prompt_len, steps, temperature, topp, seed, gpu, ts[0], kMaxTensors,
+      ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10],
+      p_start, vocab_size, p_stop, p_key, tok_buf, tok_buf_len, at_buf,
+      at_buf_len, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk,
+      wk_len, wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2,
+      w2_len, w3, w3_len, rms_final, rms_final_len, wcls, wcls_len, x, dim, xb,
+      dim, xb2, dim, hb, hidden_dim, hb2, hidden_dim, q, dim, k, kv_dim, v,
+      kv_dim, scores, seq_len, probs, seq_len, exp_buf, seq_len, key_cache,
+      cache_len, value_cache, cache_len, logits, vocab_size, sample_scaled,
+      vocab_size, sample_probs, vocab_size, sample_exp, vocab_size, sbuf_prob,
+      vocab_size, sbuf_idx, out_tokens, steps, out_text, out_text_len,
+      out_counts, 2);
   double t1 = now_seconds();
 
   if (rc != 0) {

@@ -13,6 +13,9 @@
    CPU's is 3 tiny f32. For weights and activations of ordinary size that
    is some 1e-37 a term, far below the relative term.
 
+   `matvec2` and `matvec3` are two or three such products of one shape
+   against the same x, fused into one dispatch.
+
    - row_ok w x v r t: v is finite and within
      gamma (len x) * (the row's sum of magnitudes) + 1.01 * len x * t of
      the exact dot product of x with row r of w. It is opaque;
@@ -31,6 +34,31 @@ interface MatvecGpu = sig
     requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 bx
     requires bw <= 1.0e30 && bx <= 1.0e30
     ensures result = Ok ==> forall (r in 0..len y). row_ok w x y.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  let matvec2 : (y1 : borrowed inout mutable [f32]) -> (y2 : borrowed inout mutable [f32]) -> (w1 : [f32]) -> (w2 : [f32]) -> (x : [f32]) -> (bw : real) -> (bx : real) -> result unit gpu_error
+    requires len x <= 65536 && bw >= 0.0 && bx >= 0.0
+    requires real (len x) * (bw * bx) <= 1.0e30
+    requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 bx
+    requires bw <= 1.0e30 && bx <= 1.0e30
+    requires len y1 * len x = len w1
+    requires forall (i in 0..len w1). finite w1.[i] && Pia.Float.Error.near (to_real w1.[i]) 0.0 bw
+    requires len y2 * len x = len w2
+    requires forall (i in 0..len w2). finite w2.[i] && Pia.Float.Error.near (to_real w2.[i]) 0.0 bw
+    requires len y2 = len y1
+    ensures result = Ok ==> forall (r in 0..len y1). row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  let matvec3 : (y1 : borrowed inout mutable [f32]) -> (y2 : borrowed inout mutable [f32]) -> (y3 : borrowed inout mutable [f32]) -> (w1 : [f32]) -> (w2 : [f32]) -> (w3 : [f32]) -> (x : [f32]) -> (bw : real) -> (bx : real) -> result unit gpu_error
+    requires len x <= 65536 && bw >= 0.0 && bx >= 0.0
+    requires real (len x) * (bw * bx) <= 1.0e30
+    requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 bx
+    requires bw <= 1.0e30 && bx <= 1.0e30
+    requires len y1 * len x = len w1
+    requires forall (i in 0..len w1). finite w1.[i] && Pia.Float.Error.near (to_real w1.[i]) 0.0 bw
+    requires len y2 * len x = len w2
+    requires forall (i in 0..len w2). finite w2.[i] && Pia.Float.Error.near (to_real w2.[i]) 0.0 bw
+    requires len y3 * len x = len w3
+    requires forall (i in 0..len w3). finite w3.[i] && Pia.Float.Error.near (to_real w3.[i]) 0.0 bw
+    requires len y2 = len y1
+    requires len y3 = len y1
+    ensures result = Ok ==> forall (r in 0..len y1). row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w3 x y3.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
 end
 
 (* Row r of a rows-by-cols matrix of n elements fits in it, as machine
@@ -104,4 +132,27 @@ let matvec (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) (bw : real
     ensures row_ok w x y.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
   do
     y.[r] <- row w x bw bx (len y) r
+  done
+
+(* Fused products: two or three matrices of one shape against the same x,
+   in one dispatch. Thread r computes row r of each, so the fixed cost of
+   a dispatch, which at a small model's sizes is most of a product's
+   time, is paid once for the group. Each output has matvec's bound. *)
+let matvec2 (y1 : borrowed inout mutable [f32]) (y2 : borrowed inout mutable [f32]) (w1 : [f32]) (w2 : [f32]) (x : [f32]) (bw : real) (bx : real) : result unit gpu_error
+=
+  spread r in 0 .. len y1 @place(gpu)
+    ensures row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  do
+    y1.[r] <- row w1 x bw bx (len y1) r;
+    y2.[r] <- row w2 x bw bx (len y1) r
+  done
+
+let matvec3 (y1 : borrowed inout mutable [f32]) (y2 : borrowed inout mutable [f32]) (y3 : borrowed inout mutable [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (x : [f32]) (bw : real) (bx : real) : result unit gpu_error
+=
+  spread r in 0 .. len y1 @place(gpu)
+    ensures row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w3 x y3.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  do
+    y1.[r] <- row w1 x bw bx (len y1) r;
+    y2.[r] <- row w2 x bw bx (len y1) r;
+    y3.[r] <- row w3 x bw bx (len y1) r
   done

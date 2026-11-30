@@ -63,6 +63,10 @@ typedef struct {
   float *value_cache;
 } RefState;
 
+// 1 when the second argument is "gpu": the same cases with every
+// matrix-vector product on the GPU (Pia.Float.MatvecGpu).
+static uint8_t g_gpu = 0;
+
 static void ref_rmsnorm(float *o, const float *x, const float *weight,
                         int size) {
   float ss = 0.0f;
@@ -770,8 +774,8 @@ static int run_model_case(const char *label, RefConfig cfg, uint64_t model_seed,
     ref_forward(&cfg, &m.w, &rs, (int)probe_tokens[step - 1], step - 1);
     rc = pia_stories_logits(
         m.safetensors, m.safetensors_len, probe_tokens, 8, (uint64_t)step,
-        ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7],
-        ts[8], ts[9], ts[10], tok_emb, vs * dim, rms_att, nl * dim, wq,
+        g_gpu, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5], ts[6],
+        ts[7], ts[8], ts[9], ts[10], tok_emb, vs * dim, rms_att, nl * dim, wq,
         nl * dim * dim, wk, nl * kv_dim * dim, wv, nl * kv_dim * dim, wo,
         nl * dim * dim, rms_ffn, nl * dim, w1, nl * hd * dim, w2, nl * dim * hd,
         w3, nl * hd * dim, rms_final, dim, wcls, vs * dim, x, dim, xb, dim, xb2,
@@ -847,8 +851,8 @@ static int run_model_case(const char *label, RefConfig cfg, uint64_t model_seed,
   rc = pia_stories_run(
       m.safetensors, m.safetensors_len, tok_bytes, tok_len,
       (const uint8_t *)prompt, prompt_len, (uint64_t)n_steps, temperature, topp,
-      sample_seed, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5], ts[6],
-      ts[7], ts[8], ts[9], ts[10], p_start, vs, p_stop, p_key, tok_buf,
+      sample_seed, g_gpu, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5],
+      ts[6], ts[7], ts[8], ts[9], ts[10], p_start, vs, p_stop, p_key, tok_buf,
       prompt_len + 3, at_buf, prompt_len + 4, tok_emb, vs * dim, rms_att,
       nl * dim, wq, nl * dim * dim, wk, nl * kv_dim * dim, wv,
       nl * kv_dim * dim, wo, nl * dim * dim, rms_ffn, nl * dim, w1,
@@ -1009,8 +1013,8 @@ static int run_adversarial_cases(void) {
   float *logits = (float *)calloc(vs, sizeof(float));
 
   rc = pia_stories_logits(
-      nan_buf, m.safetensors_len, tok0, 1, 1, ts[0], kMaxTensors, ts[1], ts[2],
-      ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], tok_emb,
+      nan_buf, m.safetensors_len, tok0, 1, 1, g_gpu, ts[0], kMaxTensors, ts[1],
+      ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], tok_emb,
       vs * dim, rms_att, nl * dim, wq, nl * dim * dim, wk, nl * kv * dim, wv,
       nl * kv * dim, wo, nl * dim * dim, rms_ffn, nl * dim, w1, nl * hd * dim,
       w2, nl * dim * hd, w3, nl * hd * dim, rms_final, dim, wcls, vs * dim, x,
@@ -1022,8 +1026,8 @@ static int run_adversarial_cases(void) {
   }
 
   rc = pia_stories_logits(
-      big_buf, m.safetensors_len, tok0, 1, 1, ts[0], kMaxTensors, ts[1], ts[2],
-      ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], tok_emb,
+      big_buf, m.safetensors_len, tok0, 1, 1, g_gpu, ts[0], kMaxTensors, ts[1],
+      ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], tok_emb,
       vs * dim, rms_att, nl * dim, wq, nl * dim * dim, wk, nl * kv * dim, wv,
       nl * kv * dim, wo, nl * dim * dim, rms_ffn, nl * dim, w1, nl * hd * dim,
       w2, nl * dim * hd, w3, nl * hd * dim, rms_final, dim, wcls, vs * dim, x,
@@ -1033,6 +1037,24 @@ static int run_adversarial_cases(void) {
     fprintf(stderr, "FAIL [huge_weight]: expected -6, got %d\n", rc);
     failures++;
   }
+
+#ifndef __APPLE__
+  // A target with no Metal has no GPU to run on: asking for one is the
+  // error GpuFailed, never a silent run on the CPU (ADR 0068, section 5).
+  rc = pia_stories_logits(
+      m.safetensors, m.safetensors_len, tok0, 1, 1, 1, ts[0], kMaxTensors,
+      ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10],
+      tok_emb, vs * dim, rms_att, nl * dim, wq, nl * dim * dim, wk,
+      nl * kv * dim, wv, nl * kv * dim, wo, nl * dim * dim, rms_ffn, nl * dim,
+      w1, nl * hd * dim, w2, nl * dim * hd, w3, nl * hd * dim, rms_final, dim,
+      wcls, vs * dim, x, dim, xb, dim, xb2, dim, hb, hd, hb2, hd, q, dim, k, kv,
+      v, kv, scores, sl, probs, sl, exp_buf, sl, kc, nl * sl * kv, vc,
+      nl * sl * kv, logits, vs);
+  if (rc != -11) {
+    fprintf(stderr, "FAIL [gpu_unavailable]: expected -11, got %d\n", rc);
+    failures++;
+  }
+#endif
 
   printf("case %-24s: truncated=-1 nan=-6 huge=-6 %s\n", "adversarial",
          failures == 0 ? "PASS" : "FAIL");
@@ -1073,6 +1095,7 @@ static int run_adversarial_cases(void) {
 
 int main(int argc, char **argv) {
   const char *tok_path = argc > 1 ? argv[1] : "tests/std/Inputs/tok512.bin";
+  g_gpu = argc > 2 && strcmp(argv[2], "gpu") == 0;
   uint64_t tok_len = 0;
   uint8_t *tok_bytes = load_file(tok_path, &tok_len);
   if (!tok_bytes) {
