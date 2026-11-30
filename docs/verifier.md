@@ -321,6 +321,78 @@ A loop whose error grows with its length states the bound in its invariant and c
 
 [`Pia.Float.Nn`](../lib/Pia/Float/Nn.pia)'s `softmax` shows the pattern for a claim about a whole output buffer: write it, then prove facts about the sum by induction over the prefix in recursive lemmas (`quot_sum`), with each step a real lemma over opaque spec functions (`qnear`), so no goal unfolds a sum or divides by a variable. Its 156 goals take 16 seconds.
 
+#### Proved sin and cos
+
+[`Pia.Float.Trig`](../lib/Pia/Float/Trig.pia)'s `sin` and `cos` (ADR 0067, X3) are built and proved the same way, for the rotary position embeddings of a transformer. On `f32` with `|x| <= 65536`, which covers every RoPE angle up to a sequence length of 65536 and negative angles too, each is proved finite, in `[-1, 1]`, and within `1e-7` (absolute) of the real function. The real function here is Lean's: the theory `RealTrig` names `rsin` and `rcos`, and its Lean model is Mathlib's `Real.sin` and `Real.cos`, so the bound is relative to Mathlib's definitions, and none of the axioms below is trusted. This is the module's interface, as a caller sees it:
+
+<!-- untested: an excerpt of lib/Pia/Float/Trig.pia, proved by tests/std/float_trig.pia -->
+```ocaml
+interface Trig = sig
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let theory RealTrig
+  let lemma pythag : (x : real) -> unit
+    ensures RealTrig.rsin x * RealTrig.rsin x + RealTrig.rcos x * RealTrig.rcos x = 1.0
+  let sin : (x : f32) -> f32
+    requires finite x && near (to_real x) 0.0 65536.0
+    ensures finite result && -1.0 <= to_real result && to_real result <= 1.0
+    ensures near (to_real result) (RealTrig.rsin (to_real x)) 1.0e-7
+  let cos : (x : f32) -> f32
+    requires finite x && near (to_real x) 0.0 65536.0
+    ensures finite result && -1.0 <= to_real result && to_real result <= 1.0
+    ensures near (to_real result) (RealTrig.rcos (to_real x)) 1.0e-7
+end
+```
+
+`near x c b` is `|x - c| <= b`. The theory states what the proof needs about the real functions, and `TrigProofs.lean` proves each axiom of it from Mathlib (`Real.sin_add_int_mul_two_pi`, `Complex.exp_bound`, and π known to 20 digits), which `let model reals : RealTrig = by lean TrigProofs.reals` checks through its Lean receipt ([Lean models](#spec-functions-and-lemmas)):
+
+<!-- untested: an excerpt of lib/Pia/Float/Trig.pia, proved by tests/std/float_trig.pia -->
+```ocaml
+let theory RealTrig = sig
+  let spec rsin : (x : real) -> real
+  let spec rcos : (x : real) -> real
+  let spec qval : (m : int) -> (q : int) -> real
+  let spec norm2 : (x : real) -> real
+  let axiom qval_def (m : int) (q : int)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4
+    ensures qval m q = real (4 * m + q) * 1.5707963267948966
+  let axiom bounds (x : real)
+    ensures -1.0 <= rsin x && rsin x <= 1.0 && -1.0 <= rcos x && rcos x <= 1.0
+  let axiom pythag_ax (x : real) @trigger(norm2 x)
+    ensures norm2 x = rsin x * rsin x + rcos x * rcos x && norm2 x = 1.0
+  let axiom taylor_sin (r : real)
+    requires -0.80 <= r && r <= 0.80
+    ensures near (rsin r) (tsin r) 3.0e-9
+  let axiom taylor_cos (r : real)
+    requires -0.80 <= r && r <= 0.80
+    ensures near (rcos r) (tcos r) 1.0e-9
+  let axiom reduce_sin (x : real) (m : int) (q : int) (r : real) @trigger(rsin x, rsin r, qval m q)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - qval m q) 1.0e-10
+    ensures near (rsin x) (qsin q (rsin r) (rcos r)) 1.0e-9
+  let axiom reduce_cos (x : real) (m : int) (q : int) (r : real) @trigger(rcos x, rcos r, qval m q)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - qval m q) 1.0e-10
+    ensures near (rcos x) (qcos q (rsin r) (rcos r)) 1.0e-9
+end
+
+let model reals : RealTrig = by lean TrigProofs.reals
+```
+
+Each function reduces `x` by `k (π/2)`, with `k = round (x / (π/2))`, in `f64` to a remainder `r` with `|r| <= 0.80` and within `1e-10` of exact; evaluates the degree-9 Taylor polynomial of sin, or the degree-10 one of cos, in `r²` by Horner steps in `f64`, each a function whose contract bounds that step's error; rotates by the quadrant `k mod 4`; rounds once to `f32`; and clamps to `[-1, 1]`. A lemma, `assemble`, adds up the four errors (reduction, Taylor, the `f64` polynomial and the final rounding) to `1e-7`. As in `exp`, the polynomials (`tsin`, `tcos`) and the quadrant rotations are `@opaque` spec functions, so no goal multiplies out a polynomial, and the Pythagorean axiom fires only on `norm2 x`, when a caller asks for it by calling `pythag`, so linear goals never see it. The module's 211 goals are proved with 0 trusted items (`tests/std/float_trig.pia`), and a caller that imports only the interface proves `sin x * sin x + cos x * cos x` within `1e-6` of 1, again trusting nothing (`tests/std/float_trig_use.pia`):
+
+<!-- untested: needs Pia.Float.Trig's interface; proved by tests/std/float_trig_use.pia -->
+```ocaml
+import Pia.Float.Trig.Trig
+
+let unit_circle (x : f32) : f32
+  requires finite x && Pia.Float.Trig.near (to_real x) 0.0 65536.0
+  ensures finite result && Pia.Float.Trig.near (to_real result) 1.0 1.0e-6
+= let s = Pia.Float.Trig.sin x in
+  let c = Pia.Float.Trig.cos x in
+  Pia.Float.Trig.pythag (to_real x);
+  s * s + c * c
+```
+
+`tests/std/float_trig_run_test.c` runs both against libm across `[-65536, 65536]`, a dense sweep of `[-20, 20]`, and every RoPE angle of the stories260K and stories15M models.
+
 ## Spec state
 
 `spec` marks a local or a parameter as spec-only whatever its type ([ADR 0058](adr/0058-spec-buffers.md)). It is how a proof keeps state that evolves with the code, such as a reference implementation run beside a fast one, or the trace of what a loop has written. For now a spec local is a fixed array `[t; n]`, whose length is a constant, and its elements may be machine integers, `bool`, `int` or `real`. `zeros` makes an array of zero elements of the type it is bound at, in code too.
