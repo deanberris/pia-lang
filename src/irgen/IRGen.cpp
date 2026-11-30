@@ -1526,21 +1526,6 @@ class Gen {
     }
 
     const Node &contracts = *item.kids[2];
-    // `with f, g` after the contracts covers the preconditions too. A call
-    // of g under a quantifier in a `requires` is unfolded only if g is
-    // revealed when it is met, so these reveal under quantifiers only; a
-    // call outside them gets its definition from the reveal below, as an
-    // equation, which costs the solver less than the body in its place.
-    for (const syntax::NodePtr &c : contracts.kids) {
-      if (c->kind != NodeKind::Reveal)
-        continue;
-      auto fs = revealed(*c);
-      if (!fs)
-        return;
-      for (const std::string &f : *fs)
-        create<contract::RevealOp>(loc(*c), f)
-            ->setAttr("pia.quantified", b_.getUnitAttr());
-    }
     for (const syntax::NodePtr &c : contracts.kids) {
       if (c->kind == NodeKind::Requires) {
         R p = genPredicate(*c->kids[0]);

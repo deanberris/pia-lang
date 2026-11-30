@@ -88,6 +88,14 @@ interface Maps = sig
   let lemma has_sub : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> unit
   (** The same for every key at once: the form a caller's proof uses. *)
   let lemma sub_all : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> unit
+  (** Every key of b.[0 .. mb] is x or in a.[0 .. na]. Opaque, as subset is. *)
+  let spec added : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> bool
+  (** What added says, one key at a time. *)
+  let lemma added_by : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> unit
+  (** Every key of a.[0 .. na] but a.[p] is in b.[0 .. mb]. Opaque, as subset is. *)
+  let spec kept : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (p : usize) -> bool
+  (** What kept says, one key at a time. *)
+  let lemma kept_by : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (p : usize) -> unit
   (** Every key of b is x or one of a's: what an insert adds. *)
   let lemma sub_plus : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> unit
   (** Every key of a but a.[p] is in b: what an erase keeps. *)
@@ -441,20 +449,48 @@ let lemma sub_all (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (
   with has, subset, inside
 = ()
 
+(* Every key of b.[0 .. mb] is x or in a.[0 .. na]. Opaque, as subset is:
+   sub_plus reveals it with inside, so that inside unfolds under its
+   quantifier, which a precondition's quantifier would not do. *)
+let spec added (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (x : k) : bool @opaque
+  requires na <= len a && mb <= len b
+= forall (i in 0 .. mb). b.[i] = x || inside a na b.[i]
+
+(* What added says, one key at a time. *)
+let lemma added_by (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (x : k) : unit
+  requires na <= len a && mb <= len b
+  requires forall (i in 0 .. mb). b.[i] = x || inside a na b.[i]
+  ensures added a na b mb x
+  with added
+= ()
+
+(* Every key of a.[0 .. na] but a.[p] is in b.[0 .. mb]. Opaque, as added is. *)
+let spec kept (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (p : usize) : bool @opaque
+  requires na <= len a && mb <= len b
+= forall (i in 0 .. na). i = p || inside b mb a.[i]
+
+(* What kept says, one key at a time. *)
+let lemma kept_by (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (p : usize) : unit
+  requires na <= len a && mb <= len b
+  requires forall (i in 0 .. na). i = p || inside b mb a.[i]
+  ensures kept a na b mb p
+  with kept
+= ()
+
 (* Every key of b is x or one of a's: what an insert adds. *)
 let lemma sub_plus (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (x : k) : unit
   requires na <= len a && mb <= len b
-  requires forall (i in 0 .. mb). b.[i] = x || inside a na b.[i]
+  requires added a na b mb x
   ensures forall (z : k). has b mb z ==> has a na z || equiv x z
-  with has, inside
+  with has, added, inside
 = ()
 
 (* Every key of a but a.[p] is in b: what an erase keeps. *)
 let lemma sub_but (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (p : usize) : unit
   requires na <= len a && mb <= len b && p < na
-  requires forall (i in 0 .. na). i = p || inside b mb a.[i]
+  requires kept a na b mb p
   ensures forall (z : k). has a na z && equiv a.[p] z = false ==> has b mb z
-  with has, inside
+  with has, kept, inside
 = ()
 
 (* A run's keys are its own. *)
@@ -598,6 +634,7 @@ let put (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type
      else if i = q then ()
      else (let h = i - 1 in inside_at (old m.keys) n h m.keys.[i]))
   done;
+  added_by (old m.keys) n m.keys m.len x;
   sub_plus (old m.keys) n m.keys m.len x;
   has_at m.keys m.len q x
 
@@ -667,6 +704,7 @@ let erase (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
         else if j = p then ()
         else inside_at m.keys m.len (j - 1) (old (m.keys.[j])))
      done;
+     kept_by (old m.keys) n m.keys m.len p;
      sub_but (old m.keys) n m.keys m.len p;
      true)
   else
@@ -846,6 +884,7 @@ let put (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type) (s : inou
      else if i = q then ()
      else (let h = i - 1 in inside_at (old s.keys) n h s.keys.[i]))
   done;
+  added_by (old s.keys) n s.keys s.len x;
   sub_plus (old s.keys) n s.keys s.len x;
   has_at s.keys s.len q x
 
@@ -904,6 +943,7 @@ let erase (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type) (s : in
         else if j = p then ()
         else inside_at s.keys s.len (j - 1) (old (s.keys.[j])))
      done;
+     kept_by (old s.keys) n s.keys s.len p;
      sub_but (old s.keys) n s.keys s.len p;
      true)
   else

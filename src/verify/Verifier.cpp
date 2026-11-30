@@ -1868,11 +1868,6 @@ class Encoder {
         }
         return true;
       }
-      // Ahead of the preconditions: f unfolds under quantifiers from here.
-      if (r->hasAttr("pia.quantified")) {
-        revealedUnder_.push_back(name);
-        return true;
-      }
       // `with f, g` reveals both before either unfolds, so that a call
       // of g inside f's body, under a quantifier there, is unfolded too:
       // only calls outside every quantifier wait for a later reveal.
@@ -1882,8 +1877,7 @@ class Encoder {
       for (Operation *next = op->getNextNode(); next;
            next = next->getNextNode()) {
         auto more = mlir::dyn_cast<contract::RevealOp>(next);
-        if (!more || more->hasAttr("pia.end") ||
-            more->hasAttr("pia.quantified"))
+        if (!more || more->hasAttr("pia.end"))
           break;
         names.push_back(more.getCallee());
         skipReveals_.insert(next);
@@ -5467,13 +5461,10 @@ class Encoder {
       return app;
     // An @opaque function's definition is a fact only where a `reveal`
     // asks for it (ADR 0063). A call met before the reveal gets it then.
-    auto isRevealed = [&](llvm::ArrayRef<llvm::StringRef> names) {
-      return llvm::any_of(names, [&](llvm::StringRef r) {
-        return reveals(r, callee.getSymName());
-      });
-    };
-    if (callee->hasAttr("pia.opaque") && !isRevealed(revealed_) &&
-        !(quantifierDepth_ > 0 && isRevealed(revealedUnder_))) {
+    if (callee->hasAttr("pia.opaque") &&
+        !llvm::any_of(revealed_, [&](llvm::StringRef r) {
+          return reveals(r, callee.getSymName());
+        })) {
       opaqueHidden_.insert(callee.getSymName().str());
       if (quantifierDepth_ == 0)
         hiddenCalls_.push_back({callee, k, args, app});
@@ -6011,8 +6002,6 @@ class Encoder {
   llvm::SmallVector<llvm::StringRef> revealed_;
   // The reveals of a `with f, g` met with its first one, and so done.
   llvm::SmallPtrSet<Operation *, 4> skipReveals_;
-  // The reveals ahead of the preconditions, which hold under quantifiers.
-  llvm::SmallVector<llvm::StringRef> revealedUnder_;
   llvm::SmallVector<unsigned> blockReveals_;
   struct Hidden {
     mlir::func::FuncOp callee;

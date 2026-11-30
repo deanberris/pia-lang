@@ -208,9 +208,7 @@ let after (s : [u8]) (pos : usize) (last : bool) (close : int{0..11}) : result u
   else Err (Misplaced t.start)
 
 (* Each constructor, with what makes it valid: the one place each case of
-   valid_dom is unfolded. arr and obj reveal it in the body only, so the
-   cells' valid_dom in their requires stays opaque: unfolding it under the
-   quantifier costs half as much again and proves nothing more. *)
+   valid_dom is unfolded. *)
 let leaf (s : [u8]) (v : json) : json
   requires (match v with | JNull -> true | Bool _ -> true | _ -> false)
   ensures valid_dom s result && result = v
@@ -233,14 +231,16 @@ let arr (s : [u8]) (cells : borrowed mutable [json]) : json
   requires forall (j in 0 .. len cells). valid_dom s cells.[j]
   ensures valid_dom s result
   ensures (match result with | Arr a -> a.items = cells | _ -> false)
-= with valid_dom in Arr { items = cells }
+  with valid_dom
+= Arr { items = cells }
 
 let obj (s : [u8]) (cells : borrowed mutable [member]) : json
   requires forall (j in 0 .. len cells). key_ok s cells.[j].key
   requires forall (j in 0 .. len cells). valid_dom s cells.[j].value
   ensures valid_dom s result
   ensures (match result with | Obj o -> o.items = cells | _ -> false)
-= with valid_dom in Obj { items = cells }
+  with valid_dom
+= Obj { items = cells }
 
 let lemma key_token (s : [u8]) (sp : span) : unit
   requires Pia.Text.Json.Spec.token_at s Pia.Text.Json.Spec.String sp.start sp.stop
