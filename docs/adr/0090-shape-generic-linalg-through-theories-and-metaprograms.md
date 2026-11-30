@@ -71,7 +71,8 @@ A kernel author writes `generic_op` for an op `Pia.Linalg` does not have, and ge
 ## Steps
 
 1. **Prototype in the REPL.** `Linalg` with `at2` and `sum`, its model, `matmul` over slices of symbolic `m`, `k` and `n`, written by hand, with its body proved. Measure proof time against the static 4x4 case (5 s).
-2. **The theory and `matmul`, `add` and `fill` by hand** in `lib/Pia/Linalg.pia`, over `grid t s r` (ADR 0074), with bodies proved and lowerings trusted.
+2. **The theory and `matmul`, `add` and `fill` by hand** in `lib/Pia/Linalg.pia`, over buffers with their extents as arguments, with bodies proved; the same ops over `grid t s r` (ADR 0074) call them, with lowerings trusted (see Step 2 as built).
+   - **Step 2b: shape-generic functions proved once and exported.** A function over `grid t [m; k] r` is proved with `m` and `k` as symbolic `usize` values, as ADR 0043 proves a type-generic function over sorts, and an interface can list it. `Pia.Linalg` then exports `matmul`, `plus` and `fill` over `grid`.
 3. **Dynamic extents in ADR 0065's meanings.** Extents come from the shape in the type, indices from the theory's functions, and the fold is the theory's. The three ops' lowerings are then proved.
 4. **`generic_op`**, the metaprogram. The three ops are rewritten as one line each, and must prove exactly as the hand-written ones did.
 5. **More ops:** `batch_matmul`, `matvec`, `conv_2d_nhwc_hwcf`, the poolings, then float ops under ADR 0038's tolerance contracts.
@@ -93,6 +94,16 @@ Two attempts at a `let theory` with a model did not work:
 So version 1's "theory" is a module of opaque spec functions with lemmas proved by revealing them. They give the same guarantee as a modelled theory: every fact is proved, and nothing is trusted. A `let theory` remains the way to state these facts once the language can relate an `int` index to a slice's. Two smaller findings:
 - In a spec function's body, `&&` did not guard a later call's precondition: `fits m k && len a = size m k` failed `size`'s precondition until it was written as an `if`.
 - A wrong `+` without `@overflow(wrap)` was reported as a failure, as it should be.
+
+## Step 2 as built
+
+`lib/Pia/Linalg.pia` has `matmul`, `plus` (`add` is a builtin) and `fill`, over row-major buffers with their extents as arguments, and the prototype's vocabulary: `fits`, `size`, `at2`, `index`, the fold `cell`, and the lemmas that reveal them. The module proves 130 goals in 7.8 s, with nothing trusted. An importer that multiplies a 64 x 128 by a 128 x 32 matrix proves its call in 0.2 s (`tests/std/linalg_use.pia`): it calls `size_of`, which turns its buffers' lengths into `fits` and `size`, and never sees a product of extents.
+
+The ops over `grid t s r` are not in the module yet. Two things stop them:
+- **A function generic over a shape is proved per instance.** A type holds each extent as a literal, so `grid i8 [m; k] r` exists only for known `m` and `k`. ADR 0043's generic proof covers type parameters, not value parameters (`checkDefinition` returns at once for them). Each instance is checked and proved on its own, like a C++ template, and a shape-generic function that nothing instantiates is not checked at all: a wrong `matmul` over grids reported 0 failed until a caller used it.
+- **An interface cannot list one.** Its signature names `m`, and the interface reports that a value argument must be a literal.
+
+So the grid ops are written in `tests/std/linalg_grid.pia` for now. Each calls the op proved once in `Pia.Linalg`, so an instance proves only the call's precondition, from its literal shape. Its trusted `@lower` is the named `linalg` op on a memref of the instance's shape: `matmul<64, 32, 128>` lowers to `linalg.fill` and `linalg.matmul` on `memref<64x128xi8>`, `memref<128x32xi8>` and `memref<64x32xi32>`. The three instances prove in 0.6 s. Step 2b moves them into the module.
 
 ## Consequences
 

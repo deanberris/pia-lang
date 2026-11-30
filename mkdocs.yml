@@ -208,3 +208,4 @@ nav:
       - adr/0087-simd-vectors-as-a-library-type.md
       - adr/0088-theories-cross-module-boundaries.md
       - adr/0089-shared-loop-invariants.md
+      - adr/0090-shape-generic-linalg-through-theories-and-metaprograms.md
