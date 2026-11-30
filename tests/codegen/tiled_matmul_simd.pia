@@ -28,7 +28,7 @@
 // RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --iface-path=%t %s | grep -c fmla.4s | FileCheck --check-prefix=FMAS %s
 // RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --iface-path=%t %s | grep -c "	mla.4s" | FileCheck --check-prefix=MLAS %s
 // RUN: piac --emit=asm -O2 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --iface-path=%t %s | FileCheck --check-prefix=AVX %s
-// CHECK: 293 proved, 0 failed, 0 skipped
+// CHECK: 296 proved, 0 failed, 0 skipped
 
    The inner loops: from the first multiply-add to the branch nothing
    touches the stack and nothing is called, and each kernel and its C
