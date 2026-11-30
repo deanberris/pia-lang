@@ -300,6 +300,21 @@ let swap (xs : borrowed inout mutable [u8; 2]) : unit
 
 `old e` in a postcondition is the value of `e` when the function was called.
 
+A buffer a function may write shares no storage with any other buffer it is given. The function is proved as if each parameter were its own buffer, so every call proves it: two views of one buffer must overlap in no element, and passing the same buffer twice is a failed goal. Codegen relies on it too, and tells LLVM the buffers do not alias, so a loop over them vectorises with no run-time overlap check:
+
+```ocaml
+let add_into (src : [u8]) (dst : inout mutable [u8]) : unit
+  requires len src = len dst
+= for i in 0 .. len dst
+    invariant len dst = len src
+  do dst.[i] <- dst.[i] +| src.[i] done
+
+(* proved: [0, 4) and [4, 8) do not overlap. `add_into xs xs` fails. *)
+let fold_halves (xs : inout mutable [u8]) : unit
+  requires len xs = 8
+= add_into xs.[0 .. 4] xs.[4 .. 8]
+```
+
 ## Records
 
 Types are values in Pia, so a record type is bound with `let` like anything else. Records are values too: they can be built, passed, returned and copied.
