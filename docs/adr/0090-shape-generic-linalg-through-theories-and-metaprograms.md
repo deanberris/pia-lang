@@ -76,6 +76,24 @@ A kernel author writes `generic_op` for an op `Pia.Linalg` does not have, and ge
 4. **`generic_op`**, the metaprogram. The three ops are rewritten as one line each, and must prove exactly as the hand-written ones did.
 5. **More ops:** `batch_matmul`, `matvec`, `conv_2d_nhwc_hwcf`, the poolings, then float ops under ADR 0038's tolerance contracts.
 
+## Notes from the prototype (step 1)
+
+On 2026-11-30, a `matmul` over slices with symbolic `m`, `k` and `n` proved in 8.8 s: 63 goals, 0 failed. Its body is the usual three loops, and its contract states every cell of `c` (`/mnt/project-files/linalg/matmul_symbolic_prototype.pia`). The vocabulary that made it fast:
+
+- **`fits m n`**: `int m * int n <= max usize`. It is opaque, so the product appears in no goal.
+- **`size m n`** and **`at2 i j m n`**: the element count and the row-major index, `m * n` and `i * n + j`. Both are opaque. `at2`'s `ensures` says `result < size m n`, so a spec function's body may index with it.
+- **Two lemmas, proved by revealing.** `at2_inj` says distinct cells have distinct indices; it is quantifier-free and proves in 0.6 s. `index` is the function code calls, and its `ensures` says it equals `at2`.
+- **`at2_others`.** Its `ensures` is a `forall`: no other cell has the index of cell (i, j). Proving that `forall` directly by revealing `at2` timed out after more than 3 minutes. A ghost loop in the lemma's body, which calls `at2_inj` once per cell, proves it in a second.
+- **`cell`**: the fold, an opaque recursive spec function, used through `cell_zero` and `cell_step`, as in tests/codegen/lower_proved.pia.
+
+Two attempts at a `let theory` with a model did not work:
+- **A theory of the index over `usize`**: its model's obligation for the bounds axiom timed out after more than 100 s. It mixes `int` conversions with machine multiplication, wrapping or guarded.
+- **The same theory over `int`**: it proves in 0.1 s, but an `int` cannot index a slice, so code cannot use it.
+
+So version 1's "theory" is a module of opaque spec functions with lemmas proved by revealing them. They give the same guarantee as a modelled theory: every fact is proved, and nothing is trusted. A `let theory` remains the way to state these facts once the language can relate an `int` index to a slice's. Two smaller findings:
+- In a spec function's body, `&&` did not guard a later call's precondition: `fits m k && len a = size m k` failed `size`'s precondition until it was written as an `if`.
+- A wrong `+` without `@overflow(wrap)` was reported as a failure, as it should be.
+
 ## Consequences
 
 - One proof per op covers every shape. A program's build proves only its own calls against the contracts.
