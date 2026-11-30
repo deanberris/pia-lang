@@ -193,14 +193,19 @@ kernels may only reassociate the sums and fuse the products that their `@fp`
 licences name, and every activation is still checked against its proved
 bound.
 
-On Dean's Apple M3 (macOS 27, `--runs 7`, best with the median in
-brackets), the text matches, and Pia's CPU path runs at least as fast as
-`run.c`:
+On Dean's Apple M3 (macOS 27, `--runs 5`, commit `cce9ba00`, best with
+the median in brackets), the text matches, and Pia's CPU path is within 3%
+of `run.c` by rate and end to end, process start to exit:
 
 | Model | `run.c -O3 -ffast-math` | Pia, CPU | Pia/run.c |
 | --- | --- | --- | --- |
-| stories15M | 921 (906) tokens/s | 933 (911) tokens/s | 1.01 (1.01) |
-| stories260K | 25,500 (18,214) tokens/s | 23,668 (23,549) tokens/s | 0.93 (1.29) |
+| stories15M | 870 (857) tokens/s | 852 (841) tokens/s | 0.98 (0.98) |
+| stories260K | 19,615 (18,214) tokens/s | 25,526 (25,198) tokens/s | 1.30 (1.38) |
+
+| Model, end to end | `run.c` | Pia, CPU | run.c/Pia |
+| --- | --- | --- | --- |
+| stories15M | 267.7 (272.2) ms | 274.1 (279.0) ms | 0.98 (0.98) |
+| stories260K | 15.9 (16.2) ms | 14.3 (14.6) ms | 1.11 (1.11) |
 
 `run.c`'s best on stories260K is a run its millisecond clock rounded down,
 so the median is the ratio to read. At stories15M's size the

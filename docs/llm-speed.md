@@ -34,6 +34,8 @@ These are the M3 rounds, in order. Each cell is Pia's rate over `run.c`'s, best 
 | 6 | `d1a977cd` | Softmax's maximum as four independent chains. | 0.69 (0.96) | 0.97 (0.95) |
 | 7 | `1ce9ce06` | Attention scores column by column, over a key cache laid out by coordinate. | 0.97 (0.95) | 0.98 (0.96) |
 | 8 | `c47c90f6` | `exp` scales by 2⁻ⁿ with one multiplication; `noalias`, `nsw` and `nuw` from proofs (#647, merged from main). | 0.93 (1.29) | 1.01 (1.01) |
+| 9 | `6c57ca2f` | One run instead of two, the checkpoint mapped, a hash index for the tokenizer, the weights in one prefaulted block (startup, see [End to end](#end-to-end)). A busy machine: `run.c` ran faster than in round 8, Pia the same. | 1.01 (1.27) | 0.97 (0.95) |
+| 10 | `fbcda0b6`, `cce9ba00` | SwiGLU, the weight checks and `argmax` vectorised or tightened; the weights used in place. | 1.30 (1.38) | 0.98 (0.98) |
 
 Rounds 2 to 4 measured the same work at three points while it was in progress, so their range is given, not each step. Round 4, at `1de58188`, reached 0.99 on stories15M.
 
@@ -85,23 +87,27 @@ Before this work, a two-token stories15M run took 98 ms in `stories` and 24 to 2
 | The tokenizer's `encode` scanned all 32,000 pieces for each lookup | 58M instructions | A hash index of the pieces, built once. `find` checks each candidate byte by byte, so its result is still proved. | 4M instructions |
 | Copying 60 MB of weights into `calloc`'d memory faulted in one 4 KiB page at a time | 25 to 43 ms of system time | The weights share one 2 MiB-aligned block, prefaulted and on huge pages where Linux allows. | 4 to 13 ms |
 
-After these fixes, a two-token stories15M run takes 28 ms in `stories` and 23 ms in `run.c` on the Xeon. Counted in instructions, Pia's startup is now smaller than `run.c`'s: 75M against 116M, mostly because `run.c` sorts the vocabulary to encode the prompt. What is left is the copy itself, which `run.c` does not make. Pia reads each weight once to check it and writes it once. A Pia view of the mapped bytes as `f32` would remove the copy but keep the checks. That needs a proved reinterpretation of bytes, which is 0.2.0 work.
+After these fixes, a two-token stories15M run took 28 ms in `stories` and 23 ms in `run.c` on the Xeon. Counted in instructions, Pia's startup was already smaller than `run.c`'s, 75M against 116M, mostly because `run.c` sorts the vocabulary to encode the prompt.
 
-End to end, 256 steps, ms from process start to exit, best (median). On the Xeon, run with `--runs 3` at commit `6c57ca2f` (noisy, and `run.c` uses only SSE there):
+The M3 still showed stories15M at 0.93 end to end, 19 ms longer than `run.c`. A Time Profiler trace of 30 runs of each program found that both spend 80 to 87% of their time in the same matrix-vector loop. Pia's extra time was in four places, and the next two rounds removed or shrank each one:
+
+| Cost on the M3 | Fix | Commit |
+| --- | --- | --- |
+| Checking the weights as they load, 4.2% of Pia's run against `run.c`'s 1.5% for reading its file | The decode loops store every weight and fold the range check into a flag, with no branch, so they vectorise: 37M instructions down to 15M on the Xeon. | `fbcda0b6` |
+| SwiGLU, 2.2%: `sigmoid` branched to one of two `exp`s, so the loop stayed scalar | `sigmoid` takes one `exp` of `-|x|` and selects, so SwiGLU vectorises. | `fbcda0b6` |
+| Greedy sampling, 2.5% against 1.5% | `argmax` keeps the best value beside its index, as `run.c` does, rather than reloading it. | `fbcda0b6` |
+| Copying 60 MB of weights out of the checkpoint | The weights are used in place in the mapped file, as `run.c` uses its own. `Pia.Llm.Llama.weight_offsets` finds where each weight's floats start and that each stacked weight's layers lie one after another, and `check_weights` proves the same bound `load_weights` does without the copy. `stories` copies as before when a file is not laid out that way. | `cce9ba00` |
+
+The Metal warm-up thread that a GPU-capable build starts at load costs under 1 ms on stories260K and nothing measurable on stories15M (`PIA_GPU_WARM=0` to switch it off).
+
+End to end, 256 steps, ms from process start to exit, best (median), on the M3 at commit `cce9ba00` with `--runs 5`, the same text on both models:
 
 | Model | `run.c` -O3 -ffast-math | Pia, CPU | `run.c`/Pia |
 | --- | --- | --- | --- |
-| stories260K | 17.6 (18.2) | 15.2 (16.5) | 1.16 (1.10) |
-| stories15M | 999 (1047) | 543 (861) | 1.84 (1.22) |
+| stories260K | 15.9 (16.2) | 14.3 (14.6) | 1.11 (1.11) |
+| stories15M | 267.7 (272.2) | 274.1 (279.0) | 0.98 (0.98) |
 
-On the M3, the gate's machine, at commit `6c57ca2f` with `--runs 5`. `mediaanalysisd` was using about two cores throughout, so both sides' absolute numbers are about 10% low:
-
-| Model | `run.c` -O3 -ffast-math | Pia, CPU | `run.c`/Pia |
-| --- | --- | --- | --- |
-| stories260K | 13.7 (15.9) | 15.0 (15.4) | 0.91 (1.03) |
-| stories15M | 264.3 (267.6) | 283.0 (288.5) | 0.93 (0.93) |
-
-The rates in the same round were 1.01 (1.27) on stories260K and 0.97 (0.95) on stories15M. So stories260K is within the gate end to end, and stories15M is not: a stories15M run takes Pia about 19 ms longer. About 12 ms of that is the rate, since 221 tokens at 0.95 of `run.c`'s rate take that much longer. The other 7 ms is startup, mostly the checked copy of the weights. The rate was 1.01 in round 8 and 0.95 here, with Pia's own rate unchanged; `run.c` was faster in this round. The inner loops of the two matrix-vector products are the same four `fmla.4s` per 16 floats on arm64, so the rest of the gap is outside them.
+The rates in the same round were 1.30 (1.38) on stories260K and 0.98 (0.98) on stories15M. Both models are within 3% of `run.c` end to end and by rate, which is the gate. Before these two rounds, at `6c57ca2f`, stories15M was at 0.93 end to end and 0.95 by rate.
 
 Four rows at a time, sharing each load of `x`, made `run.c` slower on the M3 (0.93 of its median in 15 paired runs), so the products stay one row at a time.
 
@@ -122,7 +128,7 @@ That is how Pia's median is 1.29 of `run.c`'s on stories260K while the products 
 
 **What Pia still pays for.**
 
-- **Startup:** Pia checks every tensor's shape, that every weight is finite, and that `|w| <= 100.0`, and copies the weights out of the checkpoint while it checks them. `run.c` maps the file and uses it as it is. After the fixes in [End to end](#end-to-end), this costs about 5 ms on the Xeon.
+- **Startup:** Pia checks every tensor's shape, that every weight is finite, and that `|w| <= 100.0`, where `run.c` checks nothing. Since the fixes in [End to end](#end-to-end) both use the mapped file in place, and the check is one vectorised pass over it.
 - **Softmax:** softmax finds the maximum's index, not just its value, because its proof uses the index.
 
 None of these touches the per-token rate enough to show at the 3% gate.
