@@ -168,6 +168,11 @@ class Expander {
         }) {
     interp_.setLive(options.live);
     interp_.setEmbedOptions(&options_.embeds);
+    if (options_.target) {
+      TypeHost host;
+      host.target = options_.target;
+      interp_.setTypeHost(std::move(host));
+    }
   }
 
   void run() {
