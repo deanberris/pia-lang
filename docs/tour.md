@@ -181,7 +181,7 @@ let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
   V.store ys 0 (V.fma s x y)
 ```
 
-A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
+A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. A loop keeps a running vector in a small array, as `tests/std/Inputs/simd_kernels.pia`'s dot product does: each step loads the `[f32; 4]` of partial sums, `fma`s it and stores it back, and LLVM keeps it in one register, because the verifier cannot yet carry a `simd` value round a loop. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
 
 A simd value cannot be a loop's mutable yet, so a kernel that accumulates in vectors keeps them in a fixed array, `let acc : mutable [f32; 64] = zeros`, and each step is `load`, `fma`, `store` at a constant offset; LLVM keeps the array in registers. [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is a tiled matrix multiply written this way by a metaprogram: a 4 by 16 tile whose inner loop on arm64 is 16 `fmla.4s`, equal bit for bit to the chain of `fmaf` calls it spells out. It puts each `load`, `fma` and `store` in a small function of its own, which keeps `store`'s quantified postconditions out of each other's proofs.
 
