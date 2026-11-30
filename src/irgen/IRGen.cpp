@@ -293,7 +293,10 @@ class Gen {
     // A spread placed on the GPU (ADR 0068, step 3) evaluates to
     // `result unit gpu_error`, the error set placement adds.
     usesGpu_ = placesOnGpu(program);
-    if (usesGpu_ && !definesItem(program, "gpu_error"))
+    // So does a program that only names the type, as an importer of a
+    // module that places a spread does through that module's interface.
+    if ((usesGpu_ || namesType(program, "gpu_error")) &&
+        !definesItem(program, "gpu_error"))
       prelude += "let gpu_error = type | Gpu_unavailable | Gpu_out_of_memory "
                  "| Gpu_fault | Gpu_timeout\n";
     if (!prelude.empty()) {
@@ -14304,6 +14307,16 @@ class Gen {
     if (n.kind == NodeKind::Name && n.text == name) return true;
     for (const syntax::NodePtr &k : n.kids)
       if (mentions(*k, name)) return true;
+    return false;
+  }
+
+  // Whether a type named `name` is written somewhere in `n`.
+  static bool namesType(const Node &n, llvm::StringRef name) {
+    if (n.kind == NodeKind::TypeName && n.text == name)
+      return true;
+    for (const syntax::NodePtr &k : n.kids)
+      if (k && namesType(*k, name))
+        return true;
     return false;
   }
 

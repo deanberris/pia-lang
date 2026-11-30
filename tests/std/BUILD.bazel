@@ -112,6 +112,7 @@ lit_tests(
         "//lib/Pia/Float:Error.pia",
         "//lib/Pia/Float:Exp.pia",
         "//lib/Pia/Float:Matvec.pia",
+        "//lib/Pia/Float:MatvecGpu.pia",
         "//lib/Pia/Float:Nn.pia",
         "//lib/Pia/Float:Trig.pia",
         "//lib/Pia/Core/Algo:BinarySearch.pia",

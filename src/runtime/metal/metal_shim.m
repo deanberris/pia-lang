@@ -122,10 +122,12 @@ uint64_t pia_gpu_kernel_get(uint64_t library, const uint8_t *name, uint64_t n) {
   }
 }
 
-int32_t pia_gpu_dispatch(uint64_t device, uint64_t kernel,
-                         const uint64_t *buffers, uint64_t nbuffers,
-                         uint64_t threads, uint64_t group,
-                         uint64_t timeout_ms) {
+// One synchronous dispatch, each buffer bound at its offset (all zero
+// when `offsets` is null).
+static int32_t dispatch_at(uint64_t device, uint64_t kernel,
+                           const uint64_t *buffers, const uint64_t *offsets,
+                           uint64_t nbuffers, uint64_t threads, uint64_t group,
+                           uint64_t timeout_ms) {
   @autoreleasepool {
     PiaGpuDevice *d = borrow(device);
     id<MTLComputePipelineState> pipeline = borrow(kernel);
@@ -141,7 +143,7 @@ int32_t pia_gpu_dispatch(uint64_t device, uint64_t kernel,
         [enc endEncoding];
         return PIA_GPU_FAULT;
       }
-      [enc setBuffer:b offset:0 atIndex:i];
+      [enc setBuffer:b offset:(offsets ? offsets[i] : 0)atIndex:i];
     }
     [enc dispatchThreads:MTLSizeMake(threads, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
@@ -157,6 +159,14 @@ int32_t pia_gpu_dispatch(uint64_t device, uint64_t kernel,
     if (dispatch_semaphore_wait(done, limit) != 0) return PIA_GPU_TIMEOUT;
     return cb.status == MTLCommandBufferStatusCompleted ? PIA_GPU_OK : PIA_GPU_FAULT;
   }
+}
+
+int32_t pia_gpu_dispatch(uint64_t device, uint64_t kernel,
+                         const uint64_t *buffers, uint64_t nbuffers,
+                         uint64_t threads, uint64_t group,
+                         uint64_t timeout_ms) {
+  return dispatch_at(device, kernel, buffers, NULL, nbuffers, threads, group,
+                     timeout_ms);
 }
 
 // pia_gpu_run's device, libraries (by the address of their bytes) and
@@ -249,7 +259,7 @@ int32_t pia_gpu_run(uint64_t lib, uint64_t lib_len, uint64_t name,
     PiaGpuDevice *d = borrow(run_device);
     const uint64_t *a = (const uint64_t *)(uintptr_t)args;
     NSMutableArray<id<MTLBuffer>> *buffers = [NSMutableArray new];
-    uint64_t handles[64];
+    uint64_t handles[64], offsets[64];
     if (nargs > 64) return PIA_GPU_FAULT;
     bool copied[64];
     const uint64_t page = (uint64_t)getpagesize();
@@ -257,14 +267,26 @@ int32_t pia_gpu_run(uint64_t lib, uint64_t lib_len, uint64_t name,
       uint64_t addr = a[3 * i], bytes = a[3 * i + 1];
       id<MTLBuffer> b = nil;
       copied[i] = false;
-      if (bytes && addr % page == 0) {
-        // Shared memory: the kernel reads and writes the host's own pages.
-        uint64_t len = (bytes + page - 1) / page * page;
-        b = [d.device newBufferWithBytesNoCopy:(void *)(uintptr_t)addr
+      offsets[i] = 0;
+      // Shared memory: the kernel reads and writes the host's own pages.
+      // A buffer that starts on a page is wrapped as it is. One that
+      // starts inside a page, such as one layer's slice of a model's
+      // weights, is wrapped with the pages it lies in and bound at its
+      // offset, when it is at least a page long: copying it would cost
+      // more than the kernel. Metal wants the offset aligned for the
+      // element, which this entry is not told, so the start must be
+      // aligned for the widest one, 8 bytes.
+      if (bytes && (addr % page == 0 || (bytes >= page && addr % 8 == 0))) {
+        uint64_t base = addr / page * page;
+        uint64_t len = (addr + bytes - base + page - 1) / page * page;
+        b = [d.device newBufferWithBytesNoCopy:(void *)(uintptr_t)base
                                         length:len
                                        options:MTLResourceStorageModeShared
                                    deallocator:nil];
-        if (b) ++run_wrapped;
+        if (b) {
+          offsets[i] = addr - base;
+          ++run_wrapped;
+        }
       }
       if (!b) {
         b = bytes ? [d.device newBufferWithBytes:(const void *)(uintptr_t)addr
@@ -284,8 +306,8 @@ int32_t pia_gpu_run(uint64_t lib, uint64_t lib_len, uint64_t name,
     }
     id<MTLComputePipelineState> pipeline = borrow(kernel);
     uint64_t group = pipeline.threadExecutionWidth;
-    int32_t r = pia_gpu_dispatch(run_device, kernel, handles, nargs, threads,
-                                 group ? group : 64, 0);
+    int32_t r = dispatch_at(run_device, kernel, handles, offsets, nargs,
+                            threads, group ? group : 64, 0);
     if (r != PIA_GPU_OK) return r;
     for (uint64_t i = 0; i < nargs; ++i)
       if (copied[i] && a[3 * i + 2])
