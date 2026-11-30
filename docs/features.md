@@ -46,7 +46,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | Loop invariants and `decreases` | [verifier](verifier.md#loops), [verifier](verifier.md#termination) | [loops](../tests/verify/loops.pia), [int_measures](../tests/verify/int_measures.pia) 
 | Mutual recursion: a `decreases` goal at each call within a cycle of functions | [verifier](verifier.md#termination) | [mutual_recursion](../tests/verify/mutual_recursion.pia) |
 | Spec functions and lemmas | [verifier](verifier.md#spec-functions-and-lemmas) | [specs](../tests/verify/specs.pia), [pure_calls](../tests/verify/pure_calls.pia), [fuel_counterexamples](../tests/verify/fuel_counterexamples.pia) |
-| Opaque spec functions, `@opaque` and `with f` | [verifier](verifier.md#spec-functions-and-lemmas), [ADR 0063](adr/0063-opaque-spec-functions.md) | [opaque](../tests/verify/opaque.pia) |
+| Opaque spec functions, `@opaque` and `with f` | [verifier](verifier.md#spec-functions-and-lemmas), [ADR 0063](adr/0063-opaque-spec-functions.md) | [opaque](../tests/verify/opaque.pia), [opaque_generic](../tests/verify/opaque_generic.pia) |
 | A written buffer argument overlaps no other buffer argument, proved at each call; such parameters are `noalias` in LLVM | [tour](tour.md#parameter-modifiers), [codegen](codegen.md#vectorisation) | [arg_overlap](../tests/verify/arg_overlap.pia), [noalias](../tests/codegen/noalias.pia) |
 | Integer `linalg` ops with static shapes, vectorised in MLIR at the target's width before they become loops | [codegen](codegen.md#lowerings-written-in-pia) | [lower_linalg](../tests/codegen/lower_linalg.pia), [linalg_vec](../tests/std/Inputs/linalg_vec.pia) |
 | Frames, `reads xs.[lo .. hi]` | [verifier](verifier.md#spread) | [frames](../tests/verify/frames.pia) |
