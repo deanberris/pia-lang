@@ -33,6 +33,31 @@ interface Vectors = sig
   let meta supports : bool
   let meta Lane : concept
   let meta Float : concept
+  let meta Wrapping : concept
+  let wrapping_add : (a : u8) -> (b : u8) -> u8
+  let wrapping_sub : (a : u8) -> (b : u8) -> u8
+  let wrapping_mul : (a : u8) -> (b : u8) -> u8
+  let wrapping_add : (a : u16) -> (b : u16) -> u16
+  let wrapping_sub : (a : u16) -> (b : u16) -> u16
+  let wrapping_mul : (a : u16) -> (b : u16) -> u16
+  let wrapping_add : (a : u32) -> (b : u32) -> u32
+  let wrapping_sub : (a : u32) -> (b : u32) -> u32
+  let wrapping_mul : (a : u32) -> (b : u32) -> u32
+  let wrapping_add : (a : u64) -> (b : u64) -> u64
+  let wrapping_sub : (a : u64) -> (b : u64) -> u64
+  let wrapping_mul : (a : u64) -> (b : u64) -> u64
+  let wrapping_add : (a : i8) -> (b : i8) -> i8
+  let wrapping_sub : (a : i8) -> (b : i8) -> i8
+  let wrapping_mul : (a : i8) -> (b : i8) -> i8
+  let wrapping_add : (a : i16) -> (b : i16) -> i16
+  let wrapping_sub : (a : i16) -> (b : i16) -> i16
+  let wrapping_mul : (a : i16) -> (b : i16) -> i16
+  let wrapping_add : (a : i32) -> (b : i32) -> i32
+  let wrapping_sub : (a : i32) -> (b : i32) -> i32
+  let wrapping_mul : (a : i32) -> (b : i32) -> i32
+  let wrapping_add : (a : i64) -> (b : i64) -> i64
+  let wrapping_sub : (a : i64) -> (b : i64) -> i64
+  let wrapping_mul : (a : i64) -> (b : i64) -> i64
   let identical : (a : u8) -> (b : u8) -> bool
     ensures result <==> a = b
   let identical : (a : u16) -> (b : u16) -> bool
@@ -92,6 +117,12 @@ interface Vectors = sig
   let min : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
   let max : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
   let sum : (t : type where Float t) -> (v : simd t k) -> t
+  let wrap_plus : (t : type where Wrapping t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] (wrapping_add a.lanes.[j] b.lanes.[j])
+  let wrap_minus : (t : type where Wrapping t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] (wrapping_sub a.lanes.[j] b.lanes.[j])
+  let wrap_times : (t : type where Wrapping t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] (wrapping_mul a.lanes.[j] b.lanes.[j])
 end
 
 (** The bits of one lane of `t`. *)
@@ -122,6 +153,39 @@ let meta Float (t : type) : concept = sig
   let sign_bit : (a : t) -> bool
 end
 
+
+(** An integer lane type, with arithmetic that wraps to its width. *)
+let meta Wrapping (t : type) : concept = sig
+  include Lane t
+  let wrapping_add : (a : t) -> (b : t) -> t
+  let wrapping_sub : (a : t) -> (b : t) -> t
+  let wrapping_mul : (a : t) -> (b : t) -> t
+end
+
+let wrapping_add (a : u8) (b : u8) : u8 = @wrap (a + b)
+let wrapping_sub (a : u8) (b : u8) : u8 = @wrap (a - b)
+let wrapping_mul (a : u8) (b : u8) : u8 = @wrap (a * b)
+let wrapping_add (a : u16) (b : u16) : u16 @allow(generic_candidate) = @wrap (a + b)
+let wrapping_sub (a : u16) (b : u16) : u16 @allow(generic_candidate) = @wrap (a - b)
+let wrapping_mul (a : u16) (b : u16) : u16 @allow(generic_candidate) = @wrap (a * b)
+let wrapping_add (a : u32) (b : u32) : u32 @allow(generic_candidate) = @wrap (a + b)
+let wrapping_sub (a : u32) (b : u32) : u32 @allow(generic_candidate) = @wrap (a - b)
+let wrapping_mul (a : u32) (b : u32) : u32 @allow(generic_candidate) = @wrap (a * b)
+let wrapping_add (a : u64) (b : u64) : u64 @allow(generic_candidate) = @wrap (a + b)
+let wrapping_sub (a : u64) (b : u64) : u64 @allow(generic_candidate) = @wrap (a - b)
+let wrapping_mul (a : u64) (b : u64) : u64 @allow(generic_candidate) = @wrap (a * b)
+let wrapping_add (a : i8) (b : i8) : i8 @allow(generic_candidate) = @wrap (a + b)
+let wrapping_sub (a : i8) (b : i8) : i8 @allow(generic_candidate) = @wrap (a - b)
+let wrapping_mul (a : i8) (b : i8) : i8 @allow(generic_candidate) = @wrap (a * b)
+let wrapping_add (a : i16) (b : i16) : i16 @allow(generic_candidate) = @wrap (a + b)
+let wrapping_sub (a : i16) (b : i16) : i16 @allow(generic_candidate) = @wrap (a - b)
+let wrapping_mul (a : i16) (b : i16) : i16 @allow(generic_candidate) = @wrap (a * b)
+let wrapping_add (a : i32) (b : i32) : i32 @allow(generic_candidate) = @wrap (a + b)
+let wrapping_sub (a : i32) (b : i32) : i32 @allow(generic_candidate) = @wrap (a - b)
+let wrapping_mul (a : i32) (b : i32) : i32 @allow(generic_candidate) = @wrap (a * b)
+let wrapping_add (a : i64) (b : i64) : i64 @allow(generic_candidate) = @wrap (a + b)
+let wrapping_sub (a : i64) (b : i64) : i64 @allow(generic_candidate) = @wrap (a - b)
+let wrapping_mul (a : i64) (b : i64) : i64 @allow(generic_candidate) = @wrap (a * b)
 let identical (a : u8) (b : u8) : bool = a = b
 let identical (a : u16) (b : u16) : bool @allow(generic_candidate) = a = b
 let identical (a : u32) (b : u32) : bool @allow(generic_candidate) = a = b
@@ -276,3 +340,32 @@ let sum (t : type where Float t) (v : simd t k) : t
   for i in 1 .. k do s <- s + v.lanes.[i] done;
   s
 
+(** Lane-wise `+` on integer lanes, each lane wrapped to its width. *)
+let wrap_plus (t : type where Wrapping t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.addi $a, $b : $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] (wrapping_add a.lanes.[j] b.lanes.[j])
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). identical l.[j] (wrapping_add a.lanes.[j] b.lanes.[j])
+  do l.[i] <- wrapping_add a.lanes.[i] b.lanes.[i] done;
+  { lanes = l }
+
+(** Lane-wise `-` on integer lanes, each lane wrapped to its width. *)
+let wrap_minus (t : type where Wrapping t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.subi $a, $b : $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] (wrapping_sub a.lanes.[j] b.lanes.[j])
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). identical l.[j] (wrapping_sub a.lanes.[j] b.lanes.[j])
+  do l.[i] <- wrapping_sub a.lanes.[i] b.lanes.[i] done;
+  { lanes = l }
+
+(** Lane-wise `*` on integer lanes, each lane wrapped to its width. *)
+let wrap_times (t : type where Wrapping t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.muli $a, $b : $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] (wrapping_mul a.lanes.[j] b.lanes.[j])
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). identical l.[j] (wrapping_mul a.lanes.[j] b.lanes.[j])
+  do l.[i] <- wrapping_mul a.lanes.[i] b.lanes.[i] done;
+  { lanes = l }
