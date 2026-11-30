@@ -207,6 +207,7 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --dump-tokens f.pia` | print the token stream |
 | `piac --dump-ast f.pia` | print the syntax tree |
 | `piac --dump-expanded f.pia` | print the syntax tree after metaprograms run |
+| `piac --test --test-link=f.c f.pia` | `--verify` with the file's `@test` items, then run the cases `Pia.Test.Gen` wrote for each `extern` in a C harness built with `$CC` and the `--test-link` files, checking each `ensures` at run time ([meta.md](meta.md#running-an-externs-cases)); `--harness=h.c` only writes the harness, and `--dump-cases` lists the cases and their inputs |
 | `piac --check f.pia` | parse only |
 | `piac --check --fragment=contracts f.pia` | parse a file of contract clauses alone |
 

@@ -152,8 +152,10 @@ class Lexer:
     def emit(self, type_, start, line, column):
         value = self.text[start:self.pos]
         tok = Tok(type_, value, line, column, start, self.pos)
+        # `@test item` starts an item too (ADR 0093), unlike other attributes.
+        starts = type_ in ITEM_STARTERS or (type_ == "ATTR" and value == "@test")
         if column == 1 and self.depth == 0 and self.out and \
-                type_ in ITEM_STARTERS and self.out[-1].type != "SEP":
+                starts and self.out[-1].type != "SEP":
             self.out.append(Tok("SEP", "", line, column, start, start))
         if type_ in OPENERS:
             self.depth += 1

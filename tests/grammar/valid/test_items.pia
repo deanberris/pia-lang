@@ -1,0 +1,6 @@
+(* `@test item` keeps the item only in test mode (ADR 0093). *)
+let max_c (a : u8) (b : u8) : u8
+  ensures result >= a && result >= b
+= extern "max_c"
+
+@test cases max_c
