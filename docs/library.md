@@ -66,7 +66,7 @@ Allocators, boxes and vectors, with no garbage collector and every allocation fa
 
 | Module | What it gives |
 | --- | --- |
-| [`Pia.Mem.Alloc`](../lib/Pia/Mem/Alloc.pia) | `oom`, the one way an allocation fails; the concept `Allocator a t r`, an allocator of `t`s lent from the region `r`; and the bump allocator `bump t r` |
+| [`Pia.Mem.Alloc`](../lib/Pia/Mem/Alloc.pia) | `oom`, the one way an allocation fails; the concept `Allocator a t r`, an allocator of `t`s lent from the region `r`; the bump allocator `bump t r`; and `heap`, the process's heap over malloc and free, which a box over a concept leases an object too large for its line from (`make Heap v`) |
 | [`Pia.Mem.Box`](../lib/Pia/Mem/Box.pia) | `box t r`, an owning box of one `t`, whose fullness is spec-only state, so a use after `release` is a failed goal; its type parameter is `@unsized`, so it may be a concept, and `box Shape` holds any type that meets `Shape` ([ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)) |
 | [`Pia.Mem.Vec`](../lib/Pia/Mem/Vec.pia) | `vec t a r`, a growable vector that holds its allocator, C++'s `std::vector` with every growth fallible |
 
