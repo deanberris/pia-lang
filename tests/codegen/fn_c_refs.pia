@@ -1,0 +1,67 @@
+(* Function references at the C boundary (ADR 0071, step 3): externs that
+   take a reference and call back into Pia, an extern that returns one of
+   C's own functions, and exports that take a C function or give C one of
+   Pia's. fn_c_refs_test.c defines the C side and runs both directions.
+   A reference's integers narrower than 32 bits, and its bools, travel as
+   32 bits, as C passes them, so a call through `f$ref` narrows them.
+// RUN: piac --emit=llvm -O2 %s | FileCheck %s
+// RUN: piac --verify --trust-report %s | FileCheck %s --check-prefix=TRUST
+*)
+
+(* CHECK-LABEL: define {{.*}} @run_twice(
+   CHECK: call {{.*}} @twice_c(ptr
+   CHECK-LABEL: define {{.*}}ptr @give(
+
+   TRUST: fn_c_refs.pia:40:1: trusted: that C calls the function reference passed as 'f' to 'twice_c' only as step requires
+   TRUST: fn_c_refs.pia:42:1: trusted: that the function reference 'pick_c' returns meets step
+   TRUST: fn_c_refs.pia:43:1: trusted: that C calls the function reference passed as 'f' to 'apply_s' only as sstep requires
+   TRUST: fn_c_refs.pia:46:1: trusted: that C calls the function reference passed as 'f' to 'test_c' only as pred requires
+   TRUST: fn_c_refs.pia:65:1: trusted: that the function reference C passes as 'f' to 'apply_ext' meets step
+   TRUST: 9 trusted items
+*)
+module FnCRefs : Calls
+
+interface Calls @abi(c) = sig
+  let step = type (x : u8) -> u8 requires x < 100 ensures result < 200
+  let run_twice : (x : u8) -> u8
+  let run_c : (k : u8) -> (x : u8) -> u8
+  let neg_all : (x : i16) -> i16
+  let check : (x : u8) -> bool
+  let apply_ext : (f : step) -> (x : u8) -> u8
+  let give : (k : u8) -> step
+end
+
+let step = type (x : u8) -> u8 requires x < 100 ensures result < 200
+let sstep = type (x : i16) -> i16
+  requires x > -1000 && x < 1000 ensures result > -2000 && result < 2000
+let pred = type (x : u8) -> bool
+
+(* C calls f twice: f (f x). *)
+let twice_c (f : step) (x : u8) : u8 requires x < 50 ensures true = extern "twice_c"
+(* C gives one of its own functions. *)
+let pick_c (k : u8) : step ensures true = extern "pick_c"
+let apply_s (f : sstep) (x : i16) : i16
+  requires x > -1000 && x < 1000 ensures true
+= extern "apply_s"
+let test_c (f : pred) (x : u8) : bool ensures true = extern "test_c"
+
+let half (x : u8) : u8 requires x < 100 ensures result < 200 = x / 2
+let negate (x : i16) : i16
+  requires x > -1000 && x < 1000 ensures result > -2000 && result < 2000
+= 0 - x
+let odd (x : u8) : bool = x % 2 = 1
+
+let run_twice (x : u8) : u8 = if x < 50 then twice_c (step half) x else x
+
+let run_c (k : u8) (x : u8) : u8 =
+  let f = pick_c k in
+  if x < 100 then f x else x
+
+let neg_all (x : i16) : i16 =
+  if x > -1000 && x < 1000 then apply_s (sstep negate) x else x
+
+let check (x : u8) : bool = test_c (pred odd) x
+
+let apply_ext (f : step) (x : u8) : u8 = if x < 100 then f x else x
+
+let give (k : u8) : step = step half

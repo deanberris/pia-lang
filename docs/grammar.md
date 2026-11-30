@@ -297,6 +297,7 @@ atom = IDENT | INT | FLOAT | STRING | "true" | "false"
      | QIDENT | "..."
      | "(" handled ")" | "(" ")" | "(" operator ")"
      | "[" [ elem { ";" elem } [ ";" ] ] "]"
+     | "[" elem "for" IDENT "<" elem "]"     (* spec comprehension, ADR 0088 *)
      | "{" field_init { ";" field_init } [ ";" ] "}"
      | "{" postfix "with" field_init { ";" field_init } [ ";" ] "}"
      | "`(" quoted ")"

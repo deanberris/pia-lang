@@ -1953,6 +1953,25 @@ class Parser {
         auto n = makeNode(N::ListLit, start);
         while (!at(K::RBracket)) {
           n->add(elem());
+          // `[e for i < n]`: the array whose element i is e, for each i
+          // below n, in specifications (ADR 0088, section 5).
+          if (n->kids.size() == 1 && at(K::For)) {
+            auto c = makeNode(N::ArrayFor, start);
+            take();
+            if (!at(K::Ident))
+              fail("expected the index's name after 'for', as in "
+                   "'[a.[i] + 1 for i < n]'");
+            c->text = text();
+            take();
+            if (!(at(K::Op) && text() == "<"))
+              fail("expected '<' and the array's length after the index, "
+                   "as in '[a.[i] + 1 for i < n]'");
+            take();
+            c->add(std::move(n->kids[0]));
+            c->add(elem());
+            expect(K::RBracket, "']' after the length");
+            return c;
+          }
           if (!accept(K::Semi)) break;
         }
         expect(K::RBracket, "']' or ';'");

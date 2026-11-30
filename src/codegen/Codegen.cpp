@@ -415,12 +415,19 @@ class CoreTypes : public mlir::TypeConverter {
           t.getContext(), mlir::ShapedType::kDynamic, {1});
       return mlir::MemRefType::get({mlir::ShapedType::kDynamic}, elem, layout);
     });
-    // A function reference's type, in machine types (ADR 0071).
+    // A function reference's type, in machine types (ADR 0071). An
+    // integer narrower than 32 bits, or a bool, travels as 32 bits, as C
+    // passes and returns it on both targets, so C can call a reference
+    // Pia made and Pia can call one C gave it.
     addConversion([this](mlir::FunctionType t) -> std::optional<Type> {
       llvm::SmallVector<Type> inputs, results;
       if (mlir::failed(convertTypes(t.getInputs(), inputs)) ||
           mlir::failed(convertTypes(t.getResults(), results)))
         return std::nullopt;
+      for (Type &u : inputs)
+        u = referenceWidth(u);
+      for (Type &u : results)
+        u = referenceWidth(u);
       return mlir::FunctionType::get(t.getContext(), inputs, results);
     });
     auto cast = [](OpBuilder &b, Type t, mlir::ValueRange in,
@@ -433,6 +440,15 @@ class CoreTypes : public mlir::TypeConverter {
   }
 
  private:
+   // A function reference's integer narrower than 32 bits, or bool, is 32
+   // bits (ADR 0071), as C extends it.
+   static Type referenceWidth(Type t) {
+     auto i = mlir::dyn_cast<mlir::IntegerType>(t);
+     if (!i || i.getWidth() >= 32)
+       return t;
+     return mlir::IntegerType::get(t.getContext(), 32);
+   }
+
   // Buffers hold scalars, and recursive values (ADR 0047).
   Type element(Type t) {
     Type c = convertType(t);
@@ -456,17 +472,76 @@ class CoreTypes : public mlir::TypeConverter {
 //===----------------------------------------------------------------------===//
 
 // A function reference's address and a call through it (ADR 0071) keep
-// their ops; only the function type they carry changes to machine types.
+// their ops; the function type they carry changes to machine types, in
+// which an integer narrower than 32 bits, or a bool, is 32 bits (see
+// CoreTypes). The function a reference names keeps its own types, so when
+// they differ the reference is to a thunk, `f$ref`, that narrows its
+// arguments, calls `f`, and extends the result as C would.
+bool isSignedValue(Type t) {
+  auto i = mlir::dyn_cast<IntType>(t);
+  return i && reprOf(i).isSigned;
+}
+
+Value widenValue(OpBuilder &b, Location loc, Value v, Type to, bool isSigned) {
+  if (v.getType() == to)
+    return v;
+  if (isSigned)
+    return make<mlir::arith::ExtSIOp>(b, loc, to, v);
+  return make<mlir::arith::ExtUIOp>(b, loc, to, v);
+}
+
+Value narrowValue(OpBuilder &b, Location loc, Value v, Type to) {
+  if (v.getType() == to)
+    return v;
+  return make<mlir::arith::TruncIOp>(b, loc, to, v);
+}
+
 struct FunctionConstantLowering
     : mlir::OpConversionPattern<mlir::func::ConstantOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
   matchAndRewrite(mlir::func::ConstantOp op, OpAdaptor,
                   mlir::ConversionPatternRewriter &rw) const override {
-    Type t = getTypeConverter()->convertType(op.getType());
-    if (!t)
+    auto pia = mlir::cast<mlir::FunctionType>(op.getType());
+    auto wide = mlir::dyn_cast_or_null<mlir::FunctionType>(
+        getTypeConverter()->convertType(pia));
+    if (!wide)
       return mlir::failure();
-    rw.replaceOpWithNewOp<mlir::func::ConstantOp>(op, t, op.getValueAttr());
+    llvm::SmallVector<Type> inputs, results;
+    if (mlir::failed(
+            getTypeConverter()->convertTypes(pia.getInputs(), inputs)) ||
+        mlir::failed(
+            getTypeConverter()->convertTypes(pia.getResults(), results)))
+      return mlir::failure();
+    auto own = mlir::FunctionType::get(op.getContext(), inputs, results);
+    if (own == wide) {
+      rw.replaceOpWithNewOp<mlir::func::ConstantOp>(op, wide,
+                                                    op.getValueAttr());
+      return mlir::success();
+    }
+    auto module = op->getParentOfType<mlir::ModuleOp>();
+    std::string name = (op.getValue() + "$ref").str();
+    if (!module.lookupSymbol(name)) {
+      OpBuilder::InsertionGuard guard(rw);
+      rw.setInsertionPointToEnd(module.getBody());
+      Location loc = op.getLoc();
+      auto thunk = make<mlir::func::FuncOp>(rw, loc, name, wide);
+      thunk.setPrivate();
+      mlir::Block *body = thunk.addEntryBlock();
+      rw.setInsertionPointToStart(body);
+      llvm::SmallVector<Value> args;
+      for (auto [a, t] : llvm::zip_equal(body->getArguments(), inputs))
+        args.push_back(narrowValue(rw, loc, a, t));
+      auto call =
+          make<mlir::func::CallOp>(rw, loc, op.getValue(), results, args);
+      llvm::SmallVector<Value> rets;
+      for (auto [i, r] : llvm::enumerate(call.getResults()))
+        rets.push_back(widenValue(rw, loc, r, wide.getResult(i),
+                                  isSignedValue(pia.getResult(i))));
+      make<mlir::func::ReturnOp>(rw, loc, rets);
+    }
+    rw.replaceOpWithNewOp<mlir::func::ConstantOp>(
+        op, wide, mlir::FlatSymbolRefAttr::get(op.getContext(), name));
     return mlir::success();
   }
 };
@@ -477,8 +552,21 @@ struct CallIndirectLowering
   LogicalResult
   matchAndRewrite(mlir::func::CallIndirectOp op, OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<mlir::func::CallIndirectOp>(
-        op, adaptor.getCallee(), adaptor.getCalleeOperands());
+    auto pia = mlir::cast<mlir::FunctionType>(op.getCallee().getType());
+    auto wide = mlir::cast<mlir::FunctionType>(adaptor.getCallee().getType());
+    Location loc = op.getLoc();
+    llvm::SmallVector<Value> args;
+    for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands()))
+      args.push_back(widenValue(rw, loc, a, wide.getInput(i),
+                                isSignedValue(pia.getInput(i))));
+    auto call =
+        make<mlir::func::CallIndirectOp>(rw, loc, adaptor.getCallee(), args);
+    llvm::SmallVector<Value> results;
+    for (auto [i, r] : llvm::enumerate(call.getResults())) {
+      Type own = getTypeConverter()->convertType(pia.getResult(i));
+      results.push_back(narrowValue(rw, loc, r, own));
+    }
+    rw.replaceOp(op, results);
     return mlir::success();
   }
 };
@@ -2727,6 +2815,7 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
     module.walk([](mlir::Operation *op) {
       op->removeAttr("pia.extern");
       op->removeAttr("pia.unsafe");
+      op->removeAttr("pia.trusted_references");
     });
   }
   mlir::ConversionTarget target(*ctx);
@@ -2834,6 +2923,11 @@ void cArgTypes(Type t, mlir::MLIRContext *ctx, llvm::SmallVectorImpl<Type> &out)
   }
   if (mlir::isa<mlir::IndexType>(t)) {
     out.push_back(mlir::IntegerType::get(ctx, 64));
+    return;
+  }
+  // A function reference is a C function pointer (ADR 0071).
+  if (mlir::isa<mlir::FunctionType>(t)) {
+    out.push_back(mlir::LLVM::LLVMPointerType::get(ctx));
     return;
   }
   out.push_back(t);
@@ -3036,8 +3130,10 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
       llvm::SmallVector<Type, 1> c;
       cArgTypes(t, ctx, c);
       // An address is 64 bits on both targets (ADR 0049).
-      unsigned width =
-          e.resultOneAddress[i] >= 0 ? 64 : c[0].getIntOrFloatBitWidth();
+      unsigned width = e.resultOneAddress[i] >= 0 ||
+                               mlir::isa<mlir::LLVM::LLVMPointerType>(c[0])
+                           ? 64
+                           : c[0].getIntOrFloatBitWidth();
       unsigned size = width <= 8 ? 1 : width / 8;
       offset = (offset + size - 1) / size * size;
       Value field = cResult(i);
@@ -3104,6 +3200,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
     }
     if (exported) f->removeAttr(PiaDialect::getExportAttrName());
     f->removeAttr(PiaDialect::getAbiCAttrName());
+    f->removeAttr("pia.trusted_references");
     if (exportsOnly && !exported && f.isPublic() && !f.isExternal())
       f.setPrivate();
     for (unsigned i = 0; i < f.getNumArguments(); ++i) {
