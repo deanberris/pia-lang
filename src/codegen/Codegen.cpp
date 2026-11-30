@@ -424,11 +424,17 @@ class CoreTypes : public mlir::TypeConverter {
       if (mlir::failed(convertTypes(t.getInputs(), inputs)) ||
           mlir::failed(convertTypes(t.getResults(), results)))
         return std::nullopt;
-      for (Type &u : inputs)
-        u = referenceWidth(u);
+      llvm::SmallVector<Type> wide;
+      for (Type u : inputs) {
+        wide.push_back(referenceWidth(u));
+        // A slice is its first element's address and its length.
+        if (auto m = mlir::dyn_cast<mlir::MemRefType>(u);
+            m && m.isDynamicDim(0))
+          wide.push_back(mlir::IntegerType::get(t.getContext(), 64));
+      }
       for (Type &u : results)
         u = referenceWidth(u);
-      return mlir::FunctionType::get(t.getContext(), inputs, results);
+      return mlir::FunctionType::get(t.getContext(), wide, results);
     });
     auto cast = [](OpBuilder &b, Type t, mlir::ValueRange in,
                    Location loc) -> Value {
@@ -597,8 +603,19 @@ struct FunctionConstantLowering
       mlir::Block *body = thunk.addEntryBlock();
       rw.setInsertionPointToStart(body);
       llvm::SmallVector<Value> args;
-      for (auto [a, t] : llvm::zip_equal(body->getArguments(), inputs))
+      unsigned k = 0;
+      for (Type t : inputs) {
+        Value a = body->getArgument(k++);
+        // A slice came as its address and its length.
+        if (auto m = mlir::dyn_cast<mlir::MemRefType>(t);
+            m && m.isDynamicDim(0)) {
+          Value n = make<mlir::arith::IndexCastOp>(rw, loc, rw.getIndexType(),
+                                                   body->getArgument(k++));
+          args.push_back(sliceAt(rw, loc, m, a, n));
+          continue;
+        }
         args.push_back(ownArg(rw, loc, a, t));
+      }
       auto call =
           make<mlir::func::CallOp>(rw, loc, op.getValue(), results, args);
       llvm::SmallVector<Value> rets;
@@ -623,9 +640,17 @@ struct CallIndirectLowering
     auto wide = mlir::cast<mlir::FunctionType>(adaptor.getCallee().getType());
     Location loc = op.getLoc();
     llvm::SmallVector<Value> args;
-    for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands()))
-      args.push_back(referenceArg(rw, loc, a, wide.getInput(i),
+    unsigned k = 0;
+    for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands())) {
+      args.push_back(referenceArg(rw, loc, a, wide.getInput(k++),
                                   isSignedValue(pia.getInput(i))));
+      // A slice passes its length after its address.
+      if (auto m = mlir::dyn_cast<mlir::MemRefType>(a.getType());
+          m && m.isDynamicDim(0))
+        args.push_back(make<mlir::arith::IndexCastOp>(
+            rw, loc, wide.getInput(k++),
+            make<mlir::memref::DimOp>(rw, loc, a, 0)));
+    }
     auto call =
         make<mlir::func::CallIndirectOp>(rw, loc, adaptor.getCallee(), args);
     llvm::SmallVector<Value> results;
@@ -1392,6 +1417,97 @@ struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
     }
     storeWords(rw, loc, slot, *words);
     rw.replaceOp(op, make<mlir::LLVM::PtrToIntOp>(rw, loc, i64, slot));
+    return mlir::success();
+  }
+};
+
+// A stored function reference as a borrowed reference's second word,
+// and back (ADR 0071, section 4): its address.
+struct ReferenceEnvLowering : mlir::OpConversionPattern<ReferenceEnvOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ReferenceEnvOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value v = make<mlir::UnrealizedConversionCastOp>(rw, op.getLoc(), ptr,
+                                                     adaptor.getReference())
+                  .getResult(0);
+    rw.replaceOp(
+        op, make<mlir::LLVM::PtrToIntOp>(rw, op.getLoc(), rw.getI64Type(), v));
+    return mlir::success();
+  }
+};
+
+struct EnvReferenceLowering : mlir::OpConversionPattern<EnvReferenceOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(EnvReferenceOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Type want = getTypeConverter()->convertType(op.getType());
+    if (!want || !mlir::isa<mlir::FunctionType>(want))
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value v =
+        make<mlir::LLVM::IntToPtrOp>(rw, op.getLoc(), ptr, adaptor.getEnv());
+    rw.replaceOp(
+        op, make<mlir::UnrealizedConversionCastOp>(rw, op.getLoc(), want, v)
+                .getResult(0));
+    return mlir::success();
+  }
+};
+
+// An `option` of a function reference at a C call (ADR 0071, amendment
+// of 2026-11-28): one address, `NULL` for the constructor without one.
+struct ToOneAddressLowering : mlir::OpConversionPattern<ToOneAddressOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ToOneAddressOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    Type want = getTypeConverter()->convertType(op.getType());
+    Value tag = adaptor.getTag();
+    auto tt = mlir::dyn_cast<mlir::IntegerType>(tag.getType());
+    if (!want || !tt)
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value ref = make<mlir::UnrealizedConversionCastOp>(rw, loc, ptr,
+                                                       adaptor.getReference())
+                    .getResult(0);
+    Value some = make<mlir::arith::ConstantOp>(
+        rw, loc, rw.getIntegerAttr(tt, op.getSome()));
+    Value is = make<mlir::arith::CmpIOp>(
+        rw, loc, mlir::arith::CmpIPredicate::eq, tag, some);
+    Value null = make<mlir::LLVM::ZeroOp>(rw, loc, ptr);
+    Value v = make<mlir::LLVM::SelectOp>(rw, loc, is, ref, null);
+    rw.replaceOp(
+        op,
+        make<mlir::UnrealizedConversionCastOp>(rw, loc, want, v).getResult(0));
+    return mlir::success();
+  }
+};
+
+struct FromOneAddressLowering : mlir::OpConversionPattern<FromOneAddressOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(FromOneAddressOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    auto tt = mlir::dyn_cast_or_null<mlir::IntegerType>(
+        getTypeConverter()->convertType(op.getType()));
+    if (!tt)
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value ref = make<mlir::UnrealizedConversionCastOp>(rw, loc, ptr,
+                                                       adaptor.getReference())
+                    .getResult(0);
+    Value null = make<mlir::LLVM::ZeroOp>(rw, loc, ptr);
+    Value isNull = make<mlir::LLVM::ICmpOp>(
+        rw, loc, mlir::LLVM::ICmpPredicate::eq, ref, null);
+    Value none = make<mlir::arith::ConstantOp>(
+        rw, loc, rw.getIntegerAttr(tt, op.getNone()));
+    Value some = make<mlir::arith::ConstantOp>(
+        rw, loc, rw.getIntegerAttr(tt, op.getSome()));
+    rw.replaceOp(op, make<mlir::arith::SelectOp>(rw, loc, isNull, none, some));
     return mlir::success();
   }
 };
@@ -3372,9 +3488,10 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       AbortLowering, ConstArrayLowering, EmbedLowering, ForeignLowering,
       RecMakeLowering, RecTagLowering, RecPayloadLowering,
       FunctionConstantLowering, CallIndirectLowering, ClosureEnvLowering,
-      ClosureUnpackLowering, ClosureStoreLowering, BoxPackLowering,
-      BoxCallLowering, BoxDropLowering, BoxHoldsLowering, BoxUnpackLowering,
-      BoxEmptyLowering, BoxGiveLowering>(types, ctx);
+      ClosureUnpackLowering, ClosureStoreLowering, ReferenceEnvLowering,
+      EnvReferenceLowering, ToOneAddressLowering, FromOneAddressLowering,
+      BoxPackLowering, BoxCallLowering, BoxDropLowering, BoxHoldsLowering,
+      BoxUnpackLowering, BoxEmptyLowering, BoxGiveLowering>(types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,
@@ -3770,6 +3887,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
       }
       e.noC = true;
     }
+    // Where every function gets an entry, as in the REPL, one that returns
+    // a buffer, such as a box's `take`, has no C type yet; Pia code still
+    // calls it, by its internal name.
+    if (!exportsOnly && llvm::any_of(f.getFunctionType().getResults(),
+                                     llvm::IsaPred<mlir::MemRefType>))
+      e.noC = true;
     if (mlir::failed(mlir::SymbolTable::replaceAllSymbolUses(
             f, mlir::StringAttr::get(ctx, e.internal), module)))
       return mlir::failure();
