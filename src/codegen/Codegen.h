@@ -36,6 +36,11 @@ inline constexpr const char *kAppleSiliconCpu = "apple-m1";
 inline constexpr const char *kLinuxX86Triple = "x86_64-unknown-linux-gnu";
 inline constexpr const char *kLinuxX86Cpu = "x86-64-v3";
 
+// The CPU piac is running on, as LLVM names it ("apple-m3", "znver4"), for
+// the default build: one for the machine it runs on (Dean, 2026-11-30).
+// The target's oldest supported CPU when LLVM cannot tell.
+std::string hostCpu();
+
 struct Options {
 #if defined(__x86_64__) && defined(__linux__)
   std::string triple = kLinuxX86Triple;
@@ -86,8 +91,12 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 // name from an `@abi(c)` interface, or mangled with the module's path,
 // `pia$Pixels$blend`. Every other function stays internal. Above
 // `optLevel` 0, the MLIR passes fold, hoist and unroll first.
+//
+// `vectorBits`, the target's vector width (its `Target` model's
+// `vector_bits`), lets a lowering's linalg ops be vectorised in MLIR
+// (src/codegen/Vectorize.h); 0 leaves them to become loops.
 mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly = false,
-                                unsigned optLevel = 3);
+                                unsigned optLevel = 3, unsigned vectorBits = 0);
 
 // Translates to LLVM IR for the target and, with `optimise`, optimises
 // it. Returns null and sets `error` on failure.

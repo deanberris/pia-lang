@@ -1084,8 +1084,15 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     return 0;
   }
   // Only what a module exports gets a C entry point (ADR 0039).
+  // At -O1 and above, a lowering's linalg ops are vectorised in MLIR at the
+  // target's width.
+  unsigned vectorBits = 0;
+  if (options.optLevel > 0)
+    if (std::optional<int64_t> bits =
+            pia::irgen::targetModelValue(options.triple, "vector_bits"))
+      vectorBits = unsigned(*bits);
   if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
-                                             options.optLevel)))
+                                             options.optLevel, vectorBits)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;
@@ -1393,6 +1400,7 @@ int main(int argc, char **argv) {
   long long costlyGoal = -1;  // -1: 10% of the rlimit
 #ifndef PIA_NO_MLIR
   pia::codegen::Options cg;
+  bool namedMachine = false; // --target or --cpu
 #endif
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -1427,12 +1435,14 @@ int main(int argc, char **argv) {
     } else if (arg == "-o" && i + 1 < argc)
       output = argv[++i];
 #ifndef PIA_NO_MLIR
-    else if (arg.rfind("--target=", 0) == 0)
+    else if (arg.rfind("--target=", 0) == 0) {
       cg.triple = arg.substr(9);
-    else if (arg.rfind("--cpu=", 0) == 0)
+      namedMachine = true;
+    } else if (arg.rfind("--cpu=", 0) == 0) {
       cg.cpu = arg.substr(6);
-    else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
-             arg[2] <= '3')
+      namedMachine = true;
+    } else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
+               arg[2] <= '3')
       cg.optLevel = arg[2] - '0';
 #endif
     else if (arg.rfind("--allow-unproved=", 0) == 0) {
@@ -1588,6 +1598,11 @@ int main(int argc, char **argv) {
   if (literate && contracts) return usage();
   // Only Apple targets have a GPU backend, Metal; on any other a placed
   // spread is the error Gpu_unavailable (ADR 0068, section 5).
+  // With no --target or --cpu, piac builds for the machine it runs on, as
+  // people expect; naming a target or a CPU is how to cross-compile or
+  // build for an older machine (Dean, 2026-11-30).
+  if (!namedMachine)
+    cg.cpu = pia::codegen::hostCpu();
   pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
                  mode == "--emit=asm" || mode == "--emit=obj" ||

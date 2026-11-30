@@ -12,6 +12,7 @@
 
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
+#include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -927,6 +928,9 @@ void addLoweringPasses(mlir::OpPassManager &pm) {
   // `vector` values of library types (ADR 0087) become LLVM's fixed
   // vectors, which instruction selection maps to NEON and AVX2.
   pm.addPass(mlir::createConvertVectorToLLVMPass());
+  // The padding value of a vectorised linalg op's reads (Vectorize.h),
+  // never read since every read is in bounds.
+  pm.addPass(mlir::createUBToLLVMConversionPass());
 }
 
 } // namespace pia::codegen
