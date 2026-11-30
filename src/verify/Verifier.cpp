@@ -3495,20 +3495,9 @@ class Encoder {
       }
       Value x = create<mlir::smt::ArraySelectOp>(sort, arr, at);
       if (auto it = mlir::dyn_cast<IntType>(ld.getType());
-          it && clampLoads_ && &arrays != &arrays_) {
-        if (quantifierDepth_ == clampDepth_) {
-          loadRanges_.push_back(inRange(x, it));
-        } else if (Value len = lengths.lookup(root)) {
-          // Under a quantifier the read names a bound variable, so its
-          // range is a hypothesis of that quantifier, and only where the
-          // index is in the buffer: a callee's contract at the element,
-          // as `identical xs.[m] (old (xs.[m]))` needs, is claimed only
-          // for arguments in its parameters' types (argsInRange).
-          using P = mlir::smt::BVCmpPredicate;
-          define(implies(andOf(cmp(P::sle, bv(0), at), cmp(P::slt, at, len)),
-                         inRange(x, it)));
-        }
-      }
+          it && clampLoads_ && quantifierDepth_ == clampDepth_ &&
+          &arrays != &arrays_)
+        loadRanges_.push_back(inRange(x, it));
       out.push_back(x);
       return true;
     }
@@ -3883,11 +3872,9 @@ class Encoder {
   // A loop invariant to prove on entry. Its loads are terms of their own,
   // with no range fact as a load in code has, so the goal assumes each
   // element it reads is in its type's range, as any buffer a program can
-  // hold is: `wave.[0] >= 0` holds for a [u32]. Outside quantifiers the
-  // range is a hypothesis of the goal; under one it is a hypothesis of the
-  // quantifier, for an index in the buffer (the LoadOp case of demand).
-  // The goal gains facts and loses none, so no invariant that proved
-  // stops proving. After an iteration
+  // hold is: `wave.[0] >= 0` holds for a [u32]. Only outside quantifiers,
+  // where the read names no bound variable; the goal gains facts and loses
+  // none, so no invariant that proved stops proving. After an iteration
   // the invariant assumed before it already bounds what it reads, and the
   // extra facts made those goals cost more (Huffman.pia, +46%).
   bool clampLoads_ = false;
@@ -5371,9 +5358,13 @@ class Encoder {
         // An argument the spec body computed, `k - 1`, is exact, and may
         // be outside the parameter's type; a parameter, a load or a
         // constant is not.
-        if (Operation *def = actual.getDefiningOp())
-          if (!mlir::isa<LoadOp>(def) && !def->hasTrait<mlir::OpTrait::ConstantLike>())
-            args.computed.insert(formal);
+        // `old` of one of those is the same value as it was on entry.
+        Operation *def = actual.getDefiningOp();
+        while (auto o = mlir::dyn_cast_or_null<contract::OldOp>(def))
+          def = o.getOperand().getDefiningOp();
+        if (def && !mlir::isa<LoadOp>(def) &&
+            !def->hasTrait<mlir::OpTrait::ConstantLike>())
+          args.computed.insert(formal);
       }
     }
     return specCall(callee, k, args);
