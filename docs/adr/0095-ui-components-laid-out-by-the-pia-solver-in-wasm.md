@@ -92,10 +92,13 @@ Writing boxes by hand is verbose, so components are written in a small language 
 5. **The component DSL**, and the tutorial site's own components rebuilt with it.
 6. **The demo** (0.5.x): a page of components that lays out correctly at every width, proved, with the solver's time per layout and per resize published; and the tutorial proving its lessons' goals with the Pia solver where it covers them.
 
+## Decisions
+
+1. **A 0.5.x demo after the SAT demo** (Dean, 2026-11-30). Section 4's solver requirements join ADR 0084's library gates for 0.5.0; the UI demo closes a later 0.5.x. The alternative was its own release after 0.5.
+
 ## Questions for Dean
 
-1. When the UI work lands: as a 0.5.x demo after the SAT demo (recommended), or as its own release after 0.5.
-2. How preferences are written: `@prefer(w)` on an `ensures` clause (recommended), or a library `prefer` term inside a contract.
+1. How preferences are written: `@prefer(w)` on an `ensures` clause (recommended), or a library `prefer` term inside a contract.
 
 ## Consequences
 
