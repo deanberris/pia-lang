@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "src/runtime/metal/metal_shim.h"
+
 int32_t mv_cpu(float *, uint64_t, const float *, uint64_t, const float *,
                uint64_t);
 int32_t mv_gpu(float *, uint64_t, const float *, uint64_t, const float *,
@@ -88,6 +90,8 @@ static int shape(uint64_t rows, uint64_t cols, uint64_t skew) {
   // The time of one product, the best of 20 after the first: a report,
   // not a check.
   double tc = 1e30, tg = 1e30;
+  uint64_t n0, b0, e0, w0, c0, n1, b1, e1, w1, c1;
+  pia_gpu_run_times(&n0, &b0, &e0, &w0, &c0);
   for (int k = 0; k < 20; ++k) {
     double t0 = now_ms();
     time_cpu(cpu, rows, w, rows * cols, x, cols);
@@ -102,6 +106,14 @@ static int shape(uint64_t rows, uint64_t cols, uint64_t skew) {
   printf("%5llu x %-4llu at +%llu: CPU %.3f ms, GPU %.3f ms a product\n",
          (unsigned long long)rows, (unsigned long long)cols,
          (unsigned long long)skew, tc, tg);
+  // Where the shim spent those 20 dispatches, a mean of each part.
+  pia_gpu_run_times(&n1, &b1, &e1, &w1, &c1);
+  double n = (double)(n1 - n0 ? n1 - n0 : 1) * 1e6;
+  printf("%5llu x %-4llu a dispatch: bind %.3f ms, encode %.3f ms, commit "
+         "and wait %.3f ms, copy back %.3f ms\n",
+         (unsigned long long)rows, (unsigned long long)cols,
+         (double)(b1 - b0) / n, (double)(e1 - e0) / n, (double)(w1 - w0) / n,
+         (double)(c1 - c0) / n);
   printf("%5llu x %-4llu %llu rows outside the bound, %llu differ in bits "
          "from the CPU, worst GPU error %.3g of the row's magnitudes (gamma "
          "%.3g)\n",
