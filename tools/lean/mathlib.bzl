@@ -22,12 +22,27 @@ def _mathlib_repository_impl(rctx):
     else:
         fail("Mathlib's prebuilt .olean files are for Linux x86_64 and macOS arm64, not %s %s" % (os_name, arch))
     bin = rctx.path(toolchain).dirname.get_child("bin")
-    env = {"PATH": "%s:%s" % (bin, rctx.os.environ.get("PATH", "/usr/bin:/bin"))}
+    # Git never prompts: a clone GitHub refuses fails at once and is tried
+    # again, rather than asking for a user name no one can type.
+    env = {
+        "PATH": "%s:%s" % (bin, rctx.os.environ.get("PATH", "/usr/bin:/bin")),
+        "GIT_TERMINAL_PROMPT": "0",
+    }
 
+    # Lake clones each package Mathlib depends on from GitHub, which now and
+    # then refuses an anonymous clone (macOS CI, 2026-11-29: "could not read
+    # Username"), so a step is tried up to four times, 10, 20 and 40 seconds
+    # apart. Each try starts from what the last one left, which Lake and git
+    # resume.
     def run(args, what):
-        r = rctx.execute(args, environment = env, timeout = 3600, quiet = False, working_directory = "src")
-        if r.return_code != 0:
-            fail("mathlib_repository: %s failed:\n%s\n%s" % (what, r.stdout, r.stderr))
+        r = None
+        for attempt in range(4):
+            if attempt > 0:
+                rctx.execute(["sleep", str(10 * (1 << (attempt - 1)))])
+            r = rctx.execute(args, environment = env, timeout = 3600, quiet = False, working_directory = "src")
+            if r.return_code == 0:
+                return
+        fail("mathlib_repository: %s failed after 4 tries:\n%s\n%s" % (what, r.stdout, r.stderr))
 
     rctx.file("src/.keep", "")
     run(["git", "init", "-q"], "git init")
