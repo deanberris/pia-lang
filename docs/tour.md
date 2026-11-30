@@ -181,7 +181,7 @@ let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
   V.store ys 0 (V.fma s x y)
 ```
 
-A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. A loop keeps a running vector in a small array, as `tests/std/Inputs/simd_kernels.pia`'s dot product does: each step loads the `[f32; 4]` of partial sums, `fma`s it and stores it back, and LLVM keeps it in one register, because the verifier cannot yet carry a `simd` value round a loop. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
+A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. A loop keeps a running vector in a small array, as `tests/std/Inputs/simd_kernels.pia`'s dot product does: each step loads the `[f32; 4]` of partial sums, `fma`s it and stores it back, and LLVM keeps it in one register, because the verifier cannot yet carry a `simd` value round a loop. Each float op also bounds its lanes' error against real arithmetic, so a kernel's accuracy proof builds on them: a lane of `V.plus a b` is `V.rounded (to_real r) (to_real x + to_real y) (eps t) (tiny t)`, within `eps t * |e| + tiny t` of the exact sum, when it and its operands are finite, and a lane of `V.fma` is `V.fused`, the bound that one rounding and two both meet. These bounds are the same on every target. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
 
 The same holds for many vectors at once. [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is a tiled matrix multiply written by a metaprogram, whose 16 accumulators are one `[f32; 64]` that each step loads from and stores to at a constant offset: a 4 by 16 tile whose inner loop on arm64 is 16 `fmla.4s`, equal bit for bit to the chain of `fmaf` calls it spells out. It puts each `load`, `fma` and `store` in a small function of its own, which keeps `store`'s quantified postconditions out of each other's proofs.
 
@@ -299,6 +299,21 @@ let swap (xs : borrowed inout mutable [u8; 2]) : unit
 ```
 
 `old e` in a postcondition is the value of `e` when the function was called.
+
+A buffer a function may write shares no storage with any other buffer it is given. The function is proved as if each parameter were its own buffer, so every call proves it: two views of one buffer must overlap in no element, and passing the same buffer twice is a failed goal. Codegen relies on it too, and tells LLVM the buffers do not alias, so a loop over them vectorises with no run-time overlap check:
+
+```ocaml
+let add_into (src : [u8]) (dst : inout mutable [u8]) : unit
+  requires len src = len dst
+= for i in 0 .. len dst
+    invariant len dst = len src
+  do dst.[i] <- dst.[i] +| src.[i] done
+
+(* proved: [0, 4) and [4, 8) do not overlap. `add_into xs xs` fails. *)
+let fold_halves (xs : inout mutable [u8]) : unit
+  requires len xs = 8
+= add_into xs.[0 .. 4] xs.[4 .. 8]
+```
 
 ## Records
 

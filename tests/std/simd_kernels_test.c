@@ -2,7 +2,7 @@
 // ADR 0087 step 3) against C loops that round the same way, bit for bit.
 //
 // simd_dot keeps four partial sums, lane j adding xs[4m + j] * ys[4m + j]
-// with one rounding each (fmaf), then adds the lanes in order and the
+// with one rounding each (fmaf; two for --lower=off), then adds the lanes in order and the
 // tail with a separate multiply and add. simd_clamp_scale is
 // min(max(x, 0), 1) * k with IEEE 754-2019's maximum and minimum, so -0.0
 // clamps to +0.0 and a NaN stays NaN. BUILD.bazel compiles this file with
@@ -16,6 +16,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+// `fma` lowers to `math.fma`, one rounding. Its Pia body, which
+// --lower=off compiles (BUILD.bazel defines PIA_BODY), rounds the product
+// and then the sum; both are within the op's contract.
+#ifdef PIA_BODY
+#define FMA(a, b, c) ((a) * (b) + (c))
+#else
+#define FMA(a, b, c) fmaf(a, b, c)
+#endif
 
 float simd_dot(const float *xs, uint64_t nxs, const float *ys, uint64_t nys);
 void simd_clamp_scale(const float *xs, uint64_t nxs, float k, float *dst,
@@ -37,7 +46,7 @@ static float dot(const float *xs, const float *ys, uint64_t n) {
   uint64_t i = 0;
   for (; n - i >= 4; i += 4)
     for (int j = 0; j < 4; ++j)
-      acc[j] = fmaf(xs[i + j], ys[i + j], acc[j]);
+      acc[j] = FMA(xs[i + j], ys[i + j], acc[j]);
   float s = ((acc[0] + acc[1]) + acc[2]) + acc[3];
   for (; i < n; ++i)
     s = s + xs[i] * ys[i];

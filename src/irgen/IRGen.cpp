@@ -217,16 +217,24 @@ bool isArith(const std::string &op) {
 bool isShift(const std::string &op) { return op == "<<" || op == ">>"; }
 
 // Every name assigned with `x <- ...` inside `n`.
-void collectAssigned(const Node &n, std::set<std::string> &out) {
-  if (n.kind == NodeKind::Assign && !n.kids.empty()) {
-    const Node &place = *n.kids[0];
-    if (place.kind == NodeKind::Name) out.insert(place.text);
-    // `p.r <- v` rebinds the record `p`.
-    if (place.kind == NodeKind::Field && !place.kids.empty() &&
-        place.kids[0]->kind == NodeKind::Name)
-      out.insert(place.kids[0]->text);
+void collectAssigned(const Node &root, std::set<std::string> &out) {
+  // Its own stack: an operand can be a chain of thousands of operators.
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node &n = *todo.back();
+    todo.pop_back();
+    if (n.kind == NodeKind::Assign && !n.kids.empty()) {
+      const Node &place = *n.kids[0];
+      if (place.kind == NodeKind::Name)
+        out.insert(place.text);
+      // `p.r <- v` rebinds the record `p`.
+      if (place.kind == NodeKind::Field && !place.kids.empty() &&
+          place.kids[0]->kind == NodeKind::Name)
+        out.insert(place.kids[0]->text);
+    }
+    for (const syntax::NodePtr &k : n.kids)
+      todo.push_back(k.get());
   }
-  for (const syntax::NodePtr &k : n.kids) collectAssigned(*k, out);
 }
 
 // A concrete instantiation of a generic type that carries a `with` theory
@@ -1225,6 +1233,7 @@ class Gen {
       if (auto marks = oneAddresses(sig.params[i].type))
         fn.setArgAttr(i, PiaDialect::getOneAddressAttrName(), marks);
     }
+    markApart(fn, sig);
     if (sig.result && !isUnit(sig.result))
       if (auto marks = oneAddresses(sig.result))
         fn.setResultAttr(0, PiaDialect::getOneAddressAttrName(), marks);
@@ -3417,14 +3426,26 @@ class Gen {
     }
     R l = genExpr(lhs, expected);
     if (!l) return std::nullopt;
-    Type want = isLiteral(rhs) ? litType(l->type) : l->type;
-    if (auto rt = mlir::dyn_cast<RecordType>(l->type))
+    R r = genExpr(rhs, rhsType(*l, rhs, op));
+    if (!r)
+      return std::nullopt;
+    return std::make_pair(*l, *r);
+  }
+
+  // The type the right operand of `op` takes once the left one is `l`:
+  // `l`'s, or, for a literal beside a value of a licensed type, its field's
+  // (ADR 0012), or, for a record whose derive defines `op`, that function's
+  // second parameter's (ADR 0064, section 4).
+  Type rhsType(const TV &l, const Node &rhs, const std::string &op) {
+    Type want = l.type;
+    if (isLiteral(rhs))
+      if (auto lic = floatLicence(l.type))
+        want = lic->field;
+    if (auto rt = mlir::dyn_cast<RecordType>(l.type))
       if (const sema::FuncSig *sig = recordOpSig(op, rt))
         if (sig->params.size() == 2)
           want = sig->params[1].type;
-    R r = genExpr(rhs, want);
-    if (!r) return std::nullopt;
-    return std::make_pair(*l, *r);
+    return want;
   }
 
   // The name of the function an operator on a record calls: `eq_<t>` for
@@ -3584,73 +3605,147 @@ class Gen {
                   boolType()};
       return TV{cmp(l, p, u->first.value, u->second.value), boolType()};
     }
-    if (isArith(op)) {
-      auto ops = genOperands(lhsNode, rhsNode,
-                             mlir::isa_and_nonnull<IntType>(expected) ||
-                                     isExact(expected) || isFloat(expected)
-                                 ? expected
-                                 : Type(),
-                             op);
-      if (!ops) return std::nullopt;
-      if (auto lic = floatLicence(ops->first.type, ops->second.type))
-        return genLicensedArith(n, op, *lic, ops->first, ops->second);
-      if (mlir::isa<RecordType>(ops->first.type) ||
-          mlir::isa<RecordType>(ops->second.type))
-        return genRecordArith(n, op, ops->first, ops->second);
-      if (isFloat(ops->first.type) || isFloat(ops->second.type))
-        return genFloatArith(n, op, ops->first, ops->second);
-      if (isExact(ops->first.type) || isExact(ops->second.type))
-        return genExactArith(n, op, ops->first, ops->second, lhsNode,
-                             rhsNode);
-      // A spec function's `int` result, or another exact context, takes
-      // the exact value: `b * 16` with a range-typed `b` cannot overflow.
-      if (isExact(expected) &&
-          (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") &&
-          mlir::isa<IntType>(ops->first.type) &&
-          mlir::isa<IntType>(ops->second.type)) {
-        R l2 = coerce(ops->first, expected, lhsNode);
-        if (!l2) return std::nullopt;
-        return genExactArith(n, op, *l2, ops->second, lhsNode, rhsNode);
-      }
-      // Arithmetic happens at the join of the operand types and, when the
-      // context expects a wider integer, at that type: `dst.[i] <- src.[i] * 3`
-      // with u8 `src` and u16 `dst` multiplies at u16.
-      TV lhs = ops->first, rhs = ops->second;
-      // A shift happens at the type of the value shifted, widened to what
-      // the context expects; the amount keeps its own type.
-      if (isShift(op)) return genShift(n, op, lhs, rhs, lhsNode, expected);
-      if (auto want = mlir::dyn_cast_or_null<IntType>(expected)) {
-        auto lt = mlir::dyn_cast<IntType>(lhs.type);
-        auto rt = mlir::dyn_cast<IntType>(rhs.type);
-        if (lt && rt) {
-          IntType j = join(join(lt, rt), want);
-          R l2 = coerce(lhs, j, lhsNode);
-          R r2 = coerce(rhs, j, rhsNode);
-          if (!l2 || !r2) return std::nullopt;
-          lhs = *l2;
-          rhs = *r2;
-        }
-      }
-      auto u = unify(lhs, rhs, n, op, lhsNode, rhsNode);
-      if (!u) return std::nullopt;
-      Value a = u->first.value, c = u->second.value;
-      Type t = u->first.type;
-      Location l = loc(n);
-      OverflowMode m =
-          op == "+|" || op == "-|" ? OverflowMode::saturate : overflow_;
-      auto mode = OverflowModeAttr::get(&ctx_, m);
-      Value v;
-      if (op == "+" || op == "+|") v = create<AddOp>(l, t, a, c, mode);
-      else if (op == "-" || op == "-|") v = create<SubOp>(l, t, a, c, mode);
-      else if (op == "*") v = create<MulOp>(l, t, a, c, mode);
-      else if (op == "/") v = create<DivOp>(l, t, a, c, mode);
-      else if (op == "&") v = create<BAndOp>(l, t, a, c, mode);
-      else if (op == "|") v = create<BOrOp>(l, t, a, c, mode);
-      else if (op == "^") v = create<BXorOp>(l, t, a, c, mode);
-      else v = create<RemOp>(l, t, a, c, mode);
-      return TV{v, t};
-    }
+    if (isArith(op))
+      return genArithChain(n, op, lhsNode, rhsNode, expected);
     return fail(n, "the operator '" + op + "' is not supported yet");
+  }
+
+  // The type an arithmetic operator's left operand is generated at.
+  static Type arithOperandType(Type expected) {
+    return mlir::isa_and_nonnull<IntType>(expected) || isExact(expected) ||
+                   isFloat(expected)
+               ? expected
+               : Type();
+  }
+
+  // `x + 1 + 1 + ...`, nested on the left as the parser and a metaprogram's
+  // fold make it. Recursing through genExpr for each left operand took
+  // kilobytes of stack a link and overflowed it at about a thousand (#642),
+  // so the left spine is walked here: the innermost link's operands are
+  // generated as genOperands would, then each link outward takes the value
+  // so far and its right operand, at the types the recursion gave them.
+  R genArithChain(const Node &n, const std::string &op, const Node &lhsNode,
+                  const Node &rhsNode, Type expected) {
+    struct Link {
+      const Node *node;
+      std::string op;
+      const Node *lhs, *rhs;
+      Type expected;
+    };
+    std::vector<Link> spine{{&n, op, &lhsNode, &rhsNode, expected}};
+    for (;;) {
+      const Link &outer = spine.back();
+      Type inner = arithOperandType(outer.expected);
+      // genExpr would generate the left operand as specification here.
+      if (!contract_ && !ghost_ && isSpecScalar(inner))
+        break;
+      auto p = binaryParts(*outer.lhs);
+      if (!p || !isArith(p->op))
+        break;
+      lent_.erase(outer.lhs);
+      writable_.erase(outer.lhs);
+      spine.push_back({outer.lhs, p->op, p->lhs, p->rhs, inner});
+    }
+    const Link &first = spine.back();
+    auto ops = genOperands(*first.lhs, *first.rhs,
+                           arithOperandType(first.expected), first.op);
+    if (!ops)
+      return std::nullopt;
+    R v = genArith(*first.node, first.op, ops->first, ops->second, *first.lhs,
+                   *first.rhs, first.expected);
+    for (size_t i = spine.size() - 1; i-- > 0;) {
+      if (!v)
+        return v;
+      // What genExpr does on the way out of the link below.
+      const Node &below = *spine[i + 1].node;
+      if (!contract_ && !ghost_ && isSpecScalar(v->type))
+        return fail(below, "this expression has " + specOnlyMessage(v->type) +
+                               "; code can only store it in a spec-only "
+                               "place, such as a field, local or parameter "
+                               "of that type (ADR 0041)");
+      noteLenders(below, *v);
+      const Link &link = spine[i];
+      R r = genExpr(*link.rhs, rhsType(*v, *link.rhs, link.op));
+      if (!r)
+        return r;
+      v = genArith(*link.node, link.op, *v, *r, *link.lhs, *link.rhs,
+                   link.expected);
+    }
+    return v;
+  }
+
+  // An arithmetic operator on its operands, generated.
+  R genArith(const Node &n, const std::string &op, TV first, TV second,
+             const Node &lhsNode, const Node &rhsNode, Type expected) {
+    auto ops = std::make_optional(std::make_pair(first, second));
+    if (auto lic = floatLicence(ops->first.type, ops->second.type))
+      return genLicensedArith(n, op, *lic, ops->first, ops->second);
+    if (mlir::isa<RecordType>(ops->first.type) ||
+        mlir::isa<RecordType>(ops->second.type))
+      return genRecordArith(n, op, ops->first, ops->second);
+    if (isFloat(ops->first.type) || isFloat(ops->second.type))
+      return genFloatArith(n, op, ops->first, ops->second);
+    if (isExact(ops->first.type) || isExact(ops->second.type))
+      return genExactArith(n, op, ops->first, ops->second, lhsNode, rhsNode);
+    // A spec function's `int` result, or another exact context, takes
+    // the exact value: `b * 16` with a range-typed `b` cannot overflow.
+    if (isExact(expected) &&
+        (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") &&
+        mlir::isa<IntType>(ops->first.type) &&
+        mlir::isa<IntType>(ops->second.type)) {
+      R l2 = coerce(ops->first, expected, lhsNode);
+      if (!l2)
+        return std::nullopt;
+      return genExactArith(n, op, *l2, ops->second, lhsNode, rhsNode);
+    }
+    // Arithmetic happens at the join of the operand types and, when the
+    // context expects a wider integer, at that type: `dst.[i] <- src.[i] * 3`
+    // with u8 `src` and u16 `dst` multiplies at u16.
+    TV lhs = ops->first, rhs = ops->second;
+    // A shift happens at the type of the value shifted, widened to what
+    // the context expects; the amount keeps its own type.
+    if (isShift(op))
+      return genShift(n, op, lhs, rhs, lhsNode, expected);
+    if (auto want = mlir::dyn_cast_or_null<IntType>(expected)) {
+      auto lt = mlir::dyn_cast<IntType>(lhs.type);
+      auto rt = mlir::dyn_cast<IntType>(rhs.type);
+      if (lt && rt) {
+        IntType j = join(join(lt, rt), want);
+        R l2 = coerce(lhs, j, lhsNode);
+        R r2 = coerce(rhs, j, rhsNode);
+        if (!l2 || !r2)
+          return std::nullopt;
+        lhs = *l2;
+        rhs = *r2;
+      }
+    }
+    auto u = unify(lhs, rhs, n, op, lhsNode, rhsNode);
+    if (!u)
+      return std::nullopt;
+    Value a = u->first.value, c = u->second.value;
+    Type t = u->first.type;
+    Location l = loc(n);
+    OverflowMode m =
+        op == "+|" || op == "-|" ? OverflowMode::saturate : overflow_;
+    auto mode = OverflowModeAttr::get(&ctx_, m);
+    Value v;
+    if (op == "+" || op == "+|")
+      v = create<AddOp>(l, t, a, c, mode);
+    else if (op == "-" || op == "-|")
+      v = create<SubOp>(l, t, a, c, mode);
+    else if (op == "*")
+      v = create<MulOp>(l, t, a, c, mode);
+    else if (op == "/")
+      v = create<DivOp>(l, t, a, c, mode);
+    else if (op == "&")
+      v = create<BAndOp>(l, t, a, c, mode);
+    else if (op == "|")
+      v = create<BOrOp>(l, t, a, c, mode);
+    else if (op == "^")
+      v = create<BXorOp>(l, t, a, c, mode);
+    else
+      v = create<RemOp>(l, t, a, c, mode);
+    return TV{v, t};
   }
 
   // --- floats (M11; ADR 0004, ADR 0012) ----------------------------------
@@ -5099,47 +5194,52 @@ class Gen {
     return r;
   }
 
-  // The operands of `m` when it is `l op r` and generating it would reach
-  // genLogic with `op` and nothing else on the way: the infix form, or the
-  // core builtin a quote or the parser wrote (`and l r`), when no local,
-  // overload, imported function or constructor of that name takes the
-  // call first (see genApply).
-  std::optional<std::pair<const Node *, const Node *>>
-  logicOperands(const Node &m, const std::string &op) {
+  // `m` as `l op r`, when generating it would reach genBinary with `op` and
+  // nothing else on the way: the infix form, or the core builtin a quote or
+  // the parser wrote (`and l r`), when no local, overload, imported
+  // function or constructor of that name takes the call first (see
+  // genApply), and genExpr has nothing to do for it first.
+  struct BinaryParts {
+    std::string op;
+    const Node *lhs, *rhs;
+  };
+  std::optional<BinaryParts> binaryParts(const Node &m) {
     if (unmoveAt_.count(&m) || (spread_ && spread_->compounds.count(&m)) ||
         (!frames_.empty() && frames_.back().tails.count(&m)))
       return std::nullopt;
-    if (m.kind == NodeKind::Binary && m.text == op && m.kids.size() == 2)
-      return std::make_pair(m.kids[0].get(), m.kids[1].get());
+    if (m.kind == NodeKind::Binary && m.kids.size() == 2)
+      return BinaryParts{m.text, m.kids[0].get(), m.kids[1].get()};
     if (m.kind != NodeKind::Apply || !m.flags.empty() || m.kids.size() != 3 ||
         m.kids[0]->kind != NodeKind::Name)
       return std::nullopt;
     const Node &f = *m.kids[0];
     const char *o = builtinOperator(f.text);
-    if (!o || op != o)
+    if (!o)
       return std::nullopt;
     if (f.flags != "prelude" &&
         (!f.flags.empty() || lookup(f.text) || !overloadSet(f.text).empty() ||
          findHof(f.text) != hofs_.end() || collectiveSig(f.text) ||
          types_.isCtorName(f.text) || isAtomicBuiltin(f.text)))
       return std::nullopt;
-    return std::make_pair(m.kids[1].get(), m.kids[2].get());
+    return BinaryParts{o, m.kids[1].get(), m.kids[2].get()};
   }
 
-  // `&&` and `||` in a contract, where they are plain `arith` logic. A
-  // metaprogram can write a chain of thousands of them, such as a litmus
-  // test's conjunction of its consistency facts (src/syntax/Prelude.cpp),
-  // nested on the left. Recursing through genExpr for each one takes
-  // kilobytes of stack a link and overflowed it (#642), so the left spine
-  // is walked here, a loop, and only the right operands recurse.
+  // `m`'s operands when it is `l op r` (binaryParts).
+  std::optional<std::pair<const Node *, const Node *>>
+  logicOperands(const Node &m, const std::string &op) {
+    auto p = binaryParts(m);
+    if (!p || p->op != op)
+      return std::nullopt;
+    return std::make_pair(p->lhs, p->rhs);
+  }
+
+  // A chain of one of `&&` and `||`, such as a metaprogram's conjunction of
+  // thousands of facts (a litmus test's, src/syntax/Prelude.cpp) or the
+  // parser's `a && b && c`, nested on the right. Recursing through genExpr
+  // took kilobytes of stack a link and overflowed it (#642), so the links
+  // are walked with explicit stacks instead.
   R genLogicChain(const Node &n, const std::string &op, const Node &lhsNode,
                   const Node &rhsNode) {
-    struct Link {
-      const Node *node, *lhs, *rhs;
-    };
-    std::vector<Link> spine{{&n, &lhsNode, &rhsNode}};
-    while (auto inner = logicOperands(*spine.back().lhs, op))
-      spine.push_back({spine.back().lhs, inner->first, inner->second});
     auto operand = [&](const Node &e) -> R {
       R v = genExpr(e, boolType());
       if (!v)
@@ -5149,24 +5249,120 @@ class Gen {
                            typeName(v->type));
       return v;
     };
-    R a = operand(*spine.back().lhs);
+    // What genExpr does on entry, for a link it no longer visits.
+    auto enter = [&](const Node &link) {
+      lent_.erase(&link);
+      writable_.erase(&link);
+    };
+    if (!contract_)
+      return genShortCircuit(n, op, lhsNode, rhsNode, operand, enter);
+    // In a contract they are plain `arith` logic, made in the order and to
+    // the tree the recursion made, so the solver sees the same terms.
+    struct Item {
+      bool combine;
+      const Node *node;
+    };
+    std::vector<Item> todo{{true, &n}, {false, &rhsNode}, {false, &lhsNode}};
+    std::vector<Value> vals;
+    while (!todo.empty()) {
+      Item it = todo.back();
+      todo.pop_back();
+      if (!it.combine) {
+        if (auto inner = logicOperands(*it.node, op)) {
+          enter(*it.node);
+          todo.push_back({true, it.node});
+          todo.push_back({false, inner->second});
+          todo.push_back({false, inner->first});
+          continue;
+        }
+        R v = operand(*it.node);
+        if (!v)
+          return v;
+        vals.push_back(v->value);
+        continue;
+      }
+      Value c = vals.back();
+      vals.pop_back();
+      Value a = vals.back();
+      vals.pop_back();
+      Location l = loc(*it.node);
+      vals.push_back(op == "&&"
+                         ? create<mlir::arith::AndIOp>(l, a, c).getResult()
+                         : create<mlir::arith::OrIOp>(l, a, c).getResult());
+    }
+    return TV{vals.back(), boolType()};
+  }
+
+  // `a && b && c` in code: each operand after the first is evaluated only
+  // when the ones before it leave the result open, so it lowers to one
+  // `scf.if` per operand, in sequence: `t = if a then b else false`, then
+  // `if t then c else false`. That is the same as nesting the ifs, which
+  // the parser's right-nested chain would give, since `&&` and `||` are
+  // associative, but keeps every pass after this one as flat as the source.
+  template <typename Operand, typename Enter>
+  R genShortCircuit(const Node &n, const std::string &op, const Node &lhsNode,
+                    const Node &rhsNode, Operand &operand, Enter &enter) {
+    // The operands in order, each with the link before it.
+    std::vector<std::pair<const Node *, const Node *>> leaves;
+    std::vector<std::pair<const Node *, const Node *>> todo{
+        {&rhsNode, &n}, {&lhsNode, nullptr}};
+    while (!todo.empty()) {
+      auto [e, before] = todo.back();
+      todo.pop_back();
+      if (auto inner = logicOperands(*e, op)) {
+        enter(*e);
+        todo.push_back({inner->second, e});
+        todo.push_back({inner->first, before});
+        continue;
+      }
+      leaves.push_back({e, before});
+    }
+    R a = operand(*leaves[0].first);
     if (!a)
       return a;
-    for (auto it = spine.rbegin(); it != spine.rend(); ++it) {
-      // What genExpr does on entry for the links it no longer visits.
-      if (it->node != &n) {
-        lent_.erase(it->node);
-        writable_.erase(it->node);
+    for (size_t i = 1; i < leaves.size(); ++i) {
+      const Node &rhs = *leaves[i].first;
+      Location l = loc(*leaves[i].second);
+      std::set<std::string> assigned;
+      collectAssigned(rhs, assigned);
+      if (!assigned.empty())
+        return fail(rhs, "an assignment on the right of '" + op +
+                             "' is not supported");
+      // && : if a then rhs else false;  || : if a then true else rhs.
+      bool rhsInThen = op == "&&";
+      auto rhsBlock = std::make_unique<Block>();
+      auto constBlock = std::make_unique<Block>();
+      // What a function with a cost clause spends in the right operand
+      // comes out of the `scf.if` with its value (ADR 0062).
+      std::vector<BindingPtr> spent;
+      for (const Counter &k : costs_)
+        spent.push_back(k.spent);
+      llvm::SmallVector<Value> before = values(spent);
+      {
+        OpBuilder::InsertionGuard guard(b_);
+        b_.setInsertionPointToEnd(rhsBlock.get());
+        R c = operand(rhs);
+        if (!c)
+          return c;
+        llvm::SmallVector<Value> yields{c->value};
+        yields.append(values(spent));
+        create<mlir::scf::YieldOp>(l, yields);
+        setValues(spent, before);
+        b_.setInsertionPointToEnd(constBlock.get());
+        Value k = boolConst(l, op != "&&");
+        yields = {k};
+        yields.append(before.begin(), before.end());
+        create<mlir::scf::YieldOp>(l, yields);
       }
-      R c = operand(*it->rhs);
-      if (!c)
-        return c;
-      Location l = loc(*it->node);
-      Value v =
-          op == "&&"
-              ? create<mlir::arith::AndIOp>(l, a->value, c->value).getResult()
-              : create<mlir::arith::OrIOp>(l, a->value, c->value).getResult();
-      a = TV{v, boolType()};
+      llvm::SmallVector<Type> types{boolType()};
+      for (const BindingPtr &b : spent)
+        types.push_back(b->type);
+      auto ifOp =
+          makeIf(l, types, a->value,
+                 rhsInThen ? std::move(rhsBlock) : std::move(constBlock),
+                 rhsInThen ? std::move(constBlock) : std::move(rhsBlock));
+      setValues(spent, ifOp.getResults().drop_front(1));
+      a = TV{ifOp.getResult(0), boolType()};
     }
     return a;
   }
@@ -5239,7 +5435,7 @@ class Gen {
 
   R genLogic(const Node &n, const std::string &op, const Node &lhsNode,
              const Node &rhsNode) {
-    if (contract_ && (op == "&&" || op == "||"))
+    if (op == "&&" || op == "||")
       return genLogicChain(n, op, lhsNode, rhsNode);
     Location l = loc(n);
     if (contract_ && (op == "&&" || op == "||"))
@@ -5824,6 +6020,200 @@ class Gen {
     return fail(fn, "'" + fn.text + "' is not a function");
   }
 
+  // Lists in `pia.apart` each buffer parameter of `fn` that every call
+  // proves apart from the buffers the callee may write
+  // (checkDisjointArguments), so codegen may say `noalias`. Only where every
+  // call goes through that check and nothing else reaches the buffers during
+  // the call: no parameter is a function, a box or a record, which could write
+  // a buffer or hold two views of one, the function is never called through a
+  // reference, and its signature relates no two parameters.
+  void markApart(mlir::func::FuncOp fn, const sema::FuncSig &sig) {
+    if (references_.count(sig.name) ||
+        fn.getNumArguments() != sig.params.size())
+      return;
+    // Codegen erases spec parameters, which would move the indices.
+    for (const sema::Param &p : sig.params)
+      if (p.spec)
+        return;
+    for (const sema::Param &p : sig.params)
+      if (!p.type ||
+          (!mlir::isa<ArrayType, SliceType>(p.type) &&
+           !mlir::isa<IntType, mlir::FloatType>(p.type) && !isBool(p.type)))
+        return;
+    // The number of parameters first, so that codegen can tell the
+    // indices still mean what they meant here.
+    llvm::SmallVector<int64_t> marked{int64_t(sig.params.size())};
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+      // A buffer of scalars: one of slices holds addresses of storage
+      // that its own `noalias` would not cover (ADR 0048).
+      Type e = elementType(sig.params[i].type);
+      if (!mlir::isa<SliceType, ArrayType>(sig.params[i].type) || !e ||
+          !(mlir::isa<IntType, mlir::FloatType>(e) || isBool(e)))
+        continue;
+      bool alone = true;
+      for (size_t j = 0; j < sig.params.size(); ++j)
+        alone &= j == i || !related(sig.params[i], sig.params[j]);
+      if (alone)
+        marked.push_back(int64_t(i));
+    }
+    if (marked.size() > 1)
+      fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+  }
+
+  // Whether the callee may write through parameter `p`: `out`, `inout` or
+  // `mutable`.
+  static bool mayWriteThrough(const sema::Param &p) {
+    return writes(p) || sema::hasModifier(p.modifiers, "mutable");
+  }
+
+  // Whether a value of type `t` is, or holds, a buffer that a call
+  // passes by reference.
+  bool holdsBuffer(Type t) {
+    return t && (mlir::isa<ArrayType, SliceType>(t) || mayBorrow(t));
+  }
+
+  // The locals and parameters an argument's storage may belong to: its
+  // root name, through fields and indexing, and what any part of it
+  // borrows from. Empty for a fresh value.
+  std::vector<BindingPtr> storageOf(const Node &a) {
+    std::vector<BindingPtr> out = lendersOf(a);
+    const Node *r = &a;
+    while ((r->kind == NodeKind::Field || r->kind == NodeKind::Index) &&
+           !r->kids.empty()) {
+      r = r->kids[0].get();
+      addLenders(out, lendersOf(*r));
+    }
+    if (r->kind == NodeKind::Name && r->flags.empty())
+      if (BindingPtr b = lookup(r->text)) {
+        addLenders(out, {b});
+        addLenders(out, b->lenders);
+      }
+    return out;
+  }
+
+  // A buffer argument as elements [lo, hi) of a buffer that is not itself
+  // a slice of one, in `usize`: `zs.[2 .. 6].[1 .. 3]` is [3, 5) of `zs`.
+  struct Span {
+    Value buffer, lo, hi;
+  };
+  // The buffer a buffer value is a view of, through any number of
+  // slices; null for a value that is not a buffer.
+  static Value bufferOf(Value v) {
+    if (!mlir::isa<ArrayType, SliceType>(v.getType()))
+      return {};
+    while (auto s = v.getDefiningOp<SliceOp>())
+      v = s.getBuffer();
+    return v;
+  }
+
+  Span spanOf(Location l, Value v) {
+    auto usize = [&](Value i) {
+      return create<FromIndexOp>(l, types_.usize(), i).getResult();
+    };
+    auto s = v.getDefiningOp<SliceOp>();
+    if (!s) {
+      Value len = create<LenOp>(l, b_.getIndexType(), v);
+      Value zero = create<mlir::arith::ConstantIndexOp>(l, 0);
+      return Span{v, usize(zero), usize(len)};
+    }
+    Span outer = spanOf(l, s.getBuffer());
+    // The slice's bounds goals make these sums exact.
+    auto wrap = OverflowModeAttr::get(&ctx_, OverflowMode::wrap);
+    Value lo =
+        create<AddOp>(l, types_.usize(), outer.lo, usize(s.getLo()), wrap);
+    Value hi =
+        create<AddOp>(l, types_.usize(), outer.lo, usize(s.getHi()), wrap);
+    return Span{outer.buffer, lo, hi};
+  }
+
+  // Whether two buffer values are one: the same value, or the same field
+  // of one record, as two reads of `a.mem` are.
+  static bool sameStorage(Value a, Value b) {
+    if (a == b)
+      return true;
+    auto fa = a.getDefiningOp<FieldOp>(), fb = b.getDefiningOp<FieldOp>();
+    return fa && fb && fa.getField() == fb.getField() &&
+           sameStorage(fa->getOperand(0), fb->getOperand(0));
+  }
+
+  // Whether the callee's signature says two of its parameters may share
+  // storage, so that its proof already allows for it: one is borrowed
+  // from the other (`borrowed(m)`), or their types name a region in
+  // common (ADR 0042).
+  static bool related(const sema::Param &p, const sema::Param &q) {
+    if (p.lender == q.name || q.lender == p.name)
+      return true;
+    return llvm::any_of(p.regions, [&](const std::string &r) {
+      return llvm::is_contained(q.regions, r);
+    });
+  }
+
+  // The callee is proved with each parameter its own buffer, and code
+  // passes buffers by reference, so an argument it may write must share
+  // no storage with any other buffer argument: otherwise a write through
+  // one changes what the other reads, and the proof says nothing about
+  // the result. Arguments whose storage belongs to different locals and
+  // parameters are apart; two views of one buffer get a goal that they
+  // overlap in no element. This is also what lets codegen tell LLVM that
+  // the parameters do not alias.
+  bool checkDisjointArguments(const Node &n, const sema::FuncSig &sig,
+                              const std::vector<const Node *> &args,
+                              llvm::ArrayRef<Value> operands) {
+    if (args.size() != sig.params.size() || operands.size() != args.size())
+      return true;
+    std::vector<std::optional<std::vector<BindingPtr>>> storage(args.size());
+    auto storageAt = [&](size_t i) -> const std::vector<BindingPtr> & {
+      if (!storage[i])
+        storage[i] = storageOf(*args[i]);
+      return *storage[i];
+    };
+    for (size_t i = 0; i < args.size(); ++i) {
+      if (!mayWriteThrough(sig.params[i]) ||
+          !holdsBuffer(operands[i].getType()))
+        continue;
+      for (size_t j = 0; j < args.size(); ++j) {
+        if (j == i || !holdsBuffer(operands[j].getType()) ||
+            related(sig.params[i], sig.params[j]))
+          continue;
+        // Each pair once, when both may be written.
+        if (j < i && mayWriteThrough(sig.params[j]))
+          continue;
+        std::string what = "the arguments for '" + sig.params[i].name +
+                           "' and '" + sig.params[j].name + "' of '" +
+                           sig.name + "'";
+        Value bx = bufferOf(operands[i]), by = bufferOf(operands[j]);
+        if (!bx || !by || !sameStorage(bx, by)) {
+          const std::vector<BindingPtr> &a = storageAt(i), &b = storageAt(j);
+          // A region in common is an allocator in common, not storage:
+          // two buffers from one arena are apart.
+          if (llvm::none_of(a, [&](const BindingPtr &x) {
+                return !x->region && llvm::is_contained(b, x);
+              }))
+            continue;
+          fail(*args[j], what + " may share storage, and '" +
+                             sig.params[i].name +
+                             "' may be written: pass views of one buffer "
+                             "that do not overlap, as in 'xs.[0 .. k]' and "
+                             "'xs.[k .. n]'");
+          return false;
+        }
+        Location l = loc(*args[j]);
+        Span x = spanOf(l, operands[i]), y = spanOf(l, operands[j]);
+        Value apart =
+            create<mlir::arith::OrIOp>(l, cmp(l, CmpPredicate::le, x.hi, y.lo),
+                                       cmp(l, CmpPredicate::le, y.hi, x.lo));
+        Value empty =
+            create<mlir::arith::OrIOp>(l, cmp(l, CmpPredicate::eq, x.lo, x.hi),
+                                       cmp(l, CmpPredicate::eq, y.lo, y.hi));
+        auto o = create<contract::ObligationOp>(
+            l, contract::ObligationKind::requires_,
+            create<mlir::arith::OrIOp>(l, apart, empty));
+        o->setAttr("pia.claim", b_.getStringAttr(what + " do not overlap"));
+      }
+    }
+    return true;
+  }
+
   R genCall(const Node &n, const sema::FuncSig &sig,
             const std::vector<const Node *> &args,
             const std::vector<std::optional<TV>> *early = nullptr) {
@@ -5999,6 +6389,11 @@ class Gen {
                            typeName(sig.params[i].type) + " = ...'");
       rebind.push_back({b, std::move(path)});
     }
+    if (!contract_ && !ghost_ &&
+        !(sig.item &&
+          (hasFlag(*sig.item, "spec") || hasFlag(*sig.item, "lemma"))) &&
+        !checkDisjointArguments(n, sig, args, operands))
+      return std::nullopt;
     // In a definition check, a requirement's precondition is a goal at
     // each call, which its uninterpreted function cannot raise itself
     // (ADR 0044: an arrow with `requires` proved once).

@@ -1,6 +1,6 @@
 // Runs every Pia.Simd op, through tests/std/Inputs/simd_ops.pia, against
 // the scalar C loop, bit for bit (ADR 0087, step 2): each lane of a vector
-// op rounds as the scalar op does, `fma` rounds once (C's fmaf), `min` and
+// op rounds as the scalar op does, `fma` rounds once (C's fmaf; twice for its body), `min` and
 // `max` are IEEE 754-2019's minimum and maximum, and `sum` adds the lanes
 // in order, lane 0 first.
 
@@ -8,6 +8,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+// `fma` lowers to `math.fma`, one rounding. Its Pia body, which
+// --lower=off compiles (BUILD.bazel defines PIA_BODY), rounds the product
+// and then the sum; both are within the op's contract.
+#ifdef PIA_BODY
+#define FMA(a, b, c) ((a) * (b) + (c))
+#else
+#define FMA(a, b, c) fmaf(a, b, c)
+#endif
 
 void simd_splat(float x, float *d);
 float simd_lanes(const float *a, float x, float *d);
@@ -88,7 +97,7 @@ int main(void) {
         check("over", l, d[12 + l], a[l] / b[l]);
       }
       simd_fma(a, b, c, d);
-      for (int l = 0; l < 4; ++l) check("fma", l, d[l], fmaf(a[l], b[l], c[l]));
+      for (int l = 0; l < 4; ++l) check("fma", l, d[l], FMA(a[l], b[l], c[l]));
       simd_minmax(a, b, d);
       for (int l = 0; l < 4; ++l) {
         check("min", l, d[l], minimum(a[l], b[l]));
