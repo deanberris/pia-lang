@@ -266,21 +266,30 @@ int main(int argc, char **argv) {
   uint8_t *out_text = (uint8_t *)xcalloc(out_text_len, sizeof(uint8_t));
   uint64_t out_counts[2] = {0, 0};
 
+  // A run of one step loads and checks the weights, encodes the prompt and
+  // computes the first token. Timing it apart gives the rate run.c reports,
+  // tokens after the first over the time after the first, as well as the
+  // whole run's.
+#define RUN_STEPS(n) pia_stories_run( \
+      model_bytes, model_len, tok_bytes, tok_len, (const uint8_t *)prompt, \
+      prompt_len, (n), temperature, topp, seed, gpu, ts[0], kMaxTensors, \
+      ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], \
+      p_start, vocab_size, p_stop, p_key, tok_buf, tok_buf_len, at_buf, \
+      at_buf_len, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk, \
+      wk_len, wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2, \
+      w2_len, w3, w3_len, rms_final, rms_final_len, wcls, wcls_len, x, dim, xb, \
+      dim, xb2, dim, hb, hidden_dim, hb2, hidden_dim, q, dim, k, kv_dim, v, \
+      kv_dim, scores, seq_len, probs, seq_len, exp_buf, seq_len, key_cache, \
+      cache_len, value_cache, cache_len, logits, vocab_size, sample_scaled, \
+      vocab_size, sample_probs, vocab_size, sample_exp, vocab_size, sbuf_prob, \
+      vocab_size, sbuf_idx, out_tokens, steps, out_text, out_text_len, \
+      out_counts, 2)
   double t0 = now_seconds();
-  rc = pia_stories_run(
-      model_bytes, model_len, tok_bytes, tok_len, (const uint8_t *)prompt,
-      prompt_len, steps, temperature, topp, seed, gpu, ts[0], kMaxTensors,
-      ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10],
-      p_start, vocab_size, p_stop, p_key, tok_buf, tok_buf_len, at_buf,
-      at_buf_len, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk,
-      wk_len, wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2,
-      w2_len, w3, w3_len, rms_final, rms_final_len, wcls, wcls_len, x, dim, xb,
-      dim, xb2, dim, hb, hidden_dim, hb2, hidden_dim, q, dim, k, kv_dim, v,
-      kv_dim, scores, seq_len, probs, seq_len, exp_buf, seq_len, key_cache,
-      cache_len, value_cache, cache_len, logits, vocab_size, sample_scaled,
-      vocab_size, sample_probs, vocab_size, sample_exp, vocab_size, sbuf_prob,
-      vocab_size, sbuf_idx, out_tokens, steps, out_text, out_text_len,
-      out_counts, 2);
+  rc = steps > 1 ? RUN_STEPS(1) : 0;
+  double t_first = now_seconds();
+  if (rc == 0)
+    rc = RUN_STEPS(steps);
+#undef RUN_STEPS
   double t1 = now_seconds();
 
   if (rc != 0) {
@@ -292,11 +301,21 @@ int main(int argc, char **argv) {
       fwrite(out_text, 1, (size_t)n_bytes, stdout);
     }
     putchar('\n');
-    double elapsed = t1 - t0;
-    if (elapsed > 0.0 && n_tokens > 0) {
-      fprintf(stderr, "achieved tok/s: %.2f (%llu tokens in %.3fs)\n",
-              (double)n_tokens / elapsed, (unsigned long long)n_tokens,
-              elapsed);
+    // The full run took t1 - t_first; one step of it took t_first - t0.
+    double whole = t1 - t_first;
+    double after_first = whole - (t_first - t0);
+    if (n_tokens > 1 && after_first > 0.0) {
+      fprintf(stderr,
+              "achieved tok/s: %.2f (%llu tokens after the first in %.3fs, "
+              "as run.c counts)\n",
+              (double)(n_tokens - 1) / after_first,
+              (unsigned long long)(n_tokens - 1), after_first);
+    }
+    if (whole > 0.0 && n_tokens > 0) {
+      fprintf(stderr,
+              "end to end: %llu tokens in %.3fs, with loading and checking "
+              "the weights\n",
+              (unsigned long long)n_tokens, whole);
     }
   }
 

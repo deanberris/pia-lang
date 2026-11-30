@@ -351,28 +351,38 @@ let sqrt_hs (head_size : int{2..65536}) : f32
 = let s = Pia.Math.sqrt (f32 head_size) in
   if s >= 1.0 && s <= 257.0 then s else 1.0
 
-let lemma score_bound (dot_v : real) (dot_exact : real) (dot_abs_v : real) (hs : real) (bq : real) (bk : real) (scale : real) (res : real) : unit @allow(nonlinear_contract)
+(* 1 / sqrt(head_size), in [0, 1]: each score is multiplied by it, as one
+   rounding, rather than divided by the root, since a division costs
+   several times a multiplication and a score is computed for every head
+   and position. *)
+let inv_sqrt_hs (head_size : int{2..65536}) : f32
+  ensures finite result && 0.0 <= to_real result && to_real result <= 1.0
+= let s = sqrt_hs head_size in
+  let r = 1.0 / s in
+  if r >= 0.0 && r <= 1.0 then r else 1.0
+
+let lemma score_bound (dot_v : real) (dot_exact : real) (dot_abs_v : real) (hs : real) (bq : real) (bk : real) (inv : real) (res : real) : unit @allow(nonlinear_contract)
   requires 2.0 <= hs && hs <= 65536.0 && 0.0 <= bq && 0.0 <= bk
   requires hs * (bq * bk) <= 1.0e28
   requires 0.0 <= dot_abs_v && dot_abs_v <= hs * (bq * bk)
   requires Pia.Float.Error.near dot_exact 0.0 dot_abs_v
   requires Pia.Float.Error.near dot_v dot_exact (Pia.Float.Error.gamma hs * dot_abs_v + 3.0 * hs * tiny f32)
-  requires 1.0 <= scale && scale <= 257.0
-  requires Pia.Float.Error.near res (dot_v / scale) (eps f32 * Pia.Float.Error.rabs (dot_v / scale) + tiny f32)
-  ensures Pia.Float.Error.near (dot_v / scale) 0.0 2.0e28
+  requires 0.0 <= inv && inv <= 1.0
+  requires Pia.Float.Error.near res (dot_v * inv) (eps f32 * Pia.Float.Error.rabs (dot_v * inv) + tiny f32)
+  ensures Pia.Float.Error.near (dot_v * inv) 0.0 2.0e28
   ensures Pia.Float.Error.near res 0.0 1.0e30
 = ()
 
-let score_step (q_h : [f32]) (k_t : [f32]) (scale : f32) (bq : real) (bk : real) : f32 @allow(nonlinear_contract)
+let score_step (q_h : [f32]) (k_t : [f32]) (inv : f32) (bq : real) (bk : real) : f32 @allow(nonlinear_contract)
   requires len q_h = len k_t && 2 <= len q_h && len q_h <= 65536
   requires 0.0 <= bq && 0.0 <= bk && real (len q_h) * (bq * bk) <= 1.0e28
-  requires finite scale && 1.0 <= to_real scale && to_real scale <= 257.0
+  requires finite inv && 0.0 <= to_real inv && to_real inv <= 1.0
   requires forall (i in 0..len q_h). finite q_h.[i] && Pia.Float.Error.near (to_real q_h.[i]) 0.0 bq
   requires forall (i in 0..len k_t). finite k_t.[i] && Pia.Float.Error.near (to_real k_t.[i]) 0.0 bk
   ensures finite result && Pia.Float.Error.near (to_real result) 0.0 1.0e30
 = let s = Pia.Float.Error.dot q_h k_t bq bk (bq * bk) in
-  let r = s / scale in
-  score_bound (to_real s) (Pia.Float.Error.dot_r q_h k_t (len q_h)) (Pia.Float.Error.dot_abs q_h k_t (len q_h)) (real (len q_h)) bq bk (to_real scale) (to_real r);
+  let r = s * inv in
+  score_bound (to_real s) (Pia.Float.Error.dot_r q_h k_t (len q_h)) (Pia.Float.Error.dot_abs q_h k_t (len q_h)) (real (len q_h)) bq bk (to_real inv) (to_real r);
   r
 
 (* For nonnegative weights ps and values bounded by bv, dot_abs <= sum_r * bv. *)
@@ -424,12 +434,12 @@ let weighted_coord (probs : [f32]) (value_cache : [f32]) (pos : usize) (seq_len 
 = let c0 : usize = kv_column kv_h coord seq_len n_kv_heads head_size (len value_cache) in
   weighted_run probs (value_cache.[c0 .. c0 + len probs]) bv
 
-let attend_head (dst : borrowed inout mutable [f32]) (q_off : usize) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q_h : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (kv_h : usize) (n_kv_heads : usize) (head_size : int{2..65536}) (scale : f32) (bq : real) (bk : real) (bv : real) : unit @allow(nonlinear_contract)
+let attend_head (dst : borrowed inout mutable [f32]) (q_off : usize) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q_h : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (kv_h : usize) (n_kv_heads : usize) (head_size : int{2..65536}) (inv : f32) (bq : real) (bk : real) (bv : real) : unit @allow(nonlinear_contract)
   requires kv_layout seq_len n_kv_heads head_size (len key_cache)
   requires len value_cache = len key_cache
   requires kv_h < n_kv_heads && len q_h = head_size && q_off + head_size <= len dst
   requires pos < seq_len && len scores = pos + 1 && len probs = pos + 1 && len exp_buf = pos + 1
-  requires finite scale && 1.0 <= to_real scale && to_real scale <= 257.0
+  requires finite inv && 0.0 <= to_real inv && to_real inv <= 1.0
   requires 0.0 <= bq && 0.0 <= bk && 0.0 <= bv && bv <= 1.0e12
   requires real head_size * (bq * bk) <= 1.0e28
   requires forall (j in 0..q_off). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 (1.1 * bv + 1.0)
@@ -441,7 +451,7 @@ let attend_head (dst : borrowed inout mutable [f32]) (q_off : usize) (scores : b
     invariant forall (j in 0..t). finite scores.[j] && Pia.Float.Error.near (to_real scores.[j]) 0.0 1.0e30
   do
     let base : usize = kv_index t pos seq_len kv_h n_kv_heads head_size (len key_cache) in
-    scores.[t] <- score_step q_h (key_cache.[base .. base + head_size]) scale bq bk
+    scores.[t] <- score_step q_h (key_cache.[base .. base + head_size]) inv bq bk
   done;
   Pia.Float.Nn.softmax probs exp_buf scores;
   for i in 0..len q_h
@@ -451,13 +461,13 @@ let attend_head (dst : borrowed inout mutable [f32]) (q_off : usize) (scores : b
   done
 
 (* Linear outer head loop: uses opaque layout predicates and integer helpers. *)
-let gqa_heads (dst : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (n_heads : int{1..65536}) (n_kv_heads : usize) (kv_mul : usize) (head_size : int{2..65536}) (scale : f32) (bq : real) (bk : real) (bv : real) : unit @allow(nonlinear_contract)
+let gqa_heads (dst : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (n_heads : int{1..65536}) (n_kv_heads : usize) (kv_mul : usize) (head_size : int{2..65536}) (inv : f32) (bq : real) (bk : real) (bv : real) : unit @allow(nonlinear_contract)
   requires kv_layout seq_len n_kv_heads head_size (len key_cache)
   requires q_layout n_heads head_size (len q) && len dst = len q && len q <= 65536
   requires gqa_layout n_heads n_kv_heads && gqa_mul_ok n_heads n_kv_heads kv_mul
   requires pos < seq_len && len value_cache = len key_cache
   requires len scores >= pos + 1 && len probs >= pos + 1 && len exp_buf >= pos + 1
-  requires finite scale && 1.0 <= to_real scale && to_real scale <= 257.0
+  requires finite inv && 0.0 <= to_real inv && to_real inv <= 1.0
   requires 0.0 <= bq && 0.0 <= bk && 0.0 <= bv && bv <= 1.0e12
   requires real head_size * (bq * bk) <= 1.0e28
   requires forall (i in 0..len q). finite q.[i] && Pia.Float.Error.near (to_real q.[i]) 0.0 bq
@@ -474,7 +484,7 @@ let gqa_heads (dst : borrowed inout mutable [f32]) (scores : borrowed inout muta
   do
     q_at_fits h nh head_size (len q) q_off;
     let kv_h : usize = gqa_kv_head h kv_mul nh n_kv_heads in
-    attend_head dst q_off (scores.[0 .. n_t]) (probs.[0 .. n_t]) (exp_buf.[0 .. n_t]) (q.[q_off .. q_off + head_size]) key_cache value_cache pos seq_len kv_h n_kv_heads head_size scale bq bk bv;
+    attend_head dst q_off (scores.[0 .. n_t]) (probs.[0 .. n_t]) (exp_buf.[0 .. n_t]) (q.[q_off .. q_off + head_size]) key_cache value_cache pos seq_len kv_h n_kv_heads head_size inv bq bk bv;
     q_at_step h head_size q_off;
     q_off <- q_off + head_size
   done;
@@ -485,6 +495,6 @@ let gqa_attention (dst : borrowed inout mutable [f32]) (scores : borrowed inout 
   mk_kv_layout seq_len n_kv_heads head_size (len key_cache);
   mk_q_layout n_heads head_size (len q);
   mk_gqa_layout n_heads n_kv_heads;
-  let scale = sqrt_hs head_size in
+  let inv = inv_sqrt_hs head_size in
   let kv_mul : usize = gqa_kv_mul n_heads n_kv_heads in
-  gqa_heads dst scores probs exp_buf q key_cache value_cache pos seq_len n_heads n_kv_heads kv_mul head_size scale bq bk bv
+  gqa_heads dst scores probs exp_buf q key_cache value_cache pos seq_len n_heads n_kv_heads kv_mul head_size inv bq bk bv

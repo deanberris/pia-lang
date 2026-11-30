@@ -176,6 +176,13 @@ bazel build -c opt //examples/llm:stories
 tools/llm/bench_stories.sh bazel-bin/examples/llm/stories data --gpu
 ```
 
+Both rates count the same span. run.c starts its clock after the first
+token, so it leaves out reading the checkpoint and the first forward pass.
+`stories` times a one-step run first, which loads and checks the weights,
+encodes the prompt and computes the first token, and reports the tokens
+after the first over the time after it. It prints the whole run's time as
+well, loading and checking the weights included.
+
 The flags are not equal. `-ffast-math` lets the C compiler reorder and fuse
 any float operation, and assume no value is a NaN or an infinity. Pia's
 kernels may only reassociate the sums and fuse the products that their `@fp`

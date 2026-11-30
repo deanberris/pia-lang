@@ -8,7 +8,9 @@
 # the sums and fuse the products their @fp licences name, and every
 # activation stays proved finite and bounded. Both run greedily (-t 0) from
 # the same prompt for the same number of steps, and the script checks that
-# they generate the same text before it reports a speed.
+# they generate the same text before it reports a speed. Both report tokens
+# after the first over the time after the first token, so neither counts
+# loading the model.
 #
 # Usage:
 #   examples/llm/fetch_stories.sh data --15m
