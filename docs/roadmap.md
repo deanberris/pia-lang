@@ -56,6 +56,8 @@ The prover Pia trusts can itself be written in Pia, proved, and fast enough to r
 
 The demo is a CDCL SAT solver whose `unsat` answers carry checkable proofs, using threads, SIMD and the GPU, then an SMT layer for the theories Pia's own code uses most. Certificates name the engines that proved them, and Z3 stays alongside until after 1.0. [ADR 0084](adr/0084-release-0-5-0-gates.md) gives the gates.
 
+The same solver, compiled to WebAssembly, then runs in the browser: UI components whose layout rules are contracts in a Pia theory, proved for every screen size at compile time, solved and checked in the page, and drawn as DOM. That is a second 0.5.x demo, and it shapes the solver: an incremental interface, checked models and weighted preferences ([ADR 0095](adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md), proposed). The tutorial site's proofs move from Z3 to this solver as it covers their goals.
+
 ## 1.0: Pia written in Pia
 
 Pia's front end is written in Pia, works over [Pia IR](adr/0079-pia-module-format.md), and lowers to MLIR and LLVM, so Pia keeps up with the open-source compiler state of the art.

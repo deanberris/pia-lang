@@ -112,6 +112,10 @@ Steps 1 and 2 are independent; 3 needs both.
 
 1. Where the tutorial lives: `pia-lang.dev/learn/` in MkDocs (recommended) or a separate app.
 
+## Later: the Pia solver in the page
+
+When the solver written in Pia arrives (0.5.0, [ADR 0084](0084-release-0-5-0-gates.md)), the page proves the goals it covers with it, compiled to `wasm32`, and keeps Z3 for the rest; the browser test runs both and fails on a disagreement. [ADR 0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) uses the same solver in the browser to lay out UI components from their contracts.
+
 ## Consequences
 
 - WebAssembly moves from the post-1.0 list in [the roadmap](../roadmap.md) to a supported target, with its own model, CI job and tests. Every ADR that adds codegen has a third target to think about.
