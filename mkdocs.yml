@@ -209,3 +209,4 @@ nav:
       - adr/0088-theories-cross-module-boundaries.md
       - adr/0089-shared-loop-invariants.md
       - adr/0090-shape-generic-linalg-through-theories-and-metaprograms.md
+      - adr/0092-maps-and-sets.md
