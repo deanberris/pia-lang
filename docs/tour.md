@@ -1095,7 +1095,7 @@ let counted (y : u8) : u32 =
   n
 ```
 
-A stored reference may be passed for a borrowed one of the same function type. Its address is the second word, and it is checked against the borrowed arrow where it is passed, so its own arrow's contract must give that one's:
+In an overload set, a borrowed parameter takes a function's name or a lambda whose parameter and result types are its arrow's, so `apply_to` may have one overload taking `borrowed (u8 -> u8)` and another taking `borrowed (u16 -> u16)`; a lambda whose types are not written fits any arrow of as many parameters. A stored reference may be passed for a borrowed one of the same function type. Its address is the second word, and it is checked against the borrowed arrow where it is passed, so its own arrow's contract must give that one's:
 
 ```ocaml
 let op = type (x : u8) -> u8 requires x < 200 ensures result > x

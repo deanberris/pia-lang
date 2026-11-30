@@ -7671,11 +7671,30 @@ class Gen {
                       const Node *targs, const std::vector<const Node *> &args,
                       Type expected) {
     std::vector<std::optional<TV>> early(args.size());
-    for (size_t i = 0; i < args.size(); ++i)
+    // A function's name or a lambda where some candidate takes a borrowed
+    // reference is matched by its parameter and result types, and made
+    // only for the candidate that wins (ADR 0071, section 4).
+    std::vector<std::optional<Callable>> callable(args.size());
+    for (size_t i = 0; i < args.size(); ++i) {
+      bool borrowedHere = false;
+      for (const sema::FuncSig *cand : set)
+        borrowedHere |= !cand->isGeneric() && i < cand->params.size() &&
+                        types_.borrowedArrow(cand->params[i].type);
+      if (borrowedHere)
+        callable[i] = callableOf(*args[i]);
+      if (callable[i])
+        continue;
       if (!isLiteral(*args[i])) {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
+    }
+    // A borrowed parameter's argument is made by genBorrowedArgument.
+    auto unmade = [&](const sema::FuncSig &callee) {
+      for (size_t i = 0; i < args.size() && i < callee.params.size(); ++i)
+        if (types_.borrowedArrow(callee.params[i].type))
+          early[i].reset();
+    };
     struct Candidate {
       sema::FuncSig *sig;  // the candidate, or a generic's instance
       bool generic = false;
@@ -7771,7 +7790,11 @@ class Gen {
       for (size_t i = 0; i < args.size() && fits; ++i) {
         Type want = sig->params[i].type;
         int score = 0;
-        if (!early[i])
+        if (types_.borrowedArrow(want))
+          score = takesBorrowed(want, callable[i], early[i]) ? 2 : 0;
+        else if (callable[i])
+          score = 0;
+        else if (!early[i])
           score = mlir::isa<IntType>(want) ? 2 : 0;
         else if (early[i]->type == want)
           score = 2;
@@ -7870,6 +7893,7 @@ class Gen {
         }
         explain(nullptr, "the verifier chooses among them by precondition, "
                          "most specific first");
+        unmade(general);
         return genCall(n, general, args, &early);
       }
       std::string why = "the call of '" + name + "' with " + argTypes() +
@@ -7894,7 +7918,89 @@ class Gen {
       callee = genericInstance(*best->origin, best->bound, best->choice);
       if (!callee) return std::nullopt;
     }
+    unmade(*callee);
     return genCall(n, *callee, args, &early);
+  }
+
+  // What overload resolution knows of a function's name or a lambda passed
+  // where a candidate takes a borrowed reference: how many parameters it
+  // takes, and its function type when every type is written.
+  struct Callable {
+    size_t arity = 0;
+    mlir::FunctionType type;
+  };
+  std::optional<Callable> callableOf(const Node &a) {
+    const Node *fn = &a;
+    if (a.kind == NodeKind::RecordLit && a.kids.size() == 1 &&
+        a.kids[0]->kind == NodeKind::FieldInit &&
+        llvm::StringRef(a.kids[0]->text).starts_with("raw#") &&
+        a.kids[0]->kids.size() == 1)
+      fn = a.kids[0]->kids[0].get();
+    if (fn->kind == NodeKind::Name && fn->flags.empty() && !lookup(fn->text)) {
+      std::vector<sema::FuncSig *> set = overloadSet(fn->text);
+      if (set.size() != 1 || set[0]->isGeneric())
+        return std::nullopt;
+      const sema::FuncSig &f = *set[0];
+      llvm::SmallVector<Type> in;
+      for (const sema::Param &p : f.params)
+        in.push_back(p.type);
+      llvm::SmallVector<Type> out;
+      if (f.result && !isUnit(f.result))
+        out.push_back(f.result);
+      return Callable{in.size(), mlir::FunctionType::get(&ctx_, in, out)};
+    }
+    if (fn->kind != NodeKind::Lambda)
+      return std::nullopt;
+    Callable c;
+    llvm::SmallVector<Type> in, out;
+    bool typed = true;
+    const Node *ret = nullptr;
+    for (const NodePtr &k : fn->kids) {
+      if (k->kind == NodeKind::RetAnnot)
+        ret = k.get();
+      if (k->kind != NodeKind::LParam)
+        continue;
+      ++c.arity;
+      if (k->kids.size() < 2 || k->kids[1]->kind != NodeKind::Annot) {
+        typed = false;
+        continue;
+      }
+      Type t = types_.resolveAnnot(*k->kids[1]);
+      if (!t)
+        return std::nullopt;
+      in.push_back(t);
+    }
+    if (typed && ret && !ret->kids.empty() &&
+        ret->kids[0]->kind == NodeKind::Annot) {
+      Type r = types_.resolveAnnot(*ret->kids[0]);
+      if (!r)
+        return std::nullopt;
+      if (!isUnit(r))
+        out.push_back(r);
+      c.type = mlir::FunctionType::get(&ctx_, in, out);
+    }
+    return c;
+  }
+
+  // Whether a borrowed parameter of type `want` takes the argument: one
+  // of the same function type, or a lambda of as many parameters whose
+  // types are not written; a stored reference of the same function type;
+  // or a borrowed reference of the same arrow.
+  bool takesBorrowed(Type want, const std::optional<Callable> &c,
+                     const std::optional<TV> &e) {
+    auto rt = mlir::cast<RecordType>(want);
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    auto own = mlir::FunctionType::get(&ctx_, code.getInputs().drop_front(),
+                                       code.getResults());
+    if (c)
+      return c->type ? c->type == own : c->arity == own.getNumInputs();
+    if (!e)
+      return false;
+    if (e->type == want || e->type == own)
+      return true;
+    if (std::optional<std::string> field = arrowField(e->type))
+      return mlir::cast<RecordType>(e->type).getFieldTypes()[0] == own;
+    return false;
   }
 
   // Whether `coerce` accepts a value of type `from` where `to` is wanted.

@@ -6,6 +6,8 @@
    nothing passes 0. A lambda that writes what it captures stores its
    closure back, and its maker reads the captured variables from it. A
    stored reference passes its address, and the code calls through it.
+   An overload set chooses a borrowed parameter by the argument's
+   parameter and result types.
 // RUN: piac --emit=llvm -O0 %s | FileCheck %s
 *)
 
@@ -40,6 +42,10 @@ interface Run @abi(c) = sig
   let fill : (buf : borrowed inout mutable [u8]) -> (v : u8) -> unit
   let stored : (y : u8) -> (pick : bool) -> u8
   let stored_bare : (y : u8) -> u8
+  let over8 : (y : u8) -> u8
+  let over16 : (y : u16) -> u16
+  let over_named : (y : u8) -> u8
+  let over_value : (y : u8) -> u8
 end
 
 let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = x + 1
@@ -115,3 +121,13 @@ let third (x : u8) : u8 = x / 3
 let stored_bare (y : u8) : u8 =
   let h : mutable (u8 -> u8) = third in
   call_bare h y
+
+(* An overload set with borrowed parameters of two function types, and
+   one that takes a value. *)
+let apply_to (f : borrowed (u8 -> u8)) (y : u8) : u8 = f y
+let apply_to (f : borrowed (u16 -> u16)) (y : u16) : u16 = f y
+let apply_to (x : u8) (y : u8) : u8 = if x < y then x else y
+let over8 (y : u8) : u8 = apply_to (let (x : u8) : u8 => x / 2) y
+let over16 (y : u16) : u16 = apply_to (let (x : u16) : u16 => x / 2) y
+let over_named (y : u8) : u8 = apply_to third y
+let over_value (y : u8) : u8 = apply_to 7 y

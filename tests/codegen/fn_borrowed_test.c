@@ -10,6 +10,8 @@ uint32_t total(const uint8_t *, size_t, uint8_t);
 uint32_t counted(uint8_t), summed(const uint8_t *, size_t);
 void fill(uint8_t *, size_t, uint8_t);
 uint8_t stored(uint8_t, bool), stored_bare(uint8_t);
+uint8_t over8(uint8_t), over_named(uint8_t), over_value(uint8_t);
+uint16_t over16(uint16_t);
 int main(void) {
   if (m1(5) != 6) { printf("m1 %d\n", m1(5)); return 1; }
   if (m4(9) != 3) { printf("m4\n"); return 2; }
@@ -38,6 +40,11 @@ int main(void) {
   if (stored_bare(9) != 3) {
     printf("stored_bare\n");
     return 10;
+  }
+  if (over8(9) != 4 || over16(1000) != 500 || over_named(9) != 3 ||
+      over_value(9) != 7) {
+    printf("overloads\n");
+    return 11;
   }
   printf("fn_borrowed: all passed\n");
   return 0;
