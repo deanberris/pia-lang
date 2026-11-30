@@ -152,7 +152,16 @@ let add2 (a : f32) (b : f32) : f32
 = a + b
 ```
 
-Without `within`, `~=` is an error for now: a bound the verifier derives and publishes in the interface comes next.
+Without `within`, piac derives the bound from the body. It follows the body forward, one rounding per operation, from the bounds the preconditions give the parameters, and fills in the clause, which is then proved like any other. An interface publishes the derived bound, so a caller proves from it:
+
+```ocaml
+let mix (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1.0 && b ~= 0.0 within 1.0
+  ensures result ~= to_real a * to_real b + to_real a
+= a * b + a
+```
+
+The body may use `+`, `-`, `*`, negation, literals, parameters and `let ... in` so far, and each parameter it uses needs a bound, `x ~= c within r`, in a precondition.
 
 ### Licensed reassociation and FMA
 

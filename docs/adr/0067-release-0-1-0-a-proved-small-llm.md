@@ -90,7 +90,7 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 | F3 | Step 2: the `round` encoding with per-operation δ, nlsat for straight-line error goals | M | done (#565), as an absolute error bound per operation rather than a fresh δ, which Z3 decides far faster |
 | F4 | Step 3: `Pia.Float.Error` with γₙ, and the summation, dot product and matrix-vector lemmas | M | sum and dot done (`lib/Pia/Float/Error.pia`); matvec is K1 |
 | F5 | Step 4 plus ADR 0012's licence: `@fp(reassoc)` and `contract` in codegen, order-free bounds | M | done (#488): order-free rounding-error and finiteness bounds under `@fp(reassoc)` and `@fp(contract)` (straight-line and unit-step loop reductions), with `Pia.Float.Error.sum` and `dot` licensed `@fp(reassoc, contract)` |
-| F6 | Step 6: `a ~= e within b`, derived bounds published in interfaces | M | `a ~= e within b` (and `≈`) built (tests/verify/tolerance.pia); derived bounds next |
+| F6 | Step 6: `a ~= e within b`, derived bounds published in interfaces | M | done: `a ~= e within b` (and `≈`), and `a ~= e` with its bound derived from the body (`+ - *`, literals, `let`) and published in interfaces (src/syntax/Tolerance.cpp); calls, division and loops are not followed yet |
 | F7 | Step 5: device float models in placement, with the Apple GPU's model | S | not started; needed only for stage 3 |
 
 **Maths without libm (`Pia.Math`)**

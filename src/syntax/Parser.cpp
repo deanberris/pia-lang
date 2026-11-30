@@ -9,6 +9,7 @@
 #include "syntax/Comments.h"
 #include "syntax/Embeds.h"
 #include "syntax/Lexer.h"
+#include "syntax/Tolerance.h"
 
 namespace pia::syntax {
 namespace {
@@ -1737,31 +1738,17 @@ class Parser {
   // section 1), as `finite a && to_real a - e <= b && e - to_real a <= b`.
   // `within` is a word only here, so it stays free as a name elsewhere.
   NodePtr tolerance(const Token &op, NodePtr a, NodePtr e) {
-    if (!(at(K::Ident) && tok().text == "within"))
-      throw ParseError{op.loc,
-                       "'~=' needs 'within' and a bound, as in 'result ~= e "
-                       "within b': a bound the verifier derives is not built "
-                       "yet (ADR 0038, step 6)"};
+    // Without `within`, the bound is derived from the function's body once
+    // the item is whole (Tolerance.cpp); until then the clause is `a ~= e`.
+    if (!(at(K::Ident) && tok().text == "within")) {
+      auto n = makeNode(N::Binary, op.loc, std::string(op.text));
+      n->add(std::move(a));
+      n->add(std::move(e));
+      return n;
+    }
     take();
     NodePtr b = binary(41);
-    auto call = [&](const char *f, const Node &x) {
-      auto n = makeNode(N::Apply, op.loc);
-      n->add(makeNode(N::Name, op.loc, f));
-      n->add(clone(x));
-      return n;
-    };
-    auto bin = [&](const char *o, NodePtr l, NodePtr r) {
-      auto n = makeNode(N::Binary, op.loc, o);
-      n->add(std::move(l));
-      n->add(std::move(r));
-      return n;
-    };
-    NodePtr above =
-        bin("<=", bin("-", call("to_real", *a), clone(*e)), clone(*b));
-    NodePtr below =
-        bin("<=", bin("-", clone(*e), call("to_real", *a)), std::move(b));
-    return bin("&&", call("finite", *a),
-               bin("&&", std::move(above), std::move(below)));
+    return toleranceNode(op.loc, *a, *e, std::move(b));
   }
 
   NodePtr binary(int minLevel) {
@@ -2194,6 +2181,7 @@ NodePtr parseWith(std::string_view source, Diagnostics &diags,
     parser.allowExpressionItems();
   NodePtr tree = parser.program();
   attachComments(*tree, toks, comments, source);
+  deriveTolerances(*tree, diags);
   return tree;
 }
 
