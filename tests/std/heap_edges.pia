@@ -41,5 +41,5 @@ let heapify (xs : borrowed inout mutable [u8]) : unit
 // CHECK-DAG: 'Pia.Core.Algo.Heap.make_heap[lambda@heap_edges.pia:{{[0-9:]+}}]<u8>' is an instance of the generic proof of 'Pia.Core.Algo.Heap.make_heap#proof' [generic]
 // CHECK-DAG: 'Pia.Core.Algo.Heap.sift_down[lambda@heap_edges.pia:{{[0-9:]+}}]<u8>' is an instance of the generic proof of 'Pia.Core.Algo.Heap.sift_down#proof' [generic]
 // CHECK-DAG: 'Pia.Core.Algo.Heap.sort_heap[lambda@heap_edges.pia:{{[0-9:]+}}]<i32>' is an instance of the generic proof of 'Pia.Core.Algo.Heap.sort_heap#proof' [generic]
-// CHECK: 73 proved, 0 failed, 0 skipped
+// CHECK: 97 proved, 0 failed, 0 skipped
 *)
