@@ -134,6 +134,23 @@ product it checks the activations against the same bound, so everything
 proved above holds with `gpu` set. The trust report of a build that uses
 it lists the GPU's float model once, for the placed loop.
 
+**At these sizes the CPU is faster.** On an Apple M3 (macOS 27.0.1, a
+moderately loaded machine, three runs each of 256 greedy steps from "Once
+upon a time"), `examples/llm:stories` generates:
+
+| Model | CPU (`-g 0`) | GPU (`-g 1`) | GPU before fusion |
+| --- | --- | --- | --- |
+| stories15M (dim 288, 6 layers) | 645 to 719 tokens/s | 100 to 108 tokens/s | 74 to 77 tokens/s |
+| stories260K (dim 64, 5 layers) | 9,743 to 9,815 tokens/s | 185 to 189 tokens/s | 148 to 150 tokens/s |
+
+The text is the same, byte for byte, on both. A stories15M token is 25
+dispatches, and each costs a few tenths of a millisecond to commit and wait
+for whatever its size, where the CPU's vectorised kernel finishes a 288 by
+288 product in about 5 microseconds. Fusion took the GPU from 43 dispatches
+a token to 25 and made it about a third faster. The GPU's place is a model
+whose products are large enough to outweigh a dispatch, or a pass that
+stays on the GPU from one product to the next.
+
 A GPU that cannot run a product is an error, `GpuFailed`, and never a
 silent run on the CPU. On a target with no Metal, such as Linux, `gpu`
 always gives that error.
