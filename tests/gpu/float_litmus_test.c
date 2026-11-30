@@ -101,6 +101,11 @@ static int subnormal(float f) {
   return f != 0.0f && fabsf(f) < 1.17549435e-38f;
 }
 
+// Whether the exact value `e` is below the normal range. The device
+// flushes such a result even where rounding it would have given the
+// smallest normal, which a test of the CPU's rounded result misses.
+static int below_normal(double e) { return e != 0.0 && fabs(e) < 0x1p-126; }
+
 static int same(float x, float y) {
   return bits(x) == bits(y) || (isnan(x) && isnan(y));
 }
@@ -255,7 +260,7 @@ static int row_flushes(const float *a, const float *b) {
   volatile float s = 0.0f;
   for (unsigned j = 0; j < ROW; ++j) {
     volatile float p = a[j] * b[j];
-    if (subnormal(a[j]) || subnormal(b[j]) || subnormal(p))
+    if (subnormal(a[j]) || subnormal(b[j]) || below_normal((double)a[j] * b[j]))
       return 1;
     s = s + p;
     if (subnormal(s))
@@ -305,7 +310,8 @@ int main(void) {
                : what == '-' ? sum_ok(gpu[i], a[i], b[i], 1)
                : what == '*' ? mul_ok(gpu[i], a[i], b[i])
                              : order_ok(gpu[i], a[i], b[i], what);
-      int flushed = subnormal(a[i]) || subnormal(b[i]) || subnormal(cpu[i]);
+      int flushed = subnormal(a[i]) || subnormal(b[i]) || subnormal(cpu[i]) ||
+                    (what == '*' && below_normal((double)a[i] * b[i]));
       cell(&t, i, gpu[i], cpu[i], flushed, ok, in, 2);
     }
     bad |= done(&t);
@@ -341,9 +347,8 @@ int main(void) {
       return 1;
     for (uint64_t i = 0; i < N; ++i) {
       float in[3] = {a[i], b[i], d[i]};
-      volatile float p = a[i] * b[i];
       int flushed = subnormal(a[i]) || subnormal(b[i]) || subnormal(d[i]) ||
-                    subnormal(p) || subnormal(cpu[i]);
+                    below_normal((double)a[i] * b[i]) || subnormal(cpu[i]);
       cell(&t, i, gpu[i], cpu[i], flushed, muladd_ok(gpu[i], a[i], b[i], d[i]),
            in, 3);
     }
@@ -359,9 +364,9 @@ int main(void) {
     for (uint64_t i = 0; i < N; ++i) {
       float in[3] = {a[i], b[i], d[i]};
       float f = fmaf(a[i], b[i], d[i]);
-      volatile float p = a[i] * b[i];
       int flushed = subnormal(a[i]) || subnormal(b[i]) || subnormal(d[i]) ||
-                    subnormal(p) || subnormal(cpu[i]) || subnormal(f);
+                    below_normal((double)a[i] * b[i]) || subnormal(cpu[i]) ||
+                    below_normal(fma((double)a[i], (double)b[i], (double)d[i]));
       int fusedHere = !same(gpu[i], cpu[i]) && same(gpu[i], f);
       once += fusedHere;
       cell(&t, i, gpu[i], fusedHere ? f : cpu[i], flushed,
