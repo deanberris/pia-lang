@@ -2545,15 +2545,20 @@ void eraseContracts(mlir::ModuleOp module) {
   // last first, until nothing changes.
   for (bool changed = true; changed;) {
     changed = false;
-    llvm::SmallVector<mlir::Operation *> dead, deadRegions;
+    // A set: an unused spec call may be dead both ways below, and must
+    // be erased once.
+    llvm::SetVector<mlir::Operation *> dead;
+    llvm::SmallVector<mlir::Operation *> deadRegions;
     module.walk<mlir::WalkOrder::PostOrder>([&](mlir::Operation *op) {
-      if (isDead(op)) dead.push_back(op);
+      if (isDead(op))
+        dead.insert(op);
       // A spec function is pure, so an unused call to one, such as one
       // that only a contract read, is dead too.
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
         if (call->use_empty() && call.getNumResults() > 0)
           if (auto f = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
-            if (f->hasAttr(PiaDialect::getSpecAttrName())) dead.push_back(op);
+            if (f->hasAttr(PiaDialect::getSpecAttrName()))
+              dead.insert(op);
       // An unused region op, such as the `scf.if` of a `match` in a
       // contract, is dead when all it holds is: its nested spec calls
       // still have uses, inside it, so the loop above never reaches them.
@@ -2576,7 +2581,8 @@ void eraseContracts(mlir::ModuleOp module) {
           pure = false;
           return mlir::WalkResult::interrupt();
         });
-        if (pure) deadRegions.push_back(op);
+        if (pure)
+          deadRegions.push_back(op);
       }
     });
     for (mlir::Operation *op : llvm::reverse(dead)) {
@@ -2595,6 +2601,34 @@ void eraseContracts(mlir::ModuleOp module) {
       op->erase();
       changed = true;
     }
+  }
+  // A cost counter adds each callee's bound (ADR 0062), which may call a
+  // spec function, as `Pia.Math.Log.bits (len xs)` does. The counter is
+  // carried through loops, so it is not contract-only and outlives the
+  // erasure above. Nothing in code reads it, and code calls a spec
+  // function nowhere else, so what is left of such a call is 0, and LLVM
+  // removes the counter.
+  llvm::SmallVector<mlir::func::CallOp> counted;
+  module.walk([&](mlir::func::CallOp call) {
+    auto in = call->getParentOfType<mlir::func::FuncOp>();
+    if (in && (in->hasAttr(PiaDialect::getLemmaAttrName()) ||
+               in->hasAttr(PiaDialect::getSpecAttrName()) ||
+               in->hasAttr(PiaDialect::getAxiomAttrName())))
+      return;
+    auto f = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+    if (f && f->hasAttr(PiaDialect::getSpecAttrName()) &&
+        call->getNumResults() > 0 &&
+        llvm::all_of(call->getResultTypes(),
+                     [](Type t) { return mlir::isa<IntType>(t); }))
+      counted.push_back(call);
+  });
+  for (mlir::func::CallOp call : counted) {
+    OpBuilder b(call);
+    for (Value r : call->getResults())
+      r.replaceAllUsesWith(make<ConstantOp>(
+          b, call.getLoc(), r.getType(),
+          b.getIntegerAttr(b.getIntegerType(128), llvm::APInt(128, 0))));
+    call.erase();
   }
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>()))
     if (f->hasAttr(PiaDialect::getLemmaAttrName()) ||

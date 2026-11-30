@@ -10,6 +10,7 @@ module Pia.Core.Algo.SetSymmetric : SetSymmetric
 
 import Pia.Fn.Laws
 import Pia.Core.Order.Ops
+import Pia.Math.Log.Bits
 import Pia.Core.Algo.BinarySearch.BinarySearch as B
 import Pia.Core.Algo.Set.Set as S
 
@@ -48,18 +49,22 @@ let set_symmetric_difference (t : type) (dst : borrowed inout mutable [t]) (xs :
     if j = len ys || (i < len xs && less xs.[i] ys.[j]) then (
       assert (forall (b in 0 .. len ys). j <= b ==> less xs.[i] ys.[b]);
       assert S.member ys xs.[i] less = false;
+      assert S.nonmembers xs ys less (i + 1) = S.nonmembers xs ys less i + 1;
       dst.[c] <- xs.[i];
       c <- c + 1;
       i <- i + 1)
     else if i = len xs || less ys.[j] xs.[i] then (
       assert (forall (a in 0 .. len xs). i <= a ==> less ys.[j] xs.[a]);
       assert S.member xs ys.[j] less = false;
+      assert S.nonmembers ys xs less (j + 1) = S.nonmembers ys xs less j + 1;
       dst.[c] <- ys.[j];
       c <- c + 1;
       j <- j + 1)
     else (
       assert S.member xs ys.[j] less;
       assert S.member ys xs.[i] less;
+      assert S.nonmembers xs ys less (i + 1) = S.nonmembers xs ys less i;
+      assert S.nonmembers ys xs less (j + 1) = S.nonmembers ys xs less j;
       assert (forall (b in 0 .. len ys). j < b ==> less xs.[i] ys.[b]);
       assert (forall (a in 0 .. len xs). i < a ==> less ys.[j] xs.[a]);
       i <- i + 1;

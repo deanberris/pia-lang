@@ -494,6 +494,7 @@ pia_binary(
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
         "//lib/Pia/Core/Algo:binary_search",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -579,6 +580,7 @@ pia_binary(
         "//lib/Pia/Core/Algo:set",
         "//lib/Pia/Core/Algo:set_symmetric",
         "//lib/Pia/Core/Algo:set_union",
+        "//lib/Pia/Math:log",
     ],
 )
 

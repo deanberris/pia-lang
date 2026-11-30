@@ -38,7 +38,8 @@ let between (xs : [u32]) (a : u32) (b : u32) : usize
   let j = lower_bound xs b in
   if i <= j then j - i else 0
 
-(* The edges: bits of 0, 1, a power of two and the largest usize. *)
+(* The edges: bits of 0, 1, a power of two and the largest usize. bits is
+   opaque, so the constants need its definition revealed. *)
 let lemma edges (k : usize) : unit
   requires k < 64
   ensures Pia.Math.Log.bits 0 = 0
@@ -47,6 +48,7 @@ let lemma edges (k : usize) : unit
   ensures Pia.Math.Log.bits 18'446'744'073'709'551'615 = 64
   ensures Pia.Math.Log.log2 1024 = 10
   ensures Pia.Math.Log.clog2 1 = 0 && Pia.Math.Log.clog2 1025 = 11
+  with Pia.Math.Log.bits
 = Pia.Math.Log.bits_zero 0;
   Pia.Math.Log.bits_pow 0;
   Pia.Math.Log.bits_pow k

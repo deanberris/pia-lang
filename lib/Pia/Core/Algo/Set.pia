@@ -22,6 +22,7 @@ module Pia.Core.Algo.Set : Set
 
 import Pia.Fn.Laws
 import Pia.Core.Order.Ops
+import Pia.Math.Log.Bits
 import Pia.Core.Algo.BinarySearch.BinarySearch as B
 
 interface Set = sig
