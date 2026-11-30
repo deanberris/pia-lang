@@ -1,0 +1,30 @@
+(* Pia.Wrap through its interface (ADR 0091, step 1): a tree reduction
+   of four i32s is the sequential sum, and a scaled sum is the sum of the
+   scaled parts, with wrapping. Z3 proves each from the laws the proof
+   calls; the laws themselves are Lean's.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Wrap.pia
+// RUN: not piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Wrap.Wrap as W
+
+(* Pairs first, as a tree reduction or two partial sums add them.
+// CHECK: wrap_use.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds
+*)
+let lemma tree (a : i32) (b : i32) (c : i32) (d : i32) : unit
+  ensures W.wadd (W.wadd a b) (W.wadd c d) = W.wadd (W.wadd (W.wadd a b) c) d
+= W.add_assoc (W.wadd a b) c d
+
+(* A scale taken out of a sum, as a fused kernel may.
+// CHECK: wrap_use.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds
+*)
+let lemma scaled (s : i32) (x : i32) (y : i32) (z : i32) : unit
+  ensures W.wadd (W.wadd (W.wmul s x) (W.wmul s y)) (W.wmul s z) = W.wmul s (W.wadd (W.wadd x y) z)
+= W.distrib s x y;
+  W.distrib s (W.wadd x y) z
+
+(* Without the law it calls, nothing says the order does not matter.
+// CHECK: wrap_use.pia:[[@LINE+3]]:{{[0-9]+}}: failed: the postcondition holds
+*)
+let lemma unproved (a : i32) (b : i32) : unit
+  ensures W.wadd a b = W.wadd b a
+= ()

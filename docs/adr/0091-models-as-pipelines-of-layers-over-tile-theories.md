@@ -138,6 +138,38 @@ It proves 502 goals in 21 s, with 0 trusted items.
 - **Opaque scalars are what make it fast.** With `dot4` opaque, the model check needs only the index arithmetic. With `dot4` unfolded, piac crashed after about a minute even on 2 x 2 tiles; with it opaque, 2 x 2 tiles prove in 0.5 s. This is section 1's first level: the domain's operations are abstract to the tile theory.
 - **499 of the 502 goals are index goals.** They are the bounds, divisor and overflow goals of the comprehension's `k / 4` and `k % 4`. A model per shape, written by a metaprogram, can use literal offsets instead.
 
+## Step 1 as built
+
+`lib/Pia/Scalar.pia` is `Pia.Scalar`. It has one theory, `Fold`, instead of the ring of section 1, because the ring did not prove:
+- distributivity of 32-bit wrapping arithmetic timed out after 6 minutes;
+- with associativity and commutativity as quantified axioms, a client lemma took 45 s, since every goal E-matches them.
+
+A tiled kernel sums in a fixed order, so it does not need the laws. `Fold` names that order:
+- sorts `acc`, `elem` and `vec`, with `size`, `at` and an opaque `step c x y`;
+- `fold c a b lo hi`, the steps over indices `lo .. hi - 1` from `c`;
+- two axioms, one per case: `fold_nil` (no indices leave `c`) and `fold_step` (one more index is one more step).
+
+Three models meet the axioms:
+- `wrap32`: `i32` with wrapping;
+- `widen8`: `i8` products widened into an `i32` accumulator, as `Pia.Linalg.matmul` and #616's kernel do;
+- `float32`: `f32`, one multiply and one add, unfused. Its accumulator is the sum's bits, a `u32`, because `f32`'s `=` is false for a NaN and the axioms state equalities.
+
+Each model's fold unfolds one level (`@fuel(1)`) over an opaque step, so each model check is a few goals.
+
+Lemmas over the theory are proved once, by induction from the axioms, so they hold in every model:
+- `fold_one`;
+- `fold_split`, the k-split of a tiled matmul.
+
+A model cannot prove `fold_split` itself, since a model's axiom check is a lemma with no body, and there is nowhere to put the induction. So the theory states only the definitional cases, and the rest are lemmas. `step_error` bounds one `f32` step against the real `c + x y` by its two roundings (ADR 0038), for the error bounds of step 3.
+
+The module proves 48 goals in 2.4 s. `tests/std/scalar_use.pia` imports it and splits a k of 64 into four tiles of 16 from the theory alone, in 0.2 s. Importing it needed one compiler fix: an interface entry whose type names an exported theory's sort, `Fold.acc`, now names it through the module, `Pia.Scalar.Fold.acc`, as contracts already did (ADR 0088).
+
+**The ring laws, in Lean (Dean, 2026-11-30: "Why didn't we use Lean to prove the ring on wrapping arithmetic?").** The laws are still true and useful for a proof that reorders a sum, such as a tree reduction, split-k partial sums or a fused kernel. Lean fixes only the first of the ring's two problems: it proves distributivity, but as quantified axioms the laws would still slow every goal. So `lib/Pia/Wrap.pia` is a separate module, `Pia.Wrap`:
+- `wadd`, `wmul` and `wneg` are `i32` under `@overflow(wrap)`, and opaque;
+- its eight laws are lemmas, proved by Lean theorems in `WrapProofs.lean` with Mathlib, so a goal sees a law only where a proof calls it.
+
+Linking Pia's `i32` `*` to a Lean-modelled theory through Z3 was tried first and failed for the same reason the ring did: relating a 32-bit product to an integer one timed out. So the laws are stated on Pia's own functions, and `--emit=lean` now translates an `@overflow(wrap)` function whose body is `+ - *` alone as its exact value reduced by `Int.bmod`. Before this, it translated such a function as if it never wrapped, so a false lemma about one could be proved in Lean; any other wrapping, saturating or trapping function is now refused. `Pia.Wrap` is apart from `Pia.Scalar` because the definition of a 32-bit multiply in a module slowed Z3 on that module's unrelated goals: `fold_one` went from 0.3 s to 4 minutes. `Pia.Wrap` proves 16 goals in 0.1 s, 8 of them Lean's.
+
 ## Steps
 
 1. **The scalar theories and their models**: `i32` with wrapping, `i8` products into `i32`, and `f32` with ADR 0038's rounding.

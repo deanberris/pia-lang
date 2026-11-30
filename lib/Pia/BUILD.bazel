@@ -1,3 +1,4 @@
+load("//tools/lean:lean.bzl", "pia_lean_proof")
 load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
@@ -12,8 +13,10 @@ exports_files([
     "Linalg.pia",
     "Math.pia",
     "Par.pia",
+    "Scalar.pia",
     "Simd.pia",
     "Time.pia",
+    "Wrap.pia",
 ])
 
 pia_library(
@@ -30,6 +33,17 @@ pia_library(
 pia_library(
     name = "linalg",
     src = "Linalg.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Scalar (ADR 0091, step 1): the theory Fold, a fold of steps that a
+# dot product, a matmul cell and a reduction share, with models for i32,
+# i8 into i32 and f32, and the k-split proved once over the theory.
+# tests/std/scalar.pia checks its goals and scalar_use.pia tiles a fold
+# through its interface.
+pia_library(
+    name = "scalar",
+    src = "Scalar.pia",
     target_compatible_with = PIA_TARGETS,
 )
 
@@ -79,5 +93,23 @@ pia_library(
 pia_library(
     name = "gpu",
     src = "Gpu.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Wrap (ADR 0091, step 1): the ring laws of i32 wrapping arithmetic,
+# proved in Lean: wrap_proof checks WrapProofs.lean with Mathlib against
+# `piac --emit=lean` of Wrap.pia. tests/std/wrap.pia checks its goals and
+# wrap_use.pia reorders a sum with them through its interface.
+pia_lean_proof(
+    name = "wrap_proof",
+    src = "Wrap.pia",
+    mathlib = "@mathlib//:oleans",
+    proofs = "WrapProofs.lean",
+)
+
+pia_library(
+    name = "wrap",
+    src = "Wrap.pia",
+    lean_receipts = [":wrap_proof"],
     target_compatible_with = PIA_TARGETS,
 )

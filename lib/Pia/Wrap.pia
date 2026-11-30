@@ -1,0 +1,59 @@
+(* Pia.Wrap: the ring laws of i32 wrapping arithmetic, proved in Lean
+   (ADR 0091, step 1; ADR 0061).
+
+   wadd, wmul and wneg are i32's +, * and negation under
+   @overflow(wrap). Their laws are lemmas a proof calls where it reorders
+   a sum, such as split-k partial sums or a tree reduction:
+   - add_assoc, add_comm, add_zero and add_neg;
+   - mul_assoc, mul_comm and mul_one;
+   - distrib, x (y + z) = x y + x z.
+
+   Z3 cannot prove distributivity of wrapping arithmetic, so each law is
+   proved in Lean (WrapProofs.lean), where `piac --emit=lean` makes each
+   function its exact value reduced into i32's range by Int.bmod. Reducing
+   modulo 2^32 is a ring homomorphism, so each law is the integers' own,
+   carried through a congruence. They are lemmas, not axioms: as
+   quantified axioms the laws slow every goal near them, while a lemma is
+   a fact only where it is called. The functions are opaque, so a goal
+   sees the laws a proof calls and not two 32-bit products.
+
+   They live apart from Pia.Scalar because the definitions of a 32-bit
+   multiply, even opaque, slow Z3 on the unrelated goals of the module
+   that defines them: Pia.Scalar's fold_one went from 0.3 s to 4 min. *)
+module Pia.Wrap : Wrap
+
+interface Wrap = sig
+  let spec wadd : (x : i32) -> (y : i32) -> i32
+  let spec wmul : (x : i32) -> (y : i32) -> i32
+  let spec wneg : (x : i32) -> i32
+  let lemma add_assoc : (x : i32) -> (y : i32) -> (z : i32) -> unit
+    ensures wadd (wadd x y) z = wadd x (wadd y z)
+  let lemma add_comm : (x : i32) -> (y : i32) -> unit
+    ensures wadd x y = wadd y x
+  let lemma add_zero : (x : i32) -> unit
+    ensures wadd x 0 = x
+  let lemma add_neg : (x : i32) -> unit
+    ensures wadd x (wneg x) = 0
+  let lemma mul_assoc : (x : i32) -> (y : i32) -> (z : i32) -> unit
+    ensures wmul (wmul x y) z = wmul x (wmul y z)
+  let lemma mul_comm : (x : i32) -> (y : i32) -> unit
+    ensures wmul x y = wmul y x
+  let lemma mul_one : (x : i32) -> unit
+    ensures wmul x 1 = x
+  let lemma distrib : (x : i32) -> (y : i32) -> (z : i32) -> unit
+    ensures wmul x (wadd y z) = wadd (wmul x y) (wmul x z)
+end
+
+(** i32's +, * and negation, each wrapping modulo 2^32. *)
+let spec wadd (x : i32) (y : i32) : i32 @overflow(wrap) @opaque = x + y
+let spec wmul (x : i32) (y : i32) : i32 @overflow(wrap) @opaque = x * y
+let spec wneg (x : i32) : i32 @overflow(wrap) @opaque = 0 - x
+
+let lemma add_assoc (x : i32) (y : i32) (z : i32) : unit = by lean WrapProofs.add_assoc
+let lemma add_comm (x : i32) (y : i32) : unit = by lean WrapProofs.add_comm
+let lemma add_zero (x : i32) : unit = by lean WrapProofs.add_zero
+let lemma add_neg (x : i32) : unit = by lean WrapProofs.add_neg
+let lemma mul_assoc (x : i32) (y : i32) (z : i32) : unit = by lean WrapProofs.mul_assoc
+let lemma mul_comm (x : i32) (y : i32) : unit = by lean WrapProofs.mul_comm
+let lemma mul_one (x : i32) : unit = by lean WrapProofs.mul_one
+let lemma distrib (x : i32) (y : i32) (z : i32) : unit = by lean WrapProofs.distrib

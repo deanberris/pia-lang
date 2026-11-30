@@ -1,0 +1,15 @@
+(* Pia.Wrap (ADR 0091, step 1): the ring laws of i32 wrapping, each
+   proved by a Lean theorem, so none is trusted. --emit=lean makes each
+   wrapping function its exact value reduced by Int.bmod.
+// RUN: FileCheck %s < %S/../../lib/Pia/wrap.goals
+// RUN: piac --emit=lean %S/../../lib/Pia/Wrap.pia | FileCheck --check-prefix=LEAN %s
+*)
+
+(* CHECK-NOT: failed
+// CHECK-DAG: proved: the Lean theorem 'WrapProofs.distrib' proves 'distrib' [lean]
+// CHECK-DAG: proved: the Lean theorem 'WrapProofs.mul_assoc' proves 'mul_assoc' [lean]
+// CHECK-DAG: proved: the Lean theorem 'WrapProofs.add_neg' proves 'add_neg' [lean]
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+// LEAN: Int.bmod (x + y) (2 ^ 32)
+// LEAN: Int.bmod (x * y) (2 ^ 32)
+*)
