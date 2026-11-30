@@ -1722,8 +1722,46 @@ class Parser {
     // `|` is bitwise or only inside brackets, away from match arms: at the
     // top level it separates variants and arms (docs/grammar.md).
     if (at(K::Bar) && bitOr_) return operatorInfo("|");
+    // `a ~= e within b` is a comparison (ADR 0038, section 1).
+    if (atOp("~=") || atOp("\xE2\x89\x88"))
+      return {40, Assoc::None};
     if (at(K::Op)) return operatorInfo(tok().text);
     return {};
+  }
+
+  static bool isApprox(const Token &t) {
+    return t.kind == K::Op && (t.text == "~=" || t.text == "\xE2\x89\x88");
+  }
+
+  // `a ~= e within b`, a float `a` within `b` of the real `e` (ADR 0038,
+  // section 1), as `finite a && to_real a - e <= b && e - to_real a <= b`.
+  // `within` is a word only here, so it stays free as a name elsewhere.
+  NodePtr tolerance(const Token &op, NodePtr a, NodePtr e) {
+    if (!(at(K::Ident) && tok().text == "within"))
+      throw ParseError{op.loc,
+                       "'~=' needs 'within' and a bound, as in 'result ~= e "
+                       "within b': a bound the verifier derives is not built "
+                       "yet (ADR 0038, step 6)"};
+    take();
+    NodePtr b = binary(41);
+    auto call = [&](const char *f, const Node &x) {
+      auto n = makeNode(N::Apply, op.loc);
+      n->add(makeNode(N::Name, op.loc, f));
+      n->add(clone(x));
+      return n;
+    };
+    auto bin = [&](const char *o, NodePtr l, NodePtr r) {
+      auto n = makeNode(N::Binary, op.loc, o);
+      n->add(std::move(l));
+      n->add(std::move(r));
+      return n;
+    };
+    NodePtr above =
+        bin("<=", bin("-", call("to_real", *a), clone(*e)), clone(*b));
+    NodePtr below =
+        bin("<=", bin("-", clone(*e), call("to_real", *a)), std::move(b));
+    return bin("&&", call("finite", *a),
+               bin("&&", std::move(above), std::move(below)));
   }
 
   NodePtr binary(int minLevel) {
@@ -1762,8 +1800,20 @@ class Parser {
       if (info.level <= 40 && (at(K::Forall) || at(K::Exists))) {
         rhs = quantifier();
         quantified = true;
+      } else if (isApprox(op)) {
+        // The real `e` ends at `within`, which is not an argument.
+        bool saved = tolerance_;
+        tolerance_ = true;
+        rhs = binary(info.level + 1);
+        tolerance_ = saved;
       } else {
         rhs = binary(info.assoc == Assoc::Right ? info.level : info.level + 1);
+      }
+      if (isApprox(op)) {
+        lhs = tolerance(op, std::move(lhs), std::move(rhs));
+        if (quantified)
+          break;
+        continue;
       }
       auto n = makeNode(op.kind == K::DotDot ? N::Range : N::Binary, op.loc,
                         op.kind == K::DotDot ? "" : std::string(op.text));
@@ -1817,7 +1867,8 @@ class Parser {
     // A cost clause after a predicate ends it: `ensures result <= len xs`
     // then `costs iterations <= len xs`.
     auto argument = [&] {
-      return canStartAtom(kind()) && !(contractMode_ && atCosts());
+      return canStartAtom(kind()) && !(contractMode_ && atCosts()) &&
+             !(tolerance_ && at(K::Ident) && tok().text == "within");
     };
     if (argument()) {
       auto app = makeNode(N::Apply, f->loc);
@@ -2121,6 +2172,7 @@ class Parser {
   bool contractMode_ = false;  // parsing a requires/ensures predicate
   bool clauseEnded_ = false;   // the predicate has ended at a body `=`
   bool bitOr_ = false;         // `|` is bitwise or here (binaryInfo)
+  bool tolerance_ = false;     // `within` ends the real of a `~=`
 };
 
 }  // namespace

@@ -141,7 +141,18 @@ let fma_free (a : f32) (b : f32) (c : f32) : f32
 = a * b + c
 ```
 
-A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. Long sums and dot products are in `Pia.Float.Error`; the `~= within` form comes next.
+A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. Long sums and dot products are in `Pia.Float.Error`.
+
+A tolerance has its own form: `a ~= e within b`, or `a ≈ e within b`, says the float `a` is finite and within `b` of the real `e`. It is a comparison, so it joins other conditions with `&&`:
+
+```ocaml
+let add2 (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1000.0 && b ~= 0.0 within 1000.0
+  ensures result ~= to_real a + to_real b within eps f32 * 2000.0 + tiny f32
+= a + b
+```
+
+Without `within`, `~=` is an error for now: a bound the verifier derives and publishes in the interface comes next.
 
 ### Licensed reassociation and FMA
 

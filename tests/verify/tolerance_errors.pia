@@ -1,0 +1,10 @@
+(* `~=` without `within` asks for a bound the verifier derives, which is
+   not built yet (ADR 0038, step 6), so it is an error for now.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+let id (a : f32) : f32
+  requires finite a
+  ensures result ~= to_real a
+= a
+(* CHECK: tolerance_errors.pia:[[@LINE-2]]:{{[0-9]+}}: error: '~=' needs 'within' and a bound
+*)
