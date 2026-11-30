@@ -27,7 +27,7 @@ let short (c : borrowed inout mutable [i32]) (a : [i8]) (b : [i8]) : unit
   Pia.Linalg.matmul c a b 64 128 32
 
 (* Then c = c + c, and zero.
-// CHECK: linalg_use.pia:[[@LINE+5]]:{{[0-9]+}}: proved: the postcondition holds
+// CHECK: linalg_use.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds
 *)
 let twice_then_zero (c : borrowed inout mutable [i32]) : unit
   requires len c = 16
