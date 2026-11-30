@@ -121,7 +121,7 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 | E2 | ADR 0065 steps 1-4 with float `linalg.generic` meanings (`arith.addf`/`mulf` under the `round` encoding), `Pia.Linalg.matvec` and `matmul` | L | ADR 0065 thread; needs F3 for the float meaning |
 | E3 | ADR 0065 step 5: `@schedule` on CPU | M | ADR 0065 thread |
 | E4 | The GPU ADR, then ADR 0065 step 7: SPIR-V, SPIRV-Cross, the Metal shim, `@place(gpu)` for the projections | L | GPU demo thread and ADR 0065 thread |
-| E5 | The literate walkthrough, `docs/llm.pia.md`: the port beside `model.py`, the proof report, the trust report, the benchmark | M | last |
+| E5 | The literate walkthrough, `docs/llm.pia.md`: the port beside `model.py`, the proof report, the trust report, the benchmark | M | done: [llm.pia.md](../llm.pia.md), doc-tested by `//tests/docs:llm_docs_test` |
 
 The critical path is F1, F2, F3, F4, X2, K2, K3, M4, then E1 and E4 in parallel. M1 and M2 run alongside floats from day one; E2 and E3 run alongside the kernels.
 
@@ -129,14 +129,14 @@ The critical path is F1, F2, F3, F4, X2, K2, K3, M4, then E1 and E4 in parallel.
 
 0.1.0 is tagged when all of these hold:
 
-- [ ] `stories260K` generates a story on Dean's M3 with the `stories` command built from `examples/llm/stories.pia`, matching `run.c`'s greedy tokens for the fixed prompt set, on the scalar, SIMD and GPU paths.
-- [ ] `stories15M` runs on the GPU path, with its tokens per second reported against `run.c`.
+- [x] `stories260K` generates a story on Dean's M3 with the `stories` command built from `examples/llm/stories.pia`, matching `run.c`'s greedy tokens for the fixed prompt set, on the scalar, SIMD and GPU paths.
+- [x] `stories15M` runs on the GPU path, with its tokens per second reported against `run.c`.
 - [ ] Every goal in `lib/Pia/Math`, `lib/Pia/Nn`, `lib/Pia/Llm` and `lib/Pia/Format` is proved, with no `--allow` flags; the report gives goals per file, wall-clock time, the costliest goals, and the split between Z3, intervals and Lean.
 - [ ] `piac --trust-report` for the demo lists exactly: the IEEE `round` encoding, the Apple GPU float model, the Metal shim's `extern` contracts, and nothing else. (The GPU lowering and schedule items come with ADR 0065's steps 5 and 7, in 0.2.0.)
 - [ ] The proof benchmark (ADR 0032) includes the float kernels, and the gate passes on CI.
 - [x] M11 ([#12](https://github.com/deanberris/pia-lang/issues/12)) is closed.
 - [ ] ADR 0065 is Accepted and its steps 1 to 3 are merged.
-- [ ] `docs/llm.pia.md` is on the site and doc-tested, and the status page and the skill pack list floats, `Pia.Math`, `Pia.Nn` and `Pia.Llm`.
+- [x] `docs/llm.pia.md` is on the site and doc-tested, and the status page and the skill pack list floats, `Pia.Math`, `Pia.Nn` and `Pia.Llm`.
 - [ ] Licences audited: no GPL in the build, the release or the fetched model; `stories15M`'s vocabulary licence stated where it is fetched.
 - [ ] `piac --version` prints 0.1.0; release notes say what 0.1.0 proves and what it does not (section 3's last rows); macOS arm64 binaries attached to the GitHub release.
 
