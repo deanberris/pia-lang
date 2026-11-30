@@ -3,19 +3,30 @@
    their contracts alone: each iteration knows that the sum is at least its
    own argument and that the least is at most it, and a stencil reads its
    neighbours after an exchange. An imported collective is marked as a
-   local one is, so codegen splits the spread into phases at it.
+   local one is, so codegen splits the spread into phases at it. Sums
+   adds `total`, whose contract is the exact sum, a spec fold over the
+   gathered slice.
 // RUN: FileCheck --check-prefix=LIB %s < %S/../../lib/Pia/par.goals
 // RUN: mkdir -p %t && piac --emit=interface -o %t %S/../../lib/Pia/Par.pia
 // RUN: piac --verify --iface-path=%t %s | FileCheck %s
 // RUN: piac --emit=mlir --iface-path=%t %s | FileCheck --check-prefix=MLIR %s
 *)
 import Pia.Par.Collectives
+import Pia.Par.Sums
 
 let share (xs : [u32]) (ys : out mutable [u64]) : unit
   requires len ys = len xs && len xs <= 4294967295
 = spread i in 0 .. len xs do
     let total = Pia.Par.sum xs.[i] in
     ys.[i] <- total - xs.[i]
+  done
+
+(* The exact sum: every iteration's result is sum_upto over the whole
+   range, which bounds it as sum's contract does. *)
+let exact (xs : [u32]) (ys : out mutable [u64]) : unit
+  requires len ys = len xs && len xs <= 4294967295
+= spread i in 0 .. len xs do
+    ys.[i] <- Pia.Par.total xs.[i]
   done
 
 let above (xs : [i32]) (ys : out mutable [i64]) : unit
@@ -59,4 +70,5 @@ let relax (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) 
 // CHECK-NOT: failed
 // CHECK: 0 failed, 0 skipped
 // MLIR: func.func private @Pia.Par.sum({{.*}}attributes {pia.collective, pia.import = "Pia.Par"}
+// MLIR: func.func private @Pia.Par.total({{.*}}attributes {pia.collective, pia.import = "Pia.Par"}
 *)
