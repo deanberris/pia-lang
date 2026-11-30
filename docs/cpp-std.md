@@ -77,9 +77,9 @@ All containers are in `Pia.Mem` (#72) and take an allocator. Element access is `
 | `<vector>` | `Pia.Mem.Vec`: `vec t a r` holds its allocator `a` (any `Pia.Mem.Alloc.Allocator`) and a buffer from the region `r`; `with_capacity`, `push` (fallible, doubling plus one), `get`, `set`, `pop` | Direct (#86) | `vec t a r` done (lib/Pia/Mem/Vec.pia); `vec (box t)` proved as a prototype (tests/verify/vec_boxes.pia), moving in with box drop; insert, erase, iterators phase 2 |
 | `<deque>` | `Pia.Mem.Deque`, a ring of blocks | Direct | phase 2 |
 | `<list>`, `<forward_list>` | `Pia.Mem.List`, nodes in a pool linked by index | Direct | phase 2 |
-| `<map>`, `<set>` | `Pia.Mem.Map`, `Pia.Mem.Set`: B-trees with nodes in a pool; the order is the key's `Ord` | Direct | phase 2 |
-| `<unordered_map>`, `<unordered_set>` | `Pia.Mem.HashMap`, `Pia.Mem.HashSet`: open addressing over `Hash` and `Eq` | Direct | phase 2 |
-| `<flat_map>`, `<flat_set>` | sorted `Vec`s with the binary search family | Direct | phase 2 |
+| `<map>`, `<set>` | `Pia.Mem.Map`, `Pia.Mem.Set`: B-trees with nodes in a pool; the order is the key's `Ord` ([ADR 0092](adr/0092-maps-and-sets.md)) | Direct | designed, 0.1.1 |
+| `<unordered_map>`, `<unordered_set>` | `hash_map`, `sparse_hash_map` and their flat and segmented forms: open addressing over `Hash`, dense or sparse, node, flat or segmented ([ADR 0092](adr/0092-maps-and-sets.md)) | Direct | designed, 0.1.1 |
+| `<flat_map>`, `<flat_set>` | `flat_map` and `flat_set`: sorted vectors with the binary search family ([ADR 0092](adr/0092-maps-and-sets.md)) | Direct | designed, 0.1.1 |
 | `<stack>`, `<queue>` | functions over `Vec` and `Deque`; `priority_queue` is `Pia.Mem.Heap` over the heap algorithms | Direct | phase 2 |
 | C++26 `inplace_vector`, rings | `Pia.Core.Fixed` | Direct | deferred: value parameters in generic types |
 
