@@ -848,7 +848,7 @@
     "@@rules_zig+//zig:extensions.bzl%zig": {
       "general": {
         "bzlTransitiveDigest": "vTeQKV6Xl5RuIpCwuarKlx1FwNYsPvKFOklJop5h/mI=",
-        "usagesDigest": "/mudvKt21XxaCxrU5ProQNB8L8Ph+1FWM5wvw5S0d5Y=",
+        "usagesDigest": "GDvrcrXCLj+fOFtT2oCDaZGG5Kxi1FGxPF9sqas17IQ=",
         "recordedInputs": [
           "REPO_MAPPING:rules_zig+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_zig+,bazel_tools bazel_tools",
@@ -1097,7 +1097,7 @@
     "@@toolchains_buildbuddy+//:extensions.bzl%buildbuddy": {
       "general": {
         "bzlTransitiveDigest": "YThiSErJv+jiCHJzZIEyk0yegQRS/x+T/ce309eGTvA=",
-        "usagesDigest": "FXIALPaG8FqmZ/qgg5WEnV6J25hF0KVJ8oLVfevF2q8=",
+        "usagesDigest": "bFTGq7o9QYJngGKbYhMmDIDG38JDhQt2ne1sEz6Xby0=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "buildbuddy_toolchain": {

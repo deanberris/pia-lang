@@ -88,10 +88,37 @@ interface Llama = sig
   (** Loads all weights of a Llama checkpoint (tools/llm/export.py layout)
       into caller-provided buffers, verifying every shape, dtype and weight
       bound (|w| <= 100.0). When cfg.shared_classifier is true, wcls is
-      populated with tok_embeddings.weight. *)
+      populated with tok_embeddings.weight, or may be empty, and the caller
+      then passes tok_emb to forward as the classifier. *)
   let load_weights : (file : [u8]) -> (ts : [Pia.Format.Safetensors.tensor]) -> (count : usize) -> (cfg : config) -> (tok_emb : borrowed inout mutable [f32]) -> (rms_att : borrowed inout mutable [f32]) -> (wq : borrowed inout mutable [f32]) -> (wk : borrowed inout mutable [f32]) -> (wv : borrowed inout mutable [f32]) -> (wo : borrowed inout mutable [f32]) -> (rms_ffn : borrowed inout mutable [f32]) -> (w1 : borrowed inout mutable [f32]) -> (w2 : borrowed inout mutable [f32]) -> (w3 : borrowed inout mutable [f32]) -> (rms_final : borrowed inout mutable [f32]) -> (wcls : borrowed inout mutable [f32]) -> result unit llama_error
     requires valid_config cfg && count <= len ts
     requires forall (j in 0..count). Pia.Format.Safetensors.within (len file) ts.[j]
+    ensures (match result with
+      | Ok ->
+          bounded_vec tok_emb 100.0 && bounded_vec rms_att 100.0
+          && bounded_vec wq 100.0 && bounded_vec wk 100.0
+          && bounded_vec wv 100.0 && bounded_vec wo 100.0
+          && bounded_vec rms_ffn 100.0 && bounded_vec w1 100.0
+          && bounded_vec w2 100.0 && bounded_vec w3 100.0
+          && bounded_vec rms_final 100.0 && bounded_vec wcls 100.0
+      | Err _ -> true)
+
+  (** Where each weight's F32 data starts in file, so that a caller that
+      maps the file can use the weights in place rather than copy them:
+      the byte offsets of tok_emb, rms_att, wq, wk, wv, wo, rms_ffn, w1, w2,
+      w3, rms_final and wcls, in that order, into offs.[0] to offs.[11].
+      A stacked weight has an offset only when its layers lie one after
+      another in the file, as tools/llm/export.py writes them. False, and
+      the caller copies with load_weights, when any is missing or is not
+      laid out that way. offs.[11] is 0 for a shared classifier. *)
+  let weight_offsets : (file : [u8]) -> (ts : [Pia.Format.Safetensors.tensor]) -> (count : usize) -> (cfg : config) -> (offs : borrowed inout mutable [u64]) -> bool
+    requires valid_config cfg && count <= len ts && len offs >= 12
+    requires forall (j in 0..count). Pia.Format.Safetensors.within (len file) ts.[j]
+
+  (** load_weights' checks for weights used in place: every weight finite
+      and |w| <= 100.0. Which bytes the caller passed is the caller's to
+      get right, from weight_offsets; the proofs need only the bound. *)
+  let check_weights : (tok_emb : [f32]) -> (rms_att : [f32]) -> (wq : [f32]) -> (wk : [f32]) -> (wv : [f32]) -> (wo : [f32]) -> (rms_ffn : [f32]) -> (w1 : [f32]) -> (w2 : [f32]) -> (w3 : [f32]) -> (rms_final : [f32]) -> (wcls : [f32]) -> result unit llama_error
     ensures (match result with
       | Ok ->
           bounded_vec tok_emb 100.0 && bounded_vec rms_att 100.0
@@ -125,6 +152,23 @@ interface Llama = sig
     ensures (match result with
       | Ok -> len logits = cfg.vocab_size && bounded_vec logits 1.0e20
       | Err _ -> true)
+
+  (** A valid config's vocabulary is between 1 and 65536 tokens, the range
+      Pia.Llm.Sample.sample takes, for callers that drive forward and
+      sample themselves. *)
+  let lemma valid_vocab_bounds : (cfg : config) -> unit
+    requires valid_config cfg
+    ensures 0 < cfg.vocab_size && cfg.vocab_size <= 65536
+
+  (** Pia.Llm.Sample.sample on forward's logits, whose bound is
+      bounded_vec's: the next token, below len logits. *)
+  let sample_b : (logits : [f32]) -> (scaled : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (buf : borrowed inout mutable [Pia.Llm.Sample.prob_index]) -> (temperature : f32) -> (topp : f32) -> (r : borrowed inout mutable Pia.Llm.Sample.rng) -> usize
+    requires 0 < len logits && len logits <= 65536
+    requires len scaled = len logits && len probs = len logits && len exp_buf = len logits && len buf = len logits
+    requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
+    requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
+    requires bounded_vec logits 1.0e20
+    ensures result < len logits
 
   (** Autoregressive generation loop matching llama2.c's generate():
       consumes prompt.[0..n_prompt] (typically starting with BOS = 1) and
@@ -349,9 +393,11 @@ let load_tensor (file : [u8]) (ts : [ST.tensor]) (count : usize) (name : [u8]) (
             for i in 0..len dst
               invariant ok ==> forall (j in 0..i). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 100.0
             do
+              (* Stored either way and checked after, with no branch, so
+                 the loop vectorises. *)
               let w : f32 = from_bits (ST.f32_word file t i) in
-              if w >= -100.0 && w <= 100.0 then dst.[i] <- w
-              else ok <- false
+              dst.[i] <- w;
+              ok <- ok && (w >= -100.0 && w <= 100.0)
             done;
             if ok then Ok () else Err BadWeightValue)
       | _ -> Err BadTensorShape
@@ -465,12 +511,15 @@ let lemma mul_mono_65k (a : int{0..65536}) (b : int{0..65536}) (c : int{0..65536
   ensures prod65k a c <= prod65k b c
 = ()
 
-let write_bounded_elem (dst : borrowed inout mutable [f32]) (idx : usize) (w : f32) : unit
-  requires idx < len dst && bounded_prefix dst idx
-  requires finite w && Pia.Float.Error.near (to_real w) 0.0 100.0
-  ensures bounded_prefix dst (idx + 1)
+(* Stores w at idx whatever it is, and whether the prefix through idx is
+   still bounded: a loop of these has no branch, so it vectorises, and a
+   weight out of range still fails the load. *)
+let write_checked (dst : borrowed inout mutable [f32]) (idx : usize) (w : f32) (ok : bool) : bool
+  requires idx < len dst && (ok ==> bounded_prefix dst idx)
+  ensures result ==> bounded_prefix dst (idx + 1)
   with bounded_prefix
-= dst.[idx] <- w
+= dst.[idx] <- w;
+  ok && (w >= -100.0 && w <= 100.0)
 
 let load_layer_slice (file : [u8]) (t : ST.tensor) (dst : borrowed inout mutable [f32]) (off : usize) (stride : usize) : result unit llama_error
   requires off <= len dst && stride <= len dst - off
@@ -487,11 +536,8 @@ let load_layer_slice (file : [u8]) (t : ST.tensor) (dst : borrowed inout mutable
         for i in 0..stride
           invariant ok ==> bounded_prefix dst (off + i)
         do
-          if ok then (
-            let w : f32 = from_bits (ST.f32_word file t i) in
-            if w >= -100.0 && w <= 100.0 then write_bounded_elem dst (off + i) w
-            else ok <- false
-          ) else ()
+          let w : f32 = from_bits (ST.f32_word file t i) in
+          ok <- write_checked dst (off + i) w ok
         done;
         if ok then Ok () else Err BadWeightValue)
   | _ -> Err BadTensorShape
@@ -610,7 +656,15 @@ let check_load_sizes (cfg : config) (kv_dim : int{1..65536}) (dd : int{0..429496
   else if l_w2 <> prod_layers nl hdd then false
   else if l_w3 <> prod_layers nl hdd then false
   else if l_rms_final <> cfg.dim then false
+  else if cfg.shared_classifier && l_wcls = 0 then true
   else l_wcls = prod65k vs d
+
+(* An empty buffer is within every bound. *)
+let lemma empty_bounded (xs : [f32]) : unit
+  requires len xs = 0
+  ensures bounded_vec xs 100.0
+  with bounded_vec
+= ()
 
 let load_weights (file : [u8]) (ts : [ST.tensor]) (count : usize) (cfg : config) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) : result unit llama_error
 = let nl : int{1..64} = cfg_layers_b cfg in
@@ -635,8 +689,95 @@ let load_weights (file : [u8]) (ts : [ST.tensor]) (count : usize) (cfg : config)
     load_stacked_layers file ts count nl hdd suf_w2 w2 ?;
     load_stacked_layers file ts count nl hdd suf_w3 w3 ?;
     load_tensor file ts count name_norm rms_final ?;
-    if cfg.shared_classifier then load_tensor file ts count name_tok_emb wcls
+    (* A shared classifier is tok_emb itself: an empty wcls says the
+       caller will pass tok_emb to forward, as run.c does, so the
+       embeddings are neither copied nor checked twice. *)
+    if cfg.shared_classifier then (
+      if len wcls = 0 then (empty_bounded wcls; Ok ()) else load_tensor file ts count name_tok_emb wcls)
     else load_tensor file ts count name_output wcls)
+
+(* The offset of name's data when it is an F32 tensor of n elements, or 0:
+   no tensor's data starts at 0, since the header comes first. *)
+let tensor_at (file : [u8]) (ts : [ST.tensor]) (count : usize) (name : [u8]) (n : usize) : u64
+= match ST.find file ts count name with
+  | Missing -> 0
+  | Found idx ->
+      let t = ts.[idx] in
+      match t.dtype with
+      | F32 -> if t.count = n then t.start else 0
+      | _ -> 0
+
+(* The offset of layer 0's data for a stacked weight whose n_layers layers,
+   each stride F32 elements, lie one after another in the file; else 0. *)
+let stacked_at (file : [u8]) (ts : [ST.tensor]) (count : usize) (n_layers : int{1..64}) (stride : int{0..4294967296}) (suffix : [u8]) : u64
+  requires len suffix <= 50
+= let name_buf : mutable [u8; 64] = [0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0] in
+  let su : u64 = stride in
+  let bytes : u64 = su * 4 in
+  let n0 : usize = format_layer_name name_buf 0 suffix in
+  let first : u64 = tensor_at file ts count (name_buf.[0..n0]) stride in
+  let ok : mutable bool = first <> 0 in
+  let nl : usize = n_layers in
+  for l in 1..nl do
+    if ok then (
+      let nlen : usize = format_layer_name name_buf l suffix in
+      let at : u64 = tensor_at file ts count (name_buf.[0..nlen]) stride in
+      let lu : u64 = l in
+      if at < first || at - first <> lu * bytes then ok <- false else ()
+    ) else ()
+  done;
+  if ok then first else 0
+
+let weight_offsets (file : [u8]) (ts : [ST.tensor]) (count : usize) (cfg : config) (offs : borrowed inout mutable [u64]) : bool
+= let nl : int{1..64} = cfg_layers_b cfg in
+  let d : int{1..65536} = cfg_dim_b cfg in
+  let hd : int{1..65536} = cfg_hidden_b cfg in
+  let hs : int{2..65536} = cfg_head_size cfg in
+  let kv_dim : int{1..65536} = cfg_kv_dim cfg hs in
+  valid_vocab_bounds cfg;
+  let vs : int{1..65536} = cfg.vocab_size in
+  let dd : int{0..4294967296} = prod65k d d in
+  let kd : int{0..4294967296} = prod65k kv_dim d in
+  let hdd : int{0..4294967296} = prod65k hd d in
+  let vd : usize = prod65k vs d in
+  offs.[0] <- tensor_at file ts count name_tok_emb vd;
+  offs.[1] <- stacked_at file ts count nl d suf_att_norm;
+  offs.[2] <- stacked_at file ts count nl dd suf_wq;
+  offs.[3] <- stacked_at file ts count nl kd suf_wk;
+  offs.[4] <- stacked_at file ts count nl kd suf_wv;
+  offs.[5] <- stacked_at file ts count nl dd suf_wo;
+  offs.[6] <- stacked_at file ts count nl d suf_ffn_norm;
+  offs.[7] <- stacked_at file ts count nl hdd suf_w1;
+  offs.[8] <- stacked_at file ts count nl hdd suf_w2;
+  offs.[9] <- stacked_at file ts count nl hdd suf_w3;
+  offs.[10] <- tensor_at file ts count name_norm d;
+  offs.[11] <- (if cfg.shared_classifier then 0 else tensor_at file ts count name_output vd);
+  let all : mutable bool = true in
+  for i in 0..11 do
+    if offs.[i] = 0 then all <- false else ()
+  done;
+  all && (cfg.shared_classifier || offs.[11] <> 0)
+
+(* Every element finite and within 100: no branch in the loop, so it
+   vectorises, as load_tensor's does. *)
+let check_bounded (xs : [f32]) : bool
+  ensures result ==> bounded_vec xs 100.0
+  with bounded_vec
+= let ok : mutable bool = true in
+  for i in 0..len xs
+    invariant ok ==> forall (j in 0..i). finite xs.[j] && Pia.Float.Error.near (to_real xs.[j]) 0.0 100.0
+  do
+    let w = xs.[i] in
+    ok <- ok && (w >= -100.0 && w <= 100.0)
+  done;
+  ok
+
+let check_weights (tok_emb : [f32]) (rms_att : [f32]) (wq : [f32]) (wk : [f32]) (wv : [f32]) (wo : [f32]) (rms_ffn : [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (rms_final : [f32]) (wcls : [f32]) : result unit llama_error
+= if check_bounded tok_emb && check_bounded rms_att && check_bounded wq && check_bounded wk
+     && check_bounded wv && check_bounded wo && check_bounded rms_ffn && check_bounded w1
+     && check_bounded w2 && check_bounded w3 && check_bounded rms_final && check_bounded wcls
+  then Ok ()
+  else Err BadWeightValue
 
 (* --- Forward pass primitives --- *)
 
@@ -785,22 +926,30 @@ let rmsnorm_checked (y : borrowed inout mutable [f32]) (x : [f32]) (w : [f32]) :
   if check_bound y 1.0e5 1.0e5 then Ok () else Err ActivationOverflow
 
 (* Thin wrappers over Pia.Float.Attention that accept and return bounded_vec. *)
-let rope_b (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (pos : int{0..65535}) (head_size : int{2..65536}) : unit
+(* `scratch` is any buffer free until attention; the layer passes exp_buf.
+   When it holds head_size values, each angle's cosine and sine are
+   computed once, into it, for every head of q and k. *)
+let rope_b (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (scratch : borrowed inout mutable [f32]) (pos : int{0..65535}) (head_size : int{2..65536}) : unit
   requires is_even head_size
   requires 0 < len q && len q <= 65536 && len q % head_size = 0
   requires 0 < len k && len k <= 65536 && len k % head_size = 0
   requires bounded_vec q 1.0e11 && bounded_vec k 1.0e11
   ensures bounded_vec q 2.1e11 && bounded_vec k 2.1e11
   with bounded_vec
-= Pia.Float.Attention.rope q k pos head_size 1.0e11 1.0e11
+= if head_size <= len scratch && len scratch <= 65536 then
+    Pia.Float.Attention.rope_t q k scratch pos head_size 1.0e11 1.0e11
+  else
+    Pia.Float.Attention.rope q k pos head_size 1.0e11 1.0e11
 
-let kv_store_b (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : int{1..65536}) (b : real) : unit
+(* Both caches are coordinate-major (Pia.Float.Attention.kv_store_t),
+   so each coordinate's weighted sum over time reads contiguous memory. *)
+let kv_store_tb (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : int{1..65536}) (b : real) : unit
   requires 0 < len vec && len vec <= 65536 && pos < seq_len
   requires seq_len * len vec = len cache && 0.0 <= b && b <= 1.0e20
   requires bounded_vec cache b && bounded_vec vec b
   ensures bounded_vec cache b
   with bounded_vec
-= Pia.Float.Attention.kv_store cache vec pos seq_len b
+= Pia.Float.Attention.kv_store_t cache vec pos seq_len b
 
 let gqa_b (dst : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (n_heads : usize) (n_kv_heads : usize) (head_size : int{2..65536}) : unit @allow(nonlinear_contract)
   requires 0 < n_kv_heads && n_kv_heads <= n_heads && n_heads % n_kv_heads = 0
@@ -836,9 +985,9 @@ let layer_forward (gpu : bool) (pos : usize) (seq_len : int{1..65536}) (n_heads 
     | Err _ -> true)
 = rmsnorm_checked xb x rms_att_l ?;
   matvec3_checked gpu q k v wq_l wk_l wv_l xb 1.0e5 1.0e11 1.0e11 ?;
-  rope_b q k pos head_size;
-  kv_store_b kcache_l k pos seq_len 2.1e11;
-  kv_store_b vcache_l v pos seq_len 1.0e11;
+  rope_b q k exp_buf pos head_size;
+  kv_store_tb kcache_l k pos seq_len 2.1e11;
+  kv_store_tb vcache_l v pos seq_len 1.0e11;
   gqa_b xb scores probs exp_buf q kcache_l vcache_l pos seq_len n_heads n_kv_heads head_size;
   matvec_checked gpu xb2 wo_l xb 2.0e11 1.0e12 1.0e12 ?;
   bounded_weaken x 1.0e11 1.0e12;
@@ -1084,18 +1233,10 @@ let forward (gpu : bool) (cfg : config) (token : usize) (pos : usize) (tok_emb :
 (* --- Autoregressive generation --- *)
 
 let lemma valid_vocab_bounds (cfg : config) : unit
-  requires valid_config cfg
-  ensures 0 < cfg.vocab_size && cfg.vocab_size <= 65536
   with valid_config
 = ()
 
 let sample_b (logits : [f32]) (scaled : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (buf : borrowed inout mutable [S.prob_index]) (temperature : f32) (topp : f32) (r : borrowed inout mutable S.rng) : usize
-  requires 0 < len logits && len logits <= 65536
-  requires len scaled = len logits && len probs = len logits && len exp_buf = len logits && len buf = len logits
-  requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
-  requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
-  requires bounded_vec logits 1.0e20
-  ensures result < len logits
   with bounded_vec
 = S.sample logits scaled probs exp_buf buf temperature topp r
 

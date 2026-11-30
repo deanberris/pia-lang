@@ -65,6 +65,9 @@ typedef struct {
 
 // 1 when the second argument is "gpu": the same cases with every
 // matrix-vector product on the GPU (Pia.Float.MatvecGpu).
+// stories.pia calls this after each token; the diff test does not time runs.
+void stories_tick(uint64_t pos) { (void)pos; }
+
 static uint8_t g_gpu = 0;
 
 static void ref_rmsnorm(float *o, const float *x, const float *weight,
@@ -851,10 +854,10 @@ static int run_model_case(const char *label, RefConfig cfg, uint64_t model_seed,
   rc = pia_stories_run(
       m.safetensors, m.safetensors_len, tok_bytes, tok_len,
       (const uint8_t *)prompt, prompt_len, (uint64_t)n_steps, temperature, topp,
-      sample_seed, g_gpu, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5],
-      ts[6], ts[7], ts[8], ts[9], ts[10], p_start, vs, p_stop, p_key, tok_buf,
-      prompt_len + 3, at_buf, prompt_len + 4, tok_emb, vs * dim, rms_att,
-      nl * dim, wq, nl * dim * dim, wk, nl * kv_dim * dim, wv,
+      sample_seed, g_gpu, 0, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4],
+      ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], p_start, vs, p_stop, p_key,
+      tok_buf, prompt_len + 3, at_buf, prompt_len + 4, tok_emb, vs * dim,
+      rms_att, nl * dim, wq, nl * dim * dim, wk, nl * kv_dim * dim, wv,
       nl * kv_dim * dim, wo, nl * dim * dim, rms_ffn, nl * dim, w1,
       nl * hd * dim, w2, nl * dim * hd, w3, nl * hd * dim, rms_final, dim, wcls,
       vs * dim, x, dim, xb, dim, xb2, dim, hb, hd, hb2, hd, q, dim, k, kv_dim,

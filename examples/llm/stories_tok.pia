@@ -7,10 +7,11 @@ module StoriesTok : StoriesTokApi
 import Pia.Llm.Tokenizer.Tokenizer as Tok
 
 interface StoriesTokApi @abi(c) = sig
-  (** Loads tok_file into pieces (expecting vocab_size entries) and BPE-encodes
-      prompt with BOS=true, EOS=false into tok_buf. Writes the number of prompt
+  (** Loads tok_file into pieces (expecting vocab_size entries), indexes
+      them into table (open addressing, best at twice vocab_size slots), and
+      BPE-encodes prompt with BOS=true, EOS=false into tok_buf. Writes the number of prompt
       tokens into out_n.[0] and returns 0 on success, -10 on error. *)
-  let pia_tok_encode : (tok_file : [u8]) -> (vocab_size : usize) -> (prompt : [u8]) -> (pieces : borrowed inout mutable [Tok.piece]) -> (tok_buf : borrowed inout mutable [u32]) -> (at_buf : borrowed inout mutable [usize]) -> (out_n : borrowed inout mutable [u64]) -> i32
+  let pia_tok_encode : (tok_file : [u8]) -> (vocab_size : usize) -> (prompt : [u8]) -> (pieces : borrowed inout mutable [Tok.piece]) -> (table : borrowed inout mutable [u32]) -> (tok_buf : borrowed inout mutable [u32]) -> (at_buf : borrowed inout mutable [usize]) -> (out_n : borrowed inout mutable [u64]) -> i32
 
   (** Decodes tokens.[0..n_tokens] into out_text using tok_file and pieces,
       matching llama2.c's decode() (stripping the leading space after BOS=1
@@ -19,13 +20,14 @@ interface StoriesTokApi @abi(c) = sig
   let pia_tok_decode : (tok_file : [u8]) -> (pieces : [Tok.piece]) -> (tokens : [u32]) -> (n_tokens : usize) -> (out_text : borrowed inout mutable [u8]) -> (out_n : borrowed inout mutable [u64]) -> i32
 end
 
-let pia_tok_encode (tok_file : [u8]) (vocab_size : usize) (prompt : [u8]) (pieces : borrowed inout mutable [Tok.piece]) (tok_buf : borrowed inout mutable [u32]) (at_buf : borrowed inout mutable [usize]) (out_n : borrowed inout mutable [u64]) : i32
+let pia_tok_encode (tok_file : [u8]) (vocab_size : usize) (prompt : [u8]) (pieces : borrowed inout mutable [Tok.piece]) (table : borrowed inout mutable [u32]) (tok_buf : borrowed inout mutable [u32]) (at_buf : borrowed inout mutable [usize]) (out_n : borrowed inout mutable [u64]) : i32
 = if len out_n < 1 || len prompt > 65536 || len tok_buf < len prompt + 3 || len at_buf < len prompt + 4 then -7
   else (
     match Tok.load tok_file pieces vocab_size with
     | Err _ -> -10
     | Ok voc ->
-        let n_prompt : usize = Tok.encode tok_file pieces voc prompt true false tok_buf at_buf in
+        Tok.index tok_file pieces voc table;
+        let n_prompt : usize = Tok.encode tok_file pieces voc table prompt true false tok_buf at_buf in
         if n_prompt = 0 || n_prompt > len tok_buf then -10
         else (
           out_n.[0] <- n_prompt;
