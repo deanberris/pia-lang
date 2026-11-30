@@ -170,12 +170,17 @@ let lemma at_taylor (r : real) : unit
   ensures near (RealExp.rexp r) (t7 r) 8.0e-9 && RealExp.rexp r >= 0.6
 = ()
 
+let lemma at_nonpos (x : real) : unit
+  requires x <= 0.0
+  ensures 0.0 < RealExp.rexp x && RealExp.rexp x <= 1.0
+= ()
+
 let lemma at_reduce (x : real) (n : int) (r : real) : unit
   requires -104.0 <= x && x <= 0.0 && 0 <= n && n <= 150
   requires near r (x + real n * 0.6931471805599453) 1.0e-12
   ensures near (RealExp.rexp x) (RealExp.rexp r * RealExp.pw n) (2.0e-8 * (RealExp.rexp r * RealExp.pw n))
   ensures 0.0 < RealExp.rexp x && RealExp.rexp x <= 1.0
-= ()
+= at_nonpos x
 
 (* s * c when bit b of k is set, tracking s against its exact value a
    relative to it: c is a power of two at least 2^-128 and a stays far

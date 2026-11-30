@@ -3705,9 +3705,14 @@ class Encoder {
                           ? std::pair{calleeArray(v), lengths_.lookup(v)}
                           : std::pair{Value(), Value()});
     };
+    // A statement `if` guards what its branches do; an `if` that yields a
+    // value is an expression, whose calls are terms on every path.
+    unsigned statement = ifOp.getNumResults() == 0 ? 1 : 0;
+    statementGuards_ += statement;
     pc_.push_back(c);
     bool ok = walkBlock(ifOp.getThenRegion().front(), &thenYields);
     pc_.pop_back();
+    statementGuards_ -= statement;
     if (!ok) return false;
     buffers(ifOp.getThenRegion(), thenBufs);
     auto thenArrays = arrays_;
@@ -3715,9 +3720,11 @@ class Encoder {
     arrays_ = before;
     innerLengths_ = innerBefore;
     if (!ifOp.getElseRegion().empty()) {
+      statementGuards_ += statement;
       pc_.push_back(notOf(c));
       ok = walkBlock(ifOp.getElseRegion().front(), &elseYields);
       pc_.pop_back();
+      statementGuards_ -= statement;
       if (!ok) return false;
       buffers(ifOp.getElseRegion(), elseBufs);
     }
@@ -4047,6 +4054,7 @@ class Encoder {
       iteration = andOf(iteration,
                         eq(bvBin("srem", bvBin("sub", i, lb), st), bv(0)));
     pc_.push_back(iteration);
+    ++statementGuards_;
     env_[forOp.getInductionVar()] = i;
     for (Value arg : forOp.getRegionIterArgs())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
@@ -4149,6 +4157,7 @@ class Encoder {
       }
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: `i` has passed `ub` by less than one step, or the
@@ -4238,6 +4247,7 @@ class Encoder {
     auto beforeArrays = arrays_;
     auto written = writtenBuffers(w);
     pc_.push_back(declare(boolType(), "", false));
+    ++statementGuards_;
     for (Value arg : before.getArguments())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
     havocBuffers(written);
@@ -4249,6 +4259,7 @@ class Encoder {
       llvm::SmallVector<Value> nows;
       for (auto m : measures) nows.push_back(term(m.getMeasure()));
       pc_.push_back(c);
+      ++statementGuards_;
       for (auto [k, arg] : llvm::enumerate(after.getArguments())) {
         Value v = k + 1 < passed.size() ? passed[k + 1] : Value();
         if (v)
@@ -4278,8 +4289,10 @@ class Encoder {
                   "it has no 'decreases' measure");
       }
       pc_.pop_back();
+      --statementGuards_;
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: the invariant holds and the condition is false, for
@@ -4529,13 +4542,18 @@ class Encoder {
         // A fixed array result is its fresh array (ADR 0088, section 5).
         if (mlir::isa<ArrayType>(call.getResult(k).getType()))
           r = arrays_.lookup(call.getResult(k));
-        // On every path, not only this one: the result is a fresh value
-        // only code on the call's path reads, and the application has its
-        // range everywhere. Guarded, a goal that adds up calls under `if`s
-        // would split cases over every guard before it saw that two such
-        // sums are the same terms.
-        if (app && r && app.getType() == r.getType())
-          assertTerm(eq(r, app));
+        // Under `if`s that yield values only, on every path: the result is
+        // a fresh value only code on the call's path reads, and the
+        // application has its range everywhere. Guarded, a goal that adds
+        // up calls under `if`s would split cases over every guard before
+        // it saw that two such sums are the same terms. Under a statement
+        // `if` or a loop it stays guarded, as the branch's other facts are.
+        if (app && r && app.getType() == r.getType()) {
+          if (statementGuards_ == 0)
+            assertTerm(eq(r, app));
+          else
+            assume(eq(r, app));
+        }
       }
     } else if (hasBody && !call->hasAttr("pia.unsafe") &&
                isPureFunction(callee)) {
@@ -5790,6 +5808,9 @@ class Encoder {
   // result, the definitions being unfolded, and definitions made inside a
   // quantifier, which it takes as hypotheses.
   llvm::DenseMap<Operation *, llvm::SmallVector<Value>> specFuns_;
+  // How many of pc_'s guards come from something other than an `if` that
+  // yields a value: a statement `if`, a loop or an iteration.
+  unsigned statementGuards_ = 0;
   struct FirstPureCall {
     Demand args;
     llvm::SmallVector<Value> results;
