@@ -685,7 +685,7 @@ cc_test(
             ":simd_" + name + suffix + "_obj",
             "//lib/Pia:simd",
         ],
-        copts = ["-ffp-contract=off"],
+        copts = ["-ffp-contract=off"] + (["-DPIA_BODY"] if suffix else []),
         linkopts = ["-lm"],
         target_compatible_with = PIA_TARGETS,
     )
