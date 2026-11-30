@@ -124,3 +124,32 @@ cc_test(
         "@llvm-project//mlir:mlir_async_runtime",
     ],
 )
+
+# The litmus battery for the Apple GPU's float model (ADR 0068, sections 6
+# and 7): f32 kernels on the GPU against the CPU and the verifier's facts.
+pia_library(
+    name = "float_litmus",
+    src = "float_litmus.pia",
+    tags = [
+        "no-sandbox",
+        "requires-metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
+cc_test(
+    name = "float_litmus_test",
+    srcs = [
+        "float_litmus_test.c",
+        ":float_litmus",
+    ],
+    tags = [
+        "requires-gpu",
+        "requires-metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//src/runtime/metal",
+        "@llvm-project//mlir:mlir_async_runtime",
+    ],
+)
