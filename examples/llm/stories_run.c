@@ -10,13 +10,13 @@ int32_t pia_stories_run(
     const uint8_t *model_file, uint64_t model_len, const uint8_t *tok_file,
     uint64_t tok_len, const uint8_t *prompt, uint64_t prompt_len,
     uint64_t steps, float temperature, float topp, uint64_t seed, uint8_t gpu,
-    uint8_t mapped,
-    uint64_t *ts0, uint64_t ts_len, uint64_t *ts1, uint64_t *ts2, uint64_t *ts3,
-    uint64_t *ts4, uint64_t *ts5, uint64_t *ts6, uint64_t *ts7, uint64_t *ts8,
-    uint64_t *ts9, uint64_t *ts10, uint64_t *p_start, uint64_t p_len,
-    uint64_t *p_stop, int32_t *p_key, uint32_t *tok_buf, uint64_t tok_buf_len,
-    uint64_t *at_buf, uint64_t at_buf_len, float *tok_emb, uint64_t tok_emb_len,
-    float *rms_att, uint64_t rms_att_len, float *wq, uint64_t wq_len, float *wk,
+    uint8_t mapped, uint64_t *ts0, uint64_t ts_len, uint64_t *ts1,
+    uint64_t *ts2, uint64_t *ts3, uint64_t *ts4, uint64_t *ts5, uint64_t *ts6,
+    uint64_t *ts7, uint64_t *ts8, uint64_t *ts9, uint64_t *ts10,
+    uint64_t *p_start, uint64_t p_len, uint64_t *p_stop, int32_t *p_key,
+    uint32_t *tok_buf, uint64_t tok_buf_len, uint64_t *at_buf,
+    uint64_t at_buf_len, float *tok_emb, uint64_t tok_emb_len, float *rms_att,
+    uint64_t rms_att_len, float *wq, uint64_t wq_len, float *wk,
     uint64_t wk_len, float *wv, uint64_t wv_len, float *wo, uint64_t wo_len,
     float *rms_ffn, uint64_t rms_ffn_len, float *w1, uint64_t w1_len, float *w2,
     uint64_t w2_len, float *w3, uint64_t w3_len, float *rms_final,
@@ -60,16 +60,16 @@ int32_t pia_stories_run(
   uint64_t n_emitted = 0;
   rc = pia_stories_generate(
       model_file, model_len, tok_buf, tok_buf_len, n_prompt, steps, temperature,
-      topp, seed, gpu, mapped, ts0, ts_len, ts1, ts2, ts3, ts4, ts5, ts6, ts7, ts8, ts9,
-      ts10, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk, wk_len,
-      wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2, w2_len, w3,
-      w3_len, rms_final, rms_final_len, wcls, wcls_len, x, x_len, xb, xb_len,
-      xb2, xb2_len, hb, hb_len, hb2, hb2_len, q, q_len, k, k_len, v, v_len,
-      scores, scores_len, probs, probs_len, exp_buf, exp_buf_len, key_cache,
-      key_cache_len, value_cache, value_cache_len, logits, logits_len,
-      sample_scaled, sample_scaled_len, sample_probs, sample_probs_len,
-      sample_exp, sample_exp_len, sbuf_prob, sbuf_len, sbuf_idx, out_tokens,
-      out_tokens_len, &n_emitted, 1);
+      topp, seed, gpu, mapped, ts0, ts_len, ts1, ts2, ts3, ts4, ts5, ts6, ts7,
+      ts8, ts9, ts10, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len,
+      wk, wk_len, wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2,
+      w2_len, w3, w3_len, rms_final, rms_final_len, wcls, wcls_len, x, x_len,
+      xb, xb_len, xb2, xb2_len, hb, hb_len, hb2, hb2_len, q, q_len, k, k_len, v,
+      v_len, scores, scores_len, probs, probs_len, exp_buf, exp_buf_len,
+      key_cache, key_cache_len, value_cache, value_cache_len, logits,
+      logits_len, sample_scaled, sample_scaled_len, sample_probs,
+      sample_probs_len, sample_exp, sample_exp_len, sbuf_prob, sbuf_len,
+      sbuf_idx, out_tokens, out_tokens_len, &n_emitted, 1);
   if (rc != 0)
     return rc;
 
