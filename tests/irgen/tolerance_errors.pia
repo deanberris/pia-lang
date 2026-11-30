@@ -2,7 +2,7 @@
    `within` asks piac to derive the bound from the body, which needs a
    bound on each parameter the body uses, a body of `+`, `-`, `*`,
    negation, literals and `let ... in`, and a postcondition.
-// RUN: not piac --verify %s 2>&1 | FileCheck %s
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
 *)
 let unbounded (a : f32) : f32
   requires finite a

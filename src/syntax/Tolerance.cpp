@@ -92,7 +92,9 @@ public:
   Deriver(const std::string &width,
           std::map<std::string, std::optional<long double>> params)
       : eps_(width == "f32" ? 0x1p-24L : 0x1p-53L),
-        tiny_(width == "f32" ? 0x1p-150L : 0x1p-1075L),
+        // 2^-1074 for f64, above its 2^-1075, since a long double may be a
+        // double (arm64 macOS), which cannot hold 2^-1075.
+        tiny_(width == "f32" ? 0x1p-150L : 0x1p-1074L),
         bits_(width == "f32" ? 24 : 53), params_(std::move(params)) {}
 
   std::optional<Term> term(const Node &n, std::string &why) {
