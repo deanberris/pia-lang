@@ -1,0 +1,11 @@
+(* A value of a licensed float type (ADR 0012) meets only values of its
+   own type and literals: a float of another type is an error, as two
+   floats of different widths are.
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+
+let fast = let (t : type) => type t @fp(reassoc, contract)
+
+(* CHECK: fast_operand_errors.pia:[[@LINE+2]]:51: error: '+' needs operands of one type, found f64 with fast<f32>
+*)
+let mixed (a : fast f32) (b : f64) : fast f32 = a + b

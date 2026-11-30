@@ -1625,8 +1625,11 @@ class QuoteBuilder {
       } else if (n.kind == NodeKind::Name) {
         // A free name means what it means where the metaprogram is defined:
         // a core builtin, or a top-level definition, never a local at the
-        // expansion site.
-        out->flags = Interpreter::isCoreBuiltin(n.text) ? "prelude" : "toplevel";
+        // expansion site. A name the parser made a builtin, such as `@wrap
+        // e`'s `#overflow`, stays one.
+        out->flags = n.flags == "prelude" || Interpreter::isCoreBuiltin(n.text)
+                         ? "prelude"
+                         : "toplevel";
       }
     }
     bool members = n.kind == NodeKind::Theory || n.kind == NodeKind::Model;

@@ -1,0 +1,80 @@
+(* A licensed float type (ADR 0012's second approach, M11): `@fp` on a
+   distinct type over a float, here a generic one, makes `+ - * /` on its
+   values float operations that carry the licence's fast-math flags, as in
+   a function with that `@fp`. The verifier sees the operations
+   themselves, so ADR 0038's order-free bounds prove them, and a claim
+   that holds only in one order still fails.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+
+let fast = let (t : type) => type t @fp(reassoc, contract)
+let spec near (x : real) (c : real) (b : real) : bool = x - c <= b && c - x <= b
+
+(* A sum of three, within the order-free bound whatever order LLVM picks.
+// CHECK: fast_types.pia:[[@LINE+6]]:3: proved: the postcondition holds [smt]
+// CHECK: fast_types.pia:[[@LINE+6]]:3: proved: the postcondition holds [smt]
+*)
+let sum3 (a : fast f64) (b : fast f64) (c : fast f64) : f64
+  requires finite a && finite b && finite c
+  requires near (to_real a) 0.0 1000.0 && near (to_real b) 0.0 1000.0 && near (to_real c) 0.0 1000.0
+  ensures finite result
+  ensures near (to_real result) (to_real a + to_real b + to_real c) 1.0e-10
+= f64 (a + b + c)
+
+(* (1e8 + -1e8) + 1 may be computed as 1e8 + (-1e8 + 1), which is 0.
+// CHECK: fast_types.pia:[[@LINE+5]]:3: failed: the postcondition holds
+*)
+let cancel (a : fast f32) (b : fast f32) (c : fast f32) : fast f32
+  requires finite a && finite b && finite c
+  requires to_real a = 1.0e8 && to_real b = -1.0e8 && to_real c = 1.0
+  ensures near (to_real result) 1.0 0.5
+= (a + b) + c
+
+(* A loop over fast values is the reduction the verifier knows: started at
+   `fast 0.0f32`, each step adds a term, so every reassociation is finite.
+// CHECK: fast_types.pia:[[@LINE+10]]:5: proved: the loop invariant holds after each iteration [smt]
+*)
+let total (xs : [fast f32]) : fast f32
+  requires len xs = 4
+  requires finite xs.[0] && finite xs.[1] && finite xs.[2] && finite xs.[3]
+  requires near (to_real xs.[0]) 0.0 1.0 && near (to_real xs.[1]) 0.0 1.0
+  requires near (to_real xs.[2]) 0.0 1.0 && near (to_real xs.[3]) 0.0 1.0
+  ensures finite result
+= let s : mutable fast f32 = fast 0.0f32 in
+  for i in 0..4
+    invariant finite s
+  do
+    s <- s + xs.[i]
+  done;
+  s
+
+(* Reassociating the three positive terms of [1.5e38, -1.5e38, 1.5e38,
+   1.5e38] overflows, so finiteness fails here.
+// CHECK: fast_types.pia:[[@LINE+10]]:5: failed: the loop invariant holds after each iteration
+*)
+let overflow (xs : [fast f32]) : fast f32
+  requires len xs = 4
+  requires finite xs.[0] && finite xs.[1] && finite xs.[2] && finite xs.[3]
+  requires to_real xs.[0] = 1.5e38 && to_real xs.[1] = -1.5e38
+  requires to_real xs.[2] = 1.5e38 && to_real xs.[3] = 1.5e38
+  ensures finite result
+= let s : mutable fast f32 = fast 0.0f32 in
+  for i in 0..4
+    invariant finite s
+  do
+    s <- s + xs.[i]
+  done;
+  s
+
+(* A literal beside a fast value is of its float type; negation and
+   comparisons are IEEE's, and `f32 x` takes the float back out. *)
+let half (x : fast f32) : fast f32 = x * 0.5
+let negate (x : fast f32) : fast f32 = -x
+let below (x : fast f32) (y : fast f32) : bool = x < y
+let unwrap (x : fast f32) : f32
+  ensures result = f32 x || f32 x <> f32 x
+= f32 x
+
+(*
+// CHECK: 10 proved, 2 failed, 0 skipped
+*)

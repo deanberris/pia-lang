@@ -1095,6 +1095,45 @@ bool lowerRecord(const std::string &name, const Node &attr,
   return true;
 }
 
+// `@fp(reassoc)`, `@fp(contract)` or both on a type (ADR 0012): a type of
+// one float field, which a distinct type over f32 or f64 is, whose `+ - *
+// /` carry the licence. In a generic type's definition the field is a
+// type parameter, a record of no fields, and each instance is checked.
+static bool licenseRecord(const std::string &name, const Node &attr,
+                          llvm::ArrayRef<mlir::StringAttr> names,
+                          llvm::ArrayRef<mlir::Type> fieldTypes,
+                          TypeResolver &types, syntax::Diagnostics &diags) {
+  unsigned flags = 0;
+  bool ok = !attr.kids.empty();
+  for (const syntax::NodePtr &k : attr.kids) {
+    if (k->kind == NodeKind::Name && k->text == "reassoc")
+      flags |= TypeResolver::kReassoc;
+    else if (k->kind == NodeKind::Name && k->text == "contract")
+      flags |= TypeResolver::kContract;
+    else
+      ok = false;
+  }
+  if (!ok) {
+    diags.error(attr.loc, "@fp takes reassoc, contract or both, as in "
+                          "@fp(reassoc, contract)");
+    return false;
+  }
+  if (names.size() == 1) {
+    if (auto stand = mlir::dyn_cast<RecordType>(fieldTypes[0]);
+        stand && stand.getFieldNames().empty())
+      return true;
+    if (mlir::isa<mlir::FloatType>(fieldTypes[0])) {
+      types.licenseFloats(name, flags);
+      return true;
+    }
+  }
+  diags.error(attr.loc, "@fp on a type licenses the arithmetic of one float, "
+                        "as in 'let fast = let (t : type) => type t "
+                        "@fp(reassoc, contract)'; '" +
+                            name + "' is not a type of one f32 or f64");
+  return false;
+}
+
 // The function type a function reference field holds at run time
 // (ADR 0071): integers, bools, floats and fixed arrays of them in, a
 // scalar or unit out, as a mutable local reference takes.
@@ -1154,9 +1193,14 @@ static mlir::Type buildType(const std::string &name, const Node &value,
   // `@linear` (#56) is read by IRGen; `@derive` is expanded before this.
   // `@lower` is read once the record is built.
   const Node *lower = nullptr;
+  const Node *fp = nullptr;
   for (const syntax::NodePtr &attr : value.kids[1]->kids) {
     if (attr->text == "lower" && body.kind == NodeKind::RecordType) {
       lower = attr.get();
+      continue;
+    }
+    if (attr->text == "fp") {
+      fp = attr.get();
       continue;
     }
     if (attr->text == "lower")
@@ -1249,6 +1293,10 @@ static mlir::Type buildType(const std::string &name, const Node &value,
   if (!refined.empty()) types.refine(name, std::move(refined));
   if (lower && !lowerRecord(name, *lower, names, fieldTypes, types, diags))
     return {};
+  // A wrong licence is reported, and the type is still the record, so
+  // its uses say nothing more.
+  if (fp)
+    licenseRecord(name, *fp, names, fieldTypes, types, diags);
   return RecordType::get(ctx, name, names, fieldTypes, spec);
 }
 

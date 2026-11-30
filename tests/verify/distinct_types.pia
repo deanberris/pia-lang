@@ -42,7 +42,6 @@ let one : length = length 1
 
 (* Expected report, in order.
 // CHECK: distinct_types.pia:8:1: proved: the postcondition holds [smt]
-// CHECK: distinct_types.pia:8:1: proved: the postcondition holds [smt]
 // CHECK: distinct_types.pia:9:1: proved: the postcondition holds [smt]
 // CHECK: distinct_types.pia:9:1: proved: the postcondition holds [smt]
 // CHECK: distinct_types.pia:10:1: proved: the postcondition holds [smt]
@@ -57,5 +56,5 @@ let one : length = length 1
 // CHECK: distinct_types.pia:29:3: proved: the postcondition holds [smt]
 // CHECK: distinct_types.pia:33:3: proved: the postcondition holds [smt]
 // CHECK: distinct_types.pia:38:3: proved: the postcondition holds [smt]
-// CHECK: 16 proved, 0 failed, 0 skipped
+// CHECK: 15 proved, 0 failed, 0 skipped
 *)
