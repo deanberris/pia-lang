@@ -121,6 +121,10 @@ let k3 = embed weights |> repeat 24 block |> head weights
 - **A model is proved from the axioms alone.** That covers its shapes, its output bound, its error against the real-valued model and its cost. No layer is unfolded, so the proof does not grow with the model's depth beyond one fact per layer.
 - **Lowerings.** Tile ops lower through `@lower`, and are proved where ADR 0065's meanings cover their ops; elsewhere they are trusted and listed. `execute`'s fusion is a rewrite of a composition into one whose axioms say it is the same function, so it needs no new trust.
 
+## Decisions
+
+- **A model is fixed at compile time** (Dean, 2026-11-30). `execute` is specialised to it and fuses its layers. A model chosen at run time is not part of this ADR.
+
 ## Prototype (2026-11-30)
 
 `/mnt/project-files/tiles/tile_prototype.pia` is a theory of 4 x 4 tiles of `i32`. Its parts:
@@ -148,5 +152,5 @@ It proves 502 goals in 21 s, with 0 trusted items.
 - Tile code gets Triton's and Tile IR's unit of meaning, and Pia's proofs. A kernel's correctness is a fact about tiles, not about threads or lanes.
 - The scalar domain is a parameter. So the same layer is proved for `i8` with `i32` sums, for `f32` with error bounds, and later for block formats (MX), through ADR 0038's `Float` concept.
 - `|>` and `execute` are library code: an operator declaration and a specialised higher-order function. They add no keyword to the language.
-- A model must be known when the program is compiled for `execute` to fuse it. A model chosen at run time, such as one read from a config file, needs `box` (ADR 0046) and runs layer by layer without fusion.
+- A model must be known when the program is compiled. A model chosen at run time, such as one read from a config file, would need `box` (ADR 0046) and would run layer by layer, without fusion; it waits for its own ADR.
 - This builds on ADR 0090's step 2b (shape-generic functions proved once and exported), since a layer is generic over its shapes.
