@@ -147,6 +147,22 @@ A loop states its bound in its invariant. `finite` also compiles, to a test of t
 
 Strict IEEE keeps a float reduction in order, one addition after another, so it cannot use SIMD lanes, and never fuses `a * b + c` into one instruction. A function that wants either says so with `@fp` ([ADR 0012](adr/0012-floating-point-reassociation.md)): `@fp(reassoc)` lets codegen reorder its sums and products, which lets LLVM vectorise a reduction into several partial sums, and `@fp(contract)` lets it fuse a multiply and an add into one FMA, which rounds once. `@fp(reassoc, contract)` gives both. Nothing else of C's `-ffast-math` comes with it: NaNs, infinities, signed zeros and subnormals keep their IEEE meaning.
 
+Where auto-vectorisation is not enough, `Pia.Simd` fixes the shape: `simd t k` is `k` lanes of `t`, a record of an array whose `@lower` makes it a machine vector ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md)). Which widths exist depends on the target. `supports t k` asks the target's model, so `simd f32 8` is a type on x86-64-v3 and a type error on arm64, and `natural f32` is the lanes of one native vector. Each op has a contract over the lanes, a Pia body that is its specification, and a trusted lowering to MLIR `vector`, so a lane of `plus` rounds as the scalar `+` does and the prover sees it as one. Lanes are compared with `identical`, which is bit equality on floats:
+
+<!-- untested: needs Pia.Simd's interface artifact; tests/std/Inputs/simd_ops.pia proves these ops -->
+```ocaml
+import Pia.Simd.Vectors as V
+
+let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
+  requires len xs >= 4 && len ys >= 4
+= let x : V.simd f32 4 = V.load xs 0 in
+  let y : V.simd f32 4 = V.load ys 0 in
+  let s : V.simd f32 4 = V.splat a in
+  V.store ys 0 (V.fma s x y)
+```
+
+A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
+
 ```ocaml
 let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
   requires len xs = len ys
@@ -1167,4 +1183,4 @@ let sediment_step (grid : borrowed in mutable tiled<cell, 256, 256, halo = 1>) :
   record_outflow grid (all_reduce add (map outflow_of grid))
 ```
 
-**More floats and SIMD vectors.** `f16`, `@finite` to prove no NaN or infinity appears, the other two ways to allow reassociation (a `fast f32` type and a tolerance in `ensures`, ADR 0012), and float kernels proved against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). `vec<T, k>` fixes a SIMD shape where auto-vectorisation is not enough. **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.
+**More floats and SIMD vectors.** `f16`, `@finite` to prove no NaN or infinity appears, the other two ways to allow reassociation (a `fast f32` type and a tolerance in `ensures`, ADR 0012), and float kernels proved against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.

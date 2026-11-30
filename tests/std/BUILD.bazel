@@ -2,7 +2,7 @@ load("@rules_cc//cc:defs.bzl", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
 load("//tools/piac:pia.bzl", "pia_binary", "pia_library")
-load("//tools/piac:targets.bzl", "PIA_TARGETS")
+load("//tools/piac:targets.bzl", "PIAC_TARGET_FLAGS", "PIA_TARGETS")
 
 # The goal reports of the library modules, written by the build that
 # proved them (pia_library's `report` output group, `<name>.goals`). A
@@ -91,6 +91,7 @@ lit_tests(
         "Inputs/ratio_errors.pia",
         "Inputs/time_errors.pia",
         "Inputs/time_overflow.pia",
+        "Inputs/simd_ops.pia",
         ":library_goals",
         "Inputs/test_gen_spec.pia",
         "//lib/Pia/Core:Ascii.pia",
@@ -129,6 +130,7 @@ lit_tests(
         "//lib/Pia/Core/Algo:SetUnion.pia",
         "//lib/Pia:Fn.pia",
         "//lib/Pia:Math.pia",
+        "//lib/Pia:Simd.pia",
         "//lib/Pia/Compress:Huffman.pia",
         "//lib/Pia/Compress:Inflate.pia",
         "//lib/Pia/Compress:Zlib.pia",
@@ -647,6 +649,42 @@ cc_test(
     linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,
 )
+
+# Pia.Simd's ops, lowered and as their Pia bodies (--lower=off), against
+# the scalar C loop bit for bit (ADR 0087, step 2). The importer's
+# interface path is a directory beside the object.
+[
+    genrule(
+        name = "simd_ops" + suffix + "_obj",
+        srcs = [
+            "Inputs/simd_ops.pia",
+            "//lib/Pia:Simd.pia",
+        ],
+        outs = ["simd_ops" + suffix + ".o"],
+        cmd = ("d=$(@D)/simd_ops" + suffix + "_iface && mkdir -p $$d && " +
+               "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Simd.pia) && " +
+               "$(location //tools/piac) --emit=obj " + flag + " --iface-path=$$d " + PIAC_TARGET_FLAGS +
+               " -o $@ $(location Inputs/simd_ops.pia)"),
+        target_compatible_with = PIA_TARGETS,
+        tools = ["//tools/piac"],
+    )
+    for suffix, flag in [("", ""), ("_body", "--lower=off")]
+]
+
+[
+    cc_test(
+        name = "simd" + suffix + "_run_test",
+        srcs = [
+            "simd_test.c",
+            ":simd_ops" + suffix + "_obj",
+            "//lib/Pia:simd",
+        ],
+        copts = ["-ffp-contract=off"],
+        linkopts = ["-lm"],
+        target_compatible_with = PIA_TARGETS,
+    )
+    for suffix in ["", "_body"]
+]
 
 pia_binary(
     name = "ratio_run",

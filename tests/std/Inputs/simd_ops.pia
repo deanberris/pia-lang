@@ -1,0 +1,56 @@
+(* Every Pia.Simd op on four f32 lanes and two f64 lanes, exported to C
+   by array, so tests/std/simd_test.c can run each against the scalar
+   loop bit for bit. *)
+module SimdOps : Ops
+
+import Pia.Simd.Vectors as V
+
+interface Ops @abi(c) = sig
+  let simd_splat : (x : f32) -> (d : out mutable [f32; 4]) -> unit
+  let simd_lanes : (a : [f32; 4]) -> (x : f32) -> (d : out mutable [f32; 4]) -> f32
+  let simd_arith : (a : [f32; 4]) -> (b : [f32; 4]) -> (d : out mutable [f32; 16]) -> unit
+  let simd_fma : (a : [f32; 4]) -> (b : [f32; 4]) -> (c : [f32; 4]) -> (d : out mutable [f32; 4]) -> unit
+  let simd_minmax : (a : [f32; 4]) -> (b : [f32; 4]) -> (d : out mutable [f32; 8]) -> unit
+  let simd_sum : (a : [f32; 4]) -> f32
+  let simd_arith64 : (a : [f64; 2]) -> (b : [f64; 2]) -> (d : out mutable [f64; 2]) -> f64
+end
+
+let simd_splat (x : f32) (d : out mutable [f32; 4]) : unit
+= let v : V.simd f32 4 = V.splat x in
+  V.store d 0 v
+
+let simd_lanes (a : [f32; 4]) (x : f32) (d : out mutable [f32; 4]) : f32
+= let v : V.simd f32 4 = V.load a 0 in
+  V.store d 0 (V.with_lane v 2 x);
+  V.lane v 3
+
+let simd_arith (a : [f32; 4]) (b : [f32; 4]) (d : out mutable [f32; 16]) : unit
+= let x : V.simd f32 4 = V.load a 0 in
+  let y : V.simd f32 4 = V.load b 0 in
+  V.store d 0 (V.plus x y);
+  V.store d 4 (V.minus x y);
+  V.store d 8 (V.times x y);
+  V.store d 12 (V.over x y)
+
+let simd_fma (a : [f32; 4]) (b : [f32; 4]) (c : [f32; 4]) (d : out mutable [f32; 4]) : unit
+= let x : V.simd f32 4 = V.load a 0 in
+  let y : V.simd f32 4 = V.load b 0 in
+  let z : V.simd f32 4 = V.load c 0 in
+  V.store d 0 (V.fma x y z)
+
+let simd_minmax (a : [f32; 4]) (b : [f32; 4]) (d : out mutable [f32; 8]) : unit
+= let x : V.simd f32 4 = V.load a 0 in
+  let y : V.simd f32 4 = V.load b 0 in
+  V.store d 0 (V.min x y);
+  V.store d 4 (V.max x y)
+
+let simd_sum (a : [f32; 4]) : f32
+= let x : V.simd f32 4 = V.load a 0 in
+  V.sum x
+
+let simd_arith64 (a : [f64; 2]) (b : [f64; 2]) (d : out mutable [f64; 2]) : f64
+= let x : V.simd f64 2 = V.load a 0 in
+  let y : V.simd f64 2 = V.load b 0 in
+  let p = V.plus x y in
+  V.store d 0 p;
+  V.sum (V.times p x)

@@ -237,8 +237,10 @@ bool contractOnly(mlir::func::FuncOp f) {
     return false;
   auto scalar = [](Type t) { return mlir::isa<IntType>(t) || t.isInteger(1); };
   if (!scalar(f.getFunctionType().getResult(0))) return false;
+  // A float parameter is its bits, as in pureScalar.
   for (Type t : f.getFunctionType().getInputs())
-    if (!scalar(t)) return false;
+    if (!scalar(t) && !mlir::isa<mlir::FloatType>(t))
+      return false;
   return true;
 }
 
@@ -261,8 +263,12 @@ bool pureScalar(mlir::func::FuncOp f, llvm::DenseMap<Operation *, bool> &memo) {
     return false;
   auto scalar = [](Type t) { return mlir::isa<IntType>(t) || t.isInteger(1); };
   if (!scalar(f.getFunctionType().getResult(0))) return false;
+  // A float parameter is its bits, a term like an integer's, so a test of
+  // floats such as `to_bits a = to_bits b` is a definition too.
   for (auto [i, t] : llvm::enumerate(f.getFunctionType().getInputs()))
-    if (!scalar(t) && !(i == 0 && closureParam(f, t))) return false;
+    if (!scalar(t) && !mlir::isa<mlir::FloatType>(t) &&
+        !(i == 0 && closureParam(f, t)))
+      return false;
   if (auto it = memo.find(f.getOperation()); it != memo.end())
     return it->second;
   memo[f.getOperation()] = false;  // a cycle is recursion
@@ -1323,6 +1329,19 @@ class Encoder {
     setArray(root, declare(arrays_[root].getType(), "", false));
     if (innerLengths_.count(root))
       innerLengths_[root] = declare(innerLengths_[root].getType(), "", false);
+  }
+
+  // Zero of an element's sort: a spec array may hold `int` or `bool` (ADR
+  // 0058), and a float array holds bit patterns of the float's width, whose
+  // zero is +0.0.
+  Value zeroOf(Type sort) {
+    if (mlir::isa<mlir::smt::IntType>(sort))
+      return intConst(APInt(64, 0));
+    if (mlir::isa<mlir::smt::BoolType>(sort))
+      return boolConst(false);
+    if (auto b = mlir::dyn_cast<mlir::smt::BitVectorType>(sort))
+      return create<mlir::smt::BVConstantOp>(APInt(b.getWidth(), 0));
+    return bv(0);
   }
 
   // Element lengths with every element empty.
@@ -3329,13 +3348,10 @@ class Encoder {
     if (auto r = mlir::dyn_cast<RegionOp>(op)) {
       auto sort = mlir::dyn_cast_or_null<mlir::smt::ArrayType>(
           sortOf(r.getType()));
-      if (!sort) return false;
-      // Zero of the element's sort: a spec array may hold `int` or `bool`
-      // (ADR 0058).
+      if (!sort)
+        return false;
       Type es = sort.getRangeType();
-      Value zero = mlir::isa<mlir::smt::IntType>(es)    ? intConst(APInt(64, 0))
-                   : mlir::isa<mlir::smt::BoolType>(es) ? boolConst(false)
-                                                        : bv(0);
+      Value zero = zeroOf(es);
       arrays[r.getResult()] = create<mlir::smt::ArrayBroadcastOp>(sort, zero);
       lengths[r.getResult()] =
           bv(static_cast<int64_t>(r.getType().getLength()));
@@ -3350,9 +3366,7 @@ class Encoder {
       if (!sort)
         return false;
       Type es = sort.getRangeType();
-      Value zero = mlir::isa<mlir::smt::IntType>(es)    ? intConst(APInt(64, 0))
-                   : mlir::isa<mlir::smt::BoolType>(es) ? boolConst(false)
-                                                        : bv(0);
+      Value zero = zeroOf(es);
       Value arr = create<mlir::smt::ArrayBroadcastOp>(sort, zero);
       for (size_t i = 0; i < a.getElements().size(); ++i) {
         if (i >= in.size() || !in[i])
@@ -4732,7 +4746,9 @@ class Encoder {
       return projectsValue(f);
     }
     for (auto [i, t] : llvm::enumerate(f.getFunctionType().getInputs()))
-      if (!scalar(t) && !(i == 0 && closureParam(f, t))) return false;
+      if (!scalar(t) && !mlir::isa<mlir::FloatType>(t) &&
+          !(i == 0 && closureParam(f, t)))
+        return false;
     return pureScalar(f, definesValue_);
   }
 
