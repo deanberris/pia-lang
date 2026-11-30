@@ -207,8 +207,11 @@ so the median is the ratio to read. At stories15M's size the
 matrix-vector products are 93% of a token, and Pia's inner loop is the same
 as clang's. At stories260K's, attention, softmax and RoPE matter as much as
 the products, and Pia's kernels for them do less work than `run.c`'s.
-[Matching llama2.c's speed](llm-speed.md) has how this was measured, each
-change from 0.53 and 0.71 to here, and where the differences come from.
+The script also times each whole run, process start to exit, and the
+gate holds for that too. [Matching llama2.c's speed](llm-speed.md#end-to-end)
+has those numbers. [Matching llama2.c's speed](llm-speed.md) also has how this
+was measured, each change from 0.53 and 0.71 to here, and where the
+differences come from.
 
 On the GPU path (`-g 1`), stories15M ran at 109 tokens/s and stories260K
 at 191 in an earlier round.

@@ -8,7 +8,12 @@ No change was made for the benchmark. Each one is a general optimisation, or a k
 
 **The script.** `tools/llm/bench_stories.sh` fetches `run.c` at a pinned commit (`350e04fe`) and builds it with `cc -O3 -ffast-math`. Both programs then run greedily (`-t 0`) from the prompt "Once upon a time" for 256 steps. The script checks that the two texts are identical before it reports a speed, and the text matched in every round on this page. The commands are in [llm.md](llm.md#speed-against-llama2c).
 
-**What is timed.** Both rates count the same span: the tokens after the first, over the time after the first token. `run.c` starts its clock after its first forward pass, so it leaves out reading the checkpoint. `stories` times a one-step run first, which loads and checks the weights, encodes the prompt and computes the first token. Its rate leaves out that run. Before commit `bd89d24a`, `stories` timed the whole run, loading included. So part of the change between the first two rounds below comes from measuring the same span as `run.c`, not from speed.
+**What is timed.** Two things, and the gate holds for both:
+
+- **The rate.** Both rates count the same span: the tokens after the first, over the time after the first token. `run.c` starts its clock after its first forward pass, so its rate leaves out reading the checkpoint. `stories` calls back into C after each token, and its rate starts at the first callback.
+- **The whole run.** The script also times each process from before it starts to after it exits, so loading the checkpoint, checking every weight, encoding the prompt and freeing everything count too. That is what a user waits for. [End to end](#end-to-end) below has those numbers and what it took to get there.
+
+Before commit `bd89d24a`, `stories` timed the whole run, loading included, so part of the change between the first two rounds below comes from measuring the same span as `run.c`, not from speed. From then until commit `d002beef`, `stories` got its rate from a second, timed run after a one-step run, so it loaded the weights twice. The rates in the rounds table are right, but the whole run was slower than it needed to be.
 
 **Noise.** The two programs' runs alternate, so a change in the machine's load falls on both. The script reports each program's best and median rate, and Pia's best over `run.c`'s best, with the median ratio in brackets. One run of stories15M takes about 0.3 s, but one of stories260K takes about 10 ms, and `run.c` reads its clock in whole milliseconds. So one stories260K run can only tell 10 ms from 11 ms, about 10%. Because of that, stories260K gets ten times as many runs as the `--runs` setting and stories15M three times. With `--runs 7`, that is 70 runs of each program on stories260K and 21 on stories15M. `run.c`'s best on stories260K is often a lone 25,500 tokens/s, which is a run its millisecond clock rounded down. So stories260K's median is the ratio to read.
 
@@ -66,6 +71,40 @@ The same merge brought in #647 from main: `noalias` on buffer arguments that eve
 
 One more change in this round makes proofs faster, not the program. The proof benchmark had flagged `Pia.Float.Attention` 185% costlier after round 7. Most of that was one lemma, and the cause was in the verifier: every query declared every spec function of each theory the module imported, used or not, and one unused symbol of sort `Real` made Z3 treat a bit-vector goal as a goal over reals. `real (c + 1) = real c + 1.0` on a `usize` cost 33.7 million rlimit units in Attention and 3 thousand on its own. Queries now declare only the symbols they use. Attention's proof cost fell from 66 million to 32 million and `Pia.Float.Nn`'s from 92 million to 55 million.
 
+## End to end
+
+Dean asked for the gate to hold for the whole run as well as for the rate: a rate that leaves out a slow start would flatter Pia. So `bench_stories.sh` now also times each process from start to exit. It uses a small C helper that reads `CLOCK_MONOTONIC` before `fork` and after `waitpid`. The runs alternate and report best and median, as the rates do.
+
+Before this work, a two-token stories15M run took 98 ms in `stories` and 24 to 29 ms in `run.c` on the Xeon. callgrind and the kernel's user and system times showed where the time went:
+
+| Cost | Before | Fix | After |
+| --- | --- | --- | --- |
+| The weights loaded twice, by the one-step run and the timed run | 2 loads | One run. `stories` calls `stories_tick` after each token, and the rate starts at the first. | 1 load |
+| The checkpoint copied into a buffer with `fread` | 60 MB copied | The file is mapped (`mmap`, with `MAP_POPULATE` on Linux), not read. | no copy |
+| A second copy of the embeddings as the classifier, when the model shares them | 37 MB on stories15M | `stories` passes the embeddings as the classifier. | no copy |
+| The tokenizer's `encode` scanned all 32,000 pieces for each lookup | 58M instructions | A hash index of the pieces, built once. `find` checks each candidate byte by byte, so its result is still proved. | 4M instructions |
+| Copying 60 MB of weights into `calloc`'d memory faulted in one 4 KiB page at a time | 25 to 43 ms of system time | The weights share one 2 MiB-aligned block, prefaulted and on huge pages where Linux allows. | 4 to 13 ms |
+
+After these fixes, a two-token stories15M run takes 28 ms in `stories` and 23 ms in `run.c` on the Xeon. Counted in instructions, Pia's startup is now smaller than `run.c`'s: 75M against 116M, mostly because `run.c` sorts the vocabulary to encode the prompt. What is left is the copy itself, which `run.c` does not make. Pia reads each weight once to check it and writes it once. A Pia view of the mapped bytes as `f32` would remove the copy but keep the checks. That needs a proved reinterpretation of bytes, which is 0.2.0 work.
+
+End to end, 256 steps, ms from process start to exit, best (median). On the Xeon, run with `--runs 3` at commit `6c57ca2f` (noisy, and `run.c` uses only SSE there):
+
+| Model | `run.c` -O3 -ffast-math | Pia, CPU | `run.c`/Pia |
+| --- | --- | --- | --- |
+| stories260K | 17.6 (18.2) | 15.2 (16.5) | 1.16 (1.10) |
+| stories15M | 999 (1047) | 543 (861) | 1.84 (1.22) |
+
+On the M3, the gate's machine, at commit `6c57ca2f` with `--runs 5`. `mediaanalysisd` was using about two cores throughout, so both sides' absolute numbers are about 10% low:
+
+| Model | `run.c` -O3 -ffast-math | Pia, CPU | `run.c`/Pia |
+| --- | --- | --- | --- |
+| stories260K | 13.7 (15.9) | 15.0 (15.4) | 0.91 (1.03) |
+| stories15M | 264.3 (267.6) | 283.0 (288.5) | 0.93 (0.93) |
+
+The rates in the same round were 1.01 (1.27) on stories260K and 0.97 (0.95) on stories15M. So stories260K is within the gate end to end, and stories15M is not: a stories15M run takes Pia about 19 ms longer. About 12 ms of that is the rate, since 221 tokens at 0.95 of `run.c`'s rate take that much longer. The other 7 ms is startup, mostly the checked copy of the weights. The rate was 1.01 in round 8 and 0.95 here, with Pia's own rate unchanged; `run.c` was faster in this round. The inner loops of the two matrix-vector products are the same four `fmla.4s` per 16 floats on arm64, so the rest of the gap is outside them.
+
+Four rows at a time, sharing each load of `x`, made `run.c` slower on the M3 (0.93 of its median in 15 paired runs), so the products stay one row at a time.
+
 ## Where the differences come from
 
 These are callgrind profiles of the two programs at round 8, on the Xeon, over a whole 256-step run, loading included. The instruction counts are not comparable across programs on x86, because of the vector widths above, but where each one spends its time is.
@@ -83,7 +122,7 @@ That is how Pia's median is 1.29 of `run.c`'s on stories260K while the products 
 
 **What Pia still pays for.**
 
-- **Startup:** loading and checking the weights, and encoding the prompt, cost more in Pia than in `run.c`. Pia checks every tensor's shape, that every weight is finite, and that `|w| <= 100.0`. Its tokenizer's `encode` took 6% of the whole stories15M run on the Xeon. Neither rate counts this, since both start the clock after the first token, but `stories` prints the whole run's time as well.
+- **Startup:** Pia checks every tensor's shape, that every weight is finite, and that `|w| <= 100.0`, and copies the weights out of the checkpoint while it checks them. `run.c` maps the file and uses it as it is. After the fixes in [End to end](#end-to-end), this costs about 5 ms on the Xeon.
 - **Softmax:** softmax finds the maximum's index, not just its value, because its proof uses the index.
 
 None of these touches the per-token rate enough to show at the 3% gate.
