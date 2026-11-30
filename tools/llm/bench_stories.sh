@@ -21,8 +21,9 @@
 # with --gpu), each the best of N runs (default 5) with the median in
 # brackets, Pia's best and median over run.c's, and whether the text
 # matched. The runs alternate between the programs, so a change in the
-# machine's load falls on both. A stories260K run lasts about 10 ms, too
-# short for one run to resolve a few percent, so it gets 10 N runs.
+# machine's load falls on both. One run is too short to resolve a few
+# percent, so stories260K (about 10 ms a run) gets 10 N runs and
+# stories15M (about 0.3 s) gets 3 N.
 set -eu
 
 llama2c_commit=350e04fe35433e6d2941dce5a1f53308f87058eb
@@ -99,7 +100,7 @@ for model in stories260K stories15M; do
     n=$((runs * 10))
   else
     tok="$data/tokenizer.bin"
-    n=$runs
+    n=$((runs * 3))
   fi
   for name in c p g; do : > "$work/${name}_$model.rates"; done
   i=0

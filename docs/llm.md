@@ -170,8 +170,9 @@ llama2.c's `run.c`. It fetches `run.c` at a pinned commit and builds it with
 256 steps. The script checks that they generate the same text, and reports
 each one's best and median tokens per second, and Pia's over run.c's. The
 runs alternate between the two programs, so a change in the machine's load
-falls on both, and `stories260K` gets ten times as many, since one of its
-runs lasts about 10 ms:
+falls on both. `stories260K` gets ten times as many runs and `stories15M`
+three times, since one run, about 10 ms and 0.3 s, cannot resolve a few
+percent:
 
 ```sh
 examples/llm/fetch_stories.sh data --15m
