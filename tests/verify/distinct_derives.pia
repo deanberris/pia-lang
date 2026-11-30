@@ -82,7 +82,6 @@ let warmer (a : temp) (b : temp) : temp
 // CHECK: distinct_derives.pia:11:23: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:11:23: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:11:1: proved: the postcondition holds [smt]
-// CHECK: distinct_derives.pia:11:1: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:12:21: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:12:21: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:12:21: proved: the postcondition holds [smt]
@@ -98,7 +97,6 @@ let warmer (a : temp) (b : temp) : temp
 // CHECK: distinct_derives.pia:12:21: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:12:21: proved: the divisor is not zero [smt]
 // CHECK: distinct_derives.pia:12:21: proved: the postcondition holds [smt]
-// CHECK: distinct_derives.pia:12:1: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:12:1: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:16:3: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:23:5: proved: the precondition of 'add_length' holds [smt]
@@ -118,5 +116,5 @@ let warmer (a : temp) (b : temp) : temp
 // CHECK: distinct_derives.pia:58:3: proved: the postcondition holds [smt]
 // CHECK: distinct_derives.pia:63:19: proved: the precondition of 'sub_temp' holds [smt]
 // CHECK: distinct_derives.pia:63:30: proved: the precondition of 'sub_temp' holds [smt]
-// CHECK: 55 proved, 0 failed, 0 skipped
+// CHECK: 53 proved, 0 failed, 0 skipped
 *)

@@ -178,6 +178,21 @@ let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
 
 On an M1 this loop runs as four-lane `fmla` instructions, and on x86-64-v3 as eight-lane `vfmadd` ones; without the licence it is summed in order, one lane at a time. The licence covers the function's own code. Its contracts stay strict, since they are the specification, and a function it calls is strict unless it has a licence of its own. A licensed sum need not give the bits of the strict sum a contract names, so bit-exact claims about it fail; with `to_real`, the prover gives order-free rounding-error and finiteness bounds ([ADR 0038](adr/0038-float-kernels-against-real-theories.md), step 4) that hold for every reassociation and FMA contraction, so tolerance contracts such as `Pia.Float.Error.dot`'s prove on vectorised kernels while unsound cancellation or order-dependent claims still fail. Index, length and integer goals in the function are proved as anywhere else.
 
+The licence can belong to a type instead of a function. `@fp` on a distinct type over a float (see [Records](#records)) makes its `+ - * /` float operations that carry the licence wherever they are written, and the prover gives them the same order-free bounds, so a kernel over such values vectorises without an `@fp` of its own. A generic one serves both widths:
+
+```ocaml
+let fast = let (t : type) => type t @fp(reassoc, contract)
+
+let dot_fast (xs : [fast f32]) (ys : [fast f32]) : fast f32
+  requires len xs = len ys
+=
+  let s : mutable fast f32 = fast 0.0f32 in
+  for i in 0..len xs do s <- s + xs.[i] * ys.[i] done;
+  s
+```
+
+`fast x` makes one from a float and `f32 v` takes the float back out, as for any distinct type; `finite v` and `to_real v` read it directly. A literal beside a fast value is of its float type, as in `v * 0.5`, negation is exact and comparisons are IEEE's. `@fp` on a type of anything but one float is an error, and so is `fast u8`.
+
 ## Arrays and slices
 
 `[T; n]` is an array of a fixed length `n`, and `[T]` is a slice whose length is known at run time as `len xs`. Both are indexed with `xs.[i]`, and every index is a goal: `0 <= i < len xs`.
@@ -294,6 +309,8 @@ let longer (a : length) (b : length) : length
   ensures u32 result >= u32 a
 = if u32 a >= u32 b then a else b
 ```
+
+A distinct type can be generic, `let tagged = let (t : type) => type t`, and `tagged x` then makes a `tagged u8` from a u8. A distinct type over a float may carry a float licence, as `fast` does in [Licensed reassociation and FMA](#licensed-reassociation-and-fma).
 
 A length has no operators of its own, so `w * h` is an error rather than a length. Each family of operators is opted into with a derive ([ADR 0064](adr/0064-distinct-types.md)): `ord` compares, `add` gives `+` and `-` between two lengths, `scale` gives `*`, `/` and `%` by a u32 on the right, and `bounds` gives the constants `min_length` and `max_length`. Each is stated in terms of the numbers underneath, and requires that its result fits, so overflow stays the caller's goal:
 

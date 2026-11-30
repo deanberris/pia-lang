@@ -81,6 +81,29 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# tiled_matmul.pia, M11: kernels a metaprogram generates from tile sizes,
+# against naive loops in C, the fast f32 one within the order-free bound
+# and the wrapping i32 one bit for bit.
+genrule(
+    name = "tiled_matmul_obj",
+    srcs = ["tiled_matmul.pia"],
+    outs = ["tiled_matmul.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "tiled_matmul_run_test",
+    srcs = [
+        "tiled_matmul_test.c",
+        ":tiled_matmul_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # vectorise.pia, milestone M10: loops that vectorise with no licence,
 # against C bit for bit. Its lit checks (codegen_tests) see the vector code.
 genrule(

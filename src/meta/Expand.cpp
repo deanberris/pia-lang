@@ -343,15 +343,27 @@ class Expander {
    // `length 5` calls the first and `u32 l` the second (convertCalls), so
    // every conversion is written, and a distinct type over a record or
    // scalar costs nothing once records are scalarized.
+   //
+   // A generic one, `let fast = let (t : type) => type t`, is a generic
+   // record, and its conversion is generic too, `fast#of (t : type) (x :
+   // t) : fast t`, deduced from its argument.
+   //
+   // Applying a built-in integer or float type unwraps without a function
+   // of its own: IRGen reads the field when `u32` or `f32` is applied to a
+   // distinct type over it, and converts as before otherwise, so `let
+   // length = type u32` leaves `u32 x` of a u8 alone.
    void makeDistinct() {
      std::vector<NodePtr> out;
      for (NodePtr &item : program_.kids) {
-       if (!isTypeItem(*item) || item->kids[3]->flags == "alias" ||
+       bool generic = isGenericTypeItem(*item);
+       if ((!isTypeItem(*item) && !generic) ||
+           (!generic && item->kids[3]->flags == "alias") ||
            item->flags.find("distinct") != std::string::npos) {
          out.push_back(std::move(item));
          continue;
        }
-       Node &value = *item->kids[3];
+       Node &value =
+           generic ? *item->kids[3]->kids.back() : *item->kids[3];
        NodeKind body = value.kids[0]->kind;
        // A refinement type, `type { n : u32 | n <= 64 }`, names a subset
        // of its base rather than a new type (ADR 0006).
@@ -376,6 +388,32 @@ class Expander {
          continue;
        }
        SourceLoc at = item->loc;
+       // A generic distinct type's parameters, as a function's: `(t :
+       // type)`. A value parameter is not built yet.
+       std::vector<NodePtr> typeParams;
+       if (generic) {
+         bool types = true;
+         for (size_t i = 0; i + 1 < item->kids[3]->kids.size(); ++i) {
+           const Node &lp = *item->kids[3]->kids[i];
+           if (lp.kind != NodeKind::LParam || lp.kids.size() < 2 ||
+               lp.kids[0]->kind != NodeKind::PVar ||
+               lp.kids[1]->kids.size() < 2 ||
+               lp.kids[1]->kids[1]->kind != NodeKind::TypeKind) {
+             types = false;
+             break;
+           }
+           auto p = makeNode(NodeKind::Param, lp.loc, lp.kids[0]->text);
+           p->add(clone(*lp.kids[1]));
+           typeParams.push_back(std::move(p));
+         }
+         if (!types) {
+           diags_.error(item->loc, "a generic distinct type takes only type "
+                                   "parameters for now, as in 'let fast = "
+                                   "let (t : type) => type t' (ADR 0064)");
+           out.push_back(std::move(item));
+           continue;
+         }
+       }
        const std::string field = "raw#" + n;
        NodePtr under = std::move(value.kids[0]);
        auto annot = [&](NodePtr type) {
@@ -406,6 +444,8 @@ class Expander {
                      NodePtr ensures, NodePtr body) {
          auto f = makeNode(NodeKind::LetItem, at, name);
          auto ps = makeNode(NodeKind::Params, at);
+         for (const NodePtr &tp : typeParams)
+           ps->add(clone(*tp));
          auto x = makeNode(NodeKind::Param, at, "x");
          x->add(annot(std::move(param)));
          ps->add(std::move(x));
@@ -440,10 +480,37 @@ class Expander {
        auto init = makeNode(NodeKind::FieldInit, at, field);
        init->add(name("x"));
        lit->add(std::move(init));
-       NodePtr make =
-           fn(n + "#of", clone(*under), makeNode(NodeKind::TypeName, at, n),
-              equals(rawOf("result"), name("x")), std::move(lit));
+       // `length`, or `fast t` for a generic one.
+       NodePtr self = makeNode(NodeKind::TypeName, at, n);
+       if (generic) {
+         auto app = makeNode(NodeKind::TypeApp, at);
+         app->add(std::move(self));
+         for (const NodePtr &tp : typeParams)
+           app->add(makeNode(NodeKind::TypeName, at, tp->text));
+         self = std::move(app);
+       }
+       // A float is not equal to itself when it is a NaN, so over a float,
+       // or a type parameter that may be one, the conversion's contract
+       // says `result.raw#n = x || x <> x`: still exact for every value it
+       // can state.
+       NodePtr made = equals(rawOf("result"), name("x"));
+       if (generic || (under->kind == NodeKind::TypeName &&
+                       (under->text == "f32" || under->text == "f64"))) {
+         auto ne = makeNode(NodeKind::Binary, at, "<>");
+         ne->add(name("x"));
+         ne->add(name("x"));
+         auto either = makeNode(NodeKind::Binary, at, "||");
+         either->add(std::move(made));
+         either->add(std::move(ne));
+         made = std::move(either);
+       }
+       NodePtr make = fn(n + "#of", clone(*under), clone(*self),
+                         std::move(made), std::move(lit));
        std::string head = unwrapName(*under);
+       // A type parameter names no type to apply; a built-in number type
+       // unwraps in IRGen (above).
+       if (generic || (isBuiltinType(head) && head != "bool" && head != "unit"))
+         head.clear();
        NodePtr raw;
        if (!head.empty())
          raw =
@@ -484,7 +551,8 @@ class Expander {
        for (NodePtr &k : e.kids)
          walk(*k);
        if (e.kind != NodeKind::Apply || e.kids.size() != 2 ||
-           e.kids[0]->kind != NodeKind::Name || !e.kids[0]->flags.empty())
+           e.kids[0]->kind != NodeKind::Name ||
+           (!e.kids[0]->flags.empty() && e.kids[0]->flags != "toplevel"))
          return;
        std::string &head = e.kids[0]->text;
        if (arrowTypes_.count(head)) {

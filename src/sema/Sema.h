@@ -215,6 +215,20 @@ class TypeResolver {
     auto it = lowerings_.find(record);
     return it == lowerings_.end() ? nullptr : &it->second;
   }
+  // `@fp(reassoc, contract)` on a type of one float field, such as `let
+  // fast = let (t : type) => type t @fp(reassoc, contract)` (ADR 0012):
+  // `+ - * /` on its values are float operations carrying the licence's
+  // fast-math flags, as in a function with that `@fp`, so the verifier's
+  // order-free bounds (ADR 0038, step 4) prove them. The flags are
+  // kReassoc and kContract; 0 for an unlicensed type.
+  static constexpr unsigned kReassoc = 1, kContract = 2;
+  void licenseFloats(const std::string &record, unsigned flags) {
+    licences_[record] = flags;
+  }
+  unsigned floatLicence(const std::string &record) const {
+    auto it = licences_.find(record);
+    return it == licences_.end() ? 0 : it->second;
+  }
   mlir::Type named(const std::string &name) const {
     auto it = named_.find(name);
     return it == named_.end() ? mlir::Type() : it->second;
@@ -388,6 +402,7 @@ class TypeResolver {
   std::map<const void *, const syntax::Node *> bareArrows_;
   std::map<std::string, ValueArgs> valueArgs_; // by instance, `vec<u8, 4>`
   std::map<std::string, TypeLowering> lowerings_; // by record name
+  std::map<std::string, unsigned> licences_;       // by record name
   ValueArgs values_; // the value parameters of the body being built
   std::set<std::string> rangeParams_;
   std::map<std::string, Ctor> ctors_;
