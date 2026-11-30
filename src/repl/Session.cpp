@@ -19,6 +19,7 @@
 #include "codegen/Lowerings.h"
 #include "dialect/PiaDialect.h"
 #include "irgen/IRGen.h"
+#include "irgen/Target.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/ExecutionEngine/ExecutionEngine.h"
@@ -984,6 +985,11 @@ struct Session::Impl {
     meta::Options mo = options.meta;
     mo.live = true;
     mo.embeds = options.embeds;
+    // A cell is compiled for the host, so that is the target a metaprogram
+    // reads (ADR 0087).
+    mo.target = [](const std::string &name) {
+      return irgen::targetModelValue("", name);
+    };
     meta::expand(*a.tree, d, mo);
     takeDiagnostics(a, d);
     if (!a.errors.empty())

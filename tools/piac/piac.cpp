@@ -132,6 +132,7 @@
 #include "gpu/Place.h"
 #include "gpu/Spirv.h"
 #include "irgen/IRGen.h"
+#include "irgen/Target.h"
 #include "irgen/Theories.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -1662,6 +1663,13 @@ int main(int argc, char **argv) {
     if (!diags.hasErrors() && !contracts && mode != "--dump-ast" &&
         mode != "--check" && !emitInterface) {
       meta.embeds = embedOptions;
+#ifndef PIA_NO_MLIR
+      // A metaprogram may size what it writes by the target, as a tile
+      // of `target_value "vector_bits" / 32` lanes (ADR 0087).
+      meta.target = [&cg](const std::string &name) {
+        return pia::irgen::targetModelValue(cg.triple, name);
+      };
+#endif
       pia::meta::expand(*tree, diags, meta);
       // A definition that states no contract takes its interface's (ADR
       // 0077) before the Lean statements are made from it. IRGen does the

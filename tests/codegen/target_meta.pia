@@ -1,0 +1,24 @@
+(* `target_value` in a metaprogram that runs during expansion (ADR 0087):
+   the code it writes is sized by the target being compiled for, as the
+   tile of tiled_matmul_simd.pia is by the target's vector width.
+// RUN: piac --emit=core %s | FileCheck %s --check-prefix=ARM
+// RUN: piac --emit=core --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=X86
+*)
+
+let meta lanes_of (name : string) (bits : int) : syntax =
+  let k = target_value "vector_bits" / bits in
+  `( let $name (x : u8) : usize = $k )
+
+lanes_of "f32_lanes" 32
+lanes_of "u8_lanes" 8
+
+(*
+// ARM-LABEL: func.func @f32_lanes
+// ARM: constant 4
+// ARM-LABEL: func.func @u8_lanes
+// ARM: constant 16
+// X86-LABEL: func.func @f32_lanes
+// X86: constant 8
+// X86-LABEL: func.func @u8_lanes
+// X86: constant 32
+*)
