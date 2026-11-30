@@ -441,8 +441,12 @@ class CoreTypes : public mlir::TypeConverter {
 
  private:
    // A function reference's integer narrower than 32 bits, or bool, is 32
-   // bits (ADR 0071), as C extends it.
+   // bits (ADR 0071), as C extends it, and a fixed array is an address.
    static Type referenceWidth(Type t) {
+     // A fixed array is its first element's address, as C passes `const
+     // T *`: a 64-bit integer, as a buffer of references holds them.
+     if (mlir::isa<mlir::MemRefType>(t))
+       return mlir::IntegerType::get(t.getContext(), 64);
      auto i = mlir::dyn_cast<mlir::IntegerType>(t);
      if (!i || i.getWidth() >= 32)
        return t;
@@ -496,6 +500,45 @@ Value narrowValue(OpBuilder &b, Location loc, Value v, Type to) {
   return make<mlir::arith::TruncIOp>(b, loc, to, v);
 }
 
+// The address of a buffer's first element, in bytes: its storage's
+// aligned pointer plus its offset.
+Value firstAddress(OpBuilder &b, Location loc, Value src) {
+  auto type = mlir::cast<mlir::MemRefType>(src.getType());
+  // An element's size in bytes, as LLVM stores it: a power of two.
+  unsigned bits = type.getElementType().isIndex()
+                      ? 64
+                      : type.getElementType().getIntOrFloatBitWidth();
+  int64_t bytes = llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
+  auto meta = make<mlir::memref::ExtractStridedMetadataOp>(b, loc, src);
+  Value base = make<mlir::memref::ExtractAlignedPointerAsIndexOp>(b, loc, src);
+  Value size = make<mlir::arith::ConstantIndexOp>(b, loc, bytes);
+  Value skip = make<mlir::arith::MulIOp>(b, loc, meta.getOffset(), size);
+  return make<mlir::arith::AddIOp>(b, loc, base, skip);
+}
+
+Value sliceAt(mlir::ConversionPatternRewriter &rw, Location loc,
+              mlir::MemRefType type, Value addr, Value length);
+
+// An argument as a reference passes it: a fixed array as its address.
+Value referenceArg(mlir::ConversionPatternRewriter &rw, Location loc, Value v,
+                   Type to, bool isSigned) {
+  if (mlir::isa<mlir::MemRefType>(v.getType()))
+    return make<mlir::arith::IndexCastOp>(rw, loc, to,
+                                          firstAddress(rw, loc, v));
+  return widenValue(rw, loc, v, to, isSigned);
+}
+
+// An argument a reference received, as its function takes it: the fixed
+// array at an address, or a narrower integer.
+Value ownArg(mlir::ConversionPatternRewriter &rw, Location loc, Value v,
+             Type to) {
+  if (auto m = mlir::dyn_cast<mlir::MemRefType>(to)) {
+    Value n = make<mlir::arith::ConstantIndexOp>(rw, loc, m.getDimSize(0));
+    return sliceAt(rw, loc, m, v, n);
+  }
+  return narrowValue(rw, loc, v, to);
+}
+
 struct FunctionConstantLowering
     : mlir::OpConversionPattern<mlir::func::ConstantOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -531,7 +574,7 @@ struct FunctionConstantLowering
       rw.setInsertionPointToStart(body);
       llvm::SmallVector<Value> args;
       for (auto [a, t] : llvm::zip_equal(body->getArguments(), inputs))
-        args.push_back(narrowValue(rw, loc, a, t));
+        args.push_back(ownArg(rw, loc, a, t));
       auto call =
           make<mlir::func::CallOp>(rw, loc, op.getValue(), results, args);
       llvm::SmallVector<Value> rets;
@@ -557,8 +600,8 @@ struct CallIndirectLowering
     Location loc = op.getLoc();
     llvm::SmallVector<Value> args;
     for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands()))
-      args.push_back(widenValue(rw, loc, a, wide.getInput(i),
-                                isSignedValue(pia.getInput(i))));
+      args.push_back(referenceArg(rw, loc, a, wide.getInput(i),
+                                  isSignedValue(pia.getInput(i))));
     auto call =
         make<mlir::func::CallIndirectOp>(rw, loc, adaptor.getCallee(), args);
     llvm::SmallVector<Value> results;
@@ -1510,20 +1553,9 @@ struct AddressLowering : mlir::OpConversionPattern<AddressOp> {
                   mlir::ConversionPatternRewriter &rw) const override {
     Location loc = op.getLoc();
     Value src = adaptor.getSlice();
-    auto type = mlir::dyn_cast<mlir::MemRefType>(src.getType());
-    if (!type)
+    if (!mlir::isa<mlir::MemRefType>(src.getType()))
       return mlir::failure();
-    // An element's size in bytes, as LLVM stores it: a power of two.
-    unsigned bits = type.getElementType().isIndex()
-                        ? 64
-                        : type.getElementType().getIntOrFloatBitWidth();
-    int64_t bytes = llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
-    auto meta = make<mlir::memref::ExtractStridedMetadataOp>(rw, loc, src);
-    Value base =
-        make<mlir::memref::ExtractAlignedPointerAsIndexOp>(rw, loc, src);
-    Value size = make<mlir::arith::ConstantIndexOp>(rw, loc, bytes);
-    Value skip = make<mlir::arith::MulIOp>(rw, loc, meta.getOffset(), size);
-    rw.replaceOpWithNewOp<mlir::arith::AddIOp>(op, base, skip);
+    rw.replaceOp(op, firstAddress(rw, loc, src));
     return mlir::success();
   }
 };

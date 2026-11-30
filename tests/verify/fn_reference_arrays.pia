@@ -1,0 +1,30 @@
+(* A function reference may take fixed arrays (ADR 0071, step 3), which
+   it passes as the address of the first element, as C passes `const T *`.
+   The arrow's contract may read them, and a function is checked against
+   it where the reference is made.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+
+let bounded = type (a : [i32; 1]) -> i32
+  requires a.[0] < 100 ensures result <= a.[0] + 1
+
+let inc (a : [i32; 1]) : i32 requires a.[0] < 100 ensures result = a.[0] + 1 =
+  a.[0] + 1
+let jump (a : [i32; 1]) : i32 requires a.[0] < 100 = a.[0] + 2
+
+(* A call through the reference sees only the arrow's contract. *)
+let use (a : [i32; 1]) : i32 requires a.[0] < 50 ensures result <= 51 =
+  let h : mutable bounded = bounded inc in
+  h a
+
+(* jump gives more than the arrow allows. *)
+let wrong (a : [i32; 1]) : i32 requires a.[0] < 50 =
+  let h : mutable bounded = bounded jump in
+  h a
+
+(* CHECK: fn_reference_arrays.pia:18:3: proved: the precondition of {{.*}} holds [smt]
+   CHECK: fn_reference_arrays.pia:17:37: proved: the precondition of 'inc' holds [smt]
+   CHECK: fn_reference_arrays.pia:17:37: proved: the postcondition holds [smt]
+   CHECK: fn_reference_arrays.pia:22:37: failed: the postcondition holds
+   CHECK: 11 proved, 1 failed, 0 skipped
+*)
