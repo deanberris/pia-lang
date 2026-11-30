@@ -11145,6 +11145,10 @@ class Gen {
     std::string what;              // "moved to 'take'"
     bool maybe = false;
     const Node *node = nullptr;    // the use that moved it
+    // Emptied by `take` or `consume` on every path that moved it, so the
+    // box is there, full or empty, and its drop, through its descriptor,
+    // is right in either state.
+    bool emptied = false;
   };
 
   struct Deeper {
@@ -11306,7 +11310,7 @@ class Gen {
                "loop, or bind it inside the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg};
+    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg, true};
     lastEmptied_ = {b, &arg};
     return true;
   }
@@ -11721,9 +11725,9 @@ class Gen {
   }
 
   // The body of a box's own op (ADR 0046): one `pia.box_pack`,
-  // `pia.box_call`, `pia.box_holds`, `pia.box_unpack` or `pia.box_empty` of
-  // the parameters,
-  // which codegen lowers through the boxed type's descriptor.
+  // `pia.box_call`, `pia.box_holds`, `pia.box_unpack`, `pia.box_empty` or
+  // `pia.box_drop` of the parameters, which codegen lowers through the
+  // boxed type's descriptor.
   R genBoxOp(const Node &body, const BoxOp &box, const sema::FuncSig &sig,
              Block *entry) {
     llvm::SmallVector<Type> results;
@@ -11736,9 +11740,12 @@ class Gen {
       llvm::SmallVector<mlir::Attribute> thunks;
       for (const std::string &t : box.thunks)
         thunks.push_back(b_.getStringAttr(t));
+      mlir::StringAttr drop;
+      if (!box.drop.empty())
+        drop = b_.getStringAttr(box.drop);
       op = create<BoxPackOp>(loc(body), results,
                              b_.getStringAttr(box.descriptor),
-                             b_.getArrayAttr(thunks), args)
+                             b_.getArrayAttr(thunks), drop, args)
                .getOperation();
     } else if (box.kind == BoxOp::Holds) {
       mlir::IntegerAttr entries;
@@ -11749,6 +11756,8 @@ class Gen {
                .getOperation();
     } else if (box.kind == BoxOp::Unpack) {
       op = create<BoxUnpackOp>(loc(body), results, args).getOperation();
+    } else if (box.kind == BoxOp::Drop) {
+      op = create<BoxDropOp>(loc(body), args).getOperation();
     } else if (box.kind == BoxOp::Empty) {
       op = create<BoxEmptyOp>(loc(body), results,
                               b_.getStringAttr(box.descriptor),
@@ -11924,7 +11933,9 @@ class Gen {
     BindingPtr b = lookup(arg.text);
     if (!b) return unit();
     auto m = moved_.find(b);
-    if (m != moved_.end()) {
+    // A box over a concept that `take` or `consume` may have emptied is
+    // dropped through its descriptor, which does nothing when it is empty.
+    if (m != moved_.end() && !(m->second.maybe && m->second.emptied)) {
       if (!m->second.maybe) return unit();
       return fail(n, "'" + arg.text + "' is consumed on only some paths to "
                      "here, so whether to drop it at the end of its scope "
@@ -11933,7 +11944,13 @@ class Gen {
     auto call = syntax::clone(n);
     call->flags.clear();
     const Node &c = *keep(std::move(call));
-    return genApply(c, Type());
+    if (m == moved_.end())
+      return genApply(c, Type());
+    Move was = m->second;
+    moved_.erase(m);
+    R r = genApply(c, Type());
+    moved_[b] = was;
+    return r;
   }
 
   // --- Borrows (#70) ----------------------------------------------------
@@ -12386,6 +12403,7 @@ class Gen {
       auto e = moved_.find(b);
       Move merged = m;
       merged.maybe = m.maybe || e == moved_.end() || e->second.maybe;
+      merged.emptied = m.emptied && (e == moved_.end() || e->second.emptied);
       out[b] = merged;
     }
     for (auto &[b, m] : moved_)

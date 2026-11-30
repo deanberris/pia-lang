@@ -496,6 +496,27 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# box_drop.pia, a box over a concept that drops its object through its
+# descriptor (ADR 0046, the cache-line amendment); box_drop_test.c counts
+# each object's drops.
+genrule(
+    name = "box_drop_obj",
+    srcs = ["box_drop.pia"],
+    outs = ["box_drop.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "box_drop_run_test",
+    srcs = [
+        "box_drop_test.c",
+        ":box_drop_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # rec_run.pia, a tree of recursive values in cells C lends (ADR 0047,
 # step 3), built with a bump allocator and summed.
 genrule(

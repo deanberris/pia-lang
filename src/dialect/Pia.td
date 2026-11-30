@@ -708,14 +708,18 @@ def Pia_BoxPackOp : Pia_Op<"box_pack", [Pure]> {
     describing the object's type, and the object in its C layout in the
     words after it. `thunks` names, in the concept's order, the Pia
     function that calls each requirement on a value of the type; codegen
-    makes the descriptor from them. The verifier never looks inside: the
+    makes the descriptor from them. `drop`, for a type with a drop, names
+    the Pia function that drops a value of it, the descriptor's drop entry;
+    without it the entry does nothing. The verifier never looks inside: the
     function is a proxy, and the box's contents are abstract.
   }];
   let arguments = (ins StrAttr:$descriptor, ArrayAttr:$thunks,
+                       OptionalAttr<StrAttr>:$drop,
                        Variadic<AnyType>:$object);
   let results = (outs Variadic<AnyType>:$box);
   let assemblyFormat = [{
-    $descriptor $thunks `(` $object `)` attr-dict `:` functional-type($object, $box)
+    $descriptor $thunks (`drop` $drop^)? `(` $object `)` attr-dict `:`
+    functional-type($object, $box)
   }];
 }
 
@@ -788,6 +792,21 @@ def Pia_BoxEmptyOp : Pia_Op<"box_empty", [Pure]> {
   let results = (outs Variadic<AnyType>:$empty);
   let assemblyFormat = [{
     $descriptor $entries `(` $box `)` attr-dict `:` functional-type($box, $empty)
+  }];
+}
+
+def Pia_BoxDropOp : Pia_Op<"box_drop"> {
+  let summary = "drop a box over a concept and the object it holds";
+  let description = [{
+    The body of a box's drop (ADR 0046, the cache-line amendment): the
+    operands are the box's words. Codegen calls the drop entry of the
+    descriptor the box's first word points to with the address of the
+    object, which drops it; for a type with no drop, and for the empty
+    box's control block, the entry does nothing.
+  }];
+  let arguments = (ins Variadic<AnyType>:$box);
+  let assemblyFormat = [{
+    `(` $box `)` attr-dict `:` type($box)
   }];
 }
 
