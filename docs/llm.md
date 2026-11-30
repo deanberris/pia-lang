@@ -1,0 +1,115 @@
+# A proved small language model
+
+Pia runs a Llama 2 model, and the compiler proves every step it takes.
+`Pia.Llm.Llama` is a port of the inference loop in Andrej Karpathy's
+[llama2.c](https://github.com/karpathy/llama2.c) (`run.c`, MIT). It runs the
+TinyStories checkpoints: it loads the weights, runs the transformer and
+generates text. It is the model that release 0.1.0 is built around
+([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)).
+
+This page says what is proved, how it was checked against llama2.c, how to
+run it, and what is still to come.
+
+## What is proved
+
+Every goal in the engine and in the kernels it calls is proved, with
+nothing accepted unproved and no trusted items.
+
+- **Loading is total.** `parse_config` and `load_weights` read a
+  [safetensors](https://huggingface.co/docs/safetensors) checkpoint and
+  check its shapes, its dtype (only `F32`), and that every weight is finite
+  and no larger than 100 in magnitude. A truncated or malformed file, a
+  wrong shape, a NaN, an infinity or an out-of-range weight returns an
+  error. Loading never crashes and never reads out of bounds.
+- **The forward pass is in bounds and finite.** `forward` runs RMSNorm,
+  rotary position embeddings, grouped-query attention over a KV cache, the
+  SwiGLU feed-forward block, the residual adds and the classifier. Every
+  buffer index and slice is proved in bounds, and every kernel's
+  precondition is proved at its call. Each intermediate activation is
+  checked against a bound without changing its value. When `forward`
+  returns `Ok`, every output logit is proved finite and within 1e20 of 0,
+  which is what the sampler requires.
+- **Every token is valid.** `generate` proves every token id it emits is
+  below the model's vocabulary size.
+
+The kernels underneath carry their own proved contracts:
+
+| Module | What it proves |
+| --- | --- |
+| [`Pia.Float.Error`](library.md) | Long `f32` sums and dot products, each within γₙ of the exact real result |
+| [`Pia.Float.Matvec`](library.md) | Each output of a matrix-vector product finite and within `dot`'s bound of the exact row product |
+| [`Pia.Float.Nn`](library.md) | `softmax` outputs in [0, 1] summing to within 5γₙ of 1, `silu` and `rmsnorm` finite and bounded |
+| [`Pia.Float.Exp`](library.md) | `exp` on `x <= 0` within 1e-7 of `Real.exp` from Lean's Mathlib |
+| [`Pia.Float.Trig`](library.md) | `sin` and `cos` for abs(x) <= 65536, within 1e-7 of `Real.sin` and `Real.cos` from Lean's Mathlib |
+| [`Pia.Float.Attention`](library.md) | RoPE, the KV cache store and grouped-query attention, finite and bounded independent of the sequence length |
+| [`Pia.Llm.Sample`](library.md) | xorshift64*, `argmax`, temperature, multinomial and top-p sampling, each choosing a valid token |
+| [`Pia.Llm.Tokenizer`](library.md) | llama2.c's byte-pair tokenizer, read from `tok512.bin` |
+| [`Pia.Format.Safetensors`](library.md) | The safetensors container, read safely from any bytes |
+
+`exp`, `sin` and `cos` need mathematics Z3 does not know. Each is proved
+against a theory of the real function, and that theory's axioms are proved
+in Lean against Mathlib, Lean's library of formalised mathematics. So the
+theory is modelled, not trusted ([theories](theories.md)).
+
+The reductions in the dot products are marked `@fp(reassoc, contract)`,
+which lets LLVM reorder the sum and fuse multiply-adds. The verifier bounds
+the rounding error for every order of summation, so the same contracts hold
+on the vectorised code, which uses NEON `fmla` on arm64 and AVX2 `vfmadd`
+on x86_64 ([verifier](verifier.md#floats-as-reals)).
+
+## Checked against llama2.c
+
+A proof says the engine is safe and its numbers are bounded. It does not
+say the engine computes the same model as llama2.c. A differential test,
+[`examples/llm/llama_diff_test.c`](../examples/llm/llama_diff_test.c), runs
+the Pia engine beside a copy of llama2.c's `run.c` and checks that they agree:
+
+- **Logits.** On generated weights with the shape of stories260K (5 layers,
+  grouped-query attention with 8 query heads over 4 KV heads, a shared
+  classifier) and on a second model with ordinary multi-head attention, the
+  logits agree to within 5e-5 at every position.
+- **Generated text.** With the real `tok512.bin` tokenizer, both engines
+  generate the same tokens and the same bytes, greedily and with top-p
+  sampling (temperature 0.8, top-p 0.9, a fixed seed).
+- **Bad input.** Truncated files, NaN weights, weights larger than 100 and
+  invalid hyperparameters are all rejected with an error.
+
+Run it with:
+
+```sh
+bazel test //examples/llm:llama_diff_test
+```
+
+## Running it
+
+The checkpoints are not in the repository.
+[`examples/llm/fetch_stories.sh`](../examples/llm/fetch_stories.sh)
+downloads Karpathy's tinyllamas stories260K checkpoint and its tokenizer
+(both MIT) and converts the checkpoint to safetensors. Then
+`examples/llm:stories` generates a story:
+
+```sh
+examples/llm/fetch_stories.sh examples/llm/data
+bazel run //examples/llm:stories -- \
+    "$PWD/examples/llm/data/stories260K.safetensors" \
+    "$PWD/examples/llm/data/tok512.bin" -i "Once upon a time"
+```
+
+Its options are those of llama2.c's `run`: `-t` for the temperature (0 is
+greedy), `-p` for top-p, `-n` for the number of steps and `-s` for the seed.
+The C in [`examples/llm/main.c`](../examples/llm/main.c) only reads the
+files, allocates the buffers and prints the result. Loading, the forward
+pass, sampling and tokenizing are all in the proved Pia of
+[`examples/llm/stories.pia`](../examples/llm/stories.pia) and the library.
+
+## What comes next
+
+These are the rest of release 0.1.0, and none of them is built yet:
+
+- **A CPU benchmark.** Tokens per second against llama2.c's `run.c` on the
+  same machine, with the vectorised kernels.
+- **Matrix products on the GPU.** The model's projections on an Apple GPU,
+  through SPIR-V and Metal, as the [terrain demo](gpu-demo.md) already does
+  for its spreads. These gate the release.
+- **A literate walkthrough** of the port, beside llama2.c's code, with the
+  proof report and the trust report.

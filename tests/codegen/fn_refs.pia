@@ -1,16 +1,17 @@
 (* Mutable function references (ADR 0071), compiled and run from C by
    fn_refs_test.c: a reference rebound in a loop, called indirectly.
    Each function bound to it is a wrapper with the arrow's contract, and
-   the call is through its address.
+   the call is through its address. A reference widens u8 to i32, so
+   the indirect call matches what C would pass.
 // RUN: piac --emit=llvm -O2 %s | FileCheck %s
 *)
 
 (* CHECK-LABEL: define {{.*}}$pick"(
 // CHECK: select {{.*}}ptr @"twice@
-// CHECK: call i8 %{{[0-9]+}}(
+// CHECK: call i32 %{{[0-9]+}}(i32
 // CHECK-LABEL: define {{.*}}$apply_ops"(
 // CHECK: phi ptr
-// CHECK: call i8 %{{[0-9]+}}(
+// CHECK: call i32 %{{[0-9]+}}(i32
 *)
 module FnRefs : Refs
 

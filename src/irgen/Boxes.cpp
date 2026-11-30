@@ -176,11 +176,20 @@ std::string erasedSource(const std::string &cname, const Node &concept,
                          const std::string &box, Text &text,
                          std::map<std::string, std::string> &whyNot,
                          const std::vector<std::string> *closed, int words,
+                         const std::set<std::string> &drops,
                          std::map<std::string, BoxOp> &ops,
                          syntax::Diagnostics &diags) {
   const std::string m = mangle(cname);
   const std::string theory = "erased_" + m;
   const std::string boxType = "box_" + m;
+  // A box owns its object, so a box that may hold one with a drop has a
+  // drop of its own, through its descriptor; it is then not copied, and
+  // the functions that only read it borrow it.
+  bool owning = false;
+  if (closed)
+    for (const std::string &t : *closed)
+      owning |= drops.count(t) != 0;
+  const std::string lent = owning ? "borrowed " + boxType : boxType;
   std::string tparam;
   for (const NodePtr &p : concept.kids[0]->kids)
     if (p->kind == NodeKind::Param) {
@@ -403,7 +412,7 @@ std::string erasedSource(const std::string &cname, const Node &concept,
     // caller is told the contract and no more. The use check at widen
     // justifies it. Before the widened types are known, a stand-in.
     const std::string call = theory + "_call_" + q.name;
-    src += "let " + call + params(q, boxType) + " : " + q.result +
+    src += "let " + call + params(q, lent) + " : " + q.result +
            requires(onSelf) + "\n  requires " + theory + ".full_box " + self +
            "\n  ensures result = " + theory + "." + q.name + "_of" +
            args(q, self) + "\n= abort ()\n\n";
@@ -431,7 +440,7 @@ std::string erasedSource(const std::string &cname, const Node &concept,
     std::map<std::string, std::string> onBox = outside;
     std::string ps;
     for (const Param &p : q.params)
-      ps += " (" + p.name + " : " + (p.receiver ? boxType : p.type) + ")";
+      ps += " (" + p.name + " : " + (p.receiver ? lent : p.type) + ")";
     // Only a full box has an object to call: a goal at each call, proved
     // from the state the caller's contract or its own code gives the box.
     src += "let " + q.name + ps + " : " + q.result + requires(onBox) +
@@ -463,7 +472,19 @@ std::string erasedSource(const std::string &cname, const Node &concept,
            " t) (b : " + boxType + ") : bool\n= false\n";
   } else {
     src += "let " + theory + "_check (t : type where " + conceptRef(cname) +
-           " t) (b : " + box + " t) : unit = ()\n\n";
+           " t) (b : borrowed " + box + " t) : unit = ()\n\n";
+    // Dropping a box drops its object through the descriptor's drop entry,
+    // which for a type with no drop, and for the empty box, does nothing.
+    if (owning) {
+      const std::string dropThrough = theory + "_drop";
+      BoxOp d;
+      d.kind = BoxOp::Drop;
+      ops[dropThrough] = d;
+      src += "let " + dropThrough + " (b : moved " + boxType +
+             ") : unit = abort ()\n\n";
+      src += "let drop (b : moved " + boxType + ") : unit = " + dropThrough +
+             " b\n\n";
+    }
     // The empty box `take` and `consume` leave: the concept's one static
     // control block.
     const std::string empty = theory + "_empty";
@@ -472,7 +493,7 @@ std::string erasedSource(const std::string &cname, const Node &concept,
     e.descriptor = "pia$e$" + m;
     e.entry = static_cast<int>(callable.size());
     ops[empty] = e;
-    src += "let " + empty + " (b : " + boxType + ") : " + boxType +
+    src += "let " + empty + " (b : " + lent + ") : " + boxType +
            "\n  ensures " + theory + ".full_box result = false\n= abort ()\n\n";
     // Whether a box is full, read at run time (an indeterminate state's
     // query): its first word is not the empty control block's address.
@@ -483,10 +504,10 @@ std::string erasedSource(const std::string &cname, const Node &concept,
     ie.entry = e.entry;
     ie.emptyBlock = true;
     ops[isEmpty] = ie;
-    src += "let " + isEmpty + " (b : " + boxType +
+    src += "let " + isEmpty + " (b : " + lent +
            ") : bool\n  ensures result = (" + theory +
            ".full_box b = false)\n= abort ()\n\n";
-    src += "let is_full (b : " + boxType +
+    src += "let is_full (b : " + lent +
            ") : bool\n  ensures result = " + theory + ".full_box b\n= if " +
            isEmpty + " b then false else true\n\n";
     for (const std::string &t : *closed) {
@@ -497,13 +518,33 @@ std::string erasedSource(const std::string &cname, const Node &concept,
       op.descriptor = "pia$t$" + t + "$" + m;
       for (const Requirement *q : callable)
         op.thunks.push_back(theory + "_thunk_" + q->name + "_" + t);
+      const bool dropped = drops.count(t) != 0;
+      if (dropped) {
+        // The descriptor's drop entry: the type's drop, called on the
+        // object the box holds.
+        op.drop = theory + "_dropthunk_" + t;
+        src += "let " + op.drop + " (" + self + " : moved " + t +
+               ") : unit = drop " + self + "\n\n";
+      }
       ops[pack] = op;
       const std::string holdsT = theory + ".holds_" + t;
-      src += "let " + pack + " (v : " + t + ") : " + boxType + "\n  ensures " +
-             holdsT + " result\n= abort ()\n\n";
-      src += "let widen (b : " + box + " " + t + ") : " + boxType + full +
-             "\n  ensures " + holdsT + " result\n= " + theory +
-             "_check b;\n  " + pack + " b.slot.[0]\n\n";
+      src += "let " + pack + " (v : " + (dropped ? "moved " : "") + t +
+             ") : " + boxType + "\n  ensures " + holdsT +
+             " result\n= abort ()\n\n";
+      if (!dropped) {
+        src += "let widen (b : " + box + " " + t + ") : " + boxType + full +
+               "\n  ensures " + holdsT + " result\n= " + theory +
+               "_check b;\n  " + pack + " b.slot.[0]\n\n";
+      } else {
+        // An object with a drop has one owner: widen moves it out of the
+        // `box t` into the new box and leaves the `box t` empty, as `take`
+        // does the other way.
+        src += "let widen (b : inout mutable " + box + " " + t +
+               ") : " + boxType + full + "\n  ensures " + holdsT +
+               " result\n  ensures len b.slot = 1 && b.state = 0\n= " + theory +
+               "_check b;\n  let r = " + pack +
+               " b.slot.[0] in\n  b.state <- 0;\n  r\n\n";
+      }
       // Taking it out (Dean, 2026-11-28): when the box's descriptor is
       // `t`'s, `take b d` copies its object into the caller's empty box
       // `d`, and `consume<t> b` returns it, and both leave `b` empty. IRGen
@@ -518,12 +559,12 @@ std::string erasedSource(const std::string &cname, const Node &concept,
       BoxOp u;
       u.kind = BoxOp::Unpack;
       ops[unpack] = u;
-      src += "let " + holds + " (b : " + boxType +
+      src += "let " + holds + " (b : " + lent +
              ") : bool\n  ensures result "
              "= " +
              theory + ".holds_" + t + " b\n= abort ()\n\n";
-      src += "let " + unpack + " (b : " + boxType + ") : " + t +
-             "\n  requires " + theory + ".holds_" + t + " b\n= abort ()\n\n";
+      src += "let " + unpack + " (b : " + lent + ") : " + t + "\n  requires " +
+             theory + ".holds_" + t + " b\n= abort ()\n\n";
       // On `Ok` the box is empty; on `Err`, its state is as it was.
       std::string unchanged =
           theory + ".full_box b = old (" + theory + ".full_box b)";
@@ -551,7 +592,7 @@ std::string erasedSource(const std::string &cname, const Node &concept,
              " b then\n    (let v = " + unpack + " b in\n     b <- " + empty +
              " b;\n     Ok v)\n  else Err Mismatch\n\n";
       // Which type a box holds, read at run time: `is<t> b`.
-      src += "let is (t : type where eq t " + t + ") (b : " + boxType +
+      src += "let is (t : type where eq t " + t + ") (b : " + lent +
              ") : bool\n  ensures result = " + holdsT + " b\n= " + holds +
              " b\n\n";
     }
@@ -610,6 +651,29 @@ bool hasWord(const std::string &mods, const std::string &word) {
     at += word.size();
   }
   return false;
+}
+
+// The types this program gives a drop, `let drop (x : moved t) : unit`,
+// the `Drop` concept met by name (ADR 0034): a box over a concept that
+// holds one drops it through its descriptor.
+std::set<std::string> droppedTypes(const Node &program) {
+  std::set<std::string> out;
+  for (const NodePtr &item : program.kids) {
+    if (item->kind != NodeKind::LetItem || item->text != "drop" ||
+        item->kids.empty() || item->kids[0]->kind != NodeKind::Params)
+      continue;
+    const Node &ps = *item->kids[0];
+    if (ps.kids.size() != 1 || ps.kids[0]->kind != NodeKind::Param ||
+        ps.kids[0]->kids.empty())
+      continue;
+    const Node &annot = *ps.kids[0]->kids[0];
+    if (annot.kind != NodeKind::Annot || annot.kids.size() < 2 ||
+        annot.kids[1]->kind != NodeKind::TypeName)
+      continue;
+    if (hasWord(annot.kids[0]->text, "moved"))
+      out.insert(annot.kids[1]->text);
+  }
+  return out;
 }
 
 // Whether `n` states the state of the box `name`: applies `full` or
@@ -857,6 +921,7 @@ void expandErasedBoxes(
   syntax::LexOptions lex;
   text.tokens = syntax::tokenize(source, diags, lex);
   std::string box = *unsized.begin();
+  std::set<std::string> drops = droppedTypes(program);
   // What `take` and `consume` return when the box holds another type:
   // one error for every concept.
   bool defined = false;
@@ -902,7 +967,7 @@ void expandErasedBoxes(
     }
     conceptBoxes().insert("box_" + mangle(c));
     std::string src = erasedSource(c, *concept, box, *from, whyNot, closed,
-                                   words, ops, diags);
+                                   words, drops, ops, diags);
     if (diags.hasErrors()) return;
     syntax::Diagnostics local;
     NodePtr extra = syntax::parseProgram(src, local);

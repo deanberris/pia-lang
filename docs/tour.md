@@ -141,7 +141,7 @@ let fma_free (a : f32) (b : f32) (c : f32) : f32
 = a * b + c
 ```
 
-A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. The lemmas for long sums and dot products, `@fp(reassoc)` and the `~= within` form come next.
+A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. Long sums and dot products are in `Pia.Float.Error`; the `~= within` form comes next.
 
 ### Licensed reassociation and FMA
 
@@ -156,7 +156,7 @@ let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
   s
 ```
 
-On an M1 this loop runs as four-lane `fmla` instructions, and on x86-64-v3 as eight-lane `vfmadd` ones; without the licence it is summed in order, one lane at a time. The licence covers the function's own code. Its contracts stay strict, since they are the specification, and a function it calls is strict unless it has a licence of its own. A licensed sum need not give the bits of the strict sum a contract names, so until ADR 0038's error bounds land the prover knows nothing about a licensed operation's result, and a goal about it fails. Index, length and integer goals in the function are proved as anywhere else.
+On an M1 this loop runs as four-lane `fmla` instructions, and on x86-64-v3 as eight-lane `vfmadd` ones; without the licence it is summed in order, one lane at a time. The licence covers the function's own code. Its contracts stay strict, since they are the specification, and a function it calls is strict unless it has a licence of its own. A licensed sum need not give the bits of the strict sum a contract names, so bit-exact claims about it fail; with `to_real`, the prover gives order-free rounding-error and finiteness bounds ([ADR 0038](adr/0038-float-kernels-against-real-theories.md), step 4) that hold for every reassociation and FMA contraction, so tolerance contracts such as `Pia.Float.Error.dot`'s prove on vectorised kernels while unsound cancellation or order-dependent claims still fail. Index, length and integer goals in the function are proved as anywhere else.
 
 ## Arrays and slices
 
@@ -192,6 +192,19 @@ let square (i : int{0..3}) : u16
 ```
 
 Constant data cannot be passed to an `out` or `inout` parameter. For now the elements must be integer literals.
+
+In a specification, `[e for i < n]` builds an array from its elements: element `i` is `e`, for each `i` below `n`, which must be the array's length, as its type from the context says ([ADR 0088](adr/0088-theories-cross-module-boundaries.md), section 5). A spec function can return one, and the prover sees each element:
+
+```ocaml
+let spec incremented (a : [u8; 4]) : [u16; 4] = [a.[i] + 1 for i < 4]
+
+let lemma every_incremented (a : [u8; 4]) (j : usize) : unit
+  requires j < 4
+  ensures (incremented a).[j] = a.[j] + 1
+= ()
+```
+
+This is how a theory's model gives a sort of fixed arrays an operation that builds a new one ([theories.md](theories.md#theories-across-modules)). The same form in code is designed but not built yet; there it is an error.
 
 Arrays are values, so a function can return one. The caller makes room for it, and the result is a copy, never storage the callee owned:
 
@@ -916,7 +929,7 @@ let run (h : option (u8 -> u8)) (y : u8) : u8 =
 let start () : option (u8 -> u8) = Some half
 ```
 
-A stored reference takes and returns integers, bools and floats for now. At the C boundary, an `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). Copies of a mutable reference into a local, and C functions passed in as references, come later.
+A stored reference takes and returns integers, bools and floats for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). Copies of a mutable reference into a local, and references whose parameters are buffers, such as `qsort`'s comparator, come later.
 
 ## Parallel loops
 
@@ -1026,6 +1039,39 @@ let counts (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32])
 ```
 
 A shared invariant may name the spread's variable, the loop's variable and names bound before the spread, but not a value the iteration computed, which would mean something else in another iteration. [pull_spread.pia.md](pull_spread.pia.md) proves the sediment step equal to the sequential one this way.
+
+A gathered argument that every iteration computes from shared data, such as a cell of a buffer an `exchange` has just published, is known at every position, not only the iteration's own. Then a collective can say what its gathered array holds, and what its result is exactly:
+
+```ocaml
+let exchange (b : [u32]) : unit @collective = ()
+
+let spec upto (w : [u32]) (j : usize) : u64
+  requires j <= len w && len w <= 4'294'967'295
+  ensures result <= j << 32
+  decreases j
+= if j = 0 then 0 else upto w (j - 1) + w.[j - 1]
+
+let add_all (r : range) (xs : [u32; r]) (w : [u32]) : u64
+  @collective(xs)
+  requires r.lo = 0 && r.hi = len w && len w <= 4'294'967'295
+  requires forall (k in r.lo .. r.hi). xs.[k] = w.[k]
+  ensures result = upto w r.hi
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant s = upto w j
+  do s <- s + xs.[j] done;
+  s
+
+let totals (a : borrowed inout mutable [u32]) (res : borrowed inout mutable [u64]) : unit
+  requires len res = len a && len a <= 4'294'967'295
+= spread i in 0 .. len a do
+    a.[i] <- 1;
+    exchange a;
+    res.[i] <- add_all a.[i] a
+  done
+```
+
+`add_all`'s precondition is proved because `a.[i]`, after `exchange a`, is the same expression in every iteration, so the gathered array is `a` itself; without the `exchange` it is a failed goal. `Pia.Par.Sums` has the same exact sum, `total`, over its spec fold `sum_upto`, and [pull_spread.pia.md](pull_spread.pia.md) adds up what leaves the map inside its spread this way.
 
 ## Metaprograms
 

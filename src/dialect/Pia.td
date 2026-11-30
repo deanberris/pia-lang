@@ -593,6 +593,19 @@ def Pia_ConstArrayOp : Pia_Op<"const_array", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Pia_ArrayOfOp : Pia_Op<"array_of", [Pure]> {
+  let summary = "a specification's array of computed elements";
+  let description = [{
+    `[a.[i] + 1 for i < 4]` in a specification (ADR 0088, section 5): the
+    array whose element i is the i-th operand. Only specifications make
+    one, so codegen never sees it; the verifier stores each element into
+    an array of zeros.
+  }];
+  let arguments = (ins Variadic<AnyType>:$elements);
+  let results = (outs Pia_ArrayType:$result);
+  let assemblyFormat = "$elements attr-dict `:` type($elements) `->` type($result)";
+}
+
 def Pia_EmbedOp : Pia_Op<"embed", [Pure]> {
   let summary = "a fixed read-only byte slice backed by an embedded binary blob";
   let description = [{
@@ -708,14 +721,18 @@ def Pia_BoxPackOp : Pia_Op<"box_pack", [Pure]> {
     describing the object's type, and the object in its C layout in the
     words after it. `thunks` names, in the concept's order, the Pia
     function that calls each requirement on a value of the type; codegen
-    makes the descriptor from them. The verifier never looks inside: the
+    makes the descriptor from them. `drop`, for a type with a drop, names
+    the Pia function that drops a value of it, the descriptor's drop entry;
+    without it the entry does nothing. The verifier never looks inside: the
     function is a proxy, and the box's contents are abstract.
   }];
   let arguments = (ins StrAttr:$descriptor, ArrayAttr:$thunks,
+                       OptionalAttr<StrAttr>:$drop,
                        Variadic<AnyType>:$object);
   let results = (outs Variadic<AnyType>:$box);
   let assemblyFormat = [{
-    $descriptor $thunks `(` $object `)` attr-dict `:` functional-type($object, $box)
+    $descriptor $thunks (`drop` $drop^)? `(` $object `)` attr-dict `:`
+    functional-type($object, $box)
   }];
 }
 
@@ -788,6 +805,21 @@ def Pia_BoxEmptyOp : Pia_Op<"box_empty", [Pure]> {
   let results = (outs Variadic<AnyType>:$empty);
   let assemblyFormat = [{
     $descriptor $entries `(` $box `)` attr-dict `:` functional-type($box, $empty)
+  }];
+}
+
+def Pia_BoxDropOp : Pia_Op<"box_drop"> {
+  let summary = "drop a box over a concept and the object it holds";
+  let description = [{
+    The body of a box's drop (ADR 0046, the cache-line amendment): the
+    operands are the box's words. Codegen calls the drop entry of the
+    descriptor the box's first word points to with the address of the
+    object, which drops it; for a type with no drop, and for the empty
+    box's control block, the entry does nothing.
+  }];
+  let arguments = (ins Variadic<AnyType>:$box);
+  let assemblyFormat = [{
+    `(` $box `)` attr-dict `:` type($box)
   }];
 }
 

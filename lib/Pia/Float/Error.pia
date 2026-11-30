@@ -116,41 +116,79 @@ let lemma dot_mag (n : real) (i : real) (m : real) (S : real) (A : real) (s : re
 let lemma dot_step (n : real) (i : real) (m : real) (S : real) (A : real) (s : real) (p : real) (pa : real) (q : real) (r : real) (i1 : real) (S1 : real) (A1 : real) : unit
 = ()
 
-(* The sum of xs, each within m of 0, rounded once per element in order. *)
-let sum (xs : [f32]) (m : real) : f32
+(* Order-free step for a `@fp(reassoc, contract)` sum of length n (ADR 0038,
+   step 4): each term's perturbation is at most gamma n * |x|, so every
+   reassociation and SIMD vector reduction meets the same gamma n bound. *)
+let lemma sum_step_reassoc (n : real) (i : real) (m : real) (S : real) (A : real) (s : real) (x : real) (r : real) (i1 : real) (S1 : real) (A1 : real) : unit
+  requires 0.0 <= i && i1 = i + 1.0 && S1 = S + x && A1 = A + rabs x
+  requires m >= 0.0 && i1 <= n && n * m <= 1.0e30 && gamma n <= 0.01
+  requires near S 0.0 A && A <= i * m
+  requires near s S (gamma n * A + 2.0 * i * tiny f32)
+  requires near x 0.0 m
+  requires near r (s + x) (1.01 * n * eps f32 * rabs x + (1.0 + 1.01 * n * eps f32) * tiny f32)
+  ensures near S1 0.0 A1 && A1 <= i1 * m
+  ensures near r S1 (gamma n * A1 + 2.0 * i1 * tiny f32)
+= ()
+
+(* Order-free step for a `@fp(reassoc, contract)` dot product of length n:
+   covers arbitrary SIMD reassociation and FMA contraction. *)
+let lemma dot_step_reassoc (n : real) (i : real) (m : real) (S : real) (A : real) (s : real) (p : real) (pa : real) (r : real) (i1 : real) (S1 : real) (A1 : real) : unit
+  requires 0.0 <= i && i1 = i + 1.0 && S1 = S + p && A1 = A + pa
+  requires m >= 0.0 && i1 <= n && n * m <= 1.0e30 && gamma n <= 0.01
+  requires near S 0.0 A && A <= i * m
+  requires near s S (gamma n * A + 3.0 * i * tiny f32)
+  requires pa >= 0.0 && near p 0.0 pa && pa <= m && pa = rabs p
+  requires near r (s + p) (1.01 * (n + 1.0) * eps f32 * rabs p + 2.0 * ((1.0 + 1.01 * (n + 1.0) * eps f32) * tiny f32))
+  ensures near S1 0.0 A1 && A1 <= i1 * m
+  ensures near r S1 (gamma n * A1 + 3.0 * i1 * tiny f32)
+= ()
+
+(* Quantifier-free conversion fact: referencing `to_real x` lets int-blasting
+   decide `bv2int` in milliseconds so quantified kernels (`sum`, `dot`) never
+   bit-blast `real i` or `real (len xs)`. *)
+let lemma usize_lt_real (a : usize) (b : usize) (x : f32) : unit
+  requires a < b && to_real x = to_real x
+  ensures 0.0 <= real a && real (a + 1) = real a + 1.0 && real a + 1.0 <= real b
+= ()
+
+(* The sum of xs, each within m of 0, licensed to reassociate and vectorise. *)
+let sum (xs : [f32]) (m : real) : f32 @fp(reassoc, contract)
 =
   let s : mutable f32 = 0.0 in
   for i in 0..len xs
     invariant finite s
     invariant near (sum_r xs i) 0.0 (sum_abs xs i) && sum_abs xs i <= real i * m
-    invariant near (to_real s) (sum_r xs i) (gamma (real i) * sum_abs xs i + 2.0 * real i * tiny f32)
+    invariant near (to_real s) (sum_r xs i) (gamma (real (len xs)) * sum_abs xs i + 2.0 * real i * tiny f32)
   do
     let x = xs.[i] in
     let r = s + x in
-    assert real i + 1.0 <= real (len xs);
-    sum_step (real (len xs)) (real i) m (sum_r xs i) (sum_abs xs i) (to_real s) (to_real x) (to_real r) (real (i + 1)) (sum_r xs (i + 1)) (sum_abs xs (i + 1));
+    usize_lt_real i (len xs) x;
+    mul_bound (real (len xs)) (rabs (to_real x)) (real (len xs)) m;
+    assert finite r;
+    sum_step_reassoc (real (len xs)) (real i) m (sum_r xs i) (sum_abs xs i) (to_real s) (to_real x) (to_real r) (real (i + 1)) (sum_r xs (i + 1)) (sum_abs xs (i + 1));
     s <- r
   done;
   s
 
-(* The dot product of xs and ys, each product within m of 0: two
-   roundings per element, a product and a sum, in order. *)
-let dot (xs : [f32]) (ys : [f32]) (bx : real) (by : real) (m : real) : f32
+(* The dot product of xs and ys, each product within m of 0, licensed to
+   reassociate and contract into FMA so LLVM vectorises the reduction. *)
+let dot (xs : [f32]) (ys : [f32]) (bx : real) (by : real) (m : real) : f32 @fp(reassoc, contract)
 =
   let s : mutable f32 = 0.0 in
   for i in 0..len xs
     invariant finite s
     invariant near (dot_r xs ys i) 0.0 (dot_abs xs ys i) && dot_abs xs ys i <= real i * m
-    invariant near (to_real s) (dot_r xs ys i) (gamma (real i) * dot_abs xs ys i + 3.0 * real i * tiny f32)
+    invariant near (to_real s) (dot_r xs ys i) (gamma (real (len xs)) * dot_abs xs ys i + 3.0 * real i * tiny f32)
   do
     let x = xs.[i] in
     let y = ys.[i] in
     let q = x * y in
     let r = s + q in
+    usize_lt_real i (len xs) x;
     mul_bound (to_real x) (to_real y) bx by;
-    assert real i + 1.0 <= real (len xs);
-    dot_mag (real (len xs)) (real i) m (dot_r xs ys i) (dot_abs xs ys i) (to_real s) (to_real x * to_real y) (rabs (to_real x * to_real y)) (to_real q);
-    dot_step (real (len xs)) (real i) m (dot_r xs ys i) (dot_abs xs ys i) (to_real s) (to_real x * to_real y) (rabs (to_real x * to_real y)) (to_real q) (to_real r) (real (i + 1)) (dot_r xs ys (i + 1)) (dot_abs xs ys (i + 1));
+    mul_bound (real (len xs)) (rabs (to_real x * to_real y)) (real (len xs)) m;
+    assert finite r;
+    dot_step_reassoc (real (len xs)) (real i) m (dot_r xs ys i) (dot_abs xs ys i) (to_real s) (to_real x * to_real y) (rabs (to_real x * to_real y)) (to_real r) (real (i + 1)) (dot_r xs ys (i + 1)) (dot_abs xs ys (i + 1));
     s <- r
   done;
   s

@@ -1,16 +1,17 @@
 (* Function references stored in records and buffers (ADR 0071), compiled
    and run from C by fn_tables_test.c: a handler table, one buffer of
-   addresses once its records are scalarized, called indirectly.
+   addresses once its records are scalarized, called indirectly with
+   u8 widened to i32, as C would pass it.
 // RUN: piac --emit=llvm -O2 %s | FileCheck %s
 *)
 
 (* CHECK-LABEL: define {{.*}}$dispatch"(
 // CHECK: store i64 ptrtoint (ptr @"keep@
 // CHECK: inttoptr i64 %{{[0-9]+}} to ptr
-// CHECK: call i8 %{{[0-9]+}}(
+// CHECK: call i32 %{{[0-9]+}}(i32
 // CHECK-LABEL: define {{.*}}$rewrite"(
 // CHECK: inttoptr
-// CHECK: call i8 %{{[0-9]+}}(
+// CHECK: call i32 %{{[0-9]+}}(i32
 *)
 module FnTables : Tables
 

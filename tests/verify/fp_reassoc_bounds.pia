@@ -1,0 +1,101 @@
+(* Order-free rounding-error bounds under @fp(reassoc) and @fp(contract)
+   (ADR 0012, ADR 0038 step 4, #488).
+   Proves tolerance and finiteness contracts that survive FMA contraction and
+   reassociation/SIMD vectorisation, while refusing unsound claims that rely on
+   strict evaluation order, cancellation, or separate rounding of fused FMAs.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+
+let spec rabs (x : real) : real = if x >= 0.0 then x else 0.0 - x
+let spec near (x : real) (c : real) (b : real) : bool = x - c <= b && c - x <= b
+
+(* 1. @fp(contract): a * b + c proves finite and within the 2-rounding bound
+      whether LLVM fuses it into one FMA or leaves two roundings.
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+6]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+6]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+*)
+let fma_ok (a : f32) (b : f32) (c : f32) : f32 @fp(contract)
+  requires finite a && finite b && finite c
+  requires near (to_real a) 0.0 100.0 && near (to_real b) 0.0 100.0 && near (to_real c) 0.0 100.0
+  ensures finite result
+  ensures near (to_real result) (to_real a * to_real b + to_real c) 1.0e-2
+= a * b + c
+
+(* 2. @fp(contract) soundness: when q = a * b is also returned, r = c + q may
+      be fused as fma(a, b, c) while q is rounded separately, so r need not be
+      within one rounding of c + to_real q (cancellation counterexample).
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+6]]:{{[0-9]+}}: failed: the postcondition holds
+*)
+let pair = type { q : f32; r : f32 }
+let fma_multi_use_unsound (a : f32) (b : f32) (c : f32) : pair @fp(contract)
+  requires finite a && finite b && finite c
+  requires near (to_real a) 0.0 10.0 && near (to_real b) 0.0 10.0 && near (to_real c) 0.0 10.0
+  ensures near (to_real result.r) (to_real result.q + to_real c) (eps f32 * rabs (to_real result.q + to_real c) + tiny f32)
+= let q = a * b in
+  let r = q + c in
+  { q = q; r = r }
+
+(* 3. @fp(reassoc): a + b + c proves finite and within the order-free bound
+      1.01 * 2 * eps * (|a| + |b| + |c|) + 2.02 * tiny.
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+6]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+6]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+*)
+let sum3_ok (a : f64) (b : f64) (c : f64) : f64 @fp(reassoc)
+  requires finite a && finite b && finite c
+  requires near (to_real a) 0.0 1000.0 && near (to_real b) 0.0 1000.0 && near (to_real c) 0.0 1000.0
+  ensures finite result
+  ensures near (to_real result) (to_real a + to_real b + to_real c) (3.0 * eps f64 * (rabs (to_real a) + rabs (to_real b) + rabs (to_real c)) + 3.0 * tiny f64)
+= a + b + c
+
+(* 4. @fp(reassoc) soundness: catastrophic cancellation (1e8 + -1e8) + 1.0 can
+      reassociate to 1e8 + (-1e8 + 1.0) = 0.0, so claiming error <= 0.5 fails.
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+5]]:{{[0-9]+}}: failed: the postcondition holds
+*)
+let cancel_unsound (a : f32) (b : f32) (c : f32) : f32 @fp(reassoc)
+  requires finite a && finite b && finite c
+  requires to_real a = 1.0e8 && to_real b = -1.0e8 && to_real c = 1.0
+  ensures near (to_real result) 1.0 0.5
+= (a + b) + c
+
+(* 5. @fp(reassoc) soundness: 4-term ((1.9 + 1.9) + 1.9) + 2^26 can reassociate
+      to 1.9 + (1.9 + (1.9 + 2^26)) with error 5.7 > 4.1, so claiming <= 4.1 fails.
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+5]]:{{[0-9]+}}: failed: the postcondition holds
+*)
+let four_term_unsound (a : f32) (b : f32) (d : f32) (c : f32) : f32 @fp(reassoc)
+  requires finite a && finite b && finite d && finite c
+  requires to_real a = 1.9 && to_real b = 1.9 && to_real d = 1.9 && to_real c = 67108864.0
+  ensures near (to_real result) (to_real a + to_real b + to_real d + to_real c) 4.1
+= ((a + b) + d) + c
+
+(* 6. @fp(reassoc) soundness: (3e38 + -3e38) + 3e38 can reassociate to
+      (3e38 + 3e38) + -3e38 = +inf, so finiteness must fail.
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+5]]:{{[0-9]+}}: failed: the postcondition holds
+*)
+let overflow_reassoc_unsound (a : f32) (b : f32) (c : f32) : f32 @fp(reassoc)
+  requires finite a && finite b && finite c
+  requires to_real a = 3.0e38 && to_real b = -3.0e38 && to_real c = 3.0e38
+  ensures finite result
+= (a + b) + c
+
+(* 7. @fp(reassoc) loop-reduction soundness: a 4-element loop with
+      [1.5e38, -1.5e38, 1.5e38, 1.5e38] stays bounded in-order, but
+      reassociating the three positive terms overflows f32 (> 3.4e38).
+// CHECK: fp_reassoc_bounds.pia:[[@LINE+10]]:{{[0-9]+}}: failed: the loop invariant holds after each iteration
+*)
+let loop_cancel_overflow_unsound (xs : [f32]) : f32 @fp(reassoc)
+  requires len xs = 4
+  requires finite xs.[0] && finite xs.[1] && finite xs.[2] && finite xs.[3]
+  requires to_real xs.[0] = 1.5e38 && to_real xs.[1] = -1.5e38
+  requires to_real xs.[2] = 1.5e38 && to_real xs.[3] = 1.5e38
+  ensures finite result
+= let s : mutable f32 = 0.0 in
+  for i in 0..4
+    invariant finite s
+  do
+    s <- s + xs.[i]
+  done;
+  s
+
+(*
+// CHECK: 7 proved, 5 failed, 0 skipped
+*)

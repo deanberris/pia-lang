@@ -77,6 +77,7 @@ nav:
   - "Demo: the sediment pull step on the GPU": pull_gpu.pia.md
   - "Demo: the sediment step in one spread, with collectives": pull_spread.pia.md
   - "Demo: CPU and GPU, side by side": gpu-demo.md
+  - "Demo: a proved small language model": llm.md
   - A tour of Pia: tour.md
   - Feature index: features.md
   - The standard library today: library.md
