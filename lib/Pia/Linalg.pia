@@ -1,0 +1,190 @@
+(* Pia.Linalg: linear algebra over row-major buffers whose extents are
+   arguments, proved once here for every shape (ADR 0090, step 2).
+
+   - matmul c a b m k n: c = a b, for an m x k matrix a and a k x n
+     matrix b of i8, with i32 wrapping sums. Cell (i, j) of c is
+     `cell a b 0i32 i j k m k n`.
+   - plus c a b: c = a + b, element by element, with i32 wrapping
+     (`add` is a builtin).
+   - fill c v: every element of c is v.
+
+   The vocabulary keeps every product of symbolic extents out of the
+   goals: each function is opaque, and the lemmas that reveal it are
+   proved here, so a caller proves from facts, not from arithmetic.
+   - fits m n: an m x n matrix's element count fits in a usize.
+   - size m n: that count. size_of turns a caller's own product, such as
+     a literal shape's, into fits and size.
+   - at2 i j m n: the row-major index of cell (i, j). Its `ensures` says
+     it is below size m n, so a spec function may index with it.
+   - at2_inj, at2_others: distinct cells have distinct indices.
+   - index: at2 as code computes it.
+   - cell a b init i j p m k n: cell (i, j) of a b over its first p terms
+     from init, with cell_zero and cell_step for its two cases.
+
+   The same ops over a type whose shape is a value parameter, lowered to
+   the named linalg op, wait for shape-generic functions in interfaces
+   (ADR 0090); tests/std/linalg_grid.pia writes them in one file. *)
+module Pia.Linalg : Linalg
+
+interface Linalg = sig
+  let spec fits : (m : usize) -> (n : usize) -> bool
+  let spec size : (m : usize) -> (n : usize) -> usize
+    requires fits m n
+  let spec at2 : (i : usize) -> (j : usize) -> (m : usize) -> (n : usize) -> usize
+    requires i < m && j < n && fits m n
+    ensures result < size m n
+  let lemma size_of : (m : usize) -> (n : usize) -> (l : usize) -> unit
+    requires m * n = l
+    ensures fits m n && size m n = l
+  let lemma at2_inj : (i : usize) -> (j : usize) -> (p : usize) -> (q : usize) -> (m : usize) -> (n : usize) -> unit
+    requires i < m && j < n && p < m && q < n && fits m n
+    requires p <> i || q <> j
+    ensures at2 p q m n <> at2 i j m n
+  let lemma at2_others : (i : usize) -> (j : usize) -> (m : usize) -> (n : usize) -> unit
+    requires i < m && j < n && fits m n
+    ensures forall (p in 0 .. m) (q in 0 .. n). (p <> i || q <> j) ==> at2 p q m n <> at2 i j m n
+  let index : (i : usize) -> (j : usize) -> (m : usize) -> (n : usize) -> usize
+    requires i < m && j < n && fits m n
+    ensures result = at2 i j m n && result < size m n
+
+  let spec term : (x : i8) -> (y : i8) -> (acc : i32) -> i32
+  let spec cell : (a : [i8]) -> (b : [i8]) -> (init : i32) -> (i : usize) -> (j : usize) -> (p : usize) -> (m : usize) -> (k : usize) -> (n : usize) -> i32
+    requires fits m k && fits k n && len a = size m k && len b = size k n && i < m && j < n && p <= k
+  let lemma cell_zero : (a : [i8]) -> (b : [i8]) -> (init : i32) -> (i : usize) -> (j : usize) -> (m : usize) -> (k : usize) -> (n : usize) -> unit
+    requires fits m k && fits k n && len a = size m k && len b = size k n && i < m && j < n
+    ensures cell a b init i j 0 m k n = init
+  let lemma cell_step : (a : [i8]) -> (b : [i8]) -> (init : i32) -> (i : usize) -> (j : usize) -> (p : usize) -> (m : usize) -> (k : usize) -> (n : usize) -> unit
+    requires fits m k && fits k n && len a = size m k && len b = size k n && i < m && j < n && p < k
+    ensures at2 i p m k < len a && at2 p j k n < len b
+    ensures cell a b init i j (p + 1) m k n = term a.[at2 i p m k] b.[at2 p j k n] (cell a b init i j p m k n)
+
+  let matmul : (c : borrowed inout mutable [i32]) -> (a : [i8]) -> (b : [i8]) -> (m : usize) -> (k : usize) -> (n : usize) -> unit
+    requires fits m k && fits k n && fits m n
+    requires len a = size m k && len b = size k n && len c = size m n
+    ensures forall (i in 0 .. m) (j in 0 .. n). c.[at2 i j m n] = cell a b 0i32 i j k m k n
+
+  let spec sum : (x : i32) -> (y : i32) -> i32
+  let plus : (c : borrowed inout mutable [i32]) -> (a : [i32]) -> (b : [i32]) -> unit
+    requires len a = len c && len b = len c
+    ensures forall (i in 0 .. len c). c.[i] = sum a.[i] b.[i]
+  let fill : (c : borrowed inout mutable [i32]) -> (v : i32) -> unit
+    ensures forall (i in 0 .. len c). c.[i] = v
+end
+
+(** m x n fits in a buffer. Opaque, so a goal sees it as one fact. *)
+let spec fits (m : usize) (n : usize) : bool @opaque = int m * int n <= int (max usize)
+
+(** The number of elements of an m x n matrix. *)
+let spec size (m : usize) (n : usize) : usize @opaque
+  requires fits m n
+  with fits
+= m * n
+
+(** Element (i, j) of a row-major m x n matrix. *)
+let spec at2 (i : usize) (j : usize) (m : usize) (n : usize) : usize @opaque
+  requires i < m && j < n && fits m n
+  ensures result < size m n
+  with fits, size
+= i * n + j
+
+(** A product the caller computed, as a literal shape's invariant states
+    it, fits and is the size. *)
+let lemma size_of (m : usize) (n : usize) (l : usize) : unit
+  with fits, size
+= ()
+
+(** Distinct cells have distinct indices. *)
+let lemma at2_inj (i : usize) (j : usize) (p : usize) (q : usize) (m : usize) (n : usize) : unit
+  with at2, fits
+= ()
+
+(** Writing cell (i, j) leaves every other cell's index alone. Proving
+    the `forall` by revealing at2 takes minutes; calling at2_inj once per
+    cell takes a second. *)
+let lemma at2_others (i : usize) (j : usize) (m : usize) (n : usize) : unit
+= for p in 0 .. m
+    invariant forall (p' in 0 .. p) (q in 0 .. n). (p' <> i || q <> j) ==> at2 p' q m n <> at2 i j m n
+  do
+    for q in 0 .. n
+      invariant (forall (p' in 0 .. p) (q' in 0 .. n). (p' <> i || q' <> j) ==> at2 p' q' m n <> at2 i j m n)
+        && forall (q' in 0 .. q). (p <> i || q' <> j) ==> at2 p q' m n <> at2 i j m n
+    do
+      if p <> i || q <> j then at2_inj i j p q m n
+    done
+  done
+
+(** The index of cell (i, j), as code computes it. *)
+let index (i : usize) (j : usize) (m : usize) (n : usize) : usize
+  with at2, size, fits
+= i * n + j
+
+(** One term of a matmul cell: acc + x y, with 32-bit wrapping sums. *)
+let spec term (x : i8) (y : i8) (acc : i32) : i32 @overflow(wrap)
+= let xe : i32 = x in
+  let ye : i32 = y in
+  acc + xe * ye
+
+(** Cell (i, j) of a b, for an m x k matrix a and a k x n matrix b, over
+    its first p terms, from init. *)
+let spec cell (a : [i8]) (b : [i8]) (init : i32) (i : usize) (j : usize) (p : usize) (m : usize) (k : usize) (n : usize) : i32
+  @opaque
+  requires fits m k && fits k n && len a = size m k && len b = size k n && i < m && j < n && p <= k
+  decreases p
+= if p = 0 then init
+  else
+    term a.[at2 i (p - 1) m k] b.[at2 (p - 1) j k n] (cell a b init i j (p - 1) m k n)
+
+let lemma cell_zero (a : [i8]) (b : [i8]) (init : i32) (i : usize) (j : usize) (m : usize) (k : usize) (n : usize) : unit
+  with cell
+= ()
+
+let lemma cell_step (a : [i8]) (b : [i8]) (init : i32) (i : usize) (j : usize) (p : usize) (m : usize) (k : usize) (n : usize) : unit
+  with cell
+= ()
+
+let step (x : i8) (y : i8) (acc : i32) : i32 @overflow(wrap)
+  ensures result = term x y acc
+= let xe : i32 = x in
+  let ye : i32 = y in
+  acc + xe * ye
+
+(** c = a b, for a row-major m x k matrix a and k x n matrix b, with
+    32-bit wrapping sums. *)
+let matmul (c : borrowed inout mutable [i32]) (a : [i8]) (b : [i8]) (m : usize) (k : usize) (n : usize) : unit
+= for i in 0 .. m
+    invariant forall (p in 0 .. i) (q in 0 .. n). c.[at2 p q m n] = cell a b 0i32 p q k m k n
+  do
+    for j in 0 .. n
+      invariant (forall (p in 0 .. i) (q in 0 .. n). c.[at2 p q m n] = cell a b 0i32 p q k m k n)
+        && forall (q in 0 .. j). c.[at2 i q m n] = cell a b 0i32 i q k m k n
+    do
+      let acc : mutable i32 = 0 in
+      cell_zero a b 0i32 i j m k n;
+      for p in 0 .. k invariant acc = cell a b 0i32 i j p m k n do
+        cell_step a b 0i32 i j p m k n;
+        acc <- step a.[index i p m k] b.[index p j k n] acc
+      done;
+      at2_others i j m n;
+      c.[index i j m n] <- acc
+    done
+  done
+
+(** x + y with 32-bit wrapping. *)
+let spec sum (x : i32) (y : i32) : i32 @overflow(wrap) = x + y
+
+let wrap_add (x : i32) (y : i32) : i32 @overflow(wrap)
+  ensures result = sum x y
+= x + y
+
+(** c = a + b, element by element, with 32-bit wrapping. *)
+let plus (c : borrowed inout mutable [i32]) (a : [i32]) (b : [i32]) : unit
+= for i in 0 .. len c invariant forall (p in 0 .. i). c.[p] = sum a.[p] b.[p] do
+    c.[i] <- wrap_add a.[i] b.[i]
+  done
+
+(** Every element of c is v. *)
+let fill (c : borrowed inout mutable [i32]) (v : i32) : unit
+= for i in 0 .. len c invariant forall (p in 0 .. i). c.[p] = v do
+    c.[i] <- v
+  done
+
