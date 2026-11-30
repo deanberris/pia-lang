@@ -85,6 +85,22 @@ constexpr llvm::StringLiteral kRecPrefix = "rec.";
 constexpr llvm::StringLiteral kInterpreted[] = {
     "+", "-", "*", "/", "<", "<=", ">", ">=", "to_real", "bv2int"};
 
+// Marks the declaration of a module's spec function in a query.
+constexpr llvm::StringLiteral kSpecFunAttr = "pia.spec_fun";
+
+// Every spec function of the module is declared for every query, but one
+// the query never applies is dropped before export. Z3's search depends on
+// what a query declares, so a function a library adds must not change the
+// cost of a proof that never uses it.
+void dropUnusedSpecFuns(mlir::Block &block) {
+  llvm::SmallVector<Operation *> dead;
+  for (Operation &op : block)
+    if (op.hasAttr(kSpecFunAttr) && op.use_empty())
+      dead.push_back(&op);
+  for (Operation *op : dead)
+    op->erase();
+}
+
 // The symbols of `text`, an SMT-LIB script: what lies between whitespace
 // and parentheses, with a `|quoted|` symbol taken whole.
 static void addSymbols(llvm::StringRef text, llvm::StringSet<> &out) {
@@ -1237,6 +1253,17 @@ class Encoder {
   Value inRange(Value t, IntType ty) {
     using P = mlir::smt::BVCmpPredicate;
     return andOf(cmp(P::sle, bv(ty.getLo()), t), cmp(P::sle, t, bv(ty.getHi())));
+  }
+
+  // A spec function's SMT name comes from its own symbol, `spec.M.f`, not
+  // the query's counter. Z3's search depends on the names in a query, so a
+  // counter would rename every later term whenever a module or an import
+  // gained a function, and change the cost of proofs that never use it.
+  std::string specSymbol(mlir::func::FuncOp f, size_t result) {
+    std::string name = "spec." + smtSymbol(f.getSymName());
+    if (result > 0)
+      name += "!" + std::to_string(result);
+    return name;
   }
 
   Value declare(Type sort, const std::string &display, bool record = true) {
@@ -3808,9 +3835,14 @@ class Encoder {
                           ? std::pair{calleeArray(v), lengths_.lookup(v)}
                           : std::pair{Value(), Value()});
     };
+    // A statement `if` guards what its branches do; an `if` that yields a
+    // value is an expression, whose calls are terms on every path.
+    unsigned statement = ifOp.getNumResults() == 0 ? 1 : 0;
+    statementGuards_ += statement;
     pc_.push_back(c);
     bool ok = walkBlock(ifOp.getThenRegion().front(), &thenYields);
     pc_.pop_back();
+    statementGuards_ -= statement;
     if (!ok) return false;
     buffers(ifOp.getThenRegion(), thenBufs);
     auto thenArrays = arrays_;
@@ -3818,9 +3850,11 @@ class Encoder {
     arrays_ = before;
     innerLengths_ = innerBefore;
     if (!ifOp.getElseRegion().empty()) {
+      statementGuards_ += statement;
       pc_.push_back(notOf(c));
       ok = walkBlock(ifOp.getElseRegion().front(), &elseYields);
       pc_.pop_back();
+      statementGuards_ -= statement;
       if (!ok) return false;
       buffers(ifOp.getElseRegion(), elseBufs);
     }
@@ -4150,6 +4184,7 @@ class Encoder {
       iteration = andOf(iteration,
                         eq(bvBin("srem", bvBin("sub", i, lb), st), bv(0)));
     pc_.push_back(iteration);
+    ++statementGuards_;
     env_[forOp.getInductionVar()] = i;
     for (Value arg : forOp.getRegionIterArgs())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
@@ -4252,6 +4287,7 @@ class Encoder {
       }
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: `i` has passed `ub` by less than one step, or the
@@ -4341,6 +4377,7 @@ class Encoder {
     auto beforeArrays = arrays_;
     auto written = writtenBuffers(w);
     pc_.push_back(declare(boolType(), "", false));
+    ++statementGuards_;
     for (Value arg : before.getArguments())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
     havocBuffers(written);
@@ -4352,6 +4389,7 @@ class Encoder {
       llvm::SmallVector<Value> nows;
       for (auto m : measures) nows.push_back(term(m.getMeasure()));
       pc_.push_back(c);
+      ++statementGuards_;
       for (auto [k, arg] : llvm::enumerate(after.getArguments())) {
         Value v = k + 1 < passed.size() ? passed[k + 1] : Value();
         if (v)
@@ -4381,8 +4419,10 @@ class Encoder {
                   "it has no 'decreases' measure");
       }
       pc_.pop_back();
+      --statementGuards_;
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: the invariant holds and the condition is false, for
@@ -4632,8 +4672,18 @@ class Encoder {
         // A fixed array result is its fresh array (ADR 0088, section 5).
         if (mlir::isa<ArrayType>(call.getResult(k).getType()))
           r = arrays_.lookup(call.getResult(k));
-        if (app && r && app.getType() == r.getType())
-          assume(eq(r, app));
+        // Under `if`s that yield values only, on every path: the result is
+        // a fresh value only code on the call's path reads, and the
+        // application has its range everywhere. Guarded, a goal that adds
+        // up calls under `if`s would split cases over every guard before
+        // it saw that two such sums are the same terms. Under a statement
+        // `if` or a loop it stays guarded, as the branch's other facts are.
+        if (app && r && app.getType() == r.getType()) {
+          if (statementGuards_ == 0)
+            assertTerm(eq(r, app));
+          else
+            assume(eq(r, app));
+        }
       }
     } else if (hasBody && !call->hasAttr("pia.unsafe") &&
                isPureFunction(callee)) {
@@ -4960,7 +5010,8 @@ class Encoder {
         Type ft = domain.empty()
                       ? sort
                       : mlir::smt::SMTFuncType::get(ctx_, domain, sort);
-        funs.push_back(declare(ft, "", false));
+        funs.push_back(create<mlir::smt::DeclareFunOp>(
+            ft, b_.getStringAttr(specSymbol(callee, funs.size()))));
       }
       if (funs.empty())
         return false;
@@ -5170,7 +5221,9 @@ class Encoder {
           funs.push_back(create<mlir::smt::DeclareFunOp>(
               ft, b_.getStringAttr(smtSymbol(f.getSymName()))));
         else
-          funs.push_back(declare(ft, "", false));
+          funs.push_back(create<mlir::smt::DeclareFunOp>(
+              ft, b_.getStringAttr(specSymbol(f, funs.size()))));
+        funs.back().getDefiningOp()->setAttr(kSpecFunAttr, b_.getUnitAttr());
       }
       if (ok && !funs.empty()) specFuns_[f.getOperation()] = std::move(funs);
     }
@@ -5889,6 +5942,9 @@ class Encoder {
   // result, the definitions being unfolded, and definitions made inside a
   // quantifier, which it takes as hypotheses.
   llvm::DenseMap<Operation *, llvm::SmallVector<Value>> specFuns_;
+  // How many of pc_'s guards come from something other than an `if` that
+  // yields a value: a statement `if`, a loop or an iteration.
+  unsigned statementGuards_ = 0;
   struct FirstPureCall {
     Demand args;
     llvm::SmallVector<Value> results;
@@ -6203,6 +6259,7 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
@@ -6260,6 +6317,7 @@ Query buildTheoryQuery(mlir::ModuleOp module, mlir::func::FuncOp axiom,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
