@@ -25,7 +25,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | `exp` on `f32` for `x <= 0`, proved within 1e-7 of the real exp, finite and in `[0, 1]` (`Pia.Float.Exp`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_exp](../tests/std/float_exp.pia), [float_exp_use](../tests/std/float_exp_use.pia) |
 | softmax summing to within 5γₙ of 1, SiLU and rmsnorm, proved finite and bounded (`Pia.Float.Nn`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_nn](../tests/std/float_nn.pia) |
 | Error bounds of matrix-vector products, one opaque fact per row (`Pia.Float.Matvec`) | [verifier](verifier.md#floats-as-reals), [library](library.md#numerics) | [float_matvec](../tests/std/float_matvec.pia) |
-| Licensed reassociation and FMA, `@fp(reassoc, contract)` | [tour](tour.md#licensed-reassociation-and-fma), [codegen](codegen.md) | [fp_licence](../tests/verify/fp_licence.pia) |
+| Licensed reassociation and FMA, `@fp(reassoc, contract)`, with order-free rounding bounds | [tour](tour.md#licensed-reassociation-and-fma), [verifier](verifier.md#floats-as-reals), [codegen](codegen.md) | [fp_licence](../tests/verify/fp_licence.pia), [fp_reassoc_bounds](../tests/verify/fp_reassoc_bounds.pia) |
 
 ## Contracts and proofs
 
