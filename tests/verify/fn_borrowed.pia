@@ -3,7 +3,9 @@
    given, and a call through `f` sees only the arrow's contract. A
    function or lambda passed for it is checked against the arrow where it
    is passed, lambdas that capture included: their captures stay in the
-   caller's frame, and the reference holds their address.
+   caller's frame, and the reference holds their address. A lambda that
+   writes what it captures may be passed too; after the call the
+   variables it writes are any values of their types.
 // RUN: not piac --verify %s | FileCheck %s
 *)
 
@@ -31,8 +33,20 @@ let wrong (y : u8) : u8 requires y < 100 = call_op half y
 let wrong_lambda (y : u8) : u8 requires y < 100 =
   call_op (let (x : u8) : u8 => x) y
 
-(* CHECK: fn_borrowed.pia:15:3: proved: the precondition of 'borrowed#op@call' holds [smt]
-   CHECK: fn_borrowed.pia:30:52: failed: the postcondition holds
-   CHECK: fn_borrowed.pia:32:12: failed: the postcondition holds
-   CHECK: 36 proved, 2 failed, 0 skipped
+(* `each` cannot say how often it calls `f`, so `n` is any u8 after it. *)
+let each (f : borrowed (u8 -> unit)) (y : u8) : unit = f y
+let last (y : u8) : u8 =
+  let n : mutable u8 = 0 in
+  each (let [inout n] (x : u8) : unit => n <- x) y;
+  n
+let still_zero (y : u8) : u8 ensures result = 0 =
+  let n : mutable u8 = 0 in
+  each (let [inout n] (x : u8) : unit => n <- x) y;
+  n
+
+(* CHECK-DAG: fn_borrowed.pia:17:3: proved: the precondition of 'borrowed#op@call' holds [smt]
+   CHECK-DAG: fn_borrowed.pia:32:52: failed: the postcondition holds
+   CHECK-DAG: fn_borrowed.pia:34:12: failed: the postcondition holds
+   CHECK-DAG: fn_borrowed.pia:42:30: failed: the postcondition holds
+   CHECK: 36 proved, 3 failed, 0 skipped
 *)

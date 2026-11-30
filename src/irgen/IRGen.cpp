@@ -1764,6 +1764,7 @@ class Gen {
     BoxOp box = boxOp(item);
     R body = closureUnpacks_.count(sig.name)
                  ? genClosureUnpack(bodyNode, sig, entry)
+             : closureStores_.count(sig.name) ? genClosureStore(bodyNode, entry)
              : box.kind != BoxOp::None ? genBoxOp(bodyNode, box, sig, entry)
              : isExtern ? genForeign(bodyNode, foreign, sig, entry)
              : isSpec   ? genContractExpr(bodyNode, sig.result)
@@ -5871,6 +5872,7 @@ class Gen {
     if (sig.item && hasFlag(*sig.item, "lemma"))
       spentOk_ = true;
     llvm::SmallVector<Value> operands;
+    size_t writesBefore = borrowedWrites_.size();
     for (size_t i = 0; i < args.size(); ++i) {
       // A spec parameter's argument is specification (ADR 0058). One the
       // callee may write must be spec state itself, since codegen erases
@@ -6017,6 +6019,23 @@ class Gen {
                                                 b->value, field)
                                     .getResult();
       }
+    // A lambda passed for a borrowed reference that writes what it
+    // captures stored its closure back: the captured variables are read
+    // from it, any value of their types as far as the verifier knows.
+    if (out)
+      for (size_t k = writesBefore; k < borrowedWrites_.size(); ++k) {
+        const BorrowedWrite &w = borrowedWrites_[k];
+        auto rt = mlir::cast<RecordType>(w.closureType);
+        R c = emitCall(n, sigs_.at(w.unpack), {w.env});
+        if (!c)
+          return c;
+        for (auto &[field, target] : w.refs)
+          if (std::optional<unsigned> i = rt.fieldIndex(field))
+            target->value =
+                create<FieldOp>(loc(n), rt.getFieldTypes()[*i], c->value, field)
+                    .getResult();
+      }
+    borrowedWrites_.resize(writesBefore);
     // `(v : borrowed(m) inout mutable vec)`: the new value may hold a loan
     // from the argument passed as `m`, as `push m v x` stores a buffer from
     // `m` in `v`.
@@ -15554,11 +15573,10 @@ class Gen {
   // A generated function that the verifier and callers see only by its
   // contract, `arrow`'s, and whose first parameter, `first`, has the type
   // `firstType`. With `env`, the second parameter is `pia$env : usize`.
-  std::optional<std::string> arrowFunction(const std::string &symbol,
-                                           const Arrow &arrow, NodePtr call,
-                                           const std::string &first,
-                                           Type firstType, bool env,
-                                           syntax::SourceLoc at, bool proxy) {
+  std::optional<std::string>
+  arrowFunction(const std::string &symbol, const Arrow &arrow, NodePtr call,
+                const std::string &first, Type firstType, bool env,
+                syntax::SourceLoc at, bool proxy, Node *argsTo = nullptr) {
     if (sigs_.count(symbol))
       return symbol;
     auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
@@ -15572,7 +15590,8 @@ class Gen {
       Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
       p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
     }
-    arrowParams(arrow, *params, *call, at);
+    // The arguments go to `call`, or to the call inside it at `argsTo`.
+    arrowParams(arrow, *params, argsTo ? *argsTo : *call, at);
     item->add(retAnnotNode(annotOf(*arrow.result, at), at));
     Node *cs = item->add(syntax::makeNode(NodeKind::Contracts, at));
     arrowContracts(arrow, NodeKind::Requires, {}, *cs);
@@ -15658,6 +15677,7 @@ class Gen {
     std::optional<std::string> target;
     Type closureType;
     const Node *closureValue = nullptr;
+    std::vector<std::pair<std::string, BindingPtr>> refs;
     if (fn->kind == NodeKind::Lambda) {
       std::optional<Captures> caps = capturesOf(*fn);
       if (!caps)
@@ -15665,18 +15685,13 @@ class Gen {
       if (caps->empty()) {
         target = liftLambda(*fn, &arrow, {}, what);
       } else {
-        if (effectful(*caps))
-          return fail(*fn, "this lambda writes a captured variable, and a "
-                           "borrowed reference to one comes later (ADR "
-                           "0071, step 4); pass it to a parameter written "
-                           "'(" +
-                               sig.params[i].name + " : inout t -> unit)'");
         std::optional<Closure> c = closureOf(*fn, &arrow, {}, what, *caps);
         if (!c)
           return std::nullopt;
         target = c->apply;
         closureType = c->type;
         closureValue = c->value;
+        refs = c->refs;
       }
     } else if (fn->kind == NodeKind::Name && fn->flags.empty() &&
                !overloadSet(fn->text).empty()) {
@@ -15692,17 +15707,74 @@ class Gen {
     syntax::SourceLoc at = a.loc;
     auto call = syntax::makeNode(NodeKind::Apply, at);
     call->add(syntax::makeNode(NodeKind::Name, at, *target));
+    Node *callNode = call.get();
+    std::optional<std::string> unpack;
     if (closureType) {
-      std::optional<std::string> unpack = closureUnpack(closureType, at);
+      unpack = closureUnpack(closureType, at);
       if (!unpack)
         return std::nullopt;
-      Node *read = call->add(syntax::makeNode(NodeKind::Apply, at));
-      read->add(syntax::makeNode(NodeKind::Name, at, *unpack));
-      read->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+      if (refs.empty()) {
+        Node *read = call->add(syntax::makeNode(NodeKind::Apply, at));
+        read->add(syntax::makeNode(NodeKind::Name, at, *unpack));
+        read->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+      } else {
+        call->add(syntax::makeNode(NodeKind::Name, at, "pia$closure"));
+      }
+    }
+    // A lambda that writes what it captures takes its closure `inout`:
+    //   let pia$closure : mutable c = unpack[c] pia$env in
+    //   let pia$result = apply[c] pia$closure x in
+    //   store[c] pia$env pia$closure; pia$result
+    // so its maker reads the writes back after the call.
+    if (!refs.empty()) {
+      std::optional<std::string> store = closureStore(closureType, at);
+      if (!store)
+        return std::nullopt;
+      auto letIn = [&](const std::string &name, NodePtr annot, NodePtr value,
+                       NodePtr body) {
+        auto let = syntax::makeNode(NodeKind::LetIn, at, name);
+        let->add(syntax::makeNode(NodeKind::Params, at));
+        let->add(annot ? std::move(annot)
+                       : syntax::makeNode(NodeKind::None, at));
+        let->add(syntax::makeNode(NodeKind::Contracts, at));
+        let->add(std::move(value));
+        let->add(std::move(body));
+        return let;
+      };
+      auto apply2 = [&](const std::string &f, std::vector<std::string> args) {
+        auto n = syntax::makeNode(NodeKind::Apply, at);
+        n->add(syntax::makeNode(NodeKind::Name, at, f));
+        for (const std::string &x : args)
+          n->add(syntax::makeNode(NodeKind::Name, at, x));
+        return n;
+      };
+      NodePtr annot = retAnnotNode(
+          annotOf(*syntax::makeNode(
+                      NodeKind::TypeName, at,
+                      mlir::cast<RecordType>(closureType).getName().str()),
+                  at),
+          at);
+      annot->kids[0]->kids[0]->text = "mutable";
+      NodePtr result = syntax::makeNode(NodeKind::Sequence, at);
+      if (arrow.result->kind == NodeKind::UnitType ||
+          (arrow.result->kind == NodeKind::TypeName &&
+           arrow.result->text == "unit")) {
+        // A call that returns unit is a statement.
+        result->add(std::move(call));
+        result->add(apply2(*store, {"pia$env", "pia$closure"}));
+      } else {
+        NodePtr stored = syntax::makeNode(NodeKind::Sequence, at);
+        stored->add(apply2(*store, {"pia$env", "pia$closure"}));
+        stored->add(syntax::makeNode(NodeKind::Name, at, "pia$result"));
+        result =
+            letIn("pia$result", nullptr, std::move(call), std::move(stored));
+      }
+      call = letIn("pia$closure", std::move(annot),
+                   apply2(*unpack, {"pia$env"}), std::move(result));
     }
     std::optional<std::string> adapter =
         arrowFunction(*target + "$" + rt.getName().str(), arrow,
-                      std::move(call), "", Type(), true, at, false);
+                      std::move(call), "", Type(), true, at, false, callNode);
     if (!adapter)
       return std::nullopt;
     Location l = loc(a);
@@ -15716,6 +15788,8 @@ class Gen {
       if (!v)
         return v;
       env = create<ClosureEnvOp>(l, usize, mlir::ValueRange{v->value});
+      if (!refs.empty())
+        borrowedWrites_.push_back({env, closureType, *unpack, refs});
     } else {
       env = create<ConstantOp>(
           l, usize,
@@ -15761,6 +15835,46 @@ class Gen {
     auto op = create<ClosureUnpackOp>(loc(body), mlir::TypeRange{sig.result},
                                       entry->getArgument(0));
     return TV{op->getResult(0), sig.result};
+  }
+
+  // The function that stores a closure of `closureType` back at its
+  // address, `pia.closure_store`: a proxy too, after a lambda that writes
+  // what it captures.
+  std::optional<std::string> closureStore(Type closureType,
+                                          syntax::SourceLoc at) {
+    auto rt = mlir::cast<RecordType>(closureType);
+    std::string symbol = "store[" + rt.getName().str() + "]";
+    if (sigs_.count(symbol))
+      return symbol;
+    auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
+    Node *params = item->add(syntax::makeNode(NodeKind::Params, at));
+    Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
+    p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
+    Node *c = params->add(syntax::makeNode(NodeKind::Param, at, "pia$closure"));
+    c->add(annotOf(
+        *syntax::makeNode(NodeKind::TypeName, at, rt.getName().str()), at));
+    item->add(retAnnotNode(
+        annotOf(*syntax::makeNode(NodeKind::TypeName, at, "unit"), at), at));
+    item->add(syntax::makeNode(NodeKind::Contracts, at));
+    item->add(syntax::makeNode(NodeKind::Unit, at));
+    sema::FuncSig sig;
+    sig.name = symbol;
+    sig.item = item.get();
+    synthesized_.push_back(std::move(item));
+    if (!sema::resolveSignature(sig, types_, diags_))
+      return std::nullopt;
+    sigs_.emplace(symbol, std::move(sig));
+    overloads_[symbol].push_back(symbol);
+    pendingInstances_.push_back(symbol);
+    proxies_.insert(symbol);
+    closureStores_.insert(symbol);
+    return symbol;
+  }
+
+  R genClosureStore(const Node &body, Block *entry) {
+    create<ClosureStoreOp>(loc(body), entry->getArgument(0),
+                           mlir::ValueRange{entry->getArgument(1)});
+    return TV{Value(), unitType()};
   }
 
   // `h x` through a mutable function reference: a call of its proxy, or,
@@ -16149,7 +16263,17 @@ class Gen {
   std::set<std::string> proxies_;
   // The functions whose body reads a closure at an address, for borrowed
   // references (ADR 0071, section 4).
-  std::set<std::string> closureUnpacks_;
+  std::set<std::string> closureUnpacks_, closureStores_;
+  // The lambdas passed for borrowed references in the call being made
+  // that write what they capture: the closure's address, its type, the
+  // function that reads it, and the variables it writes.
+  struct BorrowedWrite {
+    Value env;
+    Type closureType;
+    std::string unpack;
+    std::vector<std::pair<std::string, BindingPtr>> refs;
+  };
+  std::vector<BorrowedWrite> borrowedWrites_;
   std::map<const void *, std::string> placeholders_; // by function type
   // The reference a call through it passes to its proxy (ADR 0071).
   std::set<const Node *> referenceSelf_;

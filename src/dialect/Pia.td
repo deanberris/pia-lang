@@ -728,18 +728,33 @@ def Pia_ClosureEnvOp : Pia_Op<"closure_env"> {
   }];
 }
 
-def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack", [Pure]> {
+def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack"> {
   let summary = "the closure at an address `closure_env` gave";
   let description = [{
     The body of the function a borrowed reference's code calls to read
     its closure (ADR 0071, section 4): the operand is the address, the
     results the closure's fields, loaded as `closure_env` stored them. The
-    verifier never looks inside: the function is a proxy.
+    verifier never looks inside: the function is a proxy. It is not pure,
+    since a lambda that writes what it captures stores its closure back.
   }];
   let arguments = (ins AnyType:$env);
   let results = (outs Variadic<AnyType>:$closure);
   let assemblyFormat = [{
     `(` $env `)` attr-dict `:` functional-type($env, $closure)
+  }];
+}
+
+def Pia_ClosureStoreOp : Pia_Op<"closure_store"> {
+  let summary = "a closure stored back at an address `closure_env` gave";
+  let description = [{
+    The body of the function a borrowed reference's code calls after a
+    lambda that writes what it captures (ADR 0071, section 4): the
+    closure's fields are stored at the address in the words
+    `closure_env` used, so its maker reads the writes back after the call.
+  }];
+  let arguments = (ins AnyType:$env, Variadic<AnyType>:$closure);
+  let assemblyFormat = [{
+    `(` $env `,` $closure `)` attr-dict `:` type($env) `,` type($closure)
   }];
 }
 

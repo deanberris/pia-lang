@@ -1325,10 +1325,45 @@ Value boxSlot(OpBuilder &b, Location loc, int64_t words) {
                                     static_cast<unsigned>(words * 8));
 }
 
-// A closure a borrowed reference points to (ADR 0071, section 4), in a
-// slot of its maker's frame: one 8-byte word per field, and for a buffer
-// its first element's address and, for a slice, its length after it.
-// `pia.closure_unpack` reads the words back in the same order.
+// A closure a borrowed reference points to (ADR 0071, section 4), as
+// 8-byte words: one per field, and for a buffer its first element's
+// address and, for a slice, its length after it. `pia.closure_unpack`
+// reads the words back in the same order. An empty result means a field
+// of a kind not built yet, reported on `op`.
+std::optional<llvm::SmallVector<Value>>
+closureWords(mlir::ConversionPatternRewriter &rw, mlir::Operation *op,
+             mlir::ValueRange closure) {
+  Location loc = op->getLoc();
+  auto i64 = rw.getI64Type();
+  llvm::SmallVector<Value> words;
+  for (Value v : closure) {
+    if (auto m = mlir::dyn_cast<mlir::MemRefType>(v.getType())) {
+      words.push_back(make<mlir::arith::IndexCastOp>(rw, loc, i64,
+                                                     firstAddress(rw, loc, v)));
+      if (m.isDynamicDim(0))
+        words.push_back(make<mlir::arith::IndexCastOp>(
+            rw, loc, i64, make<mlir::memref::DimOp>(rw, loc, v, 0)));
+      continue;
+    }
+    if (!mlir::isa<mlir::IntegerType, mlir::FloatType, mlir::IndexType>(
+            v.getType())) {
+      op->emitError() << "a borrowed reference to a lambda that captures a "
+                      << v.getType() << " is not built yet";
+      return std::nullopt;
+    }
+    words.push_back(v);
+  }
+  return words;
+}
+
+void storeWords(mlir::ConversionPatternRewriter &rw, Location loc, Value base,
+                llvm::ArrayRef<Value> words) {
+  for (auto [k, w] : llvm::enumerate(words))
+    make<mlir::LLVM::StoreOp>(rw, loc, w,
+                              bytesAfter(rw, loc, base, 8 * int64_t(k)));
+}
+
+// The closure in a slot of its maker's frame.
 struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
@@ -1339,21 +1374,10 @@ struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
     auto i64 = rw.getI64Type();
     if (!fn)
       return mlir::failure();
-    llvm::SmallVector<std::pair<Value, bool>> words; // value, is an index
-    for (Value v : adaptor.getClosure()) {
-      if (auto m = mlir::dyn_cast<mlir::MemRefType>(v.getType())) {
-        words.push_back({firstAddress(rw, loc, v), true});
-        if (m.isDynamicDim(0))
-          words.push_back({make<mlir::memref::DimOp>(rw, loc, v, 0), true});
-        continue;
-      }
-      if (!mlir::isa<mlir::IntegerType, mlir::FloatType, mlir::IndexType>(
-              v.getType()))
-        return op.emitError() << "a borrowed reference to a lambda that "
-                                 "captures a "
-                              << v.getType() << " is not built yet";
-      words.push_back({v, false});
-    }
+    std::optional<llvm::SmallVector<Value>> words =
+        closureWords(rw, op, adaptor.getClosure());
+    if (!words)
+      return mlir::failure();
     Value slot;
     {
       // At the function's entry, so that a loop makes one slot.
@@ -1363,18 +1387,34 @@ struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
       Value one =
           make<mlir::LLVM::ConstantOp>(rw, loc, i64, rw.getI64IntegerAttr(1));
       auto line = mlir::LLVM::LLVMArrayType::get(
-          i64, std::max<int64_t>(1, words.size()));
+          i64, std::max<int64_t>(1, words->size()));
       slot = make<mlir::LLVM::AllocaOp>(rw, loc, ptr, line, one, 8);
     }
-    for (auto [k, w] : llvm::enumerate(words)) {
-      Value v =
-          w.second
-              ? Value(make<mlir::arith::IndexCastOp>(rw, loc, i64, w.first))
-              : w.first;
-      make<mlir::LLVM::StoreOp>(rw, loc, v,
-                                bytesAfter(rw, loc, slot, 8 * int64_t(k)));
-    }
+    storeWords(rw, loc, slot, *words);
     rw.replaceOp(op, make<mlir::LLVM::PtrToIntOp>(rw, loc, i64, slot));
+    return mlir::success();
+  }
+};
+
+// A closure stored back where `pia.closure_env` put it, after a lambda
+// that writes what it captures.
+struct ClosureStoreLowering : mlir::OpConversionPattern<ClosureStoreOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ClosureStoreOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    Value env = adaptor.getEnv();
+    if (env.getType() != rw.getI64Type())
+      return mlir::failure();
+    std::optional<llvm::SmallVector<Value>> words =
+        closureWords(rw, op, adaptor.getClosure());
+    if (!words)
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    storeWords(rw, loc, make<mlir::LLVM::IntToPtrOp>(rw, loc, ptr, env),
+               *words);
+    rw.eraseOp(op);
     return mlir::success();
   }
 };
@@ -3317,24 +3357,24 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       [&](mlir::Operation *op) { return types.isLegal(op); });
 
   mlir::RewritePatternSet patterns(ctx);
-  patterns
-      .add<ConstantLowering, ArithLowering<AddOp, Arith::Add>,
-           ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
-           ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
-           ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
-           ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
-           ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>,
-           BitLowering<CtzOp>, BitLowering<PopcountOp>, BitLowering<BSwapOp>,
-           RotateLowering<RotlOp>, RotateLowering<RotrOp>, ConvertLowering,
-           CmpLowering, ToIndexLowering, FromIndexLowering, LenLowering,
-           LoadLowering, StoreLowering, SliceLowering, EmptyLowering,
-           ErasedLowering, RegionLowering, CopyLowering, ViewLowering,
-           AtAddressLowering, AddressLowering, AbortLowering,
-           ConstArrayLowering, EmbedLowering, ForeignLowering, RecMakeLowering,
-           RecTagLowering, RecPayloadLowering, FunctionConstantLowering,
-           CallIndirectLowering, ClosureEnvLowering, ClosureUnpackLowering,
-           BoxPackLowering, BoxCallLowering, BoxDropLowering, BoxHoldsLowering,
-           BoxUnpackLowering, BoxEmptyLowering, BoxGiveLowering>(types, ctx);
+  patterns.add<
+      ConstantLowering, ArithLowering<AddOp, Arith::Add>,
+      ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
+      ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
+      ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
+      ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
+      ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>, BitLowering<CtzOp>,
+      BitLowering<PopcountOp>, BitLowering<BSwapOp>, RotateLowering<RotlOp>,
+      RotateLowering<RotrOp>, ConvertLowering, CmpLowering, ToIndexLowering,
+      FromIndexLowering, LenLowering, LoadLowering, StoreLowering,
+      SliceLowering, EmptyLowering, ErasedLowering, RegionLowering,
+      CopyLowering, ViewLowering, AtAddressLowering, AddressLowering,
+      AbortLowering, ConstArrayLowering, EmbedLowering, ForeignLowering,
+      RecMakeLowering, RecTagLowering, RecPayloadLowering,
+      FunctionConstantLowering, CallIndirectLowering, ClosureEnvLowering,
+      ClosureUnpackLowering, ClosureStoreLowering, BoxPackLowering,
+      BoxCallLowering, BoxDropLowering, BoxHoldsLowering, BoxUnpackLowering,
+      BoxEmptyLowering, BoxGiveLowering>(types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,
