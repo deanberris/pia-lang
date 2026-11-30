@@ -54,8 +54,9 @@ slower on the GPU than on the CPU (ADR 0068, step 3).
 
 The device rules of ADR 0068, section 1 decide what a body may do. Its
 calls are inlined, since the GPU has no call stack, and after that it may
-use only integer arithmetic of 8 to 64 bits, loads and stores of integer
-buffers, and `if`, `for` and `while`. A record is not one of those yet, so
+use only integer arithmetic of 8 to 64 bits, `f32` with `+`, `-`, `*` and
+comparisons, loads and stores of buffers of them, and `if`, `for` and
+`while`. A record is not one of those yet, so
 the bodies below work in scalars: the best route as a target and a drop,
 and a colour as one packed `u32`.
 

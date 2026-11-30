@@ -141,7 +141,27 @@ let fma_free (a : f32) (b : f32) (c : f32) : f32
 = a * b + c
 ```
 
-A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. Long sums and dot products are in `Pia.Float.Error`; the `~= within` form comes next.
+A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. Long sums and dot products are in `Pia.Float.Error`.
+
+A tolerance has its own form: `a ~= e within b`, or `a ≈ e within b`, says the float `a` is finite and within `b` of the real `e`. It is a comparison, so it joins other conditions with `&&`:
+
+```ocaml
+let add2 (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1000.0 && b ~= 0.0 within 1000.0
+  ensures result ~= to_real a + to_real b within eps f32 * 2000.0 + tiny f32
+= a + b
+```
+
+Without `within`, piac derives the bound from the body. It follows the body forward, one rounding per operation, from the bounds the preconditions give the parameters, and fills in the clause, which is then proved like any other. An interface publishes the derived bound, so a caller proves from it:
+
+```ocaml
+let mix (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1.0 && b ~= 0.0 within 1.0
+  ensures result ~= to_real a * to_real b + to_real a
+= a * b + a
+```
+
+The body may use `+`, `-`, `*`, negation, literals, parameters and `let ... in` so far, and each parameter it uses needs a bound, `x ~= c within r`, in a precondition.
 
 ### Licensed reassociation and FMA
 
@@ -986,7 +1006,7 @@ blur.pia:3:38: failed: the iteration owns the cell it reads in 'v' (c = i)
 4 proved, 1 failed, 0 skipped
 ```
 
-A spread whose iteration `i` writes only cell `i` can run on the GPU instead: `@place(gpu)` after its range moves the body into a GPU kernel, and the proof stays the same. A placed spread can fail at run time, if there is no GPU or it runs out of memory, so it is a `result` the caller handles ([D8 directions and the picture on the GPU](placed.pia.md), [ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)).
+A spread whose iteration `i` writes only cell `i` can run on the GPU instead: `@place(gpu)` after its range moves the body into a GPU kernel, and the proof stays the same. A placed spread can fail at run time, if there is no GPU or it runs out of memory, so it is a `result` the caller handles ([D8 directions and the picture on the GPU](placed.pia.md), [ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)). The body may use integers and `f32`, with `+`, `-`, `*` and comparisons on floats. A float `a * b + c` rounds twice on the GPU, as it does in the proof, unless `@fp(contract)` lets the GPU fuse it. Float code that may run there is proved from the GPU's float model, which lets a subnormal be read as zero ([floats as reals](verifier.md#floats-as-reals)). On a target with no Metal, such as Linux, a placed loop is still checked and then evaluates to `Err Gpu_unavailable`. `piac --emit=msl` prints the kernel a placed spread becomes.
 
 ### Collectives
 

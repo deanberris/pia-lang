@@ -2,11 +2,13 @@
    integer algorithm over its bits, and compiled to `math.sqrt` by its
    @lower (ADR 0078), which LLVM makes one instruction; with --lower=off it
    is the algorithm. tests/std/math_test.c runs both against C's sqrtf and
-   sqrt.
+   sqrt. Each --emit proves the file first, so the three share a proof
+   cache: the first solves its goals and the others read them, which keeps
+   the test well inside its timeout on slower machines.
 // RUN: FileCheck %s < %S/../../lib/Pia/math.goals
-// RUN: piac --emit=core %S/../../lib/Pia/Math.pia | FileCheck --check-prefix=CORE %s
-// RUN: piac --emit=llvm -O2 %S/../../lib/Pia/Math.pia | FileCheck --check-prefix=LLVM %s
-// RUN: piac --emit=llvm -O2 --lower=off %S/../../lib/Pia/Math.pia | FileCheck --check-prefix=OFF %s
+// RUN: piac --emit=core --proof-cache=%t/cache %S/../../lib/Pia/Math.pia | FileCheck --check-prefix=CORE %s
+// RUN: piac --emit=llvm -O2 --proof-cache=%t/cache %S/../../lib/Pia/Math.pia | FileCheck --check-prefix=LLVM %s
+// RUN: piac --emit=llvm -O2 --lower=off --proof-cache=%t/cache %S/../../lib/Pia/Math.pia | FileCheck --check-prefix=OFF %s
 // RUN: piac --verify --trust-report --verify-only=sqrt %S/../../lib/Pia/Math.pia | FileCheck --check-prefix=TRUST %s
 *)
 

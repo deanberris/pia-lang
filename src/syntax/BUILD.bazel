@@ -16,6 +16,7 @@ cc_library(
         "Prelude.cpp",
         "RecTypes.cpp",
         "Syntax.cpp",
+        "Tolerance.cpp",
     ],
     hdrs = [
         "Comments.h",
@@ -29,6 +30,7 @@ cc_library(
         "RecTypes.h",
         "Syntax.h",
         "Token.h",
+        "Tolerance.h",
     ],
     copts = PIA_COPTS,
     strip_include_prefix = "/src",

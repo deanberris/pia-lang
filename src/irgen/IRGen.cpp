@@ -11926,10 +11926,20 @@ class Gen {
       mlir::StringAttr drop;
       if (!box.drop.empty())
         drop = b_.getStringAttr(box.drop);
+      mlir::StringAttr lease;
+      if (!box.lease.empty())
+        lease = b_.getStringAttr(box.lease);
       op = create<BoxPackOp>(loc(body), results,
                              b_.getStringAttr(box.descriptor),
-                             b_.getArrayAttr(thunks), drop, args)
+                             b_.getArrayAttr(thunks), drop, lease, args)
                .getOperation();
+    } else if (box.kind == BoxOp::Give) {
+      if (results.size() != 1)
+        return fail(body, "a box's give returns one block");
+      op = create<BoxGiveOp>(loc(body), results.front(),
+                             b_.getStringAttr(box.lease), args)
+               .getOperation();
+      op->setAttr("pia.words", b_.getI64IntegerAttr(box.words));
     } else if (box.kind == BoxOp::Holds) {
       mlir::IntegerAttr entries;
       if (box.emptyBlock)
@@ -15815,12 +15825,26 @@ generateInherited(const syntax::Node &programIn, std::string_view filename,
     }
     for (auto f : module->getOps<mlir::func::FuncOp>()) {
       llvm::StringRef name = f.getSymName();
-      if (!name.starts_with("widen<") || !name.ends_with(">") ||
-          f.getNumResults() != 1)
+      if (!name.ends_with(">") || f.getNumResults() != 1)
         continue;
-      auto rt = mlir::dyn_cast<RecordType>(f.getFunctionType().getResult(0));
+      // `widen` returns the box; `make`, through the lease, a result whose
+      // value is the box (the 2026-11-30 amendment).
+      RecordType rt;
+      size_t open = 0;
+      if (name.starts_with("widen<")) {
+        rt = mlir::dyn_cast<RecordType>(f.getFunctionType().getResult(0));
+        open = 6;
+      } else if (name.starts_with("make<")) {
+        if (auto r =
+                mlir::dyn_cast<RecordType>(f.getFunctionType().getResult(0)))
+          for (Type field : r.getFieldTypes())
+            if (auto fr = mlir::dyn_cast<RecordType>(field);
+                fr && fr.getName().starts_with("box_"))
+              rt = fr;
+        open = 5;
+      }
       if (!rt || !rt.getName().starts_with("box_")) continue;
-      std::string t = name.drop_front(6).drop_back(1).str();
+      std::string t = name.drop_front(open).drop_back(1).str();
       if (t.find_first_of("<>, ") != std::string::npos) {
         diags.error(programIn.loc,
                     "a box over a concept holds named types for now, and '" +

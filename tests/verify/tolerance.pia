@@ -1,0 +1,53 @@
+(* The tolerance form (ADR 0038, section 1): `a ~= e within b` says the
+   float `a` is finite and within `b` of the real `e`, that is
+   `finite a && |to_real a - e| <= b`. `≈` is another spelling of `~=`.
+   `within` is a word only after `~=`, so it stays free as a name. Without
+   `within`, piac derives the bound from the function's body.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+
+(* One rounding of a sum of two bounded floats.
+// CHECK: tolerance.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+*)
+let add2 (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1000.0 && b ≈ 0.0 within 1000.0
+  ensures result ~= to_real a + to_real b within eps f32 * 2000.0 + tiny f32
+= a + b
+
+(* A caller weakens the bound it is given.
+// CHECK: tolerance.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+*)
+let twice (a : f32) : f32
+  requires a ~= 0.0 within 10.0
+  ensures result ≈ 2.0 * to_real a within 2.0e-4
+= add2 a a
+
+(* The sum is not exact, so a bound of 0 fails.
+// CHECK: tolerance.pia:[[@LINE+4]]:{{[0-9]+}}: failed: the postcondition holds
+*)
+let exact (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1000.0 && b ~= 0.0 within 1000.0
+  ensures result ~= to_real a + to_real b within 0.0
+= a + b
+
+(* `within` names a function elsewhere.
+// CHECK: tolerance.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+*)
+let within (x : u8) : bool
+  ensures result = (x < 10)
+= x < 10
+
+
+(* Without `within`, the bound is derived from the body: one rounding per
+   operation, from the bounds the preconditions give. Here 3 eps f32, and
+   the proof checks it.
+// CHECK: tolerance.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+*)
+let mix (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1.0 && b ~= 0.0 within 1.0
+  ensures result ~= to_real a * to_real b + to_real a
+= a * b + a
+
+(*
+// CHECK: 0 skipped
+*)

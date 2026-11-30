@@ -1,5 +1,7 @@
 #include "syntax/Interfaces.h"
 
+#include "syntax/Tolerance.h"
+
 #include <fstream>
 #include <functional>
 #include <map>
@@ -654,6 +656,73 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
         continue;
       }
       theoryStarts.push_back(start);
+    }
+    // A postcondition `result ~= e` without `within` is published with the
+    // bound derived from the module's definition, the one the module is
+    // proved with (ADR 0038, step 6; Tolerance.cpp).
+    {
+      std::map<std::string, const Node *> sigs, defs;
+      for (const NodePtr &k : item->kids)
+        if (k->kind == N::SigVal)
+          sigs[k->text] = k.get();
+      for (const NodePtr &other : program.kids)
+        if (other->kind == N::LetItem)
+          defs[other->text] = other.get();
+      std::string entry;
+      int depth = 0;
+      for (size_t i = first; i < tokens.size(); ++i) {
+        const Token &t = tokens[i];
+        if (t.kind == K::Sig || t.kind == K::Struct)
+          ++depth;
+        if (t.kind == K::End && --depth == 0)
+          break;
+        if (t.kind == K::Let && i + 1 < tokens.size())
+          entry = std::string(tokens[i + 1].text);
+        if (!(t.kind == K::Op && (t.text == "~=" || t.text == "\xE2\x89\x88")))
+          continue;
+        // The real ends where the clause or the conjunction does.
+        size_t j = i + 1;
+        int parens = 0;
+        bool bounded = false;
+        for (; j < tokens.size(); ++j) {
+          const Token &u = tokens[j];
+          if (u.kind == K::LParen || u.kind == K::LBracket)
+            ++parens;
+          if (u.kind == K::RParen || u.kind == K::RBracket) {
+            if (parens == 0)
+              break;
+            --parens;
+          }
+          if (parens > 0)
+            continue;
+          if (u.kind == K::Ident && u.text == "within")
+            bounded = true;
+          if (u.kind == K::Ensures || u.kind == K::Requires ||
+              u.kind == K::Let || u.kind == K::End || u.kind == K::Sep ||
+              u.kind == K::Eof || u.kind == K::Eq ||
+              (u.kind == K::Op && (u.text == "&&" || u.text == "||" ||
+                                   u.text == "==>" || u.text == "<==>")))
+            break;
+        }
+        if (bounded || j == i + 1)
+          continue;
+        auto sig = sigs.find(entry);
+        auto def = defs.find(entry);
+        if (sig == sigs.end() || def == defs.end())
+          continue;
+        std::string why;
+        const Node *sigContracts = nullptr;
+        for (const NodePtr &part : sig->second->kids)
+          if (part->kind == N::Contracts)
+            sigContracts = part.get();
+        auto bound = deriveBound(*def->second, sigParamNames(*sig->second),
+                                 sigContracts, why);
+        if (!bound)
+          continue; // deriveTolerances has said why
+        const Token &last = tokens[j - 1];
+        embedReplacements[last.loc.offset] =
+            std::string(last.text) + " within " + *bound;
+      }
     }
     InterfaceArtifact a;
     a.module = header->text;
