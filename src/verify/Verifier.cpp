@@ -1716,9 +1716,8 @@ class Encoder {
   // or an instance of it, `name<k>` in a generic proof or `name<u32>` at a
   // type, since `with` names the generic and a body calls its instances.
   static bool reveals(llvm::StringRef name, llvm::StringRef sym) {
-    return sym == name ||
-           (sym.starts_with(name) && sym.size() > name.size() &&
-            sym[name.size()] == '<');
+    return sym == name || (sym.starts_with(name) && sym.size() > name.size() &&
+                           sym[name.size()] == '<');
   }
 
   // Encodes the ops of `block` in order. Returns false once the target
