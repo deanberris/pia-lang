@@ -156,7 +156,23 @@ A parameter, local or record field whose type is spec-only (`int`, `real` or a t
 
 A foreign function without a `requires` or `ensures` can be called only as `unsafe f x`. The call is marked `pia.unsafe`: the verifier assumes nothing about its result beyond its type, and treats every buffer passed to it as written. `--trust-report` lists each such call site.
 
-Codegen declares `sym` once, as a private function with C types, and calls it. An integer keeps its width, extended to 32 bits as Apple's arm64 ABI and x86_64 System V expect (`llvm.zeroext` or `llvm.signext`), and a bool is a zero-extended `i1`. A buffer is passed as a pointer to its first element, which for a view (`xs.[a .. b]`) is part way into its storage; pass its length as a separate `usize` argument. If the Pia declaration has the same name as the symbol, it is renamed `pia$ffi$sym`. For now a foreign function takes integers, bools and buffers of integers, and returns an integer, a bool or unit. tests/codegen/ffi_run.pia runs against C in ffi_test.c.
+Codegen declares `sym` once, as a private function with C types, and calls it. An integer keeps its width, extended to 32 bits as Apple's arm64 ABI and x86_64 System V expect (`llvm.zeroext` or `llvm.signext`), and a bool is a zero-extended `i1`. A buffer is passed as a pointer to its first element, which for a view (`xs.[a .. b]`) is part way into its storage; pass its length as a separate `usize` argument. If the Pia declaration has the same name as the symbol, it is renamed `pia$ffi$sym`. For now a foreign function takes integers, bools, buffers of integers and function references, and returns an integer, a bool, a function reference or unit. tests/codegen/ffi_run.pia runs against C in ffi_test.c.
+
+A foreign function may take or return a function reference of a distinct arrow type ([ADR 0071](adr/0071-function-references.md), step 3), which C sees as a function pointer. Passing one lets C call back into Pia; returning one gives Pia a C function, which a call through it reaches indirectly. An `@abi(c)` export may take one the same way, and return one Pia made, and its interface shows the distinct arrow type with its definition:
+
+```ocaml
+let step = type (x : u8) -> u8 requires x < 100 ensures result < 200
+
+let twice_c (f : step) (x : u8) : u8 requires x < 50 ensures true = extern "twice_c"
+
+let half (x : u8) : u8 requires x < 100 ensures result < 200 = x / 2
+
+let run_twice (x : u8) : u8 = if x < 50 then twice_c (step half) x else x
+```
+
+Pia proves `half` against `step` where `step half` makes the reference, as everywhere. What C does with a reference is trusted: that C calls one Pia passes only as its arrow requires, and that one C passes in or returns meets its arrow. `--trust-report` lists each of these beside the foreign function's own contract. A foreign function cannot take a bare arrow, `(f : (x : i32) -> i32)`, since that parameter would make each call a specialisation and C holds the function itself; the error says to name the arrow as a type.
+
+So that C can call any reference and Pia can call C's, a reference's integers narrower than 32 bits, and its bools, are 32 bits in its function type, extended as C extends them on both targets. A function whose own signature has narrower types is referenced through a thunk, `f$ref`, which narrows the arguments, calls `f`, and widens the result, and a call through a reference widens its arguments and narrows its result. LLVM inlines the thunk wherever the call is direct. tests/codegen/fn_c_refs.pia runs both directions against fn_c_refs_test.c.
 
 A C variadic function, such as `open` or `syscall`, is declared with `@variadic(n)` after the return type, where `n` is the number of its named C parameters ([ADR 0051](adr/0051-variadic-generics-and-foreign-varargs.md)). Codegen declares the symbol as an `llvm.func` with `...` and emits each call as `llvm.call ... vararg(...)`, so LLVM applies the variadic convention: Apple arm64 passes the arguments after the named ones on the stack, and x86_64 System V sets `%al`. Several declarations may call one symbol at different arities, such as `open` and `open_mode`, as long as they agree on `n` and on the named parameters. A variadic argument must be an integer of 32 bits or more, or a buffer, because C promotes anything narrower to an `int`, and IRGen says to widen it rather than doing it silently. tests/codegen/ffi_variadic.pia checks the lowering, and ffi_run.pia runs two arities of one symbol and a buffer passed through `...` against C.
 

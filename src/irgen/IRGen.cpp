@@ -330,6 +330,17 @@ class Gen {
         diags_.error(it->second.item->loc,
                      "'" + it->second.source() + "' takes a function, and "
                      "an adapter's function cannot yet (ADR 0044)");
+      // C keeps the function it is given, so a foreign function takes a
+      // reference, whose arrow is a distinct type (ADR 0071, step 3).
+      std::string symbol;
+      if (it->second.item && it->second.item->kids.size() > 3 &&
+          externSymbol(*it->second.item->kids[3], symbol))
+        diags_.error(it->second.item->loc,
+                     "the foreign function '" + it->second.source() +
+                         "' takes a function, which C holds as a function "
+                         "pointer: name its arrow as a type, as in 'let step "
+                         "= type (x : i32) -> i32', and take a 'step' "
+                         "(ADR 0071)");
       hofs_[it->second.source()].push_back(std::move(it->second));
       it = sigs_.erase(it);
     }
@@ -1653,6 +1664,32 @@ class Gen {
     // importers must link to them (ADR 0057).
     if (isExtern) {
       fn->setAttr("pia.extern", b_.getStringAttr(foreign));
+    }
+    // A function reference C gives Pia is trusted to meet its arrow, and
+    // one Pia gives C is trusted to be called only as its arrow requires
+    // (ADR 0071, step 3); the trust report lists each.
+    {
+      bool fromC = abiC_.count(sig.name) && exports_.count(sig.name);
+      llvm::SmallVector<mlir::Attribute> trusted;
+      auto say = [&](const std::string &what) {
+        trusted.push_back(b_.getStringAttr(what));
+      };
+      for (const sema::Param &p : sig.params) {
+        if (!holdsReference(p.type))
+          continue;
+        if (isExtern)
+          say("that C calls the function reference passed as '" + p.name +
+              "' to '" + sig.name + "' only as " + typeName(p.type) +
+              " requires");
+        else if (fromC)
+          say("that the function reference C passes as '" + p.name + "' to '" +
+              sig.name + "' meets " + typeName(p.type));
+      }
+      if (isExtern && sig.result && holdsReference(sig.result))
+        say("that the function reference '" + sig.name + "' returns meets " +
+            typeName(sig.result));
+      if (!trusted.empty())
+        fn->setAttr("pia.trusted_references", b_.getArrayAttr(trusted));
     }
     // The buffer it lends is `out`, unwritten: a caller finds every
     // element of it empty (ADR 0048, section 6).
@@ -9038,7 +9075,7 @@ class Gen {
                                   (ownRec ? "" : "not ") +
                                   "recursive, so the interface must show it "
                                   "with " + (ownRec ? "'let rec'" : "'let'"));
-        else if (!sameTree(*own->kids[3], *r.kids[0]))
+        else if (!sameDefinition(*own, *r.kids[0]))
           diags_.error(r.loc, unmet + "the type '" + r.text +
                                   "' is defined differently; an interface "
                                   "that shows a type with '=' must show its "
@@ -9285,6 +9322,27 @@ class Gen {
   }
 
   // Whether two trees are the same apart from locations and comments.
+  // Whether the type item `own` has the definition `shown`, as an
+  // interface writes it. A distinct type's definition was rewritten to the
+  // record that holds its value (meta/Expand.cpp, makeDistinct), so its
+  // one field's type is what the interface shows.
+  static bool sameDefinition(const Node &own, const Node &shown) {
+    const Node &value = *own.kids[3];
+    if (own.flags.find("distinct") == std::string::npos || value.kids.empty() ||
+        value.kids[0]->kind != NodeKind::RecordType ||
+        value.kids[0]->kids.size() != 1 ||
+        !llvm::StringRef(value.kids[0]->kids[0]->text).starts_with("raw#") ||
+        shown.kids.size() != value.kids.size())
+      return sameTree(value, shown);
+    const Node &under = *value.kids[0]->kids[0]->kids[0]->kids[1];
+    if (!sameTree(under, *shown.kids[0]))
+      return false;
+    for (size_t i = 1; i < value.kids.size(); ++i)
+      if (!sameTree(*value.kids[i], *shown.kids[i]))
+        return false;
+    return true;
+  }
+
   static bool sameTree(const Node &a, const Node &b) {
     if (a.kind != b.kind || a.text != b.text || a.flags != b.flags)
       return false;
@@ -11634,6 +11692,10 @@ class Gen {
   bool foreignType(Type t) {
     if (mlir::isa<IntType>(t) || isBool(t) || isFloat(t))
       return true;
+    // A function reference of a distinct arrow type is a C function
+    // pointer (ADR 0071, step 3): C calls back through it, or gives one.
+    if (arrowField(t))
+      return true;
     if (mlir::isa<ArrayType, SliceType>(t))
       return mlir::isa<IntType>(elementType(t)) || isFloat(elementType(t));
     return false;
@@ -11697,26 +11759,45 @@ class Gen {
                                 p.name + "' has type " + typeName(p.type));
         return std::nullopt;
       }
-    if (!sig.result || !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
-                         isBool(sig.result) || isFloat(sig.result)))
+    if (!sig.result ||
+        !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
+          isBool(sig.result) || isFloat(sig.result) || arrowField(sig.result)))
       return fail(body, "a foreign function returns unit, an integer, a "
-                        "float or a bool for now");
+                        "float, a bool or a function reference of a distinct "
+                        "arrow type for now");
     if (variadic_ && !checkVariadic(sig))
       return std::nullopt;
     if (deref_ && !mlir::isa<IntType>(sig.result))
       return fail(*deref_, "@deref reads an integer through the pointer C "
                            "returns, so the result must be an integer");
+    // C sees a distinct arrow type's reference, its one field, as the
+    // function pointer it is.
+    Location l = loc(body);
+    auto raw = [&](Type t) -> Type {
+      if (arrowField(t))
+        return mlir::cast<RecordType>(t).getFieldTypes()[0];
+      return t;
+    };
     llvm::SmallVector<Type> results;
-    if (!isUnit(sig.result)) results.push_back(sig.result);
-    llvm::SmallVector<Value> args(entry->getArguments().begin(),
-                                  entry->getArguments().end());
-    auto op = create<ForeignOp>(loc(body), results,
-                                b_.getStringAttr(symbol), args);
+    if (!isUnit(sig.result))
+      results.push_back(raw(sig.result));
+    llvm::SmallVector<Value> args;
+    for (Value a : entry->getArguments()) {
+      if (std::optional<std::string> f = arrowField(a.getType()))
+        a = create<FieldOp>(l, raw(a.getType()), a, b_.getStringAttr(*f));
+      args.push_back(a);
+    }
+    auto op = create<ForeignOp>(l, results, b_.getStringAttr(symbol), args);
     if (variadic_)
       op->setAttr("pia.variadic", b_.getI64IntegerAttr(*variadic_));
     if (deref_)
       op->setAttr("pia.deref", b_.getUnitAttr());
     if (results.empty()) return unit();
+    if (arrowField(sig.result))
+      return TV{
+          create<RecordOp>(l, sig.result, mlir::ValueRange{op.getResult(0)})
+              .getResult(),
+          sig.result};
     return TV{op.getResult(0), sig.result};
   }
 
@@ -14689,6 +14770,17 @@ class Gen {
     return at.kind == NodeKind::Apply && !at.kids.empty() &&
            at.kids[0]->kind == NodeKind::Name &&
            at.kids[0]->flags == "prelude" && at.kids[0]->text == "#payload";
+  }
+
+  // Whether a value of `t` holds a function reference, in a field at any
+  // depth.
+  bool holdsReference(Type t) {
+    if (mlir::isa<mlir::FunctionType>(t))
+      return true;
+    if (auto r = mlir::dyn_cast<RecordType>(t))
+      return llvm::any_of(r.getFieldTypes(),
+                          [&](Type f) { return holdsReference(f); });
+    return false;
   }
 
   // The field of a distinct arrow type (ADR 0071, amendment of

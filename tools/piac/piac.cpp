@@ -719,6 +719,13 @@ void printTrustReport(
          << "')\n";
       ++n;
     }
+    // A function reference across the C boundary (ADR 0071, step 3).
+    if (auto refs = f->getAttrOfType<mlir::ArrayAttr>("pia.trusted_references"))
+      for (auto what : refs.getAsRange<mlir::StringAttr>()) {
+        os << pia::verify::formatLoc(f.getLoc())
+           << ": trusted: " << what.getValue().str() << "\n";
+        ++n;
+      }
     f.walk([&](mlir::func::CallOp c) {
       if (!c->hasAttr("pia.unsafe")) return;
       os << pia::verify::formatLoc(c.getLoc()) << ": trusted: the unsafe call "

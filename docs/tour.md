@@ -916,7 +916,7 @@ let run (h : option (u8 -> u8)) (y : u8) : u8 =
 let start () : option (u8 -> u8) = Some half
 ```
 
-A stored reference takes and returns integers, bools and floats for now. At the C boundary, an `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). Copies of a mutable reference into a local, and C functions passed in as references, come later.
+A stored reference takes and returns integers, bools and floats for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). Copies of a mutable reference into a local, and references whose parameters are buffers, such as `qsort`'s comparator, come later.
 
 ## Parallel loops
 
