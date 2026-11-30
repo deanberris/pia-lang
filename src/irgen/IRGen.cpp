@@ -1526,6 +1526,18 @@ class Gen {
     }
 
     const Node &contracts = *item.kids[2];
+    // `with f, g` after the contracts reveals them in the whole body, the
+    // preconditions it assumes included: a `requires` that calls g under
+    // a quantifier is unfolded only if g is revealed when it is met.
+    for (const syntax::NodePtr &c : contracts.kids) {
+      if (c->kind != NodeKind::Reveal)
+        continue;
+      auto fs = revealed(*c);
+      if (!fs)
+        return;
+      for (const std::string &f : *fs)
+        create<contract::RevealOp>(loc(*c), f);
+    }
     for (const syntax::NodePtr &c : contracts.kids) {
       if (c->kind == NodeKind::Requires) {
         R p = genPredicate(*c->kids[0]);
@@ -1536,12 +1548,7 @@ class Gen {
         if (!m) return;
         create<contract::DecreasesOp>(loc(*c), m->value);
       } else if (c->kind == NodeKind::Reveal) {
-        // `with f, g` after the contracts: revealed in the whole body.
-        auto fs = revealed(*c);
-        if (!fs)
-          return;
-        for (const std::string &f : *fs)
-          create<contract::RevealOp>(loc(*c), f);
+        continue;  // Above.
       } else if (c->kind == NodeKind::Invariant) {
         fail(*c, "'invariant' belongs to a state, which only the REPL "
                  "supports yet (ADR 0031)");

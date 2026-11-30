@@ -1,7 +1,8 @@
 load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
-# Pia.Mem: allocators, box and vec (ADR 0026, ADR 0041, ADR 0046). Each
+# Pia.Mem: allocators, box, vec, maps and sets (ADR 0026, ADR 0041,
+# ADR 0046, ADR 0092). Each
 # module is proved and compiled on its own, and importers build against
 # its interface artifacts.
 
@@ -11,6 +12,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "Alloc.pia",
     "Box.pia",
+    "Map.pia",
     "Vec.pia",
 ])
 
@@ -37,4 +39,18 @@ pia_library(
     src = "Vec.pia",
     target_compatible_with = PIA_TARGETS,
     deps = [":alloc"],
+)
+
+# The Map and Set concepts, flat_map and flat_set, and the sorted-run
+# kernels under them: tests/std/map.pia checks its goals;
+# tests/std/map_edges.pia and :map_run test it through its interface.
+pia_library(
+    name = "map",
+    src = "Map.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
 )
