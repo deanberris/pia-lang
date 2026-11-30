@@ -1695,6 +1695,23 @@ class Gen {
     // element of it empty (ADR 0048, section 6).
     if (sema::hasModifier(sig.lentModifiers, "out"))
       fn->setAttr("pia.out_result", b_.getUnitAttr());
+    // A box's call by name, which the verifier picks where it proves the
+    // box's type, and the box_dispatch lint names where it cannot.
+    if (sig.item && hasFlag(*sig.item, "box_direct"))
+      fn->setAttr("pia.box_direct", b_.getUnitAttr());
+    // The lints its return type's `@allow` turns off, for the lints that
+    // run after IRGen (box_dispatch).
+    if (sig.item && sig.item->kids.size() > 1 &&
+        sig.item->kids[1]->kind == NodeKind::RetAnnot &&
+        sig.item->kids[1]->kids.size() > 1) {
+      llvm::SmallVector<mlir::Attribute> allowed;
+      for (const syntax::NodePtr &a : sig.item->kids[1]->kids[1]->kids)
+        if (a->text == "allow")
+          for (const syntax::NodePtr &k : a->kids)
+            allowed.push_back(b_.getStringAttr(k->text));
+      if (!allowed.empty())
+        fn->setAttr("pia.allow", b_.getArrayAttr(allowed));
+    }
     // A `moved` parameter with a `drop` is dropped at the end of the body
     // unless it is consumed first.
     const Node *bodyPtr = &bodyNode;
@@ -10130,8 +10147,14 @@ class Gen {
               ok = false;
             } else if (!std::includes(req.begin(), req.end(), other.begin(),
                                       other.end()) &&
-                       !std::includes(other.begin(), other.end(),
-                                      req.begin(), req.end())) {
+                       !std::includes(other.begin(), other.end(), req.begin(),
+                                      req.end()) &&
+                       // A box's direct overloads, one per type, are not
+                       // ordered among themselves: their preconditions,
+                       // `holds_t`, exclude each other by the box's theory,
+                       // so at most one is proved at a call.
+                       !(hasFlag(*f->item, "box_direct") &&
+                         hasFlag(*g->item, "box_direct"))) {
               diags_.error(f->item->loc,
                            "the preconditions of this overload of '" + name +
                            "' and the one" + at + " are not ordered: the "
@@ -11928,6 +11951,8 @@ class Gen {
           create<BoxCallOp>(loc(body), results, b_.getI64IntegerAttr(box.entry),
                             b_.getI64IntegerAttr(box.words), args)
               .getOperation();
+      if (!box.direct.empty())
+        op->setAttr("pia.direct", b_.getStringAttr(box.direct));
     }
     if (results.empty())
       return unit();

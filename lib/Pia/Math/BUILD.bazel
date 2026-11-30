@@ -1,0 +1,16 @@
+load("//tools/piac:pia.bzl", "pia_library")
+load("//tools/piac:targets.bzl", "PIA_TARGETS")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Log.pia"])
+
+# Pia.Math.Log (ADR 0062, section 6): bits, log2 and clog2 over usize, the
+# functions cost bounds are written with, and their laws as lemmas.
+# tests/std/log.pia checks its goals; tests/std/log_edges.pia bounds a
+# binary search through its interface.
+pia_library(
+    name = "log",
+    src = "Log.pia",
+    target_compatible_with = PIA_TARGETS,
+)

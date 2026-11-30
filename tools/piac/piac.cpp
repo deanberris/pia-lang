@@ -542,6 +542,32 @@ std::string obligations(size_t n) {
   return std::to_string(n) + (n == 1 ? " obligation" : " obligations");
 }
 
+// Whether the box_dispatch lint is on (ADR 0046, 2026-11-30): set once
+// from the lint switches, before anything is compiled.
+bool gBoxDispatchLint = true;
+
+// Chooses between overloads told apart by their preconditions, and warns
+// at each call through a box whose type is not proved, since it costs a
+// load and an indirect call where a proved one costs nothing.
+bool chooseOverloads(mlir::ModuleOp module,
+                     const pia::verify::Options &options) {
+  std::vector<pia::verify::Dispatch> dispatch;
+  if (mlir::failed(pia::verify::resolveOverloads(module, options, &dispatch)))
+    return false;
+  if (gBoxDispatchLint)
+    for (const pia::verify::Dispatch &d : dispatch)
+      std::cerr << d.where << ": warning: '" << d.function << "' calls '"
+                << d.callee
+                << "' through a box whose type is not proved here, so the "
+                   "call loads its entry from the box's descriptor; state "
+                   "'is<t> b' in the contract, narrow it with 'if is<t> b "
+                   "then ...', or use generic code if the types are known "
+                   "when compiling, and mark the function "
+                   "'@allow(box_dispatch)' where it must be polymorphic at "
+                   "run time [box_dispatch]\n";
+  return true;
+}
+
 // Verifies, then compiles to `mode`'s output. Code is generated only when
 // every obligation is proved. A failed one stops it with the verifier's
 // report. So does an unproved one (v0 skips some, such as those in loops;
@@ -888,7 +914,7 @@ int compile(mlir::ModuleOp module, const std::string &mode,
   using pia::verify::Outcome;
   using pia::verify::Status;
   pia::verify::Stats stats;
-  if (mlir::failed(pia::verify::resolveOverloads(module, verifyOptions))) {
+  if (!chooseOverloads(module, verifyOptions)) {
     std::cerr << "piac: internal error: cannot choose between overloads\n";
     return 1;
   }
@@ -1330,7 +1356,7 @@ int main(int argc, char **argv) {
       explainLine = static_cast<unsigned>(line);
     }
     else if (arg == "--no-lint")
-      lints.all = false;
+      lints.all = gBoxDispatchLint = false;
     else if (arg.rfind("--no-lint=", 0) == 0) {
       std::string name = arg.substr(10);
       bool known = false;
@@ -1340,6 +1366,8 @@ int main(int argc, char **argv) {
         return usage();
       }
       lints.off.push_back(name);
+      if (name == "box_dispatch")
+        gBoxDispatchLint = false;
     }
     else if (arg.rfind("--costly-goal=", 0) == 0) {
       char *end = nullptr;
@@ -1674,7 +1702,7 @@ int main(int argc, char **argv) {
                        verifyStats, lower, reportPath);
       } else if (module && verify) {
         pia::verify::Stats stats;
-        if (mlir::failed(pia::verify::resolveOverloads(*module, options))) {
+        if (!chooseOverloads(*module, options)) {
           std::cerr << "piac: internal error: cannot choose between "
                        "overloads\n";
           return 1;

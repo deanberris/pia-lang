@@ -1221,6 +1221,12 @@ mlir::LLVM::GlobalOp boxDescriptor(OpBuilder &b, mlir::ModuleOp module,
                                     mlir::Attribute());
 }
 
+// A box's words (ADR 0046, the cache-line amendment): the descriptor's
+// address, then the lease, the allocator's address and its table's (0 for
+// a box made without one), then the inline storage, from this word.
+constexpr int64_t kBoxObjectWord = 3;
+constexpr int64_t kBoxObject = kBoxObjectWord * 8;
+
 // The drop entry of a descriptor whose type has no drop, and of the empty
 // box's control block: it does nothing. addBoxEntries defines it.
 constexpr llvm::StringLiteral kBoxNoDrop = "pia$box$nodrop";
@@ -1388,7 +1394,7 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
                 "records of them for now";
     llvm::ArrayRef<int64_t> offsets = layout.offsets;
     int64_t size = layout.size, align = layout.align;
-    int64_t room = (words - 1) * 8;
+    int64_t room = (words - kBoxObjectWord) * 8;
     if (size > room)
       return op.emitError()
              << "this object takes " << size << " bytes, more than the " << room
@@ -1420,7 +1426,8 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
     Value desc = make<mlir::LLVM::AddressOfOp>(rw, loc, ptr, sym);
     make<mlir::LLVM::StoreOp>(rw, loc, desc, slot);
     for (auto [v, off] : llvm::zip_equal(adaptor.getObject(), offsets))
-      make<mlir::LLVM::StoreOp>(rw, loc, v, bytesAfter(rw, loc, slot, 8 + off));
+      make<mlir::LLVM::StoreOp>(rw, loc, v,
+                                bytesAfter(rw, loc, slot, kBoxObject + off));
     llvm::SmallVector<Value> out;
     for (int64_t w = 0; w < words; ++w)
       out.push_back(make<mlir::LLVM::LoadOp>(rw, loc, i64,
@@ -1457,6 +1464,18 @@ struct BoxCallLowering : mlir::OpConversionPattern<BoxCallOp> {
     for (int64_t w = 0; w < words; ++w)
       make<mlir::LLVM::StoreOp>(rw, loc, args[w],
                                 bytesAfter(rw, loc, slot, w * 8));
+    // A call whose type the verifier proved (`holds_t`, ADR 0046's
+    // 2026-11-30 amendment) is to that type's entry by name: the box's
+    // descriptor is not read.
+    if (auto direct = op->getAttrOfType<mlir::StringAttr>("pia.direct")) {
+      llvm::SmallVector<Value> operands{bytesAfter(rw, loc, slot, kBoxObject)};
+      for (Value a : args.drop_front(words))
+        operands.push_back(a);
+      auto call = make<mlir::func::CallOp>(rw, loc, direct.getValue(), results,
+                                           operands);
+      rw.replaceOp(op, call.getResults());
+      return mlir::success();
+    }
     Value desc = make<mlir::LLVM::LoadOp>(rw, loc, ptr, slot);
     // The size, the alignment and the drop come first.
     Value fn = make<mlir::LLVM::LoadOp>(
@@ -1464,7 +1483,8 @@ struct BoxCallLowering : mlir::OpConversionPattern<BoxCallOp> {
         bytesAfter(rw, loc, desc,
                    8 * (3 + static_cast<int64_t>(op.getEntry()))));
     llvm::SmallVector<Type> params{ptr};
-    llvm::SmallVector<Value> operands{fn, bytesAfter(rw, loc, slot, 8)};
+    llvm::SmallVector<Value> operands{fn,
+                                      bytesAfter(rw, loc, slot, kBoxObject)};
     for (Value a : args.drop_front(words)) {
       if (!boxFieldBytes(a.getType()))
         return op.emitError() << "a call through a box passes integers, "
@@ -1510,7 +1530,8 @@ struct BoxDropLowering : mlir::OpConversionPattern<BoxDropOp> {
     auto fnType = mlir::LLVM::LLVMFunctionType::get(
         mlir::LLVM::LLVMVoidType::get(rw.getContext()), {ptr});
     make<mlir::LLVM::CallOp>(
-        rw, loc, fnType, mlir::ValueRange{fn, bytesAfter(rw, loc, slot, 8)});
+        rw, loc, fnType,
+        mlir::ValueRange{fn, bytesAfter(rw, loc, slot, kBoxObject)});
     rw.eraseOp(op);
     return mlir::success();
   }
@@ -1563,7 +1584,7 @@ struct BoxUnpackLowering : mlir::OpConversionPattern<BoxUnpackOp> {
              << "a box over a concept holds integers, floats, bools and "
                 "records of them for now";
     int64_t words = static_cast<int64_t>(box.size());
-    if (layout.size > (words - 1) * 8)
+    if (layout.size > (words - kBoxObjectWord) * 8)
       return op.emitError() << "this object does not fit a box's inline "
                                "storage, so no box holds it inline";
     Value slot = boxSlot(rw, loc, words);
@@ -1573,7 +1594,7 @@ struct BoxUnpackLowering : mlir::OpConversionPattern<BoxUnpackOp> {
     llvm::SmallVector<Value> out;
     for (auto [t, off] : llvm::zip_equal(leaves, layout.offsets))
       out.push_back(make<mlir::LLVM::LoadOp>(
-          rw, loc, t, bytesAfter(rw, loc, slot, 8 + off)));
+          rw, loc, t, bytesAfter(rw, loc, slot, kBoxObject + off)));
     rw.replaceOp(op, out);
     return mlir::success();
   }

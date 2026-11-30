@@ -6828,8 +6828,14 @@ bool isContractGoal(contract::ObligationKind kind) {
   }
 }
 
+// What a box's direct overload may cost to prove: a call it cannot be is
+// most often refuted at once, and one that needs more than this is left
+// to the descriptor, which is correct either way.
+constexpr unsigned kBoxDirectBudget = 2'000'000;
+
 mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
-                                     const Options &options) {
+                                     const Options &options,
+                                     std::vector<Dispatch> *dispatch) {
   struct Site {
     std::string fn;
     unsigned index;  // among the function's calls, in walk order
@@ -6867,8 +6873,16 @@ mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
     if (!target) return mlir::failure();
     unsigned width = encodingWidth(*copy, fn);
     std::string chosen;
+    bool boxDirect = false;
     for (size_t k = 0; k + 1 < s.candidates.size() && chosen.empty(); ++k) {
       target.setCallee(s.candidates[k]);
+      auto callee = copy->lookupSymbol<mlir::func::FuncOp>(s.candidates[k]);
+      bool direct = callee && callee->hasAttr("pia.box_direct");
+      boxDirect |= direct;
+      Options budget = o;
+      if (direct)
+        budget.rlimit =
+            o.rlimit ? std::min(o.rlimit, kBoxDirectBudget) : kBoxDirectBudget;
       std::vector<Goal> goals;
       buildQuery(*copy, fn, width, -1, goals);
       bool all = true;
@@ -6888,12 +6902,24 @@ mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
         job.strategy = strategyOf(fn);
         Outcome out;
         JobStats js;
-        solve(job, o, out, js);
+        solve(job, budget, out, js);
         all = out.status == Status::Proved;
       }
       if (all) chosen = s.candidates[k];
     }
-    if (chosen.empty()) chosen = s.candidates.back();
+    if (chosen.empty()) {
+      chosen = s.candidates.back();
+      auto caller = module.lookupSymbol<mlir::func::FuncOp>(s.fn);
+      auto allow = caller ? caller->getAttrOfType<mlir::ArrayAttr>("pia.allow")
+                          : nullptr;
+      bool allowed = false;
+      if (allow)
+        for (auto a : allow.getAsRange<mlir::StringAttr>())
+          allowed |= a.getValue() == "box_dispatch";
+      if (boxDirect && dispatch && !allowed)
+        dispatch->push_back({formatLoc(s.call.getLoc()), s.fn,
+                             llvm::StringRef(chosen).split('(').first.str()});
+    }
     target.setCallee(chosen);
     target->removeAttr("pia.overload_candidates");
     s.call.setCallee(chosen);
