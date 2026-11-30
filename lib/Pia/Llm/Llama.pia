@@ -88,7 +88,8 @@ interface Llama = sig
   (** Loads all weights of a Llama checkpoint (tools/llm/export.py layout)
       into caller-provided buffers, verifying every shape, dtype and weight
       bound (|w| <= 100.0). When cfg.shared_classifier is true, wcls is
-      populated with tok_embeddings.weight. *)
+      populated with tok_embeddings.weight, or may be empty, and the caller
+      then passes tok_emb to forward as the classifier. *)
   let load_weights : (file : [u8]) -> (ts : [Pia.Format.Safetensors.tensor]) -> (count : usize) -> (cfg : config) -> (tok_emb : borrowed inout mutable [f32]) -> (rms_att : borrowed inout mutable [f32]) -> (wq : borrowed inout mutable [f32]) -> (wk : borrowed inout mutable [f32]) -> (wv : borrowed inout mutable [f32]) -> (wo : borrowed inout mutable [f32]) -> (rms_ffn : borrowed inout mutable [f32]) -> (w1 : borrowed inout mutable [f32]) -> (w2 : borrowed inout mutable [f32]) -> (w3 : borrowed inout mutable [f32]) -> (rms_final : borrowed inout mutable [f32]) -> (wcls : borrowed inout mutable [f32]) -> result unit llama_error
     requires valid_config cfg && count <= len ts
     requires forall (j in 0..count). Pia.Format.Safetensors.within (len file) ts.[j]
@@ -125,6 +126,23 @@ interface Llama = sig
     ensures (match result with
       | Ok -> len logits = cfg.vocab_size && bounded_vec logits 1.0e20
       | Err _ -> true)
+
+  (** A valid config's vocabulary is between 1 and 65536 tokens, the range
+      Pia.Llm.Sample.sample takes, for callers that drive forward and
+      sample themselves. *)
+  let lemma valid_vocab_bounds : (cfg : config) -> unit
+    requires valid_config cfg
+    ensures 0 < cfg.vocab_size && cfg.vocab_size <= 65536
+
+  (** Pia.Llm.Sample.sample on forward's logits, whose bound is
+      bounded_vec's: the next token, below len logits. *)
+  let sample_b : (logits : [f32]) -> (scaled : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (buf : borrowed inout mutable [Pia.Llm.Sample.prob_index]) -> (temperature : f32) -> (topp : f32) -> (r : borrowed inout mutable Pia.Llm.Sample.rng) -> usize
+    requires 0 < len logits && len logits <= 65536
+    requires len scaled = len logits && len probs = len logits && len exp_buf = len logits && len buf = len logits
+    requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
+    requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
+    requires bounded_vec logits 1.0e20
+    ensures result < len logits
 
   (** Autoregressive generation loop matching llama2.c's generate():
       consumes prompt.[0..n_prompt] (typically starting with BOS = 1) and
@@ -610,7 +628,15 @@ let check_load_sizes (cfg : config) (kv_dim : int{1..65536}) (dd : int{0..429496
   else if l_w2 <> prod_layers nl hdd then false
   else if l_w3 <> prod_layers nl hdd then false
   else if l_rms_final <> cfg.dim then false
+  else if cfg.shared_classifier && l_wcls = 0 then true
   else l_wcls = prod65k vs d
+
+(* An empty buffer is within every bound. *)
+let lemma empty_bounded (xs : [f32]) : unit
+  requires len xs = 0
+  ensures bounded_vec xs 100.0
+  with bounded_vec
+= ()
 
 let load_weights (file : [u8]) (ts : [ST.tensor]) (count : usize) (cfg : config) (tok_emb : borrowed inout mutable [f32]) (rms_att : borrowed inout mutable [f32]) (wq : borrowed inout mutable [f32]) (wk : borrowed inout mutable [f32]) (wv : borrowed inout mutable [f32]) (wo : borrowed inout mutable [f32]) (rms_ffn : borrowed inout mutable [f32]) (w1 : borrowed inout mutable [f32]) (w2 : borrowed inout mutable [f32]) (w3 : borrowed inout mutable [f32]) (rms_final : borrowed inout mutable [f32]) (wcls : borrowed inout mutable [f32]) : result unit llama_error
 = let nl : int{1..64} = cfg_layers_b cfg in
@@ -635,7 +661,11 @@ let load_weights (file : [u8]) (ts : [ST.tensor]) (count : usize) (cfg : config)
     load_stacked_layers file ts count nl hdd suf_w2 w2 ?;
     load_stacked_layers file ts count nl hdd suf_w3 w3 ?;
     load_tensor file ts count name_norm rms_final ?;
-    if cfg.shared_classifier then load_tensor file ts count name_tok_emb wcls
+    (* A shared classifier is tok_emb itself: an empty wcls says the
+       caller will pass tok_emb to forward, as run.c does, so the
+       embeddings are neither copied nor checked twice. *)
+    if cfg.shared_classifier then (
+      if len wcls = 0 then (empty_bounded wcls; Ok ()) else load_tensor file ts count name_tok_emb wcls)
     else load_tensor file ts count name_output wcls)
 
 (* --- Forward pass primitives --- *)

@@ -18,6 +18,11 @@
 #include <string.h>
 #include <time.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "examples/llm/pia_stories.h"
 
 #ifdef __APPLE__
@@ -94,6 +99,30 @@ static const char *error_message(int32_t rc) {
   }
 }
 
+// The checkpoint mapped read-only, as run.c maps its own: the weights are
+// read once, by load_weights as it checks and copies them, with no copy of
+// the whole file before that.
+static uint8_t *map_entire_file(const char *path, uint64_t *out_len) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    fprintf(stderr, "error: cannot open '%s'\n", path);
+    return NULL;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    close(fd);
+    return NULL;
+  }
+  void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (p == MAP_FAILED) {
+    fprintf(stderr, "error: cannot map '%s'\n", path);
+    return NULL;
+  }
+  *out_len = (uint64_t)st.st_size;
+  return (uint8_t *)p;
+}
+
 static void *xcalloc(size_t count, size_t elem_size) {
   void *p = calloc(count > 0 ? count : 1, elem_size);
   if (!p) {
@@ -124,7 +153,18 @@ static double now_seconds(void) {
   return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+// When main started, and when generate emitted its first token.
+static double g_start, g_first;
+
+// stories.pia calls this after each token generate emits.
+void stories_tick(uint64_t pos) {
+  if (g_first == 0.0)
+    g_first = now_seconds();
+  (void)pos;
+}
+
 int main(int argc, char **argv) {
+  g_start = now_seconds();
   if (argc < 3) {
     usage(argv[0]);
     return 1;
@@ -172,14 +212,14 @@ int main(int argc, char **argv) {
     seed = 1;
 
   uint64_t model_len = 0;
-  uint8_t *model_bytes = read_entire_file(model_path, &model_len);
+  uint8_t *model_bytes = map_entire_file(model_path, &model_len);
   if (!model_bytes)
     return 1;
 
   uint64_t tok_len = 0;
   uint8_t *tok_bytes = read_entire_file(tok_path, &tok_len);
   if (!tok_bytes) {
-    free(model_bytes);
+    munmap(model_bytes, (size_t)model_len);
     return 1;
   }
 
@@ -230,7 +270,8 @@ int main(int argc, char **argv) {
   uint64_t w2_len = n_layers * dim * hidden_dim;
   uint64_t w3_len = n_layers * hidden_dim * dim;
   uint64_t rms_final_len = dim;
-  uint64_t wcls_len = vocab_size * dim;
+  // A shared classifier is the embeddings (cfg[7]), so no copy of them.
+  uint64_t wcls_len = cfg[7] ? 0 : vocab_size * dim;
   uint64_t cache_len = n_layers * seq_len * kv_dim;
 
   float *tok_emb = (float *)xcalloc(tok_emb_len, sizeof(float));
@@ -272,30 +313,24 @@ int main(int argc, char **argv) {
   uint8_t *out_text = (uint8_t *)xcalloc(out_text_len, sizeof(uint8_t));
   uint64_t out_counts[2] = {0, 0};
 
-  // A run of one step loads and checks the weights, encodes the prompt and
-  // computes the first token. Timing it apart gives the rate run.c reports,
-  // tokens after the first over the time after the first, as well as the
-  // whole run's.
-#define RUN_STEPS(n) pia_stories_run( \
-      model_bytes, model_len, tok_bytes, tok_len, (const uint8_t *)prompt, \
-      prompt_len, (n), temperature, topp, seed, gpu, ts[0], kMaxTensors, \
-      ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10], \
-      p_start, vocab_size, p_stop, p_key, tok_buf, tok_buf_len, at_buf, \
-      at_buf_len, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk, \
-      wk_len, wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2, \
-      w2_len, w3, w3_len, rms_final, rms_final_len, wcls, wcls_len, x, dim, xb, \
-      dim, xb2, dim, hb, hidden_dim, hb2, hidden_dim, q, dim, k, kv_dim, v, \
-      kv_dim, scores, seq_len, probs, seq_len, exp_buf, seq_len, key_cache, \
-      cache_len, value_cache, cache_len, logits, vocab_size, sample_scaled, \
-      vocab_size, sample_probs, vocab_size, sample_exp, vocab_size, sbuf_prob, \
-      vocab_size, sbuf_idx, out_tokens, steps, out_text, out_text_len, \
-      out_counts, 2)
-  double t0 = now_seconds();
-  rc = steps > 1 ? RUN_STEPS(1) : 0;
-  double t_first = now_seconds();
-  if (rc == 0)
-    rc = RUN_STEPS(steps);
-#undef RUN_STEPS
+  // One run: read the files, load and check the weights, encode the
+  // prompt and generate. stories.pia calls stories_tick after each token, so
+  // the time of the first token gives the rate run.c reports, tokens after the
+  // first over the time after it, from the same run as the whole time.
+  rc = pia_stories_run(
+      model_bytes, model_len, tok_bytes, tok_len, (const uint8_t *)prompt,
+      prompt_len, steps, temperature, topp, seed, gpu, ts[0], kMaxTensors,
+      ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10],
+      p_start, vocab_size, p_stop, p_key, tok_buf, tok_buf_len, at_buf,
+      at_buf_len, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk,
+      wk_len, wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2,
+      w2_len, w3, w3_len, rms_final, rms_final_len, wcls, wcls_len, x, dim, xb,
+      dim, xb2, dim, hb, hidden_dim, hb2, hidden_dim, q, dim, k, kv_dim, v,
+      kv_dim, scores, seq_len, probs, seq_len, exp_buf, seq_len, key_cache,
+      cache_len, value_cache, cache_len, logits, vocab_size, sample_scaled,
+      vocab_size, sample_probs, vocab_size, sample_exp, vocab_size, sbuf_prob,
+      vocab_size, sbuf_idx, out_tokens, steps, out_text, out_text_len,
+      out_counts, 2);
   double t1 = now_seconds();
 
   if (rc != 0) {
@@ -307,10 +342,10 @@ int main(int argc, char **argv) {
       fwrite(out_text, 1, (size_t)n_bytes, stdout);
     }
     putchar('\n');
-    // The full run took t1 - t_first; one step of it took t_first - t0.
-    double whole = t1 - t_first;
-    double after_first = whole - (t_first - t0);
-    if (n_tokens > 1 && after_first > 0.0) {
+    // From the process's start, as run.c's whole run is timed outside.
+    double whole = t1 - g_start;
+    double after_first = t1 - g_first;
+    if (n_tokens > 1 && g_first > 0.0 && after_first > 0.0) {
       fprintf(stderr,
               "achieved tok/s: %.2f (%llu tokens after the first in %.3fs, "
               "as run.c counts)\n",
@@ -319,8 +354,8 @@ int main(int argc, char **argv) {
     }
     if (whole > 0.0 && n_tokens > 0) {
       fprintf(stderr,
-              "end to end: %llu tokens in %.3fs, with loading and checking "
-              "the weights\n",
+              "end to end: %llu tokens in %.3fs, from reading the files to "
+              "the last token\n",
               (unsigned long long)n_tokens, whole);
     }
 #ifdef __APPLE__
@@ -381,6 +416,6 @@ cleanup_early:
   for (int f = 0; f < kTensorFields; ++f)
     free(ts[f]);
   free(tok_bytes);
-  free(model_bytes);
+  munmap(model_bytes, (size_t)model_len);
   return rc == 0 ? 0 : 1;
 }

@@ -65,6 +65,9 @@ typedef struct {
 
 // 1 when the second argument is "gpu": the same cases with every
 // matrix-vector product on the GPU (Pia.Float.MatvecGpu).
+// stories.pia calls this after each token; the diff test does not time runs.
+void stories_tick(uint64_t pos) { (void)pos; }
+
 static uint8_t g_gpu = 0;
 
 static void ref_rmsnorm(float *o, const float *x, const float *weight,

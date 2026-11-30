@@ -20,7 +20,9 @@
 # It prints a Markdown table: model, run.c tok/s, Pia tok/s (CPU, and GPU
 # with --gpu), each the best of N runs (default 5) with the median in
 # brackets, Pia's best and median over run.c's, and whether the text
-# matched. The runs alternate between the programs, so a change in the
+# matched. A second table gives each program's whole run, process start to
+# exit, in milliseconds, and run.c's time over Pia's, so that loading the
+# model, checking it and encoding the prompt count too. The runs alternate between the programs, so a change in the
 # machine's load falls on both. One run is too short to resolve a few
 # percent, so stories260K (about 10 ms a run) gets 10 N runs and
 # stories15M (about 0.3 s) gets 3 N.
@@ -53,16 +55,60 @@ curl -sSfL --retry 3 -o "$work/run.c" \
   "https://raw.githubusercontent.com/karpathy/llama2.c/$llama2c_commit/run.c"
 cc -O3 -ffast-math -o "$work/run" "$work/run.c" -lm
 
+# timeit FILE CMD...: runs CMD and appends its wall time in milliseconds,
+# from before the process starts to after it exits, to FILE.
+cat > "$work/timeit.c" <<'EOF_C'
+#include <stdio.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  struct timespec a, b;
+  int status = 1;
+  if (argc < 3) return 2;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  pid_t pid = fork();
+  if (pid == 0) {
+    execvp(argv[2], argv + 2);
+    _exit(127);
+  }
+  if (pid < 0 || waitpid(pid, &status, 0) < 0) return 1;
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  FILE *f = fopen(argv[1], "a");
+  if (!f) return 1;
+  fprintf(f, "%.3f\n", (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);
+  fclose(f);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+EOF_C
+cc -O2 -o "$work/timeit" "$work/timeit.c"
+
 prompt="Once upon a time"
 steps=256
 
 # One run of a command, named $1: appends its tok/s to $work/$1.rates and
-# leaves its text in $work/$1.txt.
+# its wall time, process start to exit, to $work/$1.walls, and leaves its
+# text in $work/$1.txt.
 once() {
   name="$1"
   shift
-  "$@" > "$work/$name.txt" 2> "$work/$name.err"
+  "$work/timeit" "$work/$name.walls" "$@" > "$work/$name.txt" 2> "$work/$name.err"
   sed -n 's/^achieved tok\/s: \([0-9.]*\).*/\1/p' "$work/$name.err" >> "$work/$name.rates"
+}
+
+# Prints "best median" of the wall times in $work/$1.walls, in ms.
+wall() {
+  sort -n "$work/$1.walls" | awk '
+    { v[NR] = $1 }
+    END {
+      m = (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
+      printf "%.1f %.1f\n", v[1], m
+    }'
+}
+
+# run.c's time over Pia's, best and median, so above 1 is Pia faster.
+wall_ratio() {
+  echo "$1 $2" | awk '{ printf "%.2f (%.2f)\n", $1 / $3, $2 / $4 }'
 }
 
 # Prints "best median" of the rates in $work/$1.rates.
@@ -91,6 +137,7 @@ ratio() {
   echo "$1 $2" | awk '{ printf "%.2f (%.2f)\n", $3 / $1, $4 / $2 }'
 }
 
+walls=""
 echo "| Model | run.c -O3 -ffast-math | Pia, CPU |$( [ "$gpu" -eq 1 ] && echo ' Pia, GPU |') Pia/run.c | Same text |"
 echo "| --- | --- | --- |$( [ "$gpu" -eq 1 ] && echo ' --- |') --- | --- |"
 for model in stories260K stories15M; do
@@ -102,7 +149,10 @@ for model in stories260K stories15M; do
     tok="$data/tokenizer.bin"
     n=$((runs * 3))
   fi
-  for name in c p g; do : > "$work/${name}_$model.rates"; done
+  for name in c p g; do
+    : > "$work/${name}_$model.rates"
+    : > "$work/${name}_$model.walls"
+  done
   i=0
   while [ "$i" -lt "$n" ]; do
     once "c_$model" "$work/run" "$data/$model.bin" -z "$tok" \
@@ -129,4 +179,17 @@ for model in stories260K stories15M; do
     echo "text differs for $model:" >&2
     diff "$work/c_$model.txt" "$work/p_$model.txt" >&2 || true
   fi
+  cw=$(wall "c_$model")
+  pw=$(wall "p_$model")
+  walls="$walls| $model | $(fmt "$cw") | $(fmt "$pw") | $(wall_ratio "$cw" "$pw") |
+"
 done
+
+# The whole run of each process, from before it starts to after it exits:
+# loading, checking and encoding included, as a user waits for it.
+echo
+echo "End to end, ms from process start to exit, best (median):"
+echo
+echo "| Model | run.c -O3 -ffast-math | Pia, CPU | run.c/Pia |"
+echo "| --- | --- | --- | --- |"
+printf '%s' "$walls"
