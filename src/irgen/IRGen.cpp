@@ -1225,6 +1225,7 @@ class Gen {
       if (auto marks = oneAddresses(sig.params[i].type))
         fn.setArgAttr(i, PiaDialect::getOneAddressAttrName(), marks);
     }
+    markApart(fn, sig);
     if (sig.result && !isUnit(sig.result))
       if (auto marks = oneAddresses(sig.result))
         fn.setResultAttr(0, PiaDialect::getOneAddressAttrName(), marks);
@@ -1764,6 +1765,9 @@ class Gen {
     BoxOp box = boxOp(item);
     R body = closureUnpacks_.count(sig.name)
                  ? genClosureUnpack(bodyNode, sig, entry)
+             : closureStores_.count(sig.name) ? genClosureStore(bodyNode, entry)
+             : envReferences_.count(sig.name)
+                 ? genEnvReferenceCall(bodyNode, sig, entry)
              : box.kind != BoxOp::None ? genBoxOp(bodyNode, box, sig, entry)
              : isExtern ? genForeign(bodyNode, foreign, sig, entry)
              : isSpec   ? genContractExpr(bodyNode, sig.result)
@@ -5806,6 +5810,198 @@ class Gen {
     return fail(fn, "'" + fn.text + "' is not a function");
   }
 
+  // Lists in `pia.apart` each buffer parameter of `fn` that every call
+  // proves apart from the buffers the callee may write
+  // (checkDisjointArguments), so codegen may say `noalias`. Only where every
+  // call goes through that check and nothing else reaches the buffers during
+  // the call: no parameter is a function, a box or a record, which could write
+  // a buffer or hold two views of one, the function is never called through a
+  // reference, and its signature relates no two parameters.
+  void markApart(mlir::func::FuncOp fn, const sema::FuncSig &sig) {
+    if (references_.count(sig.name) ||
+        fn.getNumArguments() != sig.params.size())
+      return;
+    // Codegen erases spec parameters, which would move the indices.
+    for (const sema::Param &p : sig.params)
+      if (p.spec)
+        return;
+    for (const sema::Param &p : sig.params)
+      if (!p.type ||
+          (!mlir::isa<ArrayType, SliceType>(p.type) &&
+           !mlir::isa<IntType, mlir::FloatType>(p.type) && !isBool(p.type)))
+        return;
+    // The number of parameters first, so that codegen can tell the
+    // indices still mean what they meant here.
+    llvm::SmallVector<int64_t> marked{int64_t(sig.params.size())};
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+      // A buffer of scalars: one of slices holds addresses of storage
+      // that its own `noalias` would not cover (ADR 0048).
+      Type e = elementType(sig.params[i].type);
+      if (!mlir::isa<SliceType, ArrayType>(sig.params[i].type) || !e ||
+          !(mlir::isa<IntType, mlir::FloatType>(e) || isBool(e)))
+        continue;
+      bool alone = true;
+      for (size_t j = 0; j < sig.params.size(); ++j)
+        alone &= j == i || !related(sig.params[i], sig.params[j]);
+      if (alone)
+        marked.push_back(int64_t(i));
+    }
+    if (marked.size() > 1)
+      fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+  }
+
+  // Whether the callee may write through parameter `p`: `out`, `inout` or
+  // `mutable`.
+  static bool mayWriteThrough(const sema::Param &p) {
+    return writes(p) || sema::hasModifier(p.modifiers, "mutable");
+  }
+
+  // Whether a value of type `t` is, or holds, a buffer that a call
+  // passes by reference.
+  bool holdsBuffer(Type t) {
+    return t && (mlir::isa<ArrayType, SliceType>(t) || mayBorrow(t));
+  }
+
+  // The locals and parameters an argument's storage may belong to: its
+  // root name, through fields and indexing, and what any part of it
+  // borrows from. Empty for a fresh value.
+  std::vector<BindingPtr> storageOf(const Node &a) {
+    std::vector<BindingPtr> out = lendersOf(a);
+    const Node *r = &a;
+    while ((r->kind == NodeKind::Field || r->kind == NodeKind::Index) &&
+           !r->kids.empty()) {
+      r = r->kids[0].get();
+      addLenders(out, lendersOf(*r));
+    }
+    if (r->kind == NodeKind::Name && r->flags.empty())
+      if (BindingPtr b = lookup(r->text)) {
+        addLenders(out, {b});
+        addLenders(out, b->lenders);
+      }
+    return out;
+  }
+
+  // A buffer argument as elements [lo, hi) of a buffer that is not itself
+  // a slice of one, in `usize`: `zs.[2 .. 6].[1 .. 3]` is [3, 5) of `zs`.
+  struct Span {
+    Value buffer, lo, hi;
+  };
+  // The buffer a buffer value is a view of, through any number of
+  // slices; null for a value that is not a buffer.
+  static Value bufferOf(Value v) {
+    if (!mlir::isa<ArrayType, SliceType>(v.getType()))
+      return {};
+    while (auto s = v.getDefiningOp<SliceOp>())
+      v = s.getBuffer();
+    return v;
+  }
+
+  Span spanOf(Location l, Value v) {
+    auto usize = [&](Value i) {
+      return create<FromIndexOp>(l, types_.usize(), i).getResult();
+    };
+    auto s = v.getDefiningOp<SliceOp>();
+    if (!s) {
+      Value len = create<LenOp>(l, b_.getIndexType(), v);
+      Value zero = create<mlir::arith::ConstantIndexOp>(l, 0);
+      return Span{v, usize(zero), usize(len)};
+    }
+    Span outer = spanOf(l, s.getBuffer());
+    // The slice's bounds goals make these sums exact.
+    auto wrap = OverflowModeAttr::get(&ctx_, OverflowMode::wrap);
+    Value lo =
+        create<AddOp>(l, types_.usize(), outer.lo, usize(s.getLo()), wrap);
+    Value hi =
+        create<AddOp>(l, types_.usize(), outer.lo, usize(s.getHi()), wrap);
+    return Span{outer.buffer, lo, hi};
+  }
+
+  // Whether two buffer values are one: the same value, or the same field
+  // of one record, as two reads of `a.mem` are.
+  static bool sameStorage(Value a, Value b) {
+    if (a == b)
+      return true;
+    auto fa = a.getDefiningOp<FieldOp>(), fb = b.getDefiningOp<FieldOp>();
+    return fa && fb && fa.getField() == fb.getField() &&
+           sameStorage(fa->getOperand(0), fb->getOperand(0));
+  }
+
+  // Whether the callee's signature says two of its parameters may share
+  // storage, so that its proof already allows for it: one is borrowed
+  // from the other (`borrowed(m)`), or their types name a region in
+  // common (ADR 0042).
+  static bool related(const sema::Param &p, const sema::Param &q) {
+    if (p.lender == q.name || q.lender == p.name)
+      return true;
+    return llvm::any_of(p.regions, [&](const std::string &r) {
+      return llvm::is_contained(q.regions, r);
+    });
+  }
+
+  // The callee is proved with each parameter its own buffer, and code
+  // passes buffers by reference, so an argument it may write must share
+  // no storage with any other buffer argument: otherwise a write through
+  // one changes what the other reads, and the proof says nothing about
+  // the result. Arguments whose storage belongs to different locals and
+  // parameters are apart; two views of one buffer get a goal that they
+  // overlap in no element. This is also what lets codegen tell LLVM that
+  // the parameters do not alias.
+  bool checkDisjointArguments(const Node &n, const sema::FuncSig &sig,
+                              const std::vector<const Node *> &args,
+                              llvm::ArrayRef<Value> operands) {
+    if (args.size() != sig.params.size() || operands.size() != args.size())
+      return true;
+    std::vector<std::optional<std::vector<BindingPtr>>> storage(args.size());
+    auto storageAt = [&](size_t i) -> const std::vector<BindingPtr> & {
+      if (!storage[i])
+        storage[i] = storageOf(*args[i]);
+      return *storage[i];
+    };
+    for (size_t i = 0; i < args.size(); ++i) {
+      if (!mayWriteThrough(sig.params[i]) ||
+          !holdsBuffer(operands[i].getType()))
+        continue;
+      for (size_t j = 0; j < args.size(); ++j) {
+        if (j == i || !holdsBuffer(operands[j].getType()) ||
+            related(sig.params[i], sig.params[j]))
+          continue;
+        // Each pair once, when both may be written.
+        if (j < i && mayWriteThrough(sig.params[j]))
+          continue;
+        std::string what = "the arguments for '" + sig.params[i].name +
+                           "' and '" + sig.params[j].name + "' of '" +
+                           sig.name + "'";
+        Value bx = bufferOf(operands[i]), by = bufferOf(operands[j]);
+        if (!bx || !by || !sameStorage(bx, by)) {
+          const std::vector<BindingPtr> &a = storageAt(i), &b = storageAt(j);
+          if (llvm::none_of(a, [&](const BindingPtr &x) {
+                return llvm::is_contained(b, x);
+              }))
+            continue;
+          fail(*args[j], what + " may share storage, and '" +
+                             sig.params[i].name +
+                             "' may be written: pass views of one buffer "
+                             "that do not overlap, as in 'xs.[0 .. k]' and "
+                             "'xs.[k .. n]'");
+          return false;
+        }
+        Location l = loc(*args[j]);
+        Span x = spanOf(l, operands[i]), y = spanOf(l, operands[j]);
+        Value apart =
+            create<mlir::arith::OrIOp>(l, cmp(l, CmpPredicate::le, x.hi, y.lo),
+                                       cmp(l, CmpPredicate::le, y.hi, x.lo));
+        Value empty =
+            create<mlir::arith::OrIOp>(l, cmp(l, CmpPredicate::eq, x.lo, x.hi),
+                                       cmp(l, CmpPredicate::eq, y.lo, y.hi));
+        auto o = create<contract::ObligationOp>(
+            l, contract::ObligationKind::requires_,
+            create<mlir::arith::OrIOp>(l, apart, empty));
+        o->setAttr("pia.claim", b_.getStringAttr(what + " do not overlap"));
+      }
+    }
+    return true;
+  }
+
   R genCall(const Node &n, const sema::FuncSig &sig,
             const std::vector<const Node *> &args,
             const std::vector<std::optional<TV>> *early = nullptr) {
@@ -5871,6 +6067,7 @@ class Gen {
     if (sig.item && hasFlag(*sig.item, "lemma"))
       spentOk_ = true;
     llvm::SmallVector<Value> operands;
+    size_t writesBefore = borrowedWrites_.size();
     for (size_t i = 0; i < args.size(); ++i) {
       // A spec parameter's argument is specification (ADR 0058). One the
       // callee may write must be spec state itself, since codegen erases
@@ -5980,6 +6177,11 @@ class Gen {
                            typeName(sig.params[i].type) + " = ...'");
       rebind.push_back({b, std::move(path)});
     }
+    if (!contract_ && !ghost_ &&
+        !(sig.item &&
+          (hasFlag(*sig.item, "spec") || hasFlag(*sig.item, "lemma"))) &&
+        !checkDisjointArguments(n, sig, args, operands))
+      return std::nullopt;
     // In a definition check, a requirement's precondition is a goal at
     // each call, which its uninterpreted function cannot raise itself
     // (ADR 0044: an arrow with `requires` proved once).
@@ -6017,6 +6219,23 @@ class Gen {
                                                 b->value, field)
                                     .getResult();
       }
+    // A lambda passed for a borrowed reference that writes what it
+    // captures stored its closure back: the captured variables are read
+    // from it, any value of their types as far as the verifier knows.
+    if (out)
+      for (size_t k = writesBefore; k < borrowedWrites_.size(); ++k) {
+        const BorrowedWrite &w = borrowedWrites_[k];
+        auto rt = mlir::cast<RecordType>(w.closureType);
+        R c = emitCall(n, sigs_.at(w.unpack), {w.env});
+        if (!c)
+          return c;
+        for (auto &[field, target] : w.refs)
+          if (std::optional<unsigned> i = rt.fieldIndex(field))
+            target->value =
+                create<FieldOp>(loc(n), rt.getFieldTypes()[*i], c->value, field)
+                    .getResult();
+      }
+    borrowedWrites_.resize(writesBefore);
     // `(v : borrowed(m) inout mutable vec)`: the new value may hold a loan
     // from the argument passed as `m`, as `push m v x` stores a buffer from
     // `m` in `v`.
@@ -7650,11 +7869,30 @@ class Gen {
                       const Node *targs, const std::vector<const Node *> &args,
                       Type expected) {
     std::vector<std::optional<TV>> early(args.size());
-    for (size_t i = 0; i < args.size(); ++i)
+    // A function's name or a lambda where some candidate takes a borrowed
+    // reference is matched by its parameter and result types, and made
+    // only for the candidate that wins (ADR 0071, section 4).
+    std::vector<std::optional<Callable>> callable(args.size());
+    for (size_t i = 0; i < args.size(); ++i) {
+      bool borrowedHere = false;
+      for (const sema::FuncSig *cand : set)
+        borrowedHere |= !cand->isGeneric() && i < cand->params.size() &&
+                        types_.borrowedArrow(cand->params[i].type);
+      if (borrowedHere)
+        callable[i] = callableOf(*args[i]);
+      if (callable[i])
+        continue;
       if (!isLiteral(*args[i])) {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
+    }
+    // A borrowed parameter's argument is made by genBorrowedArgument.
+    auto unmade = [&](const sema::FuncSig &callee) {
+      for (size_t i = 0; i < args.size() && i < callee.params.size(); ++i)
+        if (types_.borrowedArrow(callee.params[i].type))
+          early[i].reset();
+    };
     struct Candidate {
       sema::FuncSig *sig;  // the candidate, or a generic's instance
       bool generic = false;
@@ -7750,7 +7988,11 @@ class Gen {
       for (size_t i = 0; i < args.size() && fits; ++i) {
         Type want = sig->params[i].type;
         int score = 0;
-        if (!early[i])
+        if (types_.borrowedArrow(want))
+          score = takesBorrowed(want, callable[i], early[i]) ? 2 : 0;
+        else if (callable[i])
+          score = 0;
+        else if (!early[i])
           score = mlir::isa<IntType>(want) ? 2 : 0;
         else if (early[i]->type == want)
           score = 2;
@@ -7849,6 +8091,7 @@ class Gen {
         }
         explain(nullptr, "the verifier chooses among them by precondition, "
                          "most specific first");
+        unmade(general);
         return genCall(n, general, args, &early);
       }
       std::string why = "the call of '" + name + "' with " + argTypes() +
@@ -7873,7 +8116,89 @@ class Gen {
       callee = genericInstance(*best->origin, best->bound, best->choice);
       if (!callee) return std::nullopt;
     }
+    unmade(*callee);
     return genCall(n, *callee, args, &early);
+  }
+
+  // What overload resolution knows of a function's name or a lambda passed
+  // where a candidate takes a borrowed reference: how many parameters it
+  // takes, and its function type when every type is written.
+  struct Callable {
+    size_t arity = 0;
+    mlir::FunctionType type;
+  };
+  std::optional<Callable> callableOf(const Node &a) {
+    const Node *fn = &a;
+    if (a.kind == NodeKind::RecordLit && a.kids.size() == 1 &&
+        a.kids[0]->kind == NodeKind::FieldInit &&
+        llvm::StringRef(a.kids[0]->text).starts_with("raw#") &&
+        a.kids[0]->kids.size() == 1)
+      fn = a.kids[0]->kids[0].get();
+    if (fn->kind == NodeKind::Name && fn->flags.empty() && !lookup(fn->text)) {
+      std::vector<sema::FuncSig *> set = overloadSet(fn->text);
+      if (set.size() != 1 || set[0]->isGeneric())
+        return std::nullopt;
+      const sema::FuncSig &f = *set[0];
+      llvm::SmallVector<Type> in;
+      for (const sema::Param &p : f.params)
+        in.push_back(p.type);
+      llvm::SmallVector<Type> out;
+      if (f.result && !isUnit(f.result))
+        out.push_back(f.result);
+      return Callable{in.size(), mlir::FunctionType::get(&ctx_, in, out)};
+    }
+    if (fn->kind != NodeKind::Lambda)
+      return std::nullopt;
+    Callable c;
+    llvm::SmallVector<Type> in, out;
+    bool typed = true;
+    const Node *ret = nullptr;
+    for (const NodePtr &k : fn->kids) {
+      if (k->kind == NodeKind::RetAnnot)
+        ret = k.get();
+      if (k->kind != NodeKind::LParam)
+        continue;
+      ++c.arity;
+      if (k->kids.size() < 2 || k->kids[1]->kind != NodeKind::Annot) {
+        typed = false;
+        continue;
+      }
+      Type t = types_.resolveAnnot(*k->kids[1]);
+      if (!t)
+        return std::nullopt;
+      in.push_back(t);
+    }
+    if (typed && ret && !ret->kids.empty() &&
+        ret->kids[0]->kind == NodeKind::Annot) {
+      Type r = types_.resolveAnnot(*ret->kids[0]);
+      if (!r)
+        return std::nullopt;
+      if (!isUnit(r))
+        out.push_back(r);
+      c.type = mlir::FunctionType::get(&ctx_, in, out);
+    }
+    return c;
+  }
+
+  // Whether a borrowed parameter of type `want` takes the argument: one
+  // of the same function type, or a lambda of as many parameters whose
+  // types are not written; a stored reference of the same function type;
+  // or a borrowed reference of the same arrow.
+  bool takesBorrowed(Type want, const std::optional<Callable> &c,
+                     const std::optional<TV> &e) {
+    auto rt = mlir::cast<RecordType>(want);
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    auto own = mlir::FunctionType::get(&ctx_, code.getInputs().drop_front(),
+                                       code.getResults());
+    if (c)
+      return c->type ? c->type == own : c->arity == own.getNumInputs();
+    if (!e)
+      return false;
+    if (e->type == want || e->type == own)
+      return true;
+    if (std::optional<std::string> field = arrowField(e->type))
+      return mlir::cast<RecordType>(e->type).getFieldTypes()[0] == own;
+    return false;
   }
 
   // Whether `coerce` accepts a value of type `from` where `to` is wanted.
@@ -12223,9 +12548,29 @@ class Gen {
     // pointer (ADR 0071, step 3): C calls back through it, or gives one.
     if (arrowField(t))
       return true;
+    // An `option` of one is C's nullable function pointer.
+    if (oneAddressTag(t))
+      return true;
     if (mlir::isa<ArrayType, SliceType>(t))
       return mlir::isa<IntType>(elementType(t)) || isFloat(elementType(t));
     return false;
+  }
+
+  // The payload of the constructor that holds the reference in an
+  // `option` of one, from the variant down to the reference: each record
+  // type and the name of its one field.
+  std::vector<std::pair<Type, std::string>> oneAddressPath(Type t) {
+    std::vector<std::pair<Type, std::string>> path;
+    unsigned some = *oneAddressTag(t);
+    for (const sema::Ctor *c : types_.ctorsOf(t))
+      if (c->tag == some)
+        path.push_back({t, c->name});
+    Type leaf = mlir::cast<RecordType>(t).getFieldTypes()[1];
+    while (auto r = mlir::dyn_cast<RecordType>(leaf)) {
+      path.push_back({r, r.getFieldNames()[0].str()});
+      leaf = r.getFieldTypes()[0];
+    }
+    return path;
   }
 
   // A C variadic function's arguments after its named ones are promoted
@@ -12286,12 +12631,12 @@ class Gen {
                                 p.name + "' has type " + typeName(p.type));
         return std::nullopt;
       }
-    if (!sig.result ||
-        !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
-          isBool(sig.result) || isFloat(sig.result) || arrowField(sig.result)))
+    if (!sig.result || !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
+                         isBool(sig.result) || isFloat(sig.result) ||
+                         arrowField(sig.result) || oneAddressTag(sig.result)))
       return fail(body, "a foreign function returns unit, an integer, a "
-                        "float, a bool or a function reference of a distinct "
-                        "arrow type for now");
+                        "float, a bool, a function reference of a distinct "
+                        "arrow type or an 'option' of one for now");
     if (variadic_ && !checkVariadic(sig))
       return std::nullopt;
     if (deref_ && !mlir::isa<IntType>(sig.result))
@@ -12303,6 +12648,11 @@ class Gen {
     auto raw = [&](Type t) -> Type {
       if (arrowField(t))
         return mlir::cast<RecordType>(t).getFieldTypes()[0];
+      if (oneAddressTag(t)) {
+        auto [last, field] = oneAddressPath(t).back();
+        auto lr = mlir::cast<RecordType>(last);
+        return lr.getFieldTypes()[*lr.fieldIndex(field)];
+      }
       return t;
     };
     llvm::SmallVector<Type> results;
@@ -12310,8 +12660,22 @@ class Gen {
       results.push_back(raw(sig.result));
     llvm::SmallVector<Value> args;
     for (Value a : entry->getArguments()) {
-      if (std::optional<std::string> f = arrowField(a.getType()))
-        a = create<FieldOp>(l, raw(a.getType()), a, b_.getStringAttr(*f));
+      Type t = a.getType();
+      if (std::optional<std::string> f = arrowField(t))
+        a = create<FieldOp>(l, raw(t), a, b_.getStringAttr(*f));
+      if (std::optional<unsigned> some = oneAddressTag(t)) {
+        auto rt = mlir::cast<RecordType>(t);
+        Value tag = create<FieldOp>(l, rt.getFieldTypes()[0], a,
+                                    b_.getStringAttr("tag"));
+        Value ref = a;
+        for (auto &[rec, field] : oneAddressPath(t)) {
+          auto r = mlir::cast<RecordType>(rec);
+          ref = create<FieldOp>(l, r.getFieldTypes()[*r.fieldIndex(field)], ref,
+                                b_.getStringAttr(field));
+        }
+        a = create<ToOneAddressOp>(l, raw(t), tag, ref,
+                                   b_.getI64IntegerAttr(*some));
+      }
       args.push_back(a);
     }
     auto op = create<ForeignOp>(l, results, b_.getStringAttr(symbol), args);
@@ -12325,6 +12689,22 @@ class Gen {
           create<RecordOp>(l, sig.result, mlir::ValueRange{op.getResult(0)})
               .getResult(),
           sig.result};
+    // C's nullable function pointer: the tag says whether it is `NULL`,
+    // and the reference is the address, which nothing reads when it is.
+    if (std::optional<unsigned> some = oneAddressTag(sig.result)) {
+      auto rt = mlir::cast<RecordType>(sig.result);
+      Value tag = create<FromOneAddressOp>(
+          l, rt.getFieldTypes()[0], op.getResult(0),
+          b_.getI64IntegerAttr(*some), b_.getI64IntegerAttr(1 - *some));
+      std::vector<std::pair<Type, std::string>> path =
+          oneAddressPath(sig.result);
+      Value v = op.getResult(0);
+      for (size_t k = path.size(); k-- > 1;)
+        v = create<RecordOp>(l, path[k].first, mlir::ValueRange{v}).getResult();
+      return TV{
+          create<RecordOp>(l, sig.result, mlir::ValueRange{tag, v}).getResult(),
+          sig.result};
+    }
     return TV{op.getResult(0), sig.result};
   }
 
@@ -15272,11 +15652,14 @@ class Gen {
       }
       Type t = types_.resolve(*d->kids[1]);
       // A fixed array travels as its first element's address, as C passes
-      // `const T *`.
+      // `const T *`, and a slice as that address and its length.
       auto array = mlir::dyn_cast_or_null<ArrayType>(t);
-      if (!scalar(t) && !(array && scalar(array.getElementType()))) {
-        fail(*d, "a stored function reference takes integers, bools, floats "
-                 "and fixed arrays of them for now (ADR 0071)");
+      auto slice = mlir::dyn_cast_or_null<SliceType>(t);
+      if (!scalar(t) && !(array && scalar(array.getElementType())) &&
+          !(slice && scalar(slice.getElementType()))) {
+        fail(*d, "a stored function reference takes integers, bools, "
+                 "floats, and fixed arrays and slices of them, for now "
+                 "(ADR 0071)");
         return {};
       }
       inputs.push_back(t);
@@ -15554,11 +15937,10 @@ class Gen {
   // A generated function that the verifier and callers see only by its
   // contract, `arrow`'s, and whose first parameter, `first`, has the type
   // `firstType`. With `env`, the second parameter is `pia$env : usize`.
-  std::optional<std::string> arrowFunction(const std::string &symbol,
-                                           const Arrow &arrow, NodePtr call,
-                                           const std::string &first,
-                                           Type firstType, bool env,
-                                           syntax::SourceLoc at, bool proxy) {
+  std::optional<std::string>
+  arrowFunction(const std::string &symbol, const Arrow &arrow, NodePtr call,
+                const std::string &first, Type firstType, bool env,
+                syntax::SourceLoc at, bool proxy, Node *argsTo = nullptr) {
     if (sigs_.count(symbol))
       return symbol;
     auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
@@ -15572,7 +15954,8 @@ class Gen {
       Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
       p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
     }
-    arrowParams(arrow, *params, *call, at);
+    // The arguments go to `call`, or to the call inside it at `argsTo`.
+    arrowParams(arrow, *params, argsTo ? *argsTo : *call, at);
     item->add(retAnnotNode(annotOf(*arrow.result, at), at));
     Node *cs = item->add(syntax::makeNode(NodeKind::Contracts, at));
     arrowContracts(arrow, NodeKind::Requires, {}, *cs);
@@ -15642,10 +16025,23 @@ class Gen {
       if (BindingPtr b = lookup(a.text)) {
         if (b->type == t)
           return genExpr(a, t);
+        if (mlir::isa<mlir::FunctionType>(b->type) && b->arrowType)
+          return genStoredAsBorrowed(a, b->value, b->name, *b->arrowType, rt,
+                                     arrow, what);
+        // `let h : mutable op = op succ`: a distinct arrow type's record.
+        if (std::optional<std::string> field = arrowField(b->type)) {
+          auto br = mlir::cast<RecordType>(b->type);
+          Value v =
+              create<FieldOp>(loc(a), br.getFieldTypes()[0], b->value, *field)
+                  .getResult();
+          return genStoredAsBorrowed(
+              a, v, br.getName().str() + "." + *field,
+              *types_.fieldArrow(br.getName().str(), *field), rt, arrow, what);
+        }
         return fail(a, what + " is a borrowed function reference: pass a "
-                              "function's name, a lambda, or a borrowed "
-                              "reference of the same arrow; passing a stored "
-                              "reference comes later (ADR 0071)");
+                              "function's name, a lambda, a function "
+                              "reference, or a borrowed reference of the "
+                              "same arrow (ADR 0071)");
       }
     const Node *fn = &a;
     // `op succ`, of the distinct arrow type, names the function too; it
@@ -15658,6 +16054,7 @@ class Gen {
     std::optional<std::string> target;
     Type closureType;
     const Node *closureValue = nullptr;
+    std::vector<std::pair<std::string, BindingPtr>> refs;
     if (fn->kind == NodeKind::Lambda) {
       std::optional<Captures> caps = capturesOf(*fn);
       if (!caps)
@@ -15665,18 +16062,13 @@ class Gen {
       if (caps->empty()) {
         target = liftLambda(*fn, &arrow, {}, what);
       } else {
-        if (effectful(*caps))
-          return fail(*fn, "this lambda writes a captured variable, and a "
-                           "borrowed reference to one comes later (ADR "
-                           "0071, step 4); pass it to a parameter written "
-                           "'(" +
-                               sig.params[i].name + " : inout t -> unit)'");
         std::optional<Closure> c = closureOf(*fn, &arrow, {}, what, *caps);
         if (!c)
           return std::nullopt;
         target = c->apply;
         closureType = c->type;
         closureValue = c->value;
+        refs = c->refs;
       }
     } else if (fn->kind == NodeKind::Name && fn->flags.empty() &&
                !overloadSet(fn->text).empty()) {
@@ -15692,17 +16084,74 @@ class Gen {
     syntax::SourceLoc at = a.loc;
     auto call = syntax::makeNode(NodeKind::Apply, at);
     call->add(syntax::makeNode(NodeKind::Name, at, *target));
+    Node *callNode = call.get();
+    std::optional<std::string> unpack;
     if (closureType) {
-      std::optional<std::string> unpack = closureUnpack(closureType, at);
+      unpack = closureUnpack(closureType, at);
       if (!unpack)
         return std::nullopt;
-      Node *read = call->add(syntax::makeNode(NodeKind::Apply, at));
-      read->add(syntax::makeNode(NodeKind::Name, at, *unpack));
-      read->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+      if (refs.empty()) {
+        Node *read = call->add(syntax::makeNode(NodeKind::Apply, at));
+        read->add(syntax::makeNode(NodeKind::Name, at, *unpack));
+        read->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+      } else {
+        call->add(syntax::makeNode(NodeKind::Name, at, "pia$closure"));
+      }
+    }
+    // A lambda that writes what it captures takes its closure `inout`:
+    //   let pia$closure : mutable c = unpack[c] pia$env in
+    //   let pia$result = apply[c] pia$closure x in
+    //   store[c] pia$env pia$closure; pia$result
+    // so its maker reads the writes back after the call.
+    if (!refs.empty()) {
+      std::optional<std::string> store = closureStore(closureType, at);
+      if (!store)
+        return std::nullopt;
+      auto letIn = [&](const std::string &name, NodePtr annot, NodePtr value,
+                       NodePtr body) {
+        auto let = syntax::makeNode(NodeKind::LetIn, at, name);
+        let->add(syntax::makeNode(NodeKind::Params, at));
+        let->add(annot ? std::move(annot)
+                       : syntax::makeNode(NodeKind::None, at));
+        let->add(syntax::makeNode(NodeKind::Contracts, at));
+        let->add(std::move(value));
+        let->add(std::move(body));
+        return let;
+      };
+      auto apply2 = [&](const std::string &f, std::vector<std::string> args) {
+        auto n = syntax::makeNode(NodeKind::Apply, at);
+        n->add(syntax::makeNode(NodeKind::Name, at, f));
+        for (const std::string &x : args)
+          n->add(syntax::makeNode(NodeKind::Name, at, x));
+        return n;
+      };
+      NodePtr annot = retAnnotNode(
+          annotOf(*syntax::makeNode(
+                      NodeKind::TypeName, at,
+                      mlir::cast<RecordType>(closureType).getName().str()),
+                  at),
+          at);
+      annot->kids[0]->kids[0]->text = "mutable";
+      NodePtr result = syntax::makeNode(NodeKind::Sequence, at);
+      if (arrow.result->kind == NodeKind::UnitType ||
+          (arrow.result->kind == NodeKind::TypeName &&
+           arrow.result->text == "unit")) {
+        // A call that returns unit is a statement.
+        result->add(std::move(call));
+        result->add(apply2(*store, {"pia$env", "pia$closure"}));
+      } else {
+        NodePtr stored = syntax::makeNode(NodeKind::Sequence, at);
+        stored->add(apply2(*store, {"pia$env", "pia$closure"}));
+        stored->add(syntax::makeNode(NodeKind::Name, at, "pia$result"));
+        result =
+            letIn("pia$result", nullptr, std::move(call), std::move(stored));
+      }
+      call = letIn("pia$closure", std::move(annot),
+                   apply2(*unpack, {"pia$env"}), std::move(result));
     }
     std::optional<std::string> adapter =
         arrowFunction(*target + "$" + rt.getName().str(), arrow,
-                      std::move(call), "", Type(), true, at, false);
+                      std::move(call), "", Type(), true, at, false, callNode);
     if (!adapter)
       return std::nullopt;
     Location l = loc(a);
@@ -15716,12 +16165,86 @@ class Gen {
       if (!v)
         return v;
       env = create<ClosureEnvOp>(l, usize, mlir::ValueRange{v->value});
+      if (!refs.empty())
+        borrowedWrites_.push_back({env, closureType, *unpack, refs});
     } else {
       env = create<ConstantOp>(
           l, usize,
           b_.getIntegerAttr(b_.getIntegerType(kWidth), llvm::APInt(kWidth, 0)));
     }
     return TV{create<RecordOp>(l, t, mlir::ValueRange{c, env}).getResult(), t};
+  }
+
+  // A stored function reference passed for a borrowed one: its address
+  // is the borrowed reference's second word, and its code an adapter with
+  // the borrowed arrow's contract that calls through the stored reference,
+  // whose own arrow's contract the adapter is checked against.
+  R genStoredAsBorrowed(const Node &a, Value ref, const std::string &name,
+                        const Node &arrowNode, RecordType rt,
+                        const Arrow &arrow, const std::string &what) {
+    if (contract_ || ghost_)
+      return fail(a, "a function reference is code, not part of a contract");
+    auto ft = mlir::cast<mlir::FunctionType>(ref.getType());
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    auto spell = [&](llvm::ArrayRef<Type> in, llvm::ArrayRef<Type> out) {
+      std::string s;
+      for (Type t : in)
+        s += typeName(t) + " -> ";
+      return s + (out.empty() ? "unit" : typeName(out[0]));
+    };
+    if (code.getInputs().drop_front() != ft.getInputs() ||
+        code.getResults() != ft.getResults())
+      return fail(
+          a, "'" + a.text + "' is a function reference of type '" +
+                 spell(ft.getInputs(), ft.getResults()) + "', but " + what +
+                 " takes '" +
+                 spell(code.getInputs().drop_front(), code.getResults()) + "'");
+    std::optional<std::string> proxy =
+        referenceProxy(name, arrowOf(arrowNode), ft, arrowNode);
+    if (!proxy)
+      return std::nullopt;
+    syntax::SourceLoc at = a.loc;
+    std::string symbol = *proxy + "$" + rt.getName().str();
+    if (!sigs_.count(symbol)) {
+      // The body is made by genEnvReferenceCall; the arguments' names go
+      // nowhere.
+      auto body = syntax::makeNode(NodeKind::Unit, at);
+      auto names = syntax::makeNode(NodeKind::Apply, at);
+      std::optional<std::string> adapter =
+          arrowFunction(symbol, arrow, std::move(body), "", Type(), true, at,
+                        false, names.get());
+      if (!adapter)
+        return std::nullopt;
+      envReferences_[symbol] = {*proxy, ft};
+    }
+    Location l = loc(a);
+    Value c = create<mlir::func::ConstantOp>(
+        l, code, mlir::FlatSymbolRefAttr::get(&ctx_, symbol));
+    Value env = create<ReferenceEnvOp>(l, rt.getFieldTypes()[1], ref);
+    return TV{create<RecordOp>(l, rt, mlir::ValueRange{c, env}).getResult(),
+              rt};
+  }
+
+  // The body of that adapter: the call through the stored reference.
+  R genEnvReferenceCall(const Node &body, const sema::FuncSig &sig,
+                        Block *entry) {
+    auto &[proxy, ft] = envReferences_.at(sig.name);
+    Location l = loc(body);
+    Value ref = create<EnvReferenceOp>(l, ft, entry->getArgument(0));
+    syntax::SourceLoc at = body.loc;
+    auto call = syntax::makeNode(NodeKind::Apply, at);
+    call->add(syntax::makeNode(NodeKind::Name, at, proxy));
+    Node *self =
+        call->add(syntax::makeNode(NodeKind::Name, at, "pia$reference"));
+    referenceSelf_.insert(self);
+    std::vector<const Node *> all{self};
+    for (size_t i = 1; i < sig.params.size(); ++i)
+      all.push_back(
+          call->add(syntax::makeNode(NodeKind::Name, at, sig.params[i].name)));
+    std::vector<std::optional<TV>> early(all.size());
+    early[0] = TV{ref, ft};
+    const Node &n = *keep(std::move(call));
+    return genCall(n, sigs_.at(proxy), all, &early);
   }
 
   // The function that reads a closure of `closureType` at an address,
@@ -15761,6 +16284,46 @@ class Gen {
     auto op = create<ClosureUnpackOp>(loc(body), mlir::TypeRange{sig.result},
                                       entry->getArgument(0));
     return TV{op->getResult(0), sig.result};
+  }
+
+  // The function that stores a closure of `closureType` back at its
+  // address, `pia.closure_store`: a proxy too, after a lambda that writes
+  // what it captures.
+  std::optional<std::string> closureStore(Type closureType,
+                                          syntax::SourceLoc at) {
+    auto rt = mlir::cast<RecordType>(closureType);
+    std::string symbol = "store[" + rt.getName().str() + "]";
+    if (sigs_.count(symbol))
+      return symbol;
+    auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
+    Node *params = item->add(syntax::makeNode(NodeKind::Params, at));
+    Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
+    p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
+    Node *c = params->add(syntax::makeNode(NodeKind::Param, at, "pia$closure"));
+    c->add(annotOf(
+        *syntax::makeNode(NodeKind::TypeName, at, rt.getName().str()), at));
+    item->add(retAnnotNode(
+        annotOf(*syntax::makeNode(NodeKind::TypeName, at, "unit"), at), at));
+    item->add(syntax::makeNode(NodeKind::Contracts, at));
+    item->add(syntax::makeNode(NodeKind::Unit, at));
+    sema::FuncSig sig;
+    sig.name = symbol;
+    sig.item = item.get();
+    synthesized_.push_back(std::move(item));
+    if (!sema::resolveSignature(sig, types_, diags_))
+      return std::nullopt;
+    sigs_.emplace(symbol, std::move(sig));
+    overloads_[symbol].push_back(symbol);
+    pendingInstances_.push_back(symbol);
+    proxies_.insert(symbol);
+    closureStores_.insert(symbol);
+    return symbol;
+  }
+
+  R genClosureStore(const Node &body, Block *entry) {
+    create<ClosureStoreOp>(loc(body), entry->getArgument(0),
+                           mlir::ValueRange{entry->getArgument(1)});
+    return TV{Value(), unitType()};
   }
 
   // `h x` through a mutable function reference: a call of its proxy, or,
@@ -16149,7 +16712,21 @@ class Gen {
   std::set<std::string> proxies_;
   // The functions whose body reads a closure at an address, for borrowed
   // references (ADR 0071, section 4).
-  std::set<std::string> closureUnpacks_;
+  std::set<std::string> closureUnpacks_, closureStores_;
+  // The adapters that call through a stored reference passed for a
+  // borrowed one: the stored reference's proxy and function type.
+  std::map<std::string, std::pair<std::string, mlir::FunctionType>>
+      envReferences_;
+  // The lambdas passed for borrowed references in the call being made
+  // that write what they capture: the closure's address, its type, the
+  // function that reads it, and the variables it writes.
+  struct BorrowedWrite {
+    Value env;
+    Type closureType;
+    std::string unpack;
+    std::vector<std::pair<std::string, BindingPtr>> refs;
+  };
+  std::vector<BorrowedWrite> borrowedWrites_;
   std::map<const void *, std::string> placeholders_; // by function type
   // The reference a call through it passes to its proxy (ADR 0071).
   std::set<const Node *> referenceSelf_;

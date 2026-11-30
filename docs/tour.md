@@ -183,6 +183,8 @@ let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
 
 A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. A loop keeps a running vector in a small array, as `tests/std/Inputs/simd_kernels.pia`'s dot product does: each step loads the `[f32; 4]` of partial sums, `fma`s it and stores it back, and LLVM keeps it in one register, because the verifier cannot yet carry a `simd` value round a loop. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
 
+The same holds for many vectors at once. [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is a tiled matrix multiply written by a metaprogram, whose 16 accumulators are one `[f32; 64]` that each step loads from and stores to at a constant offset: a 4 by 16 tile whose inner loop on arm64 is 16 `fmla.4s`, equal bit for bit to the chain of `fmaf` calls it spells out. It puts each `load`, `fma` and `store` in a small function of its own, which keeps `store`'s quantified postconditions out of each other's proofs.
+
 ```ocaml
 let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
   requires len xs = len ys
@@ -297,6 +299,21 @@ let swap (xs : borrowed inout mutable [u8; 2]) : unit
 ```
 
 `old e` in a postcondition is the value of `e` when the function was called.
+
+A buffer a function may write shares no storage with any other buffer it is given. The function is proved as if each parameter were its own buffer, so every call proves it: two views of one buffer must overlap in no element, and passing the same buffer twice is a failed goal. Codegen relies on it too, and tells LLVM the buffers do not alias, so a loop over them vectorises with no run-time overlap check:
+
+```ocaml
+let add_into (src : [u8]) (dst : inout mutable [u8]) : unit
+  requires len src = len dst
+= for i in 0 .. len dst
+    invariant len dst = len src
+  do dst.[i] <- dst.[i] +| src.[i] done
+
+(* proved: [0, 4) and [4, 8) do not overlap. `add_into xs xs` fails. *)
+let fold_halves (xs : inout mutable [u8]) : unit
+  requires len xs = 8
+= add_into xs.[0 .. 4] xs.[4 .. 8]
+```
 
 ## Records
 
@@ -910,7 +927,7 @@ let first_below (xs : [u8]) (lim : u8) : usize
   find xs b
 ```
 
-A lambda lists what it **captures**, in brackets after `let`, and says how: a bare name is **copied** when the lambda is made, `borrowed x` is a shared read-only loan, and `inout x` is an exclusive loan the lambda may write. A local the body uses but does not list is an error that suggests the three forms. While the lambda is live, a borrowed variable cannot be written, and a referenced one cannot be touched at all; its writes are seen after the lambda's last use. A lambda with an `inout` capture has an effect, so it is never called in a contract, and it can be passed only for a parameter whose function type is written `(f : inout t -> unit)`. Each lambda has its own type, a record of its captures that meets `Function`, so passing one costs what passing its captures does, and its body is still known at the call:
+A lambda lists what it **captures**, in brackets after `let`, and says how: a bare name is **copied** when the lambda is made, `borrowed x` is a shared read-only loan, and `inout x` is an exclusive loan the lambda may write. A local the body uses but does not list is an error that suggests the three forms. While the lambda is live, a borrowed variable cannot be written, and a referenced one cannot be touched at all; its writes are seen after the lambda's last use. A lambda with an `inout` capture has an effect, so it is never called in a contract, and it can be passed only for a parameter whose function type is written `(f : inout t -> unit)`, or for a `borrowed` reference (see below). Each lambda has its own type, a record of its captures that meets `Function`, so passing one costs what passing its captures does, and its body is still known at the call:
 
 ```ocaml
 let find (xs : [u8]) (p : u8 -> bool) : usize
@@ -1082,9 +1099,38 @@ let captured (y : u8) (k : u8) : u8 requires y < 100 ensures result > y =
              if x < k then x + 2 else x + 1) y
 ```
 
-A borrowed reference lasts only for the call it is passed to, so it can be called and passed on to another `borrowed` parameter of the same arrow, but not stored. A lambda that writes what it captures, and a stored reference passed for a borrowed one, come later.
+A borrowed reference lasts only for the call it is passed to, so it can be called and passed on to another `borrowed` parameter of the same arrow, but not stored. It may hold a lambda that writes what it captures. The arrow cannot say how often the callee calls it, so after the call the variables it writes are any values of their types, and the caller checks what it needs:
 
-A stored reference takes integers, bools, floats and fixed arrays of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator. Copies of a mutable reference into a local, and references whose parameters are slices, come later.
+```ocaml
+let twice (f : borrowed (u8 -> unit)) (y : u8) : unit =
+  f y;
+  f y
+
+let counted (y : u8) : u32 =
+  let n : mutable u32 = 0 in
+  twice (let [inout n] (x : u8) : unit => if n < 1000 then n <- n + 1) y;
+  n
+```
+
+In an overload set, a borrowed parameter takes a function's name or a lambda whose parameter and result types are its arrow's, so `apply_to` may have one overload taking `borrowed (u8 -> u8)` and another taking `borrowed (u16 -> u16)`; a lambda whose types are not written fits any arrow of as many parameters. A stored reference may be passed for a borrowed one of the same function type. Its address is the second word, and it is checked against the borrowed arrow where it is passed, so its own arrow's contract must give that one's:
+
+```ocaml
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+
+let call_op (f : borrowed op) (y : u8) : u8
+  requires y < 100 ensures result > y
+= f y
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+let add2 (x : u8) : u8 requires x < 200 ensures result = x + 2 = (x + 2)
+
+let chosen (y : u8) (pick : bool) : u8 requires y < 100 ensures result > y =
+  let h : mutable op = op succ in
+  (if pick then h <- op add2);
+  call_op h y
+```
+
+A stored reference takes integers, bools, floats, and fixed arrays and slices of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None`, which an export and an `extern` alike take and return ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator, and a slice parameter is that pointer and its length. Copies of a mutable reference into a local come later.
 
 ## Parallel loops
 

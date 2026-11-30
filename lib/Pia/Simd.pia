@@ -233,11 +233,11 @@ let over (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
   do l.[i] <- a.lanes.[i] / b.lanes.[i] done;
   { lanes = l }
 
-(** Lane-wise `a * b + c`, rounded once: `math.fma`. The body is the same
-    multiply and add under ADR 0012's licence to contract them, so a lane
-    is unknown to the prover, as a licensed scalar operation's is. *)
+(** Lane-wise `a * b + c`, rounded once: `math.fma`. The body, which
+    `--lower=off` compiles, multiplies and adds with a rounding each, so it
+    is the same on every target; its lanes are unknown to the prover, which
+    knows only what the lowering does not change. *)
 let fma (t : type where Float t) (a : simd t k) (b : simd t k) (c : simd t k) : simd t k
-  @fp(contract)
   @lower("$result = math.fma $a, $b, $c : $result.type")
 = let l : mutable [t; k] = c.lanes in
   for i in 0 .. k do l.[i] <- a.lanes.[i] * b.lanes.[i] + c.lanes.[i] done;

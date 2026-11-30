@@ -3,7 +3,11 @@
    instance, which calls through the reference's code with its closure's
    address. A lambda that captures is stored in its maker's frame for the
    call, a scalar and a borrowed buffer alike, and one that captures
-   nothing passes 0.
+   nothing passes 0. A lambda that writes what it captures stores its
+   closure back, and its maker reads the captured variables from it. A
+   stored reference passes its address, and the code calls through it.
+   An overload set chooses a borrowed parameter by the argument's
+   parameter and result types.
 // RUN: piac --emit=llvm -O0 %s | FileCheck %s
 *)
 
@@ -16,6 +20,12 @@
    CHECK: call i8 @call_op(
    CHECK-LABEL: define {{.*}}@"__pia$FnBorrowed$total"(
    CHECK: alloca [3 x i64]
+   CHECK-LABEL: define {{.*}}@"__pia$FnBorrowed$counted"(
+   CHECK: alloca [1 x i64]
+   CHECK: call void @twice(
+   CHECK: call i32 @"unpack[lambda@
+   CHECK-LABEL: define {{.*}}@"__pia$FnBorrowed$stored_bare"(
+   CHECK: call i8 @call_bare({{.*}}, i64 ptrtoint (ptr @"third@
    CHECK-LABEL: define internal i8 @"borrowed#op@call"(ptr %0, i64 %1, i8 %2)
    CHECK: call i32 %0(i64 %1, i32
 *)
@@ -27,6 +37,15 @@ interface Run @abi(c) = sig
   let m5 : (y : u8) -> (k : u8) -> u8
   let m6 : (y : u8) -> (k : u8) -> u8
   let total : (xs : [u8]) -> (k : u8) -> u32
+  let counted : (y : u8) -> u32
+  let summed : (xs : [u8]) -> u32
+  let fill : (buf : borrowed inout mutable [u8]) -> (v : u8) -> unit
+  let stored : (y : u8) -> (pick : bool) -> u8
+  let stored_bare : (y : u8) -> u8
+  let over8 : (y : u8) -> u8
+  let over16 : (y : u16) -> u16
+  let over_named : (y : u8) -> u8
+  let over_value : (y : u8) -> u8
 end
 
 let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = x + 1
@@ -59,3 +78,56 @@ let widen (x : u8) : u32 = x
 let total (xs : [u8]) (k : u8) : u32 =
   sum_with (let [borrowed xs, k] (i : usize) : u32 =>
               if i < len xs then widen xs.[i] + widen k else 0) (len xs)
+
+(* Lambdas that write what they capture: a counter, a sum, and a buffer's
+   elements. *)
+let twice (f : borrowed (u8 -> unit)) (y : u8) : unit =
+  f y;
+  f y
+let counted (y : u8) : u32 =
+  let n : mutable u32 = 0 in
+  twice (let [inout n] (x : u8) : unit => if n < 1000 then n <- n + 1) y;
+  n
+
+let each_of (f : borrowed (u8 -> u8)) (xs : [u8]) : unit =
+  let i : mutable usize = 0 in
+  while i < len xs invariant i <= len xs decreases len xs - i do
+    let v = f xs.[i] in
+    i <- i + 1
+  done
+let summed (xs : [u8]) : u32 =
+  let t : mutable u32 = 0 in
+  each_of (let [inout t] (x : u8) : u8 =>
+             (if t < 1000000 then t <- t + widen x); x) xs;
+  t
+
+let set_at (f : borrowed (usize -> unit)) (n : usize) : unit =
+  let i : mutable usize = 0 in
+  while i < n invariant i <= n decreases n - i do
+    f i;
+    i <- i + 1
+  done
+let fill (buf : borrowed inout mutable [u8]) (v : u8) : unit =
+  set_at (let [inout buf, v] (i : usize) : unit =>
+            if i < len buf then buf.[i] <- v) (len buf)
+
+(* Stored references passed for borrowed ones. *)
+let add2 (x : u8) : u8 requires x < 200 ensures result = x + 2 = x + 2
+let stored (y : u8) (pick : bool) : u8 =
+  let h : mutable op = op succ in
+  (if pick then h <- op add2);
+  if y < 100 then call_op h y else 0
+let third (x : u8) : u8 = x / 3
+let stored_bare (y : u8) : u8 =
+  let h : mutable (u8 -> u8) = third in
+  call_bare h y
+
+(* An overload set with borrowed parameters of two function types, and
+   one that takes a value. *)
+let apply_to (f : borrowed (u8 -> u8)) (y : u8) : u8 = f y
+let apply_to (f : borrowed (u16 -> u16)) (y : u16) : u16 = f y
+let apply_to (x : u8) (y : u8) : u8 = if x < y then x else y
+let over8 (y : u8) : u8 = apply_to (let (x : u8) : u8 => x / 2) y
+let over16 (y : u16) : u16 = apply_to (let (x : u16) : u16 => x / 2) y
+let over_named (y : u8) : u8 = apply_to third y
+let over_value (y : u8) : u8 = apply_to 7 y

@@ -1000,10 +1000,12 @@ int compile(mlir::ModuleOp module, const std::string &mode,
                  "--allow-unproved=<file:line[:col]>\n";
     return 1;
   }
-  if (allowed > 0)
+  if (allowed > 0) {
     std::cerr << "piac: warning: " << obligations(allowed)
               << " not proved, accepted by --allow-unproved; see "
                  "piac --verify\n";
+    pia::codegen::markUnprovedAccepted(module);
+  }
 
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs

@@ -1,0 +1,112 @@
+(* The tiled matrix multiply of docs/design.md on vector registers (#616):
+   the metaprogram of tiled_matmul.pia with each tile row held as
+   `tn / lanes` vectors of `Pia.Simd`'s `simd f32 lanes` (ADR 0087) and
+   each step one `fma`. `tiled_matmul_simd name tm tn lanes` writes six
+   functions per instance. The accumulators are a `[f32; tm * tn]` on the
+   stack that every step loads from and stores to at a constant offset, so
+   LLVM keeps the whole tile in registers: a simd value cannot be a loop's
+   mutable yet. `_step` is one load, fma and store, and `_put1` one store
+   into `c`, so each of `Pia.Simd.store`'s quantified postconditions is
+   used in a context of its own. `_put_row` stores a row from its base, so
+   the one nonlinear bound, `(r0 + i) * n + n <= m * n`, is proved once a
+   row, in `_put`.
+
+   The order of the sum is the source's, and `fma` rounds once, so the
+   kernel equals the chain `acc = fmaf(a[i][p], b[p][j], acc)` bit for
+   bit, with no licence: tiled_matmul_simd_test.c checks that, and prints
+   its time beside the scalar-register tile's. On arm64 the inner loop is
+   16 `fmla.4s` with no load or store of an accumulator. Four lanes are a
+   type on x86-64-v3 too, where the 16 accumulators and the operands are
+   more than its 16 registers; a width chosen by the target waits for
+   target values in a metaprogram. An integer instance waits for integer
+   lane arithmetic in Pia.Simd.
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Simd.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+// RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --iface-path=%t %s | FileCheck --check-prefix=NEON %s
+// RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --iface-path=%t %s | grep -c fmla.4s | FileCheck --check-prefix=FMAS %s
+// RUN: piac --emit=asm -O2 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --iface-path=%t %s | FileCheck --check-prefix=AVX %s
+// CHECK: 143 proved, 0 failed, 0 skipped
+
+   The inner loop: from its first fma to its branch nothing touches the
+   stack and nothing is called, and the kernel and its C wrapper have 16
+   fmas each.
+// NEON-LABEL: {{^}}_sgemm_4x16:
+// NEON: fmla.4s
+// NEON-NOT: {{sp|bl}}
+// NEON: b.ne
+// FMAS: 32
+
+// AVX-LABEL: {{^}}sgemm_4x16:
+// AVX-COUNT-16: vfmadd{{[0-9]+}}ps
+*)
+module TiledMatmulSimd : Kernels
+
+import Pia.Simd.Vectors as V
+
+(* What tiled_matmul_simd_test.c calls, by its C name (ADR 0039). *)
+interface Kernels @abi(c) = sig
+  let sgemm_4x16 : (m : usize) -> (n : usize) -> (k : usize) -> (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> unit
+    requires m <= 4096 && n <= 4096 && k <= 4096
+    requires len a = m * k && len b = k * n && len c = m * n
+    requires m % 4 = 0 && n % 16 = 0
+end
+
+(* `tiled_matmul_simd name tm tn lanes`: a kernel `name` over row-major
+   buffers of f32 whose tile is `tm` rows of `tn / lanes` vectors. *)
+let meta tiled_matmul_simd (name : string) (tm : int) (tn : int) (w : int) : list =
+  let cols = tn / w in
+  let cells = tm * tn in
+  let row = let (i) => concat "a_" i in
+  let put1 = concat name "_put1" in
+  let step = concat name "_step" in
+  let put_row = concat name "_put_row" in
+  let put = concat name "_put" in
+  let tile = concat name "_tile" in
+  let row_stores = fold (let (s) (j) =>
+      `( $s; $put1 $!acc ($!off + $(j * w)) $!c ($!base + $!j0 + $(j * w)) ))
+    `( () ) (range cols) in
+  let stores = fold (let (s) (i) =>
+      `( $s; $put_row $!n $!j0 $!acc $(i * tn) $!c (($!r0 + $i) * $!n) ))
+    `( () ) (range tm) in
+  let steps = fold (let (s) (i) =>
+      let inner = fold (let (t) (j) =>
+          `( $t; $step $!av $!bp ($!j0 + $(j * w)) $!acc $(i * tn + j * w) ))
+        `( () ) (range cols) in
+      `( $s; (let $!av : V.simd f32 $w = V.splat $(row i).[$!p] in $inner) ))
+    `( () ) (range tm) in
+  let loop = `( for $!p in 0..$!k do let $!bp = $!b.[$!p * $!n .. $!p * $!n + $!n] in $steps done ) in
+  let tbody = fold (let (r) (i) => let ri = row i in `( let $ri = $!a.[($!r0 + $i) * $!k .. ($!r0 + $i) * $!k + $!k] in $r )) loop (reverse (range tm)) in
+  [ `( let $put1 ($!acc : [f32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [f32]) ($!i : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         ensures len $!c = old (len $!c)
+       = let $!v : V.simd f32 $w = V.load $!acc $!off in V.store $!c $!i $!v );
+    `( let $step ($!av : V.simd f32 $w) ($!bp : [f32]) ($!j : usize) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && $!j <= len $!bp && $w <= len $!bp - $!j
+       = let $!bv : V.simd f32 $w = V.load $!bp $!j in
+         let $!s : V.simd f32 $w = V.load $!acc $!off in
+         V.store $!acc $!off (V.fma $!av $!bv $!s) );
+    `( let $put_row ($!n : usize) ($!j0 : usize) ($!acc : [f32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [f32]) ($!base : usize) : unit
+         requires $!off + $tn <= $cells && $!j0 + $tn <= $!n && len $!c <= 16'777'216 && $!base + $!n <= len $!c
+         ensures len $!c = old (len $!c)
+       = $row_stores );
+    `( let $put ($!m : usize) ($!n : usize) ($!r0 : usize) ($!j0 : usize) ($!acc : [f32; $cells]) ($!c : borrowed inout mutable [f32]) : unit
+         requires $!m <= 4096 && $!n <= 4096 && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && len $!c = $!m * $!n
+       = $stores );
+    `( let $tile ($!m : usize) ($!n : usize) ($!k : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!acc : inout mutable [f32; $cells]) : unit
+         requires $!m <= 4096 && $!n <= 4096 && $!k <= 4096 && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n
+         requires len $!a = $!m * $!k && len $!b = $!k * $!n
+       = $tbody );
+    `( let $name ($!m : usize) ($!n : usize) ($!k : usize) ($!a : [f32]) ($!b : [f32]) ($!c : out mutable [f32]) : unit
+         requires $!m <= 4096 && $!n <= 4096 && $!k <= 4096
+         requires len $!a = $!m * $!k && len $!b = $!k * $!n && len $!c = $!m * $!n
+         requires $!m % $tm = 0 && $!n % $tn = 0
+       = for $!bi in 0..$!m / $tm do
+           for $!bj in 0..$!n / $tn do
+             let $!acc : mutable [f32; $cells] = $!zeros in
+             $tile $!m $!n $!k ($!bi * $tm) ($!bj * $tn) $!a $!b $!acc;
+             $put $!m $!n ($!bi * $tm) ($!bj * $tn) $!acc $!c
+           done
+         done ) ]
+
+tiled_matmul_simd "sgemm_4x16" 4 16 4

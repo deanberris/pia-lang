@@ -1144,8 +1144,11 @@ mlir::Type functionReferenceType(const Node &arrow, TypeResolver &types,
                  mlir::isa<mlir::FloatType>(t));
   };
   // A fixed array travels as the address of its first element, which is
-  // what C passes for `const T *`, so qsort can call a comparator.
+  // what C passes for `const T *`, so qsort can call a comparator; a
+  // slice as that address and its length.
   auto scalarArray = [&](mlir::Type t) {
+    if (auto s = mlir::dyn_cast_or_null<SliceType>(t))
+      return scalar(s.getElementType());
     auto a = mlir::dyn_cast_or_null<ArrayType>(t);
     return a && scalar(a.getElementType());
   };
@@ -1163,7 +1166,8 @@ mlir::Type functionReferenceType(const Node &arrow, TypeResolver &types,
       return {};
     if (!scalar(t) && !scalarArray(t)) {
       diags.error(d.loc, "a stored function reference takes integers, bools, "
-                         "floats and fixed arrays of them for now (ADR 0071)");
+                         "floats, and fixed arrays and slices of them, for "
+                         "now (ADR 0071)");
       return {};
     }
     inputs.push_back(t);

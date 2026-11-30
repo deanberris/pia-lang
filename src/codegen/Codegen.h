@@ -117,6 +117,11 @@ bool emitObject(llvm::Module &module, const Options &options,
                 llvm::raw_pwrite_stream &os, std::string &error,
                 bool assembly = false);
 
+// Records that the build accepted unproved goals (`--allow-unproved`), so
+// codegen tells LLVM nothing that rests on a goal: no `nsw` or `nuw`, no
+// `noalias` (#644).
+void markUnprovedAccepted(mlir::ModuleOp module);
+
 }  // namespace pia::codegen
 
 #endif  // PIA_CODEGEN_CODEGEN_H
