@@ -854,7 +854,7 @@ static int run_model_case(const char *label, RefConfig cfg, uint64_t model_seed,
   rc = pia_stories_run(
       m.safetensors, m.safetensors_len, tok_bytes, tok_len,
       (const uint8_t *)prompt, prompt_len, (uint64_t)n_steps, temperature, topp,
-      sample_seed, g_gpu, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5],
+      sample_seed, g_gpu, 0, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5],
       ts[6], ts[7], ts[8], ts[9], ts[10], p_start, vs, p_stop, p_key, tok_buf,
       prompt_len + 3, at_buf, prompt_len + 4, tok_emb, vs * dim, rms_att,
       nl * dim, wq, nl * dim * dim, wk, nl * kv_dim * dim, wv,

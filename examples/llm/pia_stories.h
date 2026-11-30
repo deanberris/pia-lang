@@ -16,6 +16,16 @@ int32_t pia_stories_inspect(const uint8_t *model_file, uint64_t model_len,
                             uint64_t *ts8, uint64_t *ts9, uint64_t *ts10,
                             uint64_t *out_cfg, uint64_t out_cfg_len);
 
+// 0 when the 12 weights can be used in place in model_file, at the byte
+// offsets written to offs[0..12] (tok_emb, rms_att, wq, wk, wv, wo,
+// rms_ffn, w1, w2, w3, rms_final, wcls); 1 when they must be copied.
+int32_t pia_stories_offsets(const uint8_t *model_file, uint64_t model_len,
+                            uint64_t *ts0, uint64_t ts_len, uint64_t *ts1,
+                            uint64_t *ts2, uint64_t *ts3, uint64_t *ts4,
+                            uint64_t *ts5, uint64_t *ts6, uint64_t *ts7,
+                            uint64_t *ts8, uint64_t *ts9, uint64_t *ts10,
+                            uint64_t *offs, uint64_t offs_len);
+
 int32_t pia_tok_encode(const uint8_t *tok_file, uint64_t tok_len,
                        uint64_t vocab_size, const uint8_t *prompt,
                        uint64_t prompt_len, uint64_t *p_start, uint64_t p_len,
@@ -37,7 +47,8 @@ int32_t pia_stories_generate(
     const uint8_t *model_file, uint64_t model_len,
     const uint32_t *prompt_tokens, uint64_t prompt_tokens_len,
     uint64_t n_prompt, uint64_t steps, float temperature, float topp,
-    uint64_t seed, uint8_t gpu, uint64_t *ts0, uint64_t ts_len, uint64_t *ts1,
+    uint64_t seed, uint8_t gpu, uint8_t mapped, uint64_t *ts0, uint64_t ts_len,
+    uint64_t *ts1,
     uint64_t *ts2, uint64_t *ts3, uint64_t *ts4, uint64_t *ts5, uint64_t *ts6,
     uint64_t *ts7, uint64_t *ts8, uint64_t *ts9, uint64_t *ts10, float *tok_emb,
     uint64_t tok_emb_len, float *rms_att, uint64_t rms_att_len, float *wq,
@@ -61,6 +72,7 @@ int32_t pia_stories_run(
     const uint8_t *model_file, uint64_t model_len, const uint8_t *tok_file,
     uint64_t tok_len, const uint8_t *prompt, uint64_t prompt_len,
     uint64_t steps, float temperature, float topp, uint64_t seed, uint8_t gpu,
+    uint8_t mapped,
     uint64_t *ts0, uint64_t ts_len, uint64_t *ts1, uint64_t *ts2, uint64_t *ts3,
     uint64_t *ts4, uint64_t *ts5, uint64_t *ts6, uint64_t *ts7, uint64_t *ts8,
     uint64_t *ts9, uint64_t *ts10, uint64_t *p_start, uint64_t p_len,

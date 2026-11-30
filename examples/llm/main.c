@@ -307,33 +307,62 @@ int main(int argc, char **argv) {
   uint64_t wcls_len = cfg[7] ? 0 : vocab_size * dim;
   uint64_t cache_len = n_layers * seq_len * kv_dim;
 
-  // Each tensor starts on a 64-byte line, so the arena keeps the alignment
-  // the separate allocations had.
   uint64_t lens[12] = {tok_emb_len, rms_att_len, wq_len,        wk_len,
                        wv_len,      wo_len,      rms_ffn_len,   w1_len,
                        w2_len,      w3_len,      rms_final_len, wcls_len};
-  uint64_t offs[12];
-  uint64_t arena_len = 0;
-  for (int t = 0; t < 12; ++t) {
-    offs[t] = arena_len;
-    arena_len += (lens[t] + 15) / 16 * 16;
-  }
-  size_t arena_bytes = (size_t)(arena_len > 0 ? arena_len : 1) * sizeof(float);
+  float *wts[12];
   void *arena_base = NULL;
   size_t arena_map_len = 0;
-  float *arena = (float *)map_weights(arena_bytes, &arena_base, &arena_map_len);
-  float *tok_emb = arena + offs[0];
-  float *rms_att = arena + offs[1];
-  float *wq = arena + offs[2];
-  float *wk = arena + offs[3];
-  float *wv = arena + offs[4];
-  float *wo = arena + offs[5];
-  float *rms_ffn = arena + offs[6];
-  float *w1 = arena + offs[7];
-  float *w2 = arena + offs[8];
-  float *w3 = arena + offs[9];
-  float *rms_final = arena + offs[10];
-  float *wcls = arena + offs[11];
+
+  // The weights in place, as run.c uses its checkpoint: the mapped file's
+  // own bytes at the offsets Pia found, when each weight is one run of
+  // little-endian floats on a 4-byte boundary. Pia still checks every
+  // weight's bound before the first token, without the copy.
+  uint8_t mapped = 0;
+  uint64_t at[12] = {0};
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  if (pia_stories_offsets(model_bytes, model_len, ts[0], kMaxTensors, ts[1],
+                          ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8],
+                          ts[9], ts[10], at, 12) == 0) {
+    mapped = 1;
+    for (int t = 0; t < 12; ++t)
+      if (lens[t] > 0 && (at[t] % sizeof(float) != 0 ||
+                          at[t] > model_len ||
+                          lens[t] > (model_len - at[t]) / sizeof(float)))
+        mapped = 0;
+  }
+#endif
+  if (mapped) {
+    for (int t = 0; t < 12; ++t)
+      wts[t] = (float *)(void *)(model_bytes + at[t]);
+  } else {
+    // Each tensor starts on a 64-byte line, so the arena keeps the
+    // alignment separate allocations had.
+    uint64_t offs[12];
+    uint64_t arena_len = 0;
+    for (int t = 0; t < 12; ++t) {
+      offs[t] = arena_len;
+      arena_len += (lens[t] + 15) / 16 * 16;
+    }
+    size_t arena_bytes =
+        (size_t)(arena_len > 0 ? arena_len : 1) * sizeof(float);
+    float *arena =
+        (float *)map_weights(arena_bytes, &arena_base, &arena_map_len);
+    for (int t = 0; t < 12; ++t)
+      wts[t] = arena + offs[t];
+  }
+  float *tok_emb = wts[0];
+  float *rms_att = wts[1];
+  float *wq = wts[2];
+  float *wk = wts[3];
+  float *wv = wts[4];
+  float *wo = wts[5];
+  float *rms_ffn = wts[6];
+  float *w1 = wts[7];
+  float *w2 = wts[8];
+  float *w3 = wts[9];
+  float *rms_final = wts[10];
+  float *wcls = wts[11];
 
   float *x = (float *)xcalloc(dim, sizeof(float));
   float *xb = (float *)xcalloc(dim, sizeof(float));
@@ -367,7 +396,7 @@ int main(int argc, char **argv) {
   // first over the time after it, from the same run as the whole time.
   rc = pia_stories_run(
       model_bytes, model_len, tok_bytes, tok_len, (const uint8_t *)prompt,
-      prompt_len, steps, temperature, topp, seed, gpu, ts[0], kMaxTensors,
+      prompt_len, steps, temperature, topp, seed, gpu, mapped, ts[0], kMaxTensors,
       ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7], ts[8], ts[9], ts[10],
       p_start, vocab_size, p_stop, p_key, tok_buf, tok_buf_len, at_buf,
       at_buf_len, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk,
@@ -442,7 +471,8 @@ int main(int argc, char **argv) {
   free(xb2);
   free(xb);
   free(x);
-  munmap(arena_base, arena_map_len);
+  if (arena_base)
+    munmap(arena_base, arena_map_len);
   free(at_buf);
   free(tok_buf);
   free(p_key);

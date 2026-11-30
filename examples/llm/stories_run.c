@@ -10,6 +10,7 @@ int32_t pia_stories_run(
     const uint8_t *model_file, uint64_t model_len, const uint8_t *tok_file,
     uint64_t tok_len, const uint8_t *prompt, uint64_t prompt_len,
     uint64_t steps, float temperature, float topp, uint64_t seed, uint8_t gpu,
+    uint8_t mapped,
     uint64_t *ts0, uint64_t ts_len, uint64_t *ts1, uint64_t *ts2, uint64_t *ts3,
     uint64_t *ts4, uint64_t *ts5, uint64_t *ts6, uint64_t *ts7, uint64_t *ts8,
     uint64_t *ts9, uint64_t *ts10, uint64_t *p_start, uint64_t p_len,
@@ -59,7 +60,7 @@ int32_t pia_stories_run(
   uint64_t n_emitted = 0;
   rc = pia_stories_generate(
       model_file, model_len, tok_buf, tok_buf_len, n_prompt, steps, temperature,
-      topp, seed, gpu, ts0, ts_len, ts1, ts2, ts3, ts4, ts5, ts6, ts7, ts8, ts9,
+      topp, seed, gpu, mapped, ts0, ts_len, ts1, ts2, ts3, ts4, ts5, ts6, ts7, ts8, ts9,
       ts10, tok_emb, tok_emb_len, rms_att, rms_att_len, wq, wq_len, wk, wk_len,
       wv, wv_len, wo, wo_len, rms_ffn, rms_ffn_len, w1, w1_len, w2, w2_len, w3,
       w3_len, rms_final, rms_final_len, wcls, wcls_len, x, x_len, xb, xb_len,
