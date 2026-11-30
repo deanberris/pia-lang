@@ -1956,6 +1956,16 @@ class Encoder {
         }
         return true;
       }
+      // A fixed array stored into a buffer of them: its contents, or, if
+      // they are not known, any.
+      if (mlir::isa<ArrayType>(store.getValue().getType())) {
+        if (Value sv = calleeArray(store.getValue()))
+          setArray(root,
+                   create<mlir::smt::ArrayStoreOp>(arr.getType(), arr, at, sv));
+        else
+          havocArray(root);
+        return true;
+      }
       Value v = term(store.getValue());
       if (v) {
         Value stored =
@@ -3453,6 +3463,15 @@ class Encoder {
           children_[root].push_back(ld.getResult());
         }
         out.push_back(bv(0));  // a placeholder: buffers are not terms
+        return true;
+      }
+      // An element of a buffer of fixed arrays is an array, a value: its
+      // contents are the buffer's at that index, and its length its type's.
+      if (auto a = mlir::dyn_cast<ArrayType>(ld.getType())) {
+        arrays[ld.getResult()] =
+            create<mlir::smt::ArraySelectOp>(sort, arr, at);
+        lengths[ld.getResult()] = bv(static_cast<int64_t>(a.getLength()));
+        out.push_back(bv(0)); // a placeholder: buffers are not terms
         return true;
       }
       Value x = create<mlir::smt::ArraySelectOp>(sort, arr, at);
