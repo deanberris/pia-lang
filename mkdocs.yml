@@ -99,6 +99,7 @@ nav:
       - "zlib gzip extra field": cases/zlib-gzip-extra.pia.md
       - "giflib background colour": cases/giflib-background.pia.md
   - Status and roadmap: status.md
+  - "Release notes: 0.1.0": releases/0.1.0.md
   - Roadmap to 1.0: roadmap.md
   - Design:
       - Language design: design.md

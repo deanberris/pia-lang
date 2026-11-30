@@ -37,6 +37,14 @@ on:
     # 16:00 UTC is 2 or 3 in the morning in Sydney.
     - cron: "0 16 * * *"
   workflow_dispatch:
+    inputs:
+      release:
+        description: >-
+          Cut this run as a release, for example 0.1.0 (ADR 0080, section 1):
+          MODULE.bazel must say that version and docs/releases/<version>.md
+          must exist. Empty for an ordinary run.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -448,6 +456,16 @@ jobs:
           cat bazel-bin/src/version/Stamp.inc
           grep -q '^#define PIA_PROVER_VERSION "[0-9][0-9.]*+[0-9]*\.[0-9a-f]*"$' bazel-bin/src/version/Stamp.inc
 
+      # Nothing GPL in what the released binaries are built from (ADR 0080,
+      # section 1): every external repository they depend on must have a
+      # licence in tools/release/licences.json.
+      - name: Licence audit
+        if: steps.build.outcome == 'success'
+        run: |
+          env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel query --config=ci \
+            'deps(//tools/piac + //tools/pia + //tools/pia-lsp)' --output=package \
+            | python3 tools/release/licence_audit.py
+
       - name: Package binaries
         if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
@@ -773,3 +791,65 @@ jobs:
             dist/pia-macos-arm64.tar.gz \
             dist/SHA256SUMS.txt \
             --clobber
+
+  # Cuts a release (ADR 0080, section 1) from a manual run with `release`
+  # set, once both platforms' tests, the licence audit and the proof
+  # benchmark pass on main: it checks that MODULE.bazel and the Linux piac
+  # say that version, then tags the commit v<release> and publishes
+  # both tarballs with docs/releases/<release>.md as the notes.
+  publish-release:
+    name: publish release
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.release != '' &&
+      github.ref == 'refs/heads/main' &&
+      needs.test.result == 'success' &&
+      needs.linux.result == 'success' &&
+      needs.bench-gate.result == 'success'
+    needs: [test, linux, bench-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: pia-linux-x86_64
+          path: dist
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: pia-macos-arm64
+          path: dist
+
+      - name: Check the version
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          grep -qx "module(name = \"pia\", version = \"$RELEASE\")" MODULE.bazel
+          test -f "docs/releases/$RELEASE.md"
+          mkdir -p linux && tar -xzf dist/pia-linux-x86_64.tar.gz -C linux
+          # A release's piac keeps its commit count, `0.1.0+900.<commit>`,
+          # so advisories order it among the builds on main (ADR 0073).
+          linux/piac --version | head -1 | grep -q "^piac $RELEASE+[0-9]*\.[0-9a-f]*$"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
+          gh release create "v$RELEASE" \
+            --target "${GITHUB_SHA}" \
+            --title "Pia $RELEASE" \
+            --notes-file "docs/releases/$RELEASE.md" \
+            dist/pia-linux-x86_64.tar.gz \
+            dist/pia-macos-arm64.tar.gz \
+            dist/SHA256SUMS.txt

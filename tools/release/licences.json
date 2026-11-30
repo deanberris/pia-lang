@@ -1,0 +1,34 @@
+{
+  "about": "The licence of every external repository the released binaries (pia, piac, pia-lsp) are built from, and of everything the build or the demos fetch (ADR 0080, section 1). tools/release/licence_audit.py fails on a repository missing from `linked`, and on any GPL licence not listed in `exceptions`.",
+  "linked": {
+    "bazel_lib": "Apache-2.0",
+    "bazel_skylib": "Apache-2.0",
+    "bazel_tools": "Apache-2.0",
+    "linux_uapi": "GPL-2.0-only WITH Linux-syscall-note",
+    "llvm-project": "Apache-2.0 WITH LLVM-exception",
+    "llvm_xz": "0BSD",
+    "llvm_zlib": "Zlib",
+    "llvm_zstd": "BSD-3-Clause",
+    "platforms": "Apache-2.0",
+    "pyyaml": "MIT",
+    "rules_cc": "Apache-2.0",
+    "rules_foreign_cc": "Apache-2.0",
+    "rules_license": "Apache-2.0",
+    "rules_python": "Apache-2.0",
+    "spirv_cross": "Apache-2.0",
+    "z3": "MIT",
+    "zlib": "Zlib",
+    "apple_support": "Apache-2.0",
+    "build_bazel_apple_support": "Apache-2.0"
+  },
+  "fetched": {
+    "lean4": "Apache-2.0",
+    "mathlib": "Apache-2.0",
+    "llama2.c run.c (tools/llm/bench_stories.sh)": "MIT",
+    "karpathy/tinyllamas stories260K, stories15M, tok512": "MIT",
+    "llama2.c tokenizer.bin (stories15M's vocabulary)": "Llama 2 Community License"
+  },
+  "exceptions": {
+    "linux_uapi": "Header-only errno macros that LLVM's libc/hdr includes for APFloat on Linux. The Linux-syscall-note says a program that uses the kernel's interfaces through these headers is not a derived work, which is how every Linux program includes them."
+  }
+}
