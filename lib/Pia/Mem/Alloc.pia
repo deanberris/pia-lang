@@ -4,6 +4,10 @@
    - `oom`, the one way an allocation fails. Every allocation is fallible.
    - The concept `Allocator a t r`: `a` hands out buffers of `t` from the
      region `r`, each of the length asked for.
+   - `heap`, the process's heap over C's malloc and free, which a box over
+     a concept leases a block from for an object too large for its line
+     (`make Heap v`, ADR 0046). Codegen makes its lease table; Pia code
+     never calls malloc itself.
    - `bump t r`, a bump allocator over a buffer from `r`. It never gives
      memory back: what it lent lasts as long as its region, such as a
      `with_arena` or a caller's buffer. Its `alloc` is generic over `t`,
@@ -18,8 +22,13 @@ interface Allocators = sig
   let oom = type | OutOfMemory
   (** `a` allocates buffers of `t` from the region `r`. *)
   let meta Allocator : concept
+  (** The process's heap, over C's malloc and free: the lease `make` boxes
+      an object too large for a box's line through (ADR 0046). *)
+  let heap = type | Heap
   (** A bump allocator over `mem`, of which the first `used` are lent. *)
-  let bump = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; used : usize }
+  let heap = type | Heap
+
+let bump = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; used : usize }
   (** A buffer of `n` fresh elements from `m`'s region, or OutOfMemory. *)
   let alloc : (t : type) -> (r : region) -> (m : inout mutable bump t r) -> (n : usize) -> result (borrowed(r) out mutable [t]) oom
     ensures len m.mem = old (len m.mem)

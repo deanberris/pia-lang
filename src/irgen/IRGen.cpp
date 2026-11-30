@@ -293,7 +293,10 @@ class Gen {
     // A spread placed on the GPU (ADR 0068, step 3) evaluates to
     // `result unit gpu_error`, the error set placement adds.
     usesGpu_ = placesOnGpu(program);
-    if (usesGpu_ && !definesItem(program, "gpu_error"))
+    // So does a program that only names the type, as an importer of a
+    // module that places a spread does through that module's interface.
+    if ((usesGpu_ || namesType(program, "gpu_error")) &&
+        !definesItem(program, "gpu_error"))
       prelude += "let gpu_error = type | Gpu_unavailable | Gpu_out_of_memory "
                  "| Gpu_fault | Gpu_timeout\n";
     if (!prelude.empty()) {
@@ -1759,10 +1762,12 @@ class Gen {
     if (!owns_.empty() && !footprintScope(item))
       return;
     BoxOp box = boxOp(item);
-    R body = box.kind != BoxOp::None ? genBoxOp(bodyNode, box, sig, entry)
-             : isExtern              ? genForeign(bodyNode, foreign, sig, entry)
-             : isSpec                ? genContractExpr(bodyNode, sig.result)
-                                     : genExpr(*bodyPtr, sig.result);
+    R body = closureUnpacks_.count(sig.name)
+                 ? genClosureUnpack(bodyNode, sig, entry)
+             : box.kind != BoxOp::None ? genBoxOp(bodyNode, box, sig, entry)
+             : isExtern ? genForeign(bodyNode, foreign, sig, entry)
+             : isSpec   ? genContractExpr(bodyNode, sig.result)
+                        : genExpr(*bodyPtr, sig.result);
     spread_.reset();
     if (!body) return;
     if (!isSpec && !ghost_) {
@@ -5269,6 +5274,11 @@ class Gen {
       if (BindingPtr h = lookup(fn.text);
           mlir::isa<mlir::FunctionType>(h->type))
         return genReferenceCall(n, h, expected);
+    // `f x` through a borrowed reference, which may hold a closure (ADR
+    // 0071, section 4).
+    if (local && !targs)
+      if (BindingPtr h = lookup(fn.text); types_.borrowedArrow(h->type))
+        return genBorrowedCall(n, h);
     // `f x` for `f` of a distinct arrow type calls through its one field.
     if (local && !targs)
       if (BindingPtr f = lookup(fn.text); arrowField(f->type)) {
@@ -5575,7 +5585,9 @@ class Gen {
       if (specArg)
         contract_ = true;
       R a = early && (*early)[i] ? (*early)[i]
-                                 : genExpr(*args[i], sig.params[i].type);
+            : types_.borrowedArrow(sig.params[i].type)
+                ? genBorrowedArgument(*args[i], sig, i)
+                : genExpr(*args[i], sig.params[i].type);
       if (specArg)
         contract_ = false;
       if (!a) return a;
@@ -11611,7 +11623,16 @@ class Gen {
                  "no body stays '= extern \"symbol\"' (ADR 0065)");
       return false;
     }
-    if (!trusted_) {
+    // A generic function's definition comes into an importer with its
+    // @lower, which its own module, marked @trusted, already declared; its
+    // instances here are trusted items of this program's report too.
+    bool importedDefinition = false;
+    if (sig.item)
+      for (llvm::StringRef w :
+           llvm::split(llvm::StringRef(sig.item->flags), ' '))
+        if (w.starts_with("from:"))
+          importedDefinition = true;
+    if (!trusted_ && !importedDefinition) {
       fail(attr, "@lower is only allowed in a file marked '@trusted' for "
                  "now: piac does not yet prove that the MLIR does what the "
                  "body does, so the lowering is a trusted item (ADR 0065, "
@@ -11624,12 +11645,13 @@ class Gen {
       resultLowering = nullptr;
     if (sig.result && !isUnit(sig.result) && !mlir::isa<IntType>(sig.result) &&
         !isBool(sig.result) && !mlir::isa<mlir::FloatType>(sig.result) &&
-        !resultLowering) {
+        !typeLowering(sig.result)) {
       fail(attr, "a lowered function returns unit, an integer, a float, a "
-                 "bool or a value of a type that lowers to a vector; '" +
+                 "bool or a value of a type with @lower; '" +
                      name + "' returns " + typeName(sig.result));
       return false;
     }
+    bool definesResult = false;
     std::string text = unescapeString(attr.kids[0]->text);
     auto isNameChar = [](char c) {
       return std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
@@ -11657,6 +11679,7 @@ class Gen {
                          name + "' returns unit");
           return false;
         }
+        definesResult = true;
         i = end - 1;
         continue;
       }
@@ -11734,6 +11757,60 @@ class Gen {
                      name + "' returns " + typeName(sig.result));
       return false;
     }
+    // A value of a lowered type is returned in its destination, a `moved
+    // mutable` parameter of the same type, which the caller gave up and
+    // the lowering writes in place (ADR 0074, section 4). A vector is the
+    // exception: it is a value, returned whole (ADR 0087).
+    std::optional<size_t> dest;
+    if (const sema::TypeResolver::TypeLowering *rl =
+            sig.result ? typeLowering(sig.result) : nullptr;
+        rl && !rl->vector) {
+      for (size_t i = 0; i < sig.params.size(); ++i) {
+        const sema::Param &p = sig.params[i];
+        if (p.type != sig.result || !sema::hasModifier(p.modifiers, "moved") ||
+            !sema::hasModifier(p.modifiers, "mutable"))
+          continue;
+        if (dest) {
+          fail(attr, "'" + name + "' has two 'moved mutable' parameters of " +
+                         typeName(sig.result) +
+                         ", so its lowering has no one destination for its "
+                         "result");
+          return false;
+        }
+        dest = i;
+      }
+      if (!dest) {
+        fail(attr, "'" + name + "' returns " + typeName(sig.result) +
+                       ", which a lowering writes into its destination, a "
+                       "'moved mutable' parameter of that type; '" +
+                       name + "' has none (ADR 0074, section 4)");
+        return false;
+      }
+      auto rt = mlir::cast<RecordType>(sig.result);
+      if (!mlir::isa<SliceType>(rt.getFieldTypes()[rl->fieldIndex])) {
+        fail(attr, "the elements of " + typeName(sig.result) +
+                       " are an array, which is part of the value and is "
+                       "copied; give it a slice field, as in 'data : "
+                       "borrowed(r) mutable [t]', for the lowering to write "
+                       "its destination in place");
+        return false;
+      }
+      if (rl->tensor && !definesResult) {
+        fail(attr, "'" + name + "' returns a tensor, " + typeName(sig.result) +
+                       ", so its lowering gives it as '$result', which "
+                       "codegen writes into '" +
+                       sig.params[*dest].name + "' (ADR 0074, section 4)");
+        return false;
+      }
+      if (!rl->tensor && definesResult) {
+        fail(attr, "'" + name + "' returns a memref, " + typeName(sig.result) +
+                       ", which its lowering writes "
+                       "through '$" +
+                       sig.params[*dest].name +
+                       "' rather than giving it as '$result'");
+        return false;
+      }
+    }
     fn->setAttr("pia.lower", b_.getStringAttr(text));
     // As text: the printed IR leaves locations out, so a location attribute
     // would print as an alias nothing defines.
@@ -11745,6 +11822,8 @@ class Gen {
       fn.setArgAttr(i, "pia.lower_name", b_.getStringAttr(sig.params[i].name));
       if (llvm::is_contained(through, i))
         fn.setArgAttr(i, "pia.lower_threaded", b_.getUnitAttr());
+      if (dest == i)
+        fn.setArgAttr(i, "pia.lower_dest", b_.getUnitAttr());
       if (const sema::TypeResolver::TypeLowering *tl =
               typeLowering(sig.params[i].type))
         if (!markTypeLowering(sig.params[i], *tl, fn, i))
@@ -11776,6 +11855,8 @@ class Gen {
       view.push_back(b_.getNamedAttr("element", b_.getStringAttr(tl.element)));
     if (tl.vector)
       view.push_back(b_.getNamedAttr("vector", b_.getUnitAttr()));
+    if (tl.tensor)
+      view.push_back(b_.getNamedAttr("tensor", b_.getUnitAttr()));
     return b_.getDictionaryAttr(view);
   }
 
@@ -11972,10 +12053,20 @@ class Gen {
       mlir::StringAttr drop;
       if (!box.drop.empty())
         drop = b_.getStringAttr(box.drop);
+      mlir::StringAttr lease;
+      if (!box.lease.empty())
+        lease = b_.getStringAttr(box.lease);
       op = create<BoxPackOp>(loc(body), results,
                              b_.getStringAttr(box.descriptor),
-                             b_.getArrayAttr(thunks), drop, args)
+                             b_.getArrayAttr(thunks), drop, lease, args)
                .getOperation();
+    } else if (box.kind == BoxOp::Give) {
+      if (results.size() != 1)
+        return fail(body, "a box's give returns one block");
+      op = create<BoxGiveOp>(loc(body), results.front(),
+                             b_.getStringAttr(box.lease), args)
+               .getOperation();
+      op->setAttr("pia.words", b_.getI64IntegerAttr(box.words));
     } else if (box.kind == BoxOp::Holds) {
       mlir::IntegerAttr entries;
       if (box.emptyBlock)
@@ -14352,6 +14443,16 @@ class Gen {
     return false;
   }
 
+  // Whether a type named `name` is written somewhere in `n`.
+  static bool namesType(const Node &n, llvm::StringRef name) {
+    if (n.kind == NodeKind::TypeName && n.text == name)
+      return true;
+    for (const syntax::NodePtr &k : n.kids)
+      if (k && namesType(*k, name))
+        return true;
+    return false;
+  }
+
   static bool definesItem(const Node &program, llvm::StringRef name) {
     for (const syntax::NodePtr &k : program.kids)
       if (k->kind == NodeKind::LetItem && k->text == name) return true;
@@ -15139,6 +15240,235 @@ class Gen {
     return genCall(n, sigs_.at(*proxy), all, &early);
   }
 
+  // The parameters and call of a function with `arrow`'s parameters
+  // after `first`, as a reference's proxy and adapter take them: each
+  // parameter keeps its modifiers, and an unnamed one is `pia$a<i>`.
+  static void arrowParams(const Arrow &arrow, Node &params, Node &call,
+                          syntax::SourceLoc at) {
+    for (size_t i = 0; i < arrow.domains.size(); ++i) {
+      const Node &d = *arrow.domains[i];
+      std::string pname = d.text.empty() ? "pia$a" + std::to_string(i) : d.text;
+      Node *p = params.add(syntax::makeNode(NodeKind::Param, at, pname));
+      auto a = syntax::makeNode(NodeKind::Annot, at);
+      for (const NodePtr &k : d.kids)
+        a->add(syntax::clone(*k));
+      p->add(std::move(a));
+      call.add(syntax::makeNode(NodeKind::Name, at, pname));
+    }
+  }
+
+  // A generated function that the verifier and callers see only by its
+  // contract, `arrow`'s, and whose first parameter, `first`, has the type
+  // `firstType`. With `env`, the second parameter is `pia$env : usize`.
+  std::optional<std::string> arrowFunction(const std::string &symbol,
+                                           const Arrow &arrow, NodePtr call,
+                                           const std::string &first,
+                                           Type firstType, bool env,
+                                           syntax::SourceLoc at, bool proxy) {
+    if (sigs_.count(symbol))
+      return symbol;
+    auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
+    Node *params = item->add(syntax::makeNode(NodeKind::Params, at));
+    if (!first.empty()) {
+      Node *p = params->add(syntax::makeNode(NodeKind::Param, at, first));
+      // Typed below: no type written in Pia names a function's address.
+      p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "bool"), at));
+    }
+    if (env) {
+      Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
+      p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
+    }
+    arrowParams(arrow, *params, *call, at);
+    item->add(retAnnotNode(annotOf(*arrow.result, at), at));
+    Node *cs = item->add(syntax::makeNode(NodeKind::Contracts, at));
+    arrowContracts(arrow, NodeKind::Requires, {}, *cs);
+    arrowContracts(arrow, NodeKind::Ensures, {}, *cs, at);
+    item->add(std::move(call));
+    sema::FuncSig sig;
+    sig.name = symbol;
+    sig.item = item.get();
+    synthesized_.push_back(std::move(item));
+    if (!sema::resolveSignature(sig, types_, diags_))
+      return std::nullopt;
+    if (!first.empty())
+      sig.params[0].type = firstType;
+    sigs_.emplace(symbol, std::move(sig));
+    overloads_[symbol].push_back(symbol);
+    pendingInstances_.push_back(symbol);
+    if (proxy)
+      proxies_.insert(symbol);
+    return symbol;
+  }
+
+  // `f x` through a borrowed reference: its proxy, whose contract is the
+  // arrow's, calls its code with its closure's address and the arguments.
+  R genBorrowedCall(const Node &n, const BindingPtr &h) {
+    if (contract_ || ghost_)
+      return fail(n, "a call through a borrowed function reference is code, "
+                     "not part of a contract");
+    auto rt = mlir::cast<RecordType>(h->type);
+    Arrow arrow = arrowOf(*types_.borrowedArrow(rt));
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    Type usize = rt.getFieldTypes()[1];
+    syntax::SourceLoc at = n.loc;
+    auto call = syntax::makeNode(NodeKind::Apply, at);
+    call->add(syntax::makeNode(NodeKind::Name, at, "pia$reference"));
+    call->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+    std::optional<std::string> proxy =
+        arrowFunction(rt.getName().str() + "@call", arrow, std::move(call),
+                      "pia$reference", code, true, at, true);
+    if (!proxy)
+      return std::nullopt;
+    Location l = loc(n);
+    Value c = create<FieldOp>(l, code, h->value, b_.getStringAttr("code"));
+    Value e = create<FieldOp>(l, usize, h->value, b_.getStringAttr("env"));
+    std::vector<const Node *> all{
+        keep(syntax::makeNode(NodeKind::Name, at, "pia$reference")),
+        keep(syntax::makeNode(NodeKind::Name, at, "pia$env"))};
+    referenceSelf_.insert(all[0]);
+    for (size_t i = 1; i < n.kids.size(); ++i)
+      all.push_back(n.kids[i].get());
+    std::vector<std::optional<TV>> early(all.size());
+    early[0] = TV{c, code};
+    early[1] = TV{e, usize};
+    return genCall(n, sigs_.at(*proxy), all, &early);
+  }
+
+  // The argument for a borrowed reference parameter (ADR 0071, section
+  // 4): a function's name, a lambda, or another borrowed reference of the
+  // same arrow. Its code is an adapter with the arrow's contract that
+  // calls the function, after reading the closure at its address when
+  // the lambda captures; for one that captures nothing the address is 0.
+  R genBorrowedArgument(const Node &a, const sema::FuncSig &sig, size_t i) {
+    Type t = sig.params[i].type;
+    auto rt = mlir::cast<RecordType>(t);
+    Arrow arrow = arrowOf(*types_.borrowedArrow(t));
+    std::string what = "'" + sig.params[i].name + "' of '" + sig.source() + "'";
+    if (a.kind == NodeKind::Name && a.flags.empty())
+      if (BindingPtr b = lookup(a.text)) {
+        if (b->type == t)
+          return genExpr(a, t);
+        return fail(a, what + " is a borrowed function reference: pass a "
+                              "function's name, a lambda, or a borrowed "
+                              "reference of the same arrow; passing a stored "
+                              "reference comes later (ADR 0071)");
+      }
+    const Node *fn = &a;
+    // `op succ`, of the distinct arrow type, names the function too; it
+    // was expanded to `{ raw#op = succ }`.
+    if (a.kind == NodeKind::RecordLit && a.kids.size() == 1 &&
+        a.kids[0]->kind == NodeKind::FieldInit &&
+        llvm::StringRef(a.kids[0]->text).starts_with("raw#") &&
+        a.kids[0]->kids.size() == 1)
+      fn = a.kids[0]->kids[0].get();
+    std::optional<std::string> target;
+    Type closureType;
+    const Node *closureValue = nullptr;
+    if (fn->kind == NodeKind::Lambda) {
+      std::optional<Captures> caps = capturesOf(*fn);
+      if (!caps)
+        return std::nullopt;
+      if (caps->empty()) {
+        target = liftLambda(*fn, &arrow, {}, what);
+      } else {
+        if (effectful(*caps))
+          return fail(*fn, "this lambda writes a captured variable, and a "
+                           "borrowed reference to one comes later (ADR "
+                           "0071, step 4); pass it to a parameter written "
+                           "'(" +
+                               sig.params[i].name + " : inout t -> unit)'");
+        std::optional<Closure> c = closureOf(*fn, &arrow, {}, what, *caps);
+        if (!c)
+          return std::nullopt;
+        target = c->apply;
+        closureType = c->type;
+        closureValue = c->value;
+      }
+    } else if (fn->kind == NodeKind::Name && fn->flags.empty() &&
+               !overloadSet(fn->text).empty()) {
+      target = functionArgument(*fn, arrow, what);
+    } else {
+      return fail(a, what + " is a borrowed function reference: pass a "
+                            "function's name or a lambda (ADR 0071)");
+    }
+    if (!target)
+      return std::nullopt;
+    if (!overloads_.count(*target))
+      overloads_[*target].push_back(*target);
+    syntax::SourceLoc at = a.loc;
+    auto call = syntax::makeNode(NodeKind::Apply, at);
+    call->add(syntax::makeNode(NodeKind::Name, at, *target));
+    if (closureType) {
+      std::optional<std::string> unpack = closureUnpack(closureType, at);
+      if (!unpack)
+        return std::nullopt;
+      Node *read = call->add(syntax::makeNode(NodeKind::Apply, at));
+      read->add(syntax::makeNode(NodeKind::Name, at, *unpack));
+      read->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+    }
+    std::optional<std::string> adapter =
+        arrowFunction(*target + "$" + rt.getName().str(), arrow,
+                      std::move(call), "", Type(), true, at, false);
+    if (!adapter)
+      return std::nullopt;
+    Location l = loc(a);
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    Type usize = rt.getFieldTypes()[1];
+    Value c = create<mlir::func::ConstantOp>(
+        l, code, mlir::FlatSymbolRefAttr::get(&ctx_, *adapter));
+    Value env;
+    if (closureValue) {
+      R v = genExpr(*closureValue, closureType);
+      if (!v)
+        return v;
+      env = create<ClosureEnvOp>(l, usize, mlir::ValueRange{v->value});
+    } else {
+      env = create<ConstantOp>(
+          l, usize,
+          b_.getIntegerAttr(b_.getIntegerType(kWidth), llvm::APInt(kWidth, 0)));
+    }
+    return TV{create<RecordOp>(l, t, mlir::ValueRange{c, env}).getResult(), t};
+  }
+
+  // The function that reads a closure of `closureType` at an address,
+  // `pia.closure_unpack`: a proxy, so the verifier takes its result as
+  // any closure of the type.
+  std::optional<std::string> closureUnpack(Type closureType,
+                                           syntax::SourceLoc at) {
+    auto rt = mlir::cast<RecordType>(closureType);
+    std::string symbol = "unpack[" + rt.getName().str() + "]";
+    if (sigs_.count(symbol))
+      return symbol;
+    auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
+    Node *params = item->add(syntax::makeNode(NodeKind::Params, at));
+    Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
+    p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
+    item->add(retAnnotNode(
+        annotOf(*syntax::makeNode(NodeKind::TypeName, at, rt.getName().str()),
+                at),
+        at));
+    item->add(syntax::makeNode(NodeKind::Contracts, at));
+    item->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+    sema::FuncSig sig;
+    sig.name = symbol;
+    sig.item = item.get();
+    synthesized_.push_back(std::move(item));
+    if (!sema::resolveSignature(sig, types_, diags_))
+      return std::nullopt;
+    sigs_.emplace(symbol, std::move(sig));
+    overloads_[symbol].push_back(symbol);
+    pendingInstances_.push_back(symbol);
+    proxies_.insert(symbol);
+    closureUnpacks_.insert(symbol);
+    return symbol;
+  }
+
+  R genClosureUnpack(const Node &body, const sema::FuncSig &sig, Block *entry) {
+    auto op = create<ClosureUnpackOp>(loc(body), mlir::TypeRange{sig.result},
+                                      entry->getArgument(0));
+    return TV{op->getResult(0), sig.result};
+  }
+
   // `h x` through a mutable function reference: a call of its proxy, or,
   // in the proxy itself, the indirect call.
   R genReferenceCall(const Node &n, const BindingPtr &h, Type expected) {
@@ -15523,6 +15853,9 @@ class Gen {
   std::set<std::string> references_;
   // The functions calls through mutable references go to (ADR 0071).
   std::set<std::string> proxies_;
+  // The functions whose body reads a closure at an address, for borrowed
+  // references (ADR 0071, section 4).
+  std::set<std::string> closureUnpacks_;
   std::map<const void *, std::string> placeholders_; // by function type
   // The reference a call through it passes to its proxy (ADR 0071).
   std::set<const Node *> referenceSelf_;
@@ -15861,12 +16194,26 @@ generateInherited(const syntax::Node &programIn, std::string_view filename,
     }
     for (auto f : module->getOps<mlir::func::FuncOp>()) {
       llvm::StringRef name = f.getSymName();
-      if (!name.starts_with("widen<") || !name.ends_with(">") ||
-          f.getNumResults() != 1)
+      if (!name.ends_with(">") || f.getNumResults() != 1)
         continue;
-      auto rt = mlir::dyn_cast<RecordType>(f.getFunctionType().getResult(0));
+      // `widen` returns the box; `make`, through the lease, a result whose
+      // value is the box (the 2026-11-30 amendment).
+      RecordType rt;
+      size_t open = 0;
+      if (name.starts_with("widen<")) {
+        rt = mlir::dyn_cast<RecordType>(f.getFunctionType().getResult(0));
+        open = 6;
+      } else if (name.starts_with("make<")) {
+        if (auto r =
+                mlir::dyn_cast<RecordType>(f.getFunctionType().getResult(0)))
+          for (Type field : r.getFieldTypes())
+            if (auto fr = mlir::dyn_cast<RecordType>(field);
+                fr && fr.getName().starts_with("box_"))
+              rt = fr;
+        open = 5;
+      }
       if (!rt || !rt.getName().starts_with("box_")) continue;
-      std::string t = name.drop_front(6).drop_back(1).str();
+      std::string t = name.drop_front(open).drop_back(1).str();
       if (t.find_first_of("<>, ") != std::string::npos) {
         diags.error(programIn.loc,
                     "a box over a concept holds named types for now, and '" +

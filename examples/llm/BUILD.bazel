@@ -44,6 +44,15 @@ cc_library(
     ],
     hdrs = ["pia_stories.h"],
     target_compatible_with = PIA_TARGETS,
+    # Pia.Llm.Llama can run its matrix-vector products on the GPU
+    # (Pia.Float.MatvecGpu), which on macOS calls the Metal shim.
+    deps = select({
+        "@platforms//os:macos": [
+            "//src/runtime/metal",
+            "@llvm-project//mlir:mlir_async_runtime",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_binary(
@@ -61,6 +70,25 @@ cc_test(
     data = ["//tests/std:Inputs/tok512.bin"],
     linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,
+    deps = [":stories_pia"],
+)
+
+# The same cases with every matrix-vector product on the GPU. It needs a
+# Metal device, so CI's macOS runner builds it and the M3 runs it.
+cc_test(
+    name = "llama_gpu_diff_test",
+    srcs = ["llama_diff_test.c"],
+    args = [
+        "$(rootpath //tests/std:Inputs/tok512.bin)",
+        "gpu",
+    ],
+    data = ["//tests/std:Inputs/tok512.bin"],
+    linkopts = ["-lm"],
+    tags = [
+        "requires-gpu",
+        "requires-metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
     deps = [":stories_pia"],
 )
 

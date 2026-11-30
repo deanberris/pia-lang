@@ -1,0 +1,49 @@
+(* What a lowering that returns a value of a lowered type needs (ADR 0074,
+   section 4): its destination, one 'moved mutable' parameter of the type,
+   whose elements are a slice; a tensor given as '$result'; and a memref
+   written through its destination, not given.
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+@trusted
+
+let tensor = let (t : type) (s : shape) (r : region) => type {
+  data : borrowed(r) mutable [t]
+} where len s = 2 && len data = s.[0] * s.[1]
+  @lower("tensor<$s x $t>", data)
+
+let grid = let (t : type) (s : shape) (r : region) => type {
+  data : borrowed(r) mutable [t]
+} where len s = 2 && len data = s.[0] * s.[1]
+  @lower("memref<$s x $t>", data)
+
+let mat = type { data : [i32; 4] } @lower("tensor<2x2xi32>", data)
+
+(* CHECK-DAG: lower_tensor_errors.pia:[[@LINE+3]]:3: error: 'nodest' returns tensor<i32, [2; 2]>, which a lowering writes into its destination, a 'moved mutable' parameter of that type; 'nodest' has none (ADR 0074, section 4)
+*)
+let nodest (r : region) (c : tensor i32 [2; 2] r) : tensor i32 [2; 2] r
+  @lower("$result = arith.constant dense<0> : tensor<2x2xi32>")
+= c
+
+(* CHECK-DAG: lower_tensor_errors.pia:[[@LINE+3]]:3: error: 'twodest' has two 'moved mutable' parameters of tensor<i32, [2; 2]>, so its lowering has no one destination for its result
+*)
+let twodest (r : region) (c : moved mutable tensor i32 [2; 2] r) (d : moved mutable tensor i32 [2; 2] r) : tensor i32 [2; 2] r
+  @lower("$result = linalg.copy ins($d : $d.type) outs($c : $c.type) -> $c.type")
+= c
+
+(* CHECK-DAG: lower_tensor_errors.pia:[[@LINE+3]]:3: error: 'nores' returns a tensor, tensor<i32, [2; 2]>, so its lowering gives it as '$result', which codegen writes into 'c' (ADR 0074, section 4)
+*)
+let nores (r : region) (c : moved mutable tensor i32 [2; 2] r) : tensor i32 [2; 2] r
+  @lower("%zero = arith.constant 0 : i32")
+= c
+
+(* CHECK-DAG: lower_tensor_errors.pia:[[@LINE+3]]:3: error: 'given' returns a memref, grid<i32, [2; 2]>, which its lowering writes through '$c' rather than giving it as '$result'
+*)
+let given (r : region) (c : moved mutable grid i32 [2; 2] r) : grid i32 [2; 2] r
+  @lower("$result = memref.alloc() : memref<2x2xi32>")
+= c
+
+(* CHECK-DAG: lower_tensor_errors.pia:[[@LINE+3]]:3: error: the elements of mat are an array, which is part of the value and is copied; give it a slice field, as in 'data : borrowed(r) mutable [t]', for the lowering to write its destination in place
+*)
+let arrays (c : moved mutable mat) : mat
+  @lower("$result = linalg.copy ins($c : $c.type) outs($c : $c.type) -> $c.type")
+= c

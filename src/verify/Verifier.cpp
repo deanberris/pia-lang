@@ -237,8 +237,10 @@ bool contractOnly(mlir::func::FuncOp f) {
     return false;
   auto scalar = [](Type t) { return mlir::isa<IntType>(t) || t.isInteger(1); };
   if (!scalar(f.getFunctionType().getResult(0))) return false;
+  // A float parameter is its bits, as in pureScalar.
   for (Type t : f.getFunctionType().getInputs())
-    if (!scalar(t)) return false;
+    if (!scalar(t) && !mlir::isa<mlir::FloatType>(t))
+      return false;
   return true;
 }
 
@@ -261,8 +263,12 @@ bool pureScalar(mlir::func::FuncOp f, llvm::DenseMap<Operation *, bool> &memo) {
     return false;
   auto scalar = [](Type t) { return mlir::isa<IntType>(t) || t.isInteger(1); };
   if (!scalar(f.getFunctionType().getResult(0))) return false;
+  // A float parameter is its bits, a term like an integer's, so a test of
+  // floats such as `to_bits a = to_bits b` is a definition too.
   for (auto [i, t] : llvm::enumerate(f.getFunctionType().getInputs()))
-    if (!scalar(t) && !(i == 0 && closureParam(f, t))) return false;
+    if (!scalar(t) && !mlir::isa<mlir::FloatType>(t) &&
+        !(i == 0 && closureParam(f, t)))
+      return false;
   if (auto it = memo.find(f.getOperation()); it != memo.end())
     return it->second;
   memo[f.getOperation()] = false;  // a cycle is recursion
@@ -542,6 +548,54 @@ class Encoder {
       floatReals_ = true;
       return mlir::WalkResult::interrupt();
     });
+    deviceFn_ = runsOnDevice(module, fn);
+  }
+
+  // Whether `fn` is called, directly or through other functions, from a
+  // loop placed on the GPU (ADR 0068, section 7). Such a function runs on
+  // the device as well as on the CPU, so its float operations are proved
+  // from what both guarantee (deviceOp).
+  static bool runsOnDevice(mlir::ModuleOp module, mlir::func::FuncOp fn) {
+    llvm::SmallVector<mlir::func::FuncOp> work;
+    llvm::DenseSet<Operation *> seen;
+    auto callees = [&](Operation *root) {
+      root->walk([&](mlir::func::CallOp call) {
+        auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+        if (callee && seen.insert(callee.getOperation()).second)
+          work.push_back(callee);
+      });
+    };
+    module.walk([&](mlir::scf::ForOp f) {
+      if (f->hasAttr("pia.place"))
+        callees(f.getOperation());
+    });
+    while (!work.empty()) {
+      mlir::func::FuncOp f = work.pop_back_val();
+      if (f == fn)
+        return true;
+      callees(f.getOperation());
+    }
+    return false;
+  }
+
+  // Whether the float operation `op` may run on the GPU: it is in a loop
+  // placed there, or in a function such a loop calls. The Apple GPU is not
+  // IEEE 754 at the bottom of the range. Measured on an M3 (tests/gpu's
+  // float_litmus), it rounds +, - and * to nearest like the CPU, but
+  // reads a subnormal operand as zero and gives zero for a subnormal
+  // result. So an operation that may run there gets its own function of
+  // the bits, and error facts that hold with or without the flushing
+  // (deviceSlack), which the CPU's operation meets too. A contract's
+  // float operations are IEEE's whatever the code around them does.
+  bool deviceOp(Operation *op) {
+    if (isGhostOp(op))
+      return false;
+    if (deviceFn_)
+      return true;
+    for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+      if (mlir::isa<mlir::scf::ForOp>(p) && p->hasAttr("pia.place"))
+        return true;
+    return false;
   }
 
   // The sort of a declared constant, so its model value can be read.
@@ -1323,6 +1377,19 @@ class Encoder {
     setArray(root, declare(arrays_[root].getType(), "", false));
     if (innerLengths_.count(root))
       innerLengths_[root] = declare(innerLengths_[root].getType(), "", false);
+  }
+
+  // Zero of an element's sort: a spec array may hold `int` or `bool` (ADR
+  // 0058), and a float array holds bit patterns of the float's width, whose
+  // zero is +0.0.
+  Value zeroOf(Type sort) {
+    if (mlir::isa<mlir::smt::IntType>(sort))
+      return intConst(APInt(64, 0));
+    if (mlir::isa<mlir::smt::BoolType>(sort))
+      return boolConst(false);
+    if (auto b = mlir::dyn_cast<mlir::smt::BitVectorType>(sort))
+      return create<mlir::smt::BVConstantOp>(APInt(b.getWidth(), 0));
+    return bv(0);
   }
 
   // Element lengths with every element empty.
@@ -2462,8 +2529,11 @@ class Encoder {
   }
 
   Value floatBits(Operation *op, llvm::ArrayRef<Value> in) {
-    auto name = [](Type t, llvm::StringRef what) {
-      return ((t.isF32() ? "f32." : "f64.") + what).str();
+    bool device = deviceOp(op);
+    auto name = [device](Type t, llvm::StringRef what) {
+      return ((t.isF32() ? "f32." : "f64.") +
+              llvm::Twine(device ? "gpu." : "") + what)
+          .str();
     };
     if (auto c = mlir::dyn_cast<mlir::arith::ConstantOp>(op)) {
       auto f = mlir::dyn_cast<mlir::FloatAttr>(c.getValue());
@@ -2474,6 +2544,10 @@ class Encoder {
     if (mlir::isa<mlir::arith::NegFOp>(op)) {
       unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
       Type t = mlir::smt::BitVectorType::get(ctx_, w);
+      // The device may flush a subnormal as it negates it.
+      if (device)
+        return apply(name(op->getResult(0).getType(), "neg"), {in[0]},
+                     sortOf(op->getResult(0).getType()));
       Value sign = create<mlir::smt::BVConstantOp>(APInt::getSignMask(w));
       return create<mlir::smt::BVXOrOp>(t, in[0], sign);
     }
@@ -2496,6 +2570,8 @@ class Encoder {
     if (auto c = mlir::dyn_cast<mlir::arith::CmpFOp>(op)) {
       using P = mlir::arith::CmpFPredicate;
       using B = mlir::smt::BVCmpPredicate;
+      if (device)
+        return deviceOrder(c.getPredicate(), in[0], in[1]);
       switch (c.getPredicate()) {
       case P::OEQ:
         return floatOrder(std::nullopt, in[0], in[1]);
@@ -2568,6 +2644,49 @@ class Encoder {
                      eq(keys, reals)));
     }
     return andOf(ordered, keys);
+  }
+
+  // A comparison that may run on the GPU, which may read a subnormal
+  // operand as zero: a function of the bits that agrees with the order of
+  // the real values wherever they are at least two smallest normals
+  // apart, and is not known closer than that.
+  Value deviceOrder(mlir::arith::CmpFPredicate pred, Value a, Value c) {
+    using P = mlir::arith::CmpFPredicate;
+    unsigned w = mlir::cast<mlir::smt::BitVectorType>(a.getType()).getWidth();
+    const char *what;
+    switch (pred) {
+    case P::OEQ:
+      what = "eq";
+      break;
+    case P::UNE:
+      return notOf(deviceOrder(P::OEQ, a, c));
+    case P::OLT:
+      what = "lt";
+      break;
+    case P::OLE:
+      what = "le";
+      break;
+    case P::OGT:
+      return deviceOrder(P::OLT, c, a);
+    case P::OGE:
+      return deviceOrder(P::OLE, c, a);
+    default:
+      return Value();
+    }
+    Value r = apply((w == 32 ? "f32.gpu." : "f64.gpu.") + std::string(what),
+                    {a, c}, boolType());
+    if (!floatReals_)
+      return r;
+    Value ra = floatToReal(a, w), rc = floatToReal(c, w);
+    Value gap = realMul(realConst("2"), floatNormal(w));
+    Value pre = andOf(floatFinite(a, w), floatFinite(c, w));
+    if (pred == P::OEQ) {
+      define(implies(andOf(pre, r), realLt(realAbs(realSub(ra, rc)), gap)));
+      return r;
+    }
+    define(implies(andOf(pre, r), realLt(ra, realAdd(rc, gap))));
+    define(implies(andOf(pre, realLe(realAdd(ra, gap), rc)), r));
+    return r;
   }
 
   Value floatMagnitude(Value x, unsigned w) {
@@ -2697,6 +2816,25 @@ class Encoder {
     return realConst("1/" +
                      llvm::toString(APInt::getOneBitSet(k + 1, k), 10, false));
   }
+  // The smallest normal magnitude, 2^(1 - bias): below it the GPU may
+  // read a value as zero (deviceOp).
+  Value floatNormal(unsigned w) {
+    unsigned k = floatBias(w) - 1;
+    return realConst("1/" +
+                     llvm::toString(APInt::getOneBitSet(k + 1, k), 10, false));
+  }
+  // What flushing adds to the error of a sum or difference on the device:
+  // each operand may be off by a smallest normal, and so may the result,
+  // with room for the relative error of what the operands lost.
+  Value deviceSumSlack(unsigned w) {
+    return realMul(realConst("4"), floatNormal(w));
+  }
+  // And to a product of `a` and `c`: a flushed operand moves it by up to
+  // the other's magnitude times a smallest normal.
+  Value deviceProductSlack(Value a, Value c, unsigned w) {
+    return realMul(floatNormal(w),
+                   realAdd(realAdd(realAbs(a), realAbs(c)), realConst("2")));
+  }
   Value floatMax(unsigned w) {
     APInt bits =
         w == 32 ? APInt(32, 0x7f7fffffu) : APInt(64, 0x7fefffffffffffffull);
@@ -2761,16 +2899,24 @@ class Encoder {
   // A correctly rounded result `r` of the exact real `e`, given `pre`,
   // which says the operands are finite: within the error bound when `r`
   // is finite, and finite when `|e|` is below the overflow threshold.
+  // On the device (deviceOp), `slack` is the absolute error in place of
+  // `tiny t`, and the operands it flushed may have moved the exact result
+  // by two smallest normals before it was rounded.
   void roundingFacts(Value pre, Value e, Value r, unsigned w,
-                     bool subnormal = true) {
+                     bool subnormal = true, Value slack = Value()) {
     Value err = realMul(floatEps(w), realAbs(e));
-    if (subnormal)
+    if (slack)
+      err = realAdd(err, slack);
+    else if (subnormal)
       err = realAdd(err, floatTiny(w));
     Value rr = floatToReal(r, w);
     define(implies(andOf(pre, floatFinite(r, w)),
                    realLe(realAbs(realSub(rr, e)), err)));
-    define(implies(andOf(pre, realLt(realAbs(e), floatOverflow(w))),
-                   floatFinite(r, w)));
+    Value mag = realAbs(e);
+    if (slack)
+      mag = realAdd(mag, realMul(realConst("2"), floatNormal(w)));
+    define(
+        implies(andOf(pre, realLt(mag, floatOverflow(w))), floatFinite(r, w)));
   }
 
   // The facts of a float operation `op` with operands `in` and result
@@ -2868,6 +3014,7 @@ class Encoder {
     if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp,
                   mlir::arith::DivFOp>(op)) {
       unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      bool device = deviceOp(op);
       // 1. Order-free `@fp(reassoc)` loop reduction (ADR 0038, step 4):
       // Higham's order-free decomposition perturbs each term by up to
       // gamma_k = 1.01 * k * eps (valid for 101 * k * eps <= 1) and checks
@@ -2883,6 +3030,9 @@ class Encoder {
         Value pre;
         Value k = red.count;
         Value tinyCoeff = realConst("1");
+        // The absolute error of one step: `tiny t` for each rounding, or
+        // on the device what flushing adds to the sum and to the product.
+        Value stepAbs = device ? deviceSumSlack(w) : floatTiny(w);
         if (auto mulOp = otherMlir.getDefiningOp<mlir::arith::MulFOp>();
             mulOp && hasContract(op) && hasContract(mulOp)) {
           Value lhsT = env_.lookup(mulOp.getLhs());
@@ -2892,7 +3042,12 @@ class Encoder {
             pre = andOf(floatFinite(accVal, w),
                         andOf(floatFinite(lhsT, w), floatFinite(rhsT, w)));
             k = realAdd(red.count, realConst("1"));
-            tinyCoeff = realConst("2");
+            if (device)
+              stepAbs =
+                  realAdd(stepAbs, deviceProductSlack(floatToReal(lhsT, w),
+                                                      floatToReal(rhsT, w), w));
+            else
+              tinyCoeff = realConst("2");
           }
         }
         if (!eTerm) {
@@ -2900,7 +3055,7 @@ class Encoder {
           pre = andOf(floatFinite(accVal, w), floatFinite(otherVal, w));
         }
         Value eps = floatEps(w);
-        Value tiny = floatTiny(w);
+        Value tiny = stepAbs;
         Value g = realMul(realMul(realConst("101/100"), k), eps);
         Value valid = realLe(g, realConst("1/100"));
         Value onePlusG = realAdd(realConst("1"), g);
@@ -2971,7 +3126,7 @@ class Encoder {
             Value kReal = realConst(std::to_string(kOps));
             Value g =
                 realMul(realConst("101/100"), realMul(kReal, floatEps(w)));
-            Value tiny = floatTiny(w);
+            Value tiny = device ? deviceSumSlack(w) : floatTiny(w);
             Value err =
                 realAdd(realMul(g, absSum),
                         realMul(realConst("101/100"), realMul(kReal, tiny)));
@@ -3018,29 +3173,50 @@ class Encoder {
           Value qEff = declare(realType(), "", false);
           Value pPre = andOf(floatFinite(lhsT, w), floatFinite(rhsT, w));
           Value pErr =
-              realAdd(realMul(floatEps(w), realAbs(prod)), floatTiny(w));
+              realAdd(realMul(floatEps(w), realAbs(prod)),
+                      device ? deviceProductSlack(floatToReal(lhsT, w),
+                                                  floatToReal(rhsT, w), w)
+                             : floatTiny(w));
           define(implies(pPre, realLe(realAbs(realSub(qEff, prod)), pErr)));
           vals[idx] = qEff;
           pre = andOf(pre, pPre);
         }
         Value e = isSub ? realSub(vals[0], vals[1]) : realAdd(vals[0], vals[1]);
-        roundingFacts(pre, e, r, w);
+        roundingFacts(pre, e, r, w, true, device ? deviceSumSlack(w) : Value());
         return;
       }
       Value a = floatToReal(in[0], w), c = floatToReal(in[1], w);
       Value pre = andOf(floatFinite(in[0], w), floatFinite(in[1], w));
       Value e;
+      Value slack;
       if (mlir::isa<mlir::arith::AddFOp>(op)) {
         e = realAdd(a, c);
+        slack = deviceSumSlack(w);
       } else if (mlir::isa<mlir::arith::SubFOp>(op)) {
         e = realSub(a, c);
+        slack = deviceSumSlack(w);
       } else if (mlir::isa<mlir::arith::MulFOp>(op)) {
         e = realMul(a, c);
+        slack = deviceProductSlack(a, c, w);
       } else {
+        // The device's float model has no division (ADR 0068, section 7),
+        // so nothing is known of one that may run there.
+        if (device)
+          return;
         pre = andOf(pre, notOf(eq(c, realConst("0"))));
         e = realDiv(a, c);
       }
-      roundingFacts(pre, e, r, w);
+      roundingFacts(pre, e, r, w, true, device ? slack : Value());
+      return;
+    }
+    // Negation on the device is exact but for a flushed subnormal.
+    if (mlir::isa<mlir::arith::NegFOp>(op) && deviceOp(op)) {
+      unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      Value e = realSub(realConst("0"), floatToReal(in[0], w));
+      Value rr = floatToReal(r, w);
+      define(implies(floatFinite(in[0], w),
+                     andOf(floatFinite(r, w),
+                           realLe(realAbs(realSub(rr, e)), floatNormal(w)))));
       return;
     }
     // An integer is always finite as a float (2^127 is below f32's
@@ -3329,13 +3505,10 @@ class Encoder {
     if (auto r = mlir::dyn_cast<RegionOp>(op)) {
       auto sort = mlir::dyn_cast_or_null<mlir::smt::ArrayType>(
           sortOf(r.getType()));
-      if (!sort) return false;
-      // Zero of the element's sort: a spec array may hold `int` or `bool`
-      // (ADR 0058).
+      if (!sort)
+        return false;
       Type es = sort.getRangeType();
-      Value zero = mlir::isa<mlir::smt::IntType>(es)    ? intConst(APInt(64, 0))
-                   : mlir::isa<mlir::smt::BoolType>(es) ? boolConst(false)
-                                                        : bv(0);
+      Value zero = zeroOf(es);
       arrays[r.getResult()] = create<mlir::smt::ArrayBroadcastOp>(sort, zero);
       lengths[r.getResult()] =
           bv(static_cast<int64_t>(r.getType().getLength()));
@@ -3350,9 +3523,7 @@ class Encoder {
       if (!sort)
         return false;
       Type es = sort.getRangeType();
-      Value zero = mlir::isa<mlir::smt::IntType>(es)    ? intConst(APInt(64, 0))
-                   : mlir::isa<mlir::smt::BoolType>(es) ? boolConst(false)
-                                                        : bv(0);
+      Value zero = zeroOf(es);
       Value arr = create<mlir::smt::ArrayBroadcastOp>(sort, zero);
       for (size_t i = 0; i < a.getElements().size(); ++i) {
         if (i >= in.size() || !in[i])
@@ -4732,7 +4903,9 @@ class Encoder {
       return projectsValue(f);
     }
     for (auto [i, t] : llvm::enumerate(f.getFunctionType().getInputs()))
-      if (!scalar(t) && !(i == 0 && closureParam(f, t))) return false;
+      if (!scalar(t) && !mlir::isa<mlir::FloatType>(t) &&
+          !(i == 0 && closureParam(f, t)))
+        return false;
     return pureScalar(f, definesValue_);
   }
 
@@ -5546,6 +5719,9 @@ class Encoder {
   // Floats as reals (ADR 0038): on when a contract uses `to_real`, and the
   // real value of each float term made outside a quantifier.
   bool floatReals_ = false;
+  // Whether the function being proved is called from a loop placed on the
+  // GPU (runsOnDevice).
+  bool deviceFn_ = false;
   llvm::DenseMap<Value, Value> floatReal_;
   // Active `@fp(reassoc)` additive loop reductions (ADR 0038, step 4): maps
   // each reduction AddFOp/SubFOp inside a unit-step `scf.for` to its trip

@@ -712,6 +712,37 @@ def Pia_AtAddressOp : Pia_Op<"at_address", [Pure]> {
   }];
 }
 
+def Pia_ClosureEnvOp : Pia_Op<"closure_env"> {
+  let summary = "a closure's address, for a borrowed reference to it";
+  let description = [{
+    A borrowed reference to a lambda that captures is two words, its
+    code and the closure's address (ADR 0071, section 4). The operands
+    are the closure, the result that address: codegen stores the closure
+    in a slot of the function's frame, which lives as long as the call
+    the reference is passed to. The verifier knows nothing of the result.
+  }];
+  let arguments = (ins Variadic<AnyType>:$closure);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    `(` $closure `)` attr-dict `:` functional-type($closure, $result)
+  }];
+}
+
+def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack", [Pure]> {
+  let summary = "the closure at an address `closure_env` gave";
+  let description = [{
+    The body of the function a borrowed reference's code calls to read
+    its closure (ADR 0071, section 4): the operand is the address, the
+    results the closure's fields, loaded as `closure_env` stored them. The
+    verifier never looks inside: the function is a proxy.
+  }];
+  let arguments = (ins AnyType:$env);
+  let results = (outs Variadic<AnyType>:$closure);
+  let assemblyFormat = [{
+    `(` $env `)` attr-dict `:` functional-type($env, $closure)
+  }];
+}
+
 def Pia_BoxPackOp : Pia_Op<"box_pack", [Pure]> {
   let summary = "put an object in a box over a concept's inline storage";
   let description = [{
@@ -723,16 +754,38 @@ def Pia_BoxPackOp : Pia_Op<"box_pack", [Pure]> {
     function that calls each requirement on a value of the type; codegen
     makes the descriptor from them. `drop`, for a type with a drop, names
     the Pia function that drops a value of it, the descriptor's drop entry;
-    without it the entry does nothing. The verifier never looks inside: the
-    function is a proxy, and the box's contents are abstract.
+    without it the entry does nothing. With `lease`, the box is made
+    through that lease's table (ADR 0046, the 2026-11-30 amendment): the
+    first operand is the block `pia.box_give` returned, which holds an
+    object too large for the line, and the box keeps the block's address
+    and the lease. The verifier never looks inside: the function is a
+    proxy, and the box's contents are abstract.
   }];
   let arguments = (ins StrAttr:$descriptor, ArrayAttr:$thunks,
                        OptionalAttr<StrAttr>:$drop,
+                       OptionalAttr<StrAttr>:$lease,
                        Variadic<AnyType>:$object);
   let results = (outs Variadic<AnyType>:$box);
   let assemblyFormat = [{
-    $descriptor $thunks (`drop` $drop^)? `(` $object `)` attr-dict `:`
-    functional-type($object, $box)
+    $descriptor $thunks (`drop` $drop^)? (`lease` $lease^)? `(` $object `)`
+    attr-dict `:` functional-type($object, $box)
+  }];
+}
+
+def Pia_BoxGiveOp : Pia_Op<"box_give"> {
+  let summary = "a block for a box's object, from a lease";
+  let description = [{
+    The body of the function `make` calls first (ADR 0046, the 2026-11-30
+    amendment): the operands are the object, read only for its layout.
+    When the object fits a box's line, the result is 1 and nothing is
+    allocated; otherwise it is the address of a block of the object's size
+    and alignment from the lease's `give`, `lease` naming its table, or 0
+    when the allocator has no room. The verifier never looks inside.
+  }];
+  let arguments = (ins StrAttr:$lease, Variadic<AnyType>:$object);
+  let results = (outs AnyType:$block);
+  let assemblyFormat = [{
+    $lease `(` $object `)` attr-dict `:` functional-type($object, $block)
   }];
 }
 
@@ -774,13 +827,15 @@ def Pia_BoxHoldsOp : Pia_Op<"box_holds", [Pure]> {
   }];
 }
 
-def Pia_BoxUnpackOp : Pia_Op<"box_unpack", [Pure]> {
+def Pia_BoxUnpackOp : Pia_Op<"box_unpack"> {
   let summary = "copy the object out of a box over a concept";
   let description = [{
     The body of the function `take` calls once it knows the type the box
     holds (ADR 0046): the operands are the box's words, the results the
     object's fields, loaded from their offsets in its C layout after the
-    descriptor's word, as `box_pack` stored them. Its precondition, that
+    descriptor's word, as `box_pack` stored them, or from the block an
+    object too large for the line is in, which it then gives back through
+    the box's lease, since the box is emptied next. Its precondition, that
     the box holds that type, is the verifier's to prove.
   }];
   let arguments = (ins Variadic<AnyType>:$box);

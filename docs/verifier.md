@@ -317,13 +317,89 @@ Where a contract in the module uses `to_real`, each float also has a real value 
 - Each of `+ - * /` on finite operands, with a nonzero divisor, gives a result `r` of the exact value `e` with `|to_real r - e| <= eps t * |e| + tiny t` when `r` is finite, and `r` is finite when `|e|` is below the overflow threshold, the largest float plus half its ulp. `f32 n` of an integer is always finite, exact when `|n| <= 2^24` (2⁵³ for `f64`), and otherwise rounded the same way; `f64 x` is exact, and `f32 x` of an `f64` rounds. `i32 x` and the other conversions to integers truncate toward zero: the integer is within 1 of `to_real x`, on the same side of 0.
 - Under `@fp(contract)` (without `reassoc`), a contracted `a * b + c` (or `-`) still satisfies the two-rounding bound whether fused into one FMA or rounded twice; if the product `q = a * b` has other runtime uses, the add sees a fresh effective product within `eps * |a * b| + tiny` of `a * b`, so claiming `r` is within one rounding of `to_real q + to_real c` fails. Under `@fp(reassoc)`, a straight-line additive tree of `k` ops over leaves `x_j` has error at most `1.01 * k * eps * sum |x_j| + 1.01 * k * tiny` and is finite when `1.01 * sum |x_j| + (k + 1) * tiny` is below overflow, so cancellation and order-dependent claims fail. A unit-step `for` reduction `s <- s +/- term` from `0.0` of trip count `n` uses Higham's order-free decomposition: for `101 * k * eps <= 1` (`k = n + 1` when `term` is a contracted product, else `n`), each step adds at most `1.01 * k * eps * |term| + c * (1 + g) * tiny` and is finite when `(1 + g) * n * |term| + c * n * (1 + g) * tiny` is below overflow (`tests/verify/fp_reassoc_bounds.pia`).
 
+Float code that may run on the GPU, which is the body of a `@place(gpu)` loop and every function it calls, is proved from the device's float model instead ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md), section 7). An Apple GPU rounds `+`, `-` and `*` to nearest but may read a subnormal operand as zero and return zero for a subnormal result. So, with `T = 2⁻¹²⁶`, the smallest normal `f32`: a sum or difference is within `eps |e| + 4 T` of its exact value `e`, a product `a * b` within `eps |a b| + T (|a| + |b| + 2)`, each is finite when `|e| + 2 T` is below the overflow threshold, and a comparison agrees with the order of the real values only where they are at least `2 T` apart. Division has no facts there, and is refused in a placed body. The CPU meets every one of these, so what is proved holds wherever the code runs. A contract's own float operations are IEEE's. `piac --trust-report` lists the model once for each placed loop that computes with floats, since it is measured by the litmus battery (`tests/gpu/float_litmus.pia`) and not proved. `tests/verify/gpu_float_model.pia` has a sum, a product and a comparison, each with the claim that holds on the CPU alone and fails here.
+
 This is the standard model of rounding, written without a fresh error variable per operation, so a chain of operations stays a query that Z3 decides quickly. Z3's bit-precise floating-point theory would give `to_real` exactly, but even one order goal through it takes minutes, so it is not used. These facts cost real arithmetic in every query that sees a float operation, which is why a module turns them on only by using `to_real`. A loop keeps its error bound and finiteness in its invariant. `tests/verify/float_reals.pia` has examples: literals, order, one rounding, a two-term dot product, an overflow that is refused, and a bounded sum over a slice.
 
 A loop whose error grows with its length states the bound in its invariant and calls a step lemma, so each goal is the size of one iteration. [`Pia.Float.Error`](../lib/Pia/Float/Error.pia) has these for `f32` (steps 3 and 4): `sum_r` and `dot_r` are the exact sum and dot product of a prefix, `sum_abs` and `dot_abs` the same over absolute values, `gamma n` is `1.01 (n + 1) eps`, which covers Higham's γ for `n + 1` roundings while it is at most 0.01, and `sum_step` and `dot_step` carry the bound through one iteration. Its kernels `sum` and `dot` carry `@fp(reassoc, contract)` so LLVM vectorises them with SIMD FMAs (`fmla.4s` on arm64, `vfmadd` on x86-64-v3) while keeping the exact same `gamma n * dot_abs + 3 n tiny` tolerance contract via order-free step lemmas. A caller weakens that to its own tolerance, as `tests/std/float_error_use.pia` does for a 4096-wide neuron, within 0.001 of its exact value. [`Pia.Float.Matvec`](../lib/Pia/Float/Matvec.pia)'s `matvec y w x` runs `dot` over each row of a row-major `w` and gives every `y.[r]` that bound for row `r`, as the opaque `row_ok w x y.[r] r`, so a loop over rows keeps one fact per row instead of unfolding the sums; `with Pia.Float.Matvec.row_ok` reveals it. A row is the sub-slice `w.[r * n .. r * n + n]`, which the prover treats as one array in a call's precondition and postcondition and in any contract or spec function over the same slice, so a kernel's ensures about the row it was passed is about the caller's row; two calls in code passed the same slice each get their own array, which keeps code goals small. A quantifier-free goal that compares `real i` of an index with reals is int-blasted, since bit-blasting the conversion is slow; quantified ones stay with the bit-blaster, so a loop over a long slice takes seconds per goal.
 
+**Tolerances and derived bounds.** `a ~= e within b` (or `≈`) is `finite a && |to_real a - e| <= b`, written by the parser, so it is proved like the clause it stands for. Without `within`, `a ~= e` in a function's `ensures` asks for the bound the body has. `src/syntax/Tolerance.cpp` follows the body forward: each parameter is at most `|c| + r` in magnitude, from a precondition `x ~= c within r`. A literal is exact, or within `eps t` of itself relative to its size. Each `+`, `-` and `*` adds the error carried in and one rounding of the computed value, as the rounding facts above state it. The result is written, rounded up to three digits, as the clause's `within`. The verifier then proves that clause, so a bound derived wrongly fails rather than being trusted, and `piac --emit=interface` publishes the same literal, `ensures result ~= e within 2.09e-7`, so importers prove from it (tests/modules/tolerance_derived.pia). Calls, division, branches and loops are not followed yet; such a body needs an explicit `within`.
+
 [`Pia.Float.Exp`](../lib/Pia/Float/Exp.pia)'s `exp` (ADR 0067, X2), on `x <= 0`, the range softmax and a stable sigmoid use, is proved within `1e-7 * exp x + 2^-149` of the real exp, and finite, in `[0, 1]` and at least 0.25 for `x >= -0.34`. The real exp is the theory `RealExp`, whose axioms (a Taylor bound, `exp (x + n ln 2) = 2^n exp x` with ln 2 known to 1.1e-10, and a bound below -104) are met by its Lean model, Mathlib's `Real.exp` ([Lean models](#spec-functions-and-lemmas)), so none is trusted. It reduces `x` by `n ln 2` in `f64`, evaluates a degree-7 polynomial by Horner steps, each a lemma that bounds one step's error, scales by `2^-n` one bit of `n` at a time, and rounds once to `f32`; the spec functions the steps share are `@opaque`, so no goal multiplies out the polynomial. Its interface exports `RealExp` as a modelled theory (ADR 0088) with the spec functions its axioms name, and states exp's error against `RealExp.rexp`, so a caller proves from the bound and the axioms, such as `exp x >= 1 + x`, and trusts nothing (tests/std/float_exp_use.pia). The module's 166 goals take 23 seconds. Measured, it is within 5.95e-8 relative of libm's, about half an ulp (`tests/std/float_exp_run_test.c`). A float's truncation to an integer is in the target's range when the float is strictly between its bounds minus and plus one, which the conversion goal proves.
 
 [`Pia.Float.Nn`](../lib/Pia/Float/Nn.pia)'s `softmax` shows the pattern for a claim about a whole output buffer: write it, then prove facts about the sum by induction over the prefix in recursive lemmas (`quot_sum`), with each step a real lemma over opaque spec functions (`qnear`), so no goal unfolds a sum or divides by a variable. Its 156 goals take 16 seconds.
+
+#### Proved sin and cos
+
+[`Pia.Float.Trig`](../lib/Pia/Float/Trig.pia)'s `sin` and `cos` (ADR 0067, X3) are built and proved the same way, for the rotary position embeddings of a transformer. On `f32` with `|x| <= 65536`, which covers every RoPE angle up to a sequence length of 65536 and negative angles too, each is proved finite, in `[-1, 1]`, and within `1e-7` (absolute) of the real function. The real function here is Lean's: the theory `RealTrig` names `rsin` and `rcos`, and its Lean model is Mathlib's `Real.sin` and `Real.cos`, so the bound is relative to Mathlib's definitions, and none of the axioms below is trusted. This is the module's interface, as a caller sees it:
+
+<!-- untested: an excerpt of lib/Pia/Float/Trig.pia, proved by tests/std/float_trig.pia -->
+```ocaml
+interface Trig = sig
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let theory RealTrig
+  let lemma pythag : (x : real) -> unit
+    ensures RealTrig.rsin x * RealTrig.rsin x + RealTrig.rcos x * RealTrig.rcos x = 1.0
+  let sin : (x : f32) -> f32
+    requires finite x && near (to_real x) 0.0 65536.0
+    ensures finite result && -1.0 <= to_real result && to_real result <= 1.0
+    ensures near (to_real result) (RealTrig.rsin (to_real x)) 1.0e-7
+  let cos : (x : f32) -> f32
+    requires finite x && near (to_real x) 0.0 65536.0
+    ensures finite result && -1.0 <= to_real result && to_real result <= 1.0
+    ensures near (to_real result) (RealTrig.rcos (to_real x)) 1.0e-7
+end
+```
+
+`near x c b` is `|x - c| <= b`. The theory states what the proof needs about the real functions, and `TrigProofs.lean` proves each axiom of it from Mathlib (`Real.sin_add_int_mul_two_pi`, `Complex.exp_bound`, and π known to 20 digits), which `let model reals : RealTrig = by lean TrigProofs.reals` checks through its Lean receipt ([Lean models](#spec-functions-and-lemmas)):
+
+<!-- untested: an excerpt of lib/Pia/Float/Trig.pia, proved by tests/std/float_trig.pia -->
+```ocaml
+let theory RealTrig = sig
+  let spec rsin : (x : real) -> real
+  let spec rcos : (x : real) -> real
+  let spec qval : (m : int) -> (q : int) -> real
+  let spec norm2 : (x : real) -> real
+  let axiom qval_def (m : int) (q : int)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4
+    ensures qval m q = real (4 * m + q) * 1.5707963267948966
+  let axiom bounds (x : real)
+    ensures -1.0 <= rsin x && rsin x <= 1.0 && -1.0 <= rcos x && rcos x <= 1.0
+  let axiom pythag_ax (x : real) @trigger(norm2 x)
+    ensures norm2 x = rsin x * rsin x + rcos x * rcos x && norm2 x = 1.0
+  let axiom taylor_sin (r : real)
+    requires -0.80 <= r && r <= 0.80
+    ensures near (rsin r) (tsin r) 3.0e-9
+  let axiom taylor_cos (r : real)
+    requires -0.80 <= r && r <= 0.80
+    ensures near (rcos r) (tcos r) 1.0e-9
+  let axiom reduce_sin (x : real) (m : int) (q : int) (r : real) @trigger(rsin x, rsin r, qval m q)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - qval m q) 1.0e-10
+    ensures near (rsin x) (qsin q (rsin r) (rcos r)) 1.0e-9
+  let axiom reduce_cos (x : real) (m : int) (q : int) (r : real) @trigger(rcos x, rcos r, qval m q)
+    requires -10500 <= m && m <= 10500 && 0 <= q && q < 4 && near r (x - qval m q) 1.0e-10
+    ensures near (rcos x) (qcos q (rsin r) (rcos r)) 1.0e-9
+end
+
+let model reals : RealTrig = by lean TrigProofs.reals
+```
+
+Each function reduces `x` by `k (π/2)`, with `k = round (x / (π/2))`, in `f64` to a remainder `r` with `|r| <= 0.80` and within `1e-10` of exact; evaluates the degree-9 Taylor polynomial of sin, or the degree-10 one of cos, in `r²` by Horner steps in `f64`, each a function whose contract bounds that step's error; rotates by the quadrant `k mod 4`; rounds once to `f32`; and clamps to `[-1, 1]`. A lemma, `assemble`, adds up the four errors (reduction, Taylor, the `f64` polynomial and the final rounding) to `1e-7`. As in `exp`, the polynomials (`tsin`, `tcos`) and the quadrant rotations are `@opaque` spec functions, so no goal multiplies out a polynomial, and the Pythagorean axiom fires only on `norm2 x`, when a caller asks for it by calling `pythag`, so linear goals never see it. The module's 211 goals are proved with 0 trusted items (`tests/std/float_trig.pia`), and a caller that imports only the interface proves `sin x * sin x + cos x * cos x` within `1e-6` of 1, again trusting nothing (`tests/std/float_trig_use.pia`):
+
+<!-- untested: needs Pia.Float.Trig's interface; proved by tests/std/float_trig_use.pia -->
+```ocaml
+import Pia.Float.Trig.Trig
+
+let unit_circle (x : f32) : f32
+  requires finite x && Pia.Float.Trig.near (to_real x) 0.0 65536.0
+  ensures finite result && Pia.Float.Trig.near (to_real result) 1.0 1.0e-6
+= let s = Pia.Float.Trig.sin x in
+  let c = Pia.Float.Trig.cos x in
+  Pia.Float.Trig.pythag (to_real x);
+  s * s + c * c
+```
+
+`tests/std/float_trig_run_test.c` runs both against libm across `[-65536, 65536]`, a dense sweep of `[-20, 20]`, and every RoPE angle of the stories260K and stories15M models.
 
 ## Spec state
 

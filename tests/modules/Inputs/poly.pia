@@ -1,0 +1,21 @@
+(* Two kernels whose interface asks for derived bounds (ADR 0038, step 6):
+   `result ~= e` without `within`. piac follows each body, one rounding per
+   operation, from the bounds the preconditions give the parameters, and
+   proves and publishes the bound it finds. *)
+module Num.Poly : Poly
+
+interface Poly = sig
+  let horner : (x : f32) -> f32
+    requires x ~= 0.0 within 1.0
+    ensures result ~= 1.0 + to_real x * (0.5 + to_real x * 0.25)
+  let dot2 : (a : f32) -> (b : f32) -> (c : f32) -> (d : f32) -> f32
+    requires a ~= 0.0 within 10.0 && b ~= 0.0 within 10.0
+    requires c ~= 0.0 within 10.0 && d ~= 0.0 within 10.0
+    ensures result ~= to_real a * to_real b + to_real c * to_real d
+end
+
+let horner (y : f32) : f32 = 1.0 + y * (0.5 + y * 0.25)
+
+let dot2 (a : f32) (b : f32) (c : f32) (d : f32) : f32 =
+  let p = a * b in
+  p + c * d

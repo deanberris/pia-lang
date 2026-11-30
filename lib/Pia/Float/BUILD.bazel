@@ -13,6 +13,7 @@ exports_files([
     "Error.pia",
     "Exp.pia",
     "Matvec.pia",
+    "MatvecGpu.pia",
     "Nn.pia",
     "Trig.pia",
 ])
@@ -32,6 +33,21 @@ pia_library(
 pia_library(
     name = "matvec",
     src = "Matvec.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [":error"],
+)
+
+# Matvec on the GPU, one thread per row (ADR 0068, step 6), proved from
+# the device's float model. On macOS its kernel is compiled by Xcode's
+# Metal toolchain; elsewhere it evaluates to Gpu_unavailable.
+# tests/gpu/matvec_gpu_test.c runs it against Pia.Float.Matvec on the CPU.
+pia_library(
+    name = "matvec_gpu",
+    src = "MatvecGpu.pia",
+    tags = [
+        "no-sandbox",
+        "requires-metal",
+    ],
     target_compatible_with = PIA_TARGETS,
     deps = [":error"],
 )

@@ -1,0 +1,73 @@
+(* A type that lowers to a tensor (ADR 0074, step 3b). A lowering splices
+   a value of it as a tensor of its buffer's view, and gives a result of it
+   as `$result`, which codegen writes into the destination, the 'moved
+   mutable' parameter of the same type. One-shot bufferisation then writes
+   every op in place, `linalg.fill` and `linalg.matmul` into the
+   destination's buffer, with no buffer of its own and no copy, which
+   piac checks. lower_tensor_test.c runs `run`, which makes the tensors
+   over C's buffers, against C, compiled from the MLIR form and from the
+   Pia body with --lower=off.
+// RUN: piac --emit=core %s | FileCheck %s
+// RUN: piac --emit=core --lower=off %s | FileCheck %s --check-prefix=BODY
+// RUN: piac --emit=llvm -O2 %s | FileCheck %s --check-prefix=LLVM
+// RUN: piac --verify --trust-report %s | FileCheck %s --check-prefix=PROOF
+*)
+module TensorMatmul @trusted : Exported
+
+(* What lower_tensor_test.c calls, by its C name. *)
+interface Exported @abi(c) = sig
+  let run : (a : borrowed mutable [i8]) -> (b : borrowed mutable [i8]) -> (c : borrowed mutable [i32]) -> u32
+end
+
+let tensor = let (t : type) (s : shape) (r : region) => type {
+  data : borrowed(r) mutable [t]
+} where len s = 2 && len data = s.[0] * s.[1]
+  @lower("tensor<$s x $t>", data)
+
+(* C = A B for 4 x 4 tensors of bytes, with 32-bit sums, into C. *)
+let matmul (r : region) (a : tensor i8 [4; 4] r) (b : tensor i8 [4; 4] r)
+           (c : moved mutable tensor i32 [4; 4] r) : tensor i32 [4; 4] r
+  @lower("%zero = arith.constant 0 : i32\n%z = linalg.fill ins(%zero : i32) outs($c : $c.type) -> $c.type\n$result = linalg.matmul ins($a, $b : $a.type, $b.type) outs(%z : $c.type) -> $c.type")
+= for i in 0 .. 4 do
+    for j in 0 .. 4 do
+      c.data.[i * 4 + j] <- a.data.[i * 4] * b.data.[j]
+        + a.data.[i * 4 + 1] * b.data.[4 + j]
+        + a.data.[i * 4 + 2] * b.data.[8 + j]
+        + a.data.[i * 4 + 3] * b.data.[12 + j]
+    done
+  done;
+  c
+
+(* C = A B through tensors over the caller's buffers: 1, or 0 when a
+   buffer does not hold 16 elements. *)
+let run (a : borrowed mutable [i8]) (b : borrowed mutable [i8]) (c : borrowed mutable [i32]) : u32
+= if len a = 16 && len b = 16 && len c = 16 then
+    (let ta : tensor i8 [4; 4] = { data = a } in
+     let tb : tensor i8 [4; 4] = { data = b } in
+     let tc : tensor i32 [4; 4] = { data = c } in
+     let d = matmul ta tb tc in
+     if len d.data = 16 then 1 else 0)
+  else 0
+
+(*
+// CHECK-LABEL: func.func @matmul(
+// CHECK-SAME: {pia.modifiers = "moved mutable"}
+// CHECK-NOT: bufferization
+// CHECK-NOT: memref.alloc
+// CHECK-NOT: memref.copy
+// CHECK: linalg.fill ins(%{{.*}} : i32) outs(%[[C:.*]] : memref<4x4xi32, strided<[4, 1], offset: ?>>)
+// CHECK-NEXT: linalg.matmul ins(%{{.*}}, %{{.*}} : memref<4x4xi8, strided<[4, 1], offset: ?>>, memref<4x4xi8, strided<[4, 1], offset: ?>>) outs(%[[C]] : memref<4x4xi32, strided<[4, 1], offset: ?>>)
+// CHECK-NEXT: return %arg2
+// CHECK-NOT: tensor<
+
+// BODY-LABEL: func.func @matmul(
+// BODY-NOT: linalg
+// BODY: scf.for
+
+// LLVM-NOT: malloc
+// LLVM: define {{.*}}@run(
+
+// PROOF: lower_tensor.pia:30:3: trusted: the lowering of 'matmul' to MLIR (arith.constant, bufferization.materialize_in_destination, bufferization.to_tensor, linalg.fill, linalg.matmul, memref.cast, memref.expand_shape; sha256 {{[0-9a-f]+}})
+// PROOF: lower_tensor.pia:29:13: proved: 'c.data' holds 16 elements, as the @lower of tensor<i32, [4; 4]> views it
+// PROOF: 0 failed, 0 skipped
+*)

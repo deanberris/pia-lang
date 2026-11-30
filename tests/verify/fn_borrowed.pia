@@ -1,0 +1,38 @@
+(* A borrowed function reference (ADR 0071, section 4): `(f : borrowed
+   op)` takes a reference, so `call_op` has one instance whatever it is
+   given, and a call through `f` sees only the arrow's contract. A
+   function or lambda passed for it is checked against the arrow where it
+   is passed, lambdas that capture included: their captures stay in the
+   caller's frame, and the reference holds their address.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = x + 1
+let half (x : u8) : u8 ensures result <= x = x / 2
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+
+let call_op (f : borrowed op) (y : u8) : u8 requires y < 100 ensures result > y =
+  f y
+
+(* A bare arrow says nothing, so a lambda for it needs no precondition. *)
+let call_bare (f : borrowed (u8 -> u8)) (y : u8) : u8 = f y
+
+let named (y : u8) : u8 requires y < 100 ensures result > y = call_op succ y
+let typed (y : u8) : u8 requires y < 100 ensures result > y = call_op (op succ) y
+let plain (y : u8) : u8 = call_bare (let (x : u8) : u8 => x / 3) y
+
+(* The lambda's own contract must give the arrow's, whatever it captured. *)
+let captured (y : u8) (k : u8) : u8 requires y < 100 ensures result > y =
+  call_op (let [k] (x : u8) : u8 requires x < 200 ensures result > x =>
+           if x < k then x + 2 else x + 1) y
+
+(* half gives at most its argument, not more. *)
+let wrong (y : u8) : u8 requires y < 100 = call_op half y
+let wrong_lambda (y : u8) : u8 requires y < 100 =
+  call_op (let (x : u8) : u8 => x) y
+
+(* CHECK: fn_borrowed.pia:15:3: proved: the precondition of 'borrowed#op@call' holds [smt]
+   CHECK: fn_borrowed.pia:30:52: failed: the postcondition holds
+   CHECK: fn_borrowed.pia:32:12: failed: the postcondition holds
+   CHECK: 36 proved, 2 failed, 0 skipped
+*)

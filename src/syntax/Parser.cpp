@@ -9,6 +9,7 @@
 #include "syntax/Comments.h"
 #include "syntax/Embeds.h"
 #include "syntax/Lexer.h"
+#include "syntax/Tolerance.h"
 
 namespace pia::syntax {
 namespace {
@@ -1722,8 +1723,32 @@ class Parser {
     // `|` is bitwise or only inside brackets, away from match arms: at the
     // top level it separates variants and arms (docs/grammar.md).
     if (at(K::Bar) && bitOr_) return operatorInfo("|");
+    // `a ~= e within b` is a comparison (ADR 0038, section 1).
+    if (atOp("~=") || atOp("\xE2\x89\x88"))
+      return {40, Assoc::None};
     if (at(K::Op)) return operatorInfo(tok().text);
     return {};
+  }
+
+  static bool isApprox(const Token &t) {
+    return t.kind == K::Op && (t.text == "~=" || t.text == "\xE2\x89\x88");
+  }
+
+  // `a ~= e within b`, a float `a` within `b` of the real `e` (ADR 0038,
+  // section 1), as `finite a && to_real a - e <= b && e - to_real a <= b`.
+  // `within` is a word only here, so it stays free as a name elsewhere.
+  NodePtr tolerance(const Token &op, NodePtr a, NodePtr e) {
+    // Without `within`, the bound is derived from the function's body once
+    // the item is whole (Tolerance.cpp); until then the clause is `a ~= e`.
+    if (!(at(K::Ident) && tok().text == "within")) {
+      auto n = makeNode(N::Binary, op.loc, std::string(op.text));
+      n->add(std::move(a));
+      n->add(std::move(e));
+      return n;
+    }
+    take();
+    NodePtr b = binary(41);
+    return toleranceNode(op.loc, *a, *e, std::move(b));
   }
 
   NodePtr binary(int minLevel) {
@@ -1762,8 +1787,20 @@ class Parser {
       if (info.level <= 40 && (at(K::Forall) || at(K::Exists))) {
         rhs = quantifier();
         quantified = true;
+      } else if (isApprox(op)) {
+        // The real `e` ends at `within`, which is not an argument.
+        bool saved = tolerance_;
+        tolerance_ = true;
+        rhs = binary(info.level + 1);
+        tolerance_ = saved;
       } else {
         rhs = binary(info.assoc == Assoc::Right ? info.level : info.level + 1);
+      }
+      if (isApprox(op)) {
+        lhs = tolerance(op, std::move(lhs), std::move(rhs));
+        if (quantified)
+          break;
+        continue;
       }
       auto n = makeNode(op.kind == K::DotDot ? N::Range : N::Binary, op.loc,
                         op.kind == K::DotDot ? "" : std::string(op.text));
@@ -1817,7 +1854,8 @@ class Parser {
     // A cost clause after a predicate ends it: `ensures result <= len xs`
     // then `costs iterations <= len xs`.
     auto argument = [&] {
-      return canStartAtom(kind()) && !(contractMode_ && atCosts());
+      return canStartAtom(kind()) && !(contractMode_ && atCosts()) &&
+             !(tolerance_ && at(K::Ident) && tok().text == "within");
     };
     if (argument()) {
       auto app = makeNode(N::Apply, f->loc);
@@ -2140,6 +2178,7 @@ class Parser {
   bool contractMode_ = false;  // parsing a requires/ensures predicate
   bool clauseEnded_ = false;   // the predicate has ended at a body `=`
   bool bitOr_ = false;         // `|` is bitwise or here (binaryInfo)
+  bool tolerance_ = false;     // `within` ends the real of a `~=`
 };
 
 }  // namespace
@@ -2161,6 +2200,7 @@ NodePtr parseWith(std::string_view source, Diagnostics &diags,
     parser.allowExpressionItems();
   NodePtr tree = parser.program();
   attachComments(*tree, toks, comments, source);
+  deriveTolerances(*tree, diags);
   return tree;
 }
 

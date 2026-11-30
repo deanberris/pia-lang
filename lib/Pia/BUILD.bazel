@@ -11,6 +11,7 @@ exports_files([
     "Gpu.pia",
     "Math.pia",
     "Par.pia",
+    "Simd.pia",
     "Time.pia",
 ])
 
@@ -35,6 +36,16 @@ pia_library(
 pia_library(
     name = "par",
     src = "Par.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Simd (ADR 0087, step 2): `simd t k` and its ops, each with a Pia
+# body and a trusted @lower to MLIR `vector`. tests/std/simd.pia proves an
+# importer's instances and checks NEON and AVX output; tests/std:simd_run_test
+# runs them against C.
+pia_library(
+    name = "simd",
+    src = "Simd.pia",
     target_compatible_with = PIA_TARGETS,
 )
 

@@ -496,6 +496,26 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# fn_borrowed.pia, borrowed references to functions and to lambdas that
+# capture (ADR 0071, section 4), run from C.
+genrule(
+    name = "fn_borrowed_run_obj",
+    srcs = ["fn_borrowed.pia"],
+    outs = ["fn_borrowed_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_borrowed_run_test",
+    srcs = [
+        "fn_borrowed_test.c",
+        ":fn_borrowed_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # box_concept.pia, a box over a concept compiled to a tagged union and
 # called through by a switch on the tag (ADR 0046, step 5).
 genrule(
@@ -553,6 +573,27 @@ cc_test(
     srcs = [
         "box_drop_test.c",
         ":box_drop_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# box_lease.pia, boxes over a concept made through the heap's lease, with
+# objects too large for the line in blocks of their own (ADR 0046, the
+# 2026-11-30 amendment); box_lease_test.c runs them.
+genrule(
+    name = "box_lease_obj",
+    srcs = ["box_lease.pia"],
+    outs = ["box_lease.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "box_lease_run_test",
+    srcs = [
+        "box_lease_test.c",
+        ":box_lease_obj",
     ],
     target_compatible_with = PIA_TARGETS,
 )
@@ -715,6 +756,45 @@ cc_test(
     ],
     copts = ["-ffp-contract=off"],
     linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# lower_tensor.pia, a tensor matmul bufferised in place into its moved
+# destination (ADR 0074, step 3b), run from C through `run`: once from its
+# MLIR form, and once from its Pia body (--lower=off).
+genrule(
+    name = "lower_tensor_obj",
+    srcs = ["lower_tensor.pia"],
+    outs = ["lower_tensor.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_tensor_run_test",
+    srcs = [
+        "lower_tensor_test.c",
+        ":lower_tensor_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+genrule(
+    name = "lower_tensor_body_obj",
+    srcs = ["lower_tensor.pia"],
+    outs = ["lower_tensor_body.o"],
+    cmd = "$(location //tools/piac) --emit=obj --lower=off " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_tensor_body_run_test",
+    srcs = [
+        "lower_tensor_test.c",
+        ":lower_tensor_body_obj",
+    ],
     target_compatible_with = PIA_TARGETS,
 )
 

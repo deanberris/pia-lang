@@ -29,7 +29,11 @@ static void *page_alloc(size_t bytes, size_t skew) {
 static void page_free(void *p, size_t skew) { free((char *)p - skew); }
 
 static int check(uint64_t n, uint8_t k, int skewed) {
-  size_t s16 = skewed ? 2 : 0, s32 = skewed ? 4 : 0;
+  // Mode 1 starts each buffer where no element of 8 bytes could, so it is
+  // copied; mode 2 starts it 16 bytes into a page, so one of a page or
+  // more is wrapped with the pages it lies in and bound at its offset.
+  size_t s16 = skewed == 1 ? 2 : skewed == 2 ? 16 : 0;
+  size_t s32 = skewed == 1 ? 4 : skewed == 2 ? 16 : 0;
   uint16_t *a = page_alloc(2 * n + 2, s16), *b = page_alloc(2 * n + 2, s16);
   uint32_t *cpu = malloc(4 * n + 4), *gpu = page_alloc(4 * n + 4, s32);
   uint32_t seed = 12345u + (uint32_t)n;
@@ -61,13 +65,15 @@ static int check(uint64_t n, uint8_t k, int skewed) {
   page_free(gpu, s32);
   if (!bad)
     printf("n=%llu k=%u %s: GPU = CPU\n", (unsigned long long)n, k,
-           skewed ? "copied" : "in place");
+           skewed == 1   ? "copied"
+           : skewed == 2 ? "at an offset"
+                         : "in place");
   return bad;
 }
 
 int main(void) {
   int bad = 0;
-  for (int skewed = 0; skewed < 2; ++skewed) {
+  for (int skewed = 0; skewed < 3; ++skewed) {
     uint64_t w0, c0, b0, w1, c1, b1;
     pia_gpu_run_stats(&w0, &c0, &b0);
     bad |= check(1, 7, skewed);
@@ -75,12 +81,18 @@ int main(void) {
     bad |= check(1000, 255, skewed);
     bad |= check(1000003, 42, skewed);
     pia_gpu_run_stats(&w1, &c1, &b1);
-    // Three buffers a run, four runs: all wrapped, or all copied.
+    // Three buffers a run, four runs: all wrapped, all copied, or, at an
+    // offset, the largest run's three wrapped and the short ones copied.
     uint64_t wrapped = w1 - w0, big = b1 - b0;
     printf("%s: %llu buffers wrapped, %llu bytes copied\n",
-           skewed ? "skewed" : "aligned", (unsigned long long)wrapped,
-           (unsigned long long)big);
-    if (skewed ? big < 3 * 1000003 * 2 : wrapped < 12 || big > 4096) {
+           skewed == 1   ? "skewed"
+           : skewed == 2 ? "offset"
+                         : "aligned",
+           (unsigned long long)wrapped, (unsigned long long)big);
+    int ok = skewed == 1   ? big >= 3 * 1000003 * 2
+             : skewed == 2 ? wrapped >= 3 && big < 3 * 65536
+                           : wrapped >= 12 && big <= 4096;
+    if (!ok) {
       fprintf(stderr, "the buffers were not bound as expected\n");
       bad = 1;
     }

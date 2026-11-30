@@ -14,6 +14,10 @@
    - sum_r, sum_abs, dot_r, dot_abs: the exact sum and dot product of a
      prefix, and the same over absolute values.
    - sum_step, dot_step: one iteration of a sum or a dot product.
+   - flush, dot_step_device, dot_mag_device: the smallest normal f32, and
+     dot_step for code that may run on a GPU, which may read a subnormal
+     as zero (ADR 0068, section 7).
+   - usize_lt_real: what a loop needs of `real i` for an index i.
    - sum, dot: the kernels, proved finite and within
      `gamma n * abs + k n tiny` of the exact result. *)
 module Pia.Float.Error : Error
@@ -56,6 +60,25 @@ interface Error = sig
     requires pa >= 0.0 && near p 0.0 pa && pa <= m
     requires near q p (eps f32 * pa + tiny f32)
     ensures near (s + q) 0.0 2.0e30
+  let lemma usize_lt_real : (a : usize) -> (b : usize) -> (x : f32) -> unit
+    requires a < b && to_real x = to_real x
+    ensures 0.0 <= real a && real (a + 1) = real a + 1.0 && real a + 1.0 <= real b
+  let spec flush : real
+  let lemma dot_mag_device : (n : real) -> (i : real) -> (m : real) -> (S : real) -> (A : real) -> (s : real) -> (u : real) -> unit
+    requires 0.0 <= i && i + 1.0 <= n && n <= 65536.0 && m >= 0.0 && n * m <= 1.0e30 && gamma n <= 0.01
+    requires 0.0 <= u && u <= 1.0
+    requires near S 0.0 A && A <= i * m
+    requires near s S (gamma i * A + 1.01 * i * u)
+    ensures near s 0.0 1.02e30
+  let lemma dot_step_device : (n : real) -> (i : real) -> (m : real) -> (S : real) -> (A : real) -> (s : real) -> (p : real) -> (pa : real) -> (r : real) -> (i1 : real) -> (S1 : real) -> (A1 : real) -> (u : real) -> unit
+    requires 0.0 <= i && i1 = i + 1.0 && S1 = S + p && A1 = A + pa
+    requires m >= 0.0 && i1 <= n && n * m <= 1.0e30 && gamma n <= 0.01 && u >= 0.0
+    requires near S 0.0 A && A <= i * m
+    requires near s S (gamma i * A + 1.01 * i * u)
+    requires pa >= 0.0 && near p 0.0 pa && pa <= m
+    requires near r (s + p) (eps f32 * rabs (s + p) + 1.01 * eps f32 * pa + u)
+    ensures near S1 0.0 A1 && A1 <= i1 * m
+    ensures near r S1 (gamma i1 * A1 + 1.01 * i1 * u)
   let sum : (xs : [f32]) -> (m : real) -> f32
     requires m >= 0.0 && real (len xs) * m <= 1.0e30 && gamma (real (len xs)) <= 0.01
     requires forall (i in 0..len xs). finite xs.[i] && near (to_real xs.[i]) 0.0 m
@@ -143,12 +166,28 @@ let lemma dot_step_reassoc (n : real) (i : real) (m : real) (S : real) (A : real
   ensures near r S1 (gamma n * A1 + 3.0 * i1 * tiny f32)
 = ()
 
+(* The magnitude below which a device that flushes subnormals, such as an
+   Apple GPU, may read a float as zero: just above the smallest normal
+   f32, 2^-126. *)
+let spec flush : real = 1.1754944e-38
+
+(* dot_step for code that may run on such a device (ADR 0068, section
+   7), where the product is not fused: r is the device's s + a * b, whose
+   error is one rounding of the sum, 1.01 roundings of the product, and
+   u, the absolute error flushing adds to a step, where the CPU's is
+   2 tiny f32. The accumulated error then grows by 1.01 u a step. *)
+let lemma dot_step_device (n : real) (i : real) (m : real) (S : real) (A : real) (s : real) (p : real) (pa : real) (r : real) (i1 : real) (S1 : real) (A1 : real) (u : real) : unit
+= ()
+
+(* The running sum's magnitude before such a step, for the step's own
+   precondition. *)
+let lemma dot_mag_device (n : real) (i : real) (m : real) (S : real) (A : real) (s : real) (u : real) : unit
+= ()
+
 (* Quantifier-free conversion fact: referencing `to_real x` lets int-blasting
    decide `bv2int` in milliseconds so quantified kernels (`sum`, `dot`) never
    bit-blast `real i` or `real (len xs)`. *)
 let lemma usize_lt_real (a : usize) (b : usize) (x : f32) : unit
-  requires a < b && to_real x = to_real x
-  ensures 0.0 <= real a && real (a + 1) = real a + 1.0 && real a + 1.0 <= real b
 = ()
 
 (* The sum of xs, each within m of 0, licensed to reassociate and vectorise. *)

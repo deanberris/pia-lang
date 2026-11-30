@@ -1,0 +1,14 @@
+(* Metal has no f64, so a spread over f64 buffers cannot be placed on the
+   GPU (ADR 0068, section 7).
+// RUN: not piac --emit=msl --no-lint %s 2>&1 | FileCheck %s
+*)
+
+let twice (a : [f64]) (c : out mutable [f64]) : result unit gpu_error
+  requires len a = len c
+= spread i in 0 .. len c @place(gpu) do
+    c.[i] <- a.[i] + a.[i]
+  done
+
+(*
+// CHECK: gpu_f64_errors.pia":9:{{[0-9]+}}): error: a buffer of 'f64' cannot be used on the GPU
+*)

@@ -731,6 +731,15 @@ private:
       return;
     }
 
+    // `≈` is another spelling of `~=` (ADR 0038, section 1).
+    if (src_.substr(pos_, 3) == "\xE2\x89\x88") {
+      advance();
+      advance();
+      advance();
+      push(TokenKind::Op, start);
+      return;
+    }
+
     if (isOperatorChar(c)) {
       if (c == '>' && !targs_.empty() && targs_.back() == depth_) {
         advance();
