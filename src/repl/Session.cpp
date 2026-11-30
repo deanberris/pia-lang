@@ -627,6 +627,15 @@ void collectRefs(const Node &n, std::set<std::string> &out) {
     collectRefs(*k, out);
 }
 
+// The types and concepts `n` names, as `square` and `Shape` in a
+// `box Shape` that holds a square.
+void collectTypeRefs(const Node &n, std::set<std::string> &out) {
+  if (n.kind == NodeKind::TypeName || n.kind == NodeKind::TypeInst)
+    out.insert(n.text);
+  for (const NodePtr &k : n.kids)
+    collectTypeRefs(*k, out);
+}
+
 const char *helpText =
     "Enter Pia code to define things or evaluate expressions, or a command:\n"
     "  :type <expr>      show an expression's type (or a definition's)\n"
@@ -737,6 +746,8 @@ struct Session::Impl {
   std::map<std::string, std::string> shapes; // name -> type, unnamed
   // What each definition refers to, for the reach of running tasks.
   std::map<std::string, std::set<std::string>> refs;
+  // The types and concepts each definition names, as `box Shape` does.
+  std::map<std::string, std::set<std::string>> typeRefs;
 
   // Live code (ADR 0031): each definition is called through its slot, which
   // points at its newest code. Engines stay alive while a task runs code in
@@ -1188,6 +1199,25 @@ struct Session::Impl {
     for (const std::string &n : replaced)
       if (live.count(n))
         mustRefine.push_back(n);
+    // A concept lays out the table of every box made for it, and code a
+    // task runs indexes those tables, so a concept that a running task's
+    // code names does not change until the task ends (ADR 0071, section
+    // 6a), even when its new requirements would still prove.
+    for (const std::string &n : replaced) {
+      auto o = oldItems.find(n);
+      if (o == oldItems.end() || !syntax::isConceptItem(*o->second))
+        continue;
+      std::string using_ = tasksNamingType(n);
+      if (using_.empty())
+        continue;
+      error(r.events,
+            "'" + n + "' is a concept that running code uses (" + using_ +
+                "), and its requirements lay out the tables of its boxes, so "
+                "it cannot change while that code runs; wait for the task "
+                "with :wait",
+            Where{cellNo, 0, 0});
+      r.ok = false;
+    }
     for (const std::string &n : forgotten)
       if (live.count(n)) {
         error(r.events, "'" + n + "' is in use by a running task (" +
@@ -1238,6 +1268,9 @@ struct Session::Impl {
     resolvedEmbeds.clear();
     irgen::Options irOpts;
     irOpts.embeds = options.embeds;
+    // A box over a concept copies its requirements' contracts from the
+    // source (ADR 0046), the combined one the tree was parsed from.
+    irOpts.source = a.source;
     irOpts.resolvedEmbeds = &resolvedEmbeds;
     mlir::OwningOpRef<mlir::ModuleOp> module =
         irgen::generate(*a.tree, kFile, ctx, gd, irOpts);
@@ -1296,8 +1329,12 @@ struct Session::Impl {
     for (const std::string &n : live)
       if (!refinesWhy.count(n) && shapes.count(n) && newShapes.count(n) &&
           newShapes[n] != shapes[n])
+        // The same text with another shape: a type it uses was laid out
+        // again, as a record's field that widened.
         refinesWhy[n] =
-            "its type changed from " + types[n] + " to " + newTypes[n];
+            types[n] == newTypes[n]
+                ? "the layout of a type in " + types[n] + " changed"
+                : "its type changed from " + types[n] + " to " + newTypes[n];
 
     if (mode == Mode::Type) {
       for (auto &[name, t] : evals) {
@@ -1883,6 +1920,23 @@ struct Session::Impl {
     return out;
   }
 
+  // The running tasks whose code names the type or concept `n`.
+  std::string tasksNamingType(const std::string &n) const {
+    std::string out;
+    for (const auto &t : tasks) {
+      if (t->done.load(std::memory_order_acquire))
+        continue;
+      bool names = false;
+      for (const std::string &d : t->reach)
+        if (auto it = typeRefs.find(d);
+            it != typeRefs.end() && it->second.count(n))
+          names = true;
+      if (names)
+        out += (out.empty() ? "task " : ", ") + std::to_string(t->id);
+    }
+    return out;
+  }
+
   std::string tasksReaching(const std::string &n) const {
     std::string out;
     for (const auto &t : tasks)
@@ -1949,6 +2003,7 @@ struct Session::Impl {
       else
         types[name] = std::move(t);
     refs.clear();
+    typeRefs.clear();
     for (const NodePtr &k : tree.kids) {
       if (k->kind != NodeKind::LetItem)
         continue;
@@ -1959,6 +2014,7 @@ struct Session::Impl {
         continue;
       }
       refs[k->text] = std::move(rs);
+      collectTypeRefs(*k, typeRefs[k->text]);
     }
     // Running tasks can now reach what the new definitions call.
     for (auto &t : tasks)
@@ -2217,6 +2273,7 @@ struct Session::Impl {
       }
       env.clear();
       refs.clear();
+      typeRefs.clear();
       shapes.clear();
       stateUses.clear();
       for (auto &[n, st] : stateSlots)

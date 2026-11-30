@@ -3887,6 +3887,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
       }
       e.noC = true;
     }
+    // Where every function gets an entry, as in the REPL, one that returns
+    // a buffer, such as a box's `take`, has no C type yet; Pia code still
+    // calls it, by its internal name.
+    if (!exportsOnly && llvm::any_of(f.getFunctionType().getResults(),
+                                     llvm::IsaPred<mlir::MemRefType>))
+      e.noC = true;
     if (mlir::failed(mlir::SymbolTable::replaceAllSymbolUses(
             f, mlir::StringAttr::get(ctx, e.internal), module)))
       return mlir::failure();
