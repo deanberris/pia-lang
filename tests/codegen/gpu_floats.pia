@@ -1,0 +1,54 @@
+(* f32 in a spread placed on the GPU (ADR 0068, step 6). `--emit=msl`
+   prints each kernel's Metal source instead of compiling it, so this runs
+   on a host without Metal. A strict + or - is decorated NoContraction in
+   SPIR-V, which SPIRV-Cross writes as a call of a function the Metal
+   compiler may not optimise, so `a * b + c` rounds twice on the GPU as it
+   does in the proof. The product is a plain `*`, rounded before the call. Under `@fp(contract)` (ADR 0012) the same expression
+   is left for the Metal compiler to fuse.
+// RUN: piac --emit=msl --no-lint %s | FileCheck %s
+*)
+
+(* CHECK: // kernel pia_kernel_0
+   CHECK-NOT: spvFMul
+   CHECK: {{\[\[}}clang::optnone{{\]\]}} T spvFAdd(T l, T r)
+   CHECK: device _{{[0-9]+}}& pia_kernel_0_arg_0
+   CHECK: = spvFAdd(pia_kernel_0_arg_0._m0[{{.*}}] * pia_kernel_0_arg_1._m0[{{.*}}], pia_kernel_0_arg_2._m0[0u]);
+   CHECK: // kernel pia_kernel_1
+   CHECK-NOT: spvFAdd
+   CHECK: = (pia_kernel_1_arg_0._m0[{{.*}}] * pia_kernel_1_arg_1._m0[{{.*}}]) + pia_kernel_1_arg_2._m0[0u];
+   CHECK: // kernel pia_kernel_2
+   CHECK: spvFSub(
+*)
+module GpuFloats : Kernels
+
+interface Kernels @abi(c) = sig
+  let muladd : (a : [f32]) -> (b : [f32]) -> (k : f32) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+  let muladd_fused : (a : [f32]) -> (b : [f32]) -> (k : f32) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+  let clamp_diff : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+end
+
+let status (r : result unit gpu_error) : i32
+= match r with
+  | Ok -> 0
+  | Err e -> 1
+
+(* A float buffer in, a float scalar in, a float buffer out. *)
+let muladd (a : [f32]) (b : [f32]) (k : f32) (c : out mutable [f32]) : i32
+= status (spread i in 0 .. len c @place(gpu) do
+    c.[i] <- a.[i] * b.[i] + k
+  done)
+
+let muladd_fused (a : [f32]) (b : [f32]) (k : f32) (c : out mutable [f32]) : i32 @fp(contract)
+= status (spread i in 0 .. len c @place(gpu) do
+    c.[i] <- a.[i] * b.[i] + k
+  done)
+
+(* A comparison, a negation and a constant. *)
+let clamp_diff (a : [f32]) (b : [f32]) (c : out mutable [f32]) : i32
+= status (spread i in 0 .. len c @place(gpu) do
+    let d : f32 = a.[i] - b.[i] in
+    c.[i] <- if d < 0.0 then -d else d
+  done)

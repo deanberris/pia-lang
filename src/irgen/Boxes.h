@@ -63,10 +63,13 @@ void expandErasedBoxes(
 // (holds), a `pia.box_unpack` (unpack), a `pia.box_empty` (empty) or a
 // `pia.box_drop` (drop), else none.
 struct BoxOp {
-  enum Kind { None, Pack, Call, Holds, Unpack, Empty, Drop } kind = None;
+  enum Kind { None, Pack, Call, Holds, Unpack, Empty, Drop, Give } kind = None;
   std::string descriptor; // Pack, Holds, Empty: the descriptor's symbol
   std::vector<std::string> thunks; // Pack: one per callable requirement
   std::string drop; // Pack: the thunk that drops the object, if it has one
+  // Pack, Give: the lease's table, `pia$l$heap`, for a box made by `make`;
+  // a Pack with one takes the block Give returned first.
+  std::string lease;
   // Call: the entry to call by name, when the call's type is proved, as
   // `pia$t$square$Shape$0`; empty for a call through the descriptor.
   std::string direct;

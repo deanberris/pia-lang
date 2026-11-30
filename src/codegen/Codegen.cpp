@@ -1373,6 +1373,28 @@ struct ClosureUnpackLowering : mlir::OpConversionPattern<ClosureUnpackOp> {
   }
 };
 
+// Whether the `widen` that calls this pack is called: every type a module
+// boxes has a pack for `widen`, but one too large for the line is boxed
+// only by `make`, so a pack nothing reaches is no error.
+bool packUsed(mlir::Operation *op) {
+  auto pack = op->getParentOfType<mlir::func::FuncOp>();
+  auto module = op->getParentOfType<mlir::ModuleOp>();
+  if (!pack || !module)
+    return true;
+  auto uses = mlir::SymbolTable::getSymbolUses(pack, module);
+  if (!uses)
+    return true;
+  for (const mlir::SymbolTable::SymbolUse &u : *uses) {
+    auto widen = u.getUser()->getParentOfType<mlir::func::FuncOp>();
+    if (!widen || !widen.getSymName().starts_with("widen"))
+      return true;
+    auto callers = mlir::SymbolTable::getSymbolUses(widen, module);
+    if (!callers || !callers->empty())
+      return true;
+  }
+  return false;
+}
+
 // `pia.box_pack`: the descriptor's address and the object's fields stored
 // in a cache line, read back as its words. The descriptor is declared
 // here, with what addBoxEntries and defineBoxDescriptors need to define it.
@@ -1386,7 +1408,17 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
     auto ptr = mlir::LLVM::LLVMPointerType::get(ctx);
     auto i64 = rw.getI64Type();
     int64_t words = op.getNumResults();
-    llvm::SmallVector<Type> leaves(adaptor.getObject().getTypes());
+    // Made through a lease, the first operand is the block `box_give`
+    // returned.
+    mlir::ValueRange object = adaptor.getObject();
+    Value block;
+    if (op.getLease()) {
+      if (object.empty())
+        return mlir::failure();
+      block = object.front();
+      object = object.drop_front();
+    }
+    llvm::SmallVector<Type> leaves(object.getTypes());
     BoxLayout layout;
     if (!boxLayout(leaves, layout))
       return op.emitError()
@@ -1395,12 +1427,20 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
     llvm::ArrayRef<int64_t> offsets = layout.offsets;
     int64_t size = layout.size, align = layout.align;
     int64_t room = (words - kBoxObjectWord) * 8;
-    if (size > room)
+    bool outline = size > room;
+    if (outline && !block && !packUsed(op)) {
+      make<mlir::LLVM::Trap>(rw, loc);
+      Value zero =
+          make<mlir::LLVM::ConstantOp>(rw, loc, i64, rw.getI64IntegerAttr(0));
+      rw.replaceOp(op, llvm::SmallVector<Value>(words, zero));
+      return mlir::success();
+    }
+    if (outline && !block)
       return op.emitError()
              << "this object takes " << size << " bytes, more than the " << room
-             << " a box's cache line holds inline; a larger object needs "
-                "a block through the box's lease, which is not built yet "
-                "(ADR 0046)";
+             << " a box's cache line holds inline; make the box through a "
+                "lease, as in 'make heap v', which puts the object in a "
+                "block of its own (ADR 0046)";
     auto module = op->getParentOfType<mlir::ModuleOp>();
     llvm::StringRef sym = op.getDescriptor();
     mlir::LLVM::GlobalOp g = boxDescriptor(rw, module, loc, sym);
@@ -1416,6 +1456,8 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
       g->setAttr("pia.box_offsets", rw.getDenseI64ArrayAttr(offsets));
       g->setAttr("pia.box_size", rw.getI64IntegerAttr(size));
       g->setAttr("pia.box_align", rw.getI64IntegerAttr(align));
+      if (outline)
+        g->setAttr("pia.box_outline", rw.getUnitAttr());
     }
     Value slot = boxSlot(rw, loc, words);
     Value zero =
@@ -1425,9 +1467,19 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
                                 bytesAfter(rw, loc, slot, w * 8));
     Value desc = make<mlir::LLVM::AddressOfOp>(rw, loc, ptr, sym);
     make<mlir::LLVM::StoreOp>(rw, loc, desc, slot);
-    for (auto [v, off] : llvm::zip_equal(adaptor.getObject(), offsets))
-      make<mlir::LLVM::StoreOp>(rw, loc, v,
-                                bytesAfter(rw, loc, slot, kBoxObject + off));
+    // An object too large for the line is in its block, whose address
+    // the inline storage holds, and the lease's words say how to give the
+    // block back: the allocator's address (the heap has none) and its
+    // table's.
+    Value base = bytesAfter(rw, loc, slot, kBoxObject);
+    if (outline) {
+      make<mlir::LLVM::StoreOp>(rw, loc, block, base);
+      Value table = make<mlir::LLVM::AddressOfOp>(rw, loc, ptr, *op.getLease());
+      make<mlir::LLVM::StoreOp>(rw, loc, table, bytesAfter(rw, loc, slot, 16));
+      base = make<mlir::LLVM::IntToPtrOp>(rw, loc, ptr, block);
+    }
+    for (auto [v, off] : llvm::zip_equal(object, offsets))
+      make<mlir::LLVM::StoreOp>(rw, loc, v, bytesAfter(rw, loc, base, off));
     llvm::SmallVector<Value> out;
     for (int64_t w = 0; w < words; ++w)
       out.push_back(make<mlir::LLVM::LoadOp>(rw, loc, i64,
@@ -1436,6 +1488,71 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
     return mlir::success();
   }
 };
+
+// The heap's lease (ADR 0046, the 2026-11-30 amendment): its table,
+// `pia$l$heap`, holds `give (allocator, size, align)`, which is `malloc`,
+// and `take (allocator, block)`, which is `free`. The heap has no state,
+// so its allocator's address is 0. Link-once, so one across a program.
+constexpr llvm::StringLiteral kHeapLease = "pia$l$heap";
+
+// `pia.box_give`: 1 when the object fits a box's line, so `make` needs no
+// block, else a block from the lease's `give`, called by name since the
+// lease's type is known, or 0 when it has no room.
+struct BoxGiveLowering : mlir::OpConversionPattern<BoxGiveOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(BoxGiveOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    auto i64 = rw.getI64Type();
+    if (op.getLease() != kHeapLease)
+      return op.emitError() << "a box is made through the heap for now";
+    llvm::SmallVector<Type> leaves(adaptor.getObject().getTypes());
+    BoxLayout layout;
+    if (!boxLayout(leaves, layout))
+      return op.emitError()
+             << "a box over a concept holds integers, floats, bools and "
+                "records of them for now";
+    auto words = op->getAttrOfType<mlir::IntegerAttr>("pia.words");
+    if (!words)
+      return op.emitError() << "a box's give does not know the box's size";
+    if (layout.size <= (words.getInt() - kBoxObjectWord) * 8) {
+      rw.replaceOpWithNewOp<mlir::LLVM::ConstantOp>(op, i64,
+                                                    rw.getI64IntegerAttr(1));
+      return mlir::success();
+    }
+    Value none = make<mlir::LLVM::ZeroOp>(rw, loc, ptr);
+    Value size = make<mlir::LLVM::ConstantOp>(
+        rw, loc, i64, rw.getI64IntegerAttr(layout.size));
+    Value align = make<mlir::LLVM::ConstantOp>(
+        rw, loc, i64, rw.getI64IntegerAttr(layout.align));
+    auto fnType = mlir::LLVM::LLVMFunctionType::get(ptr, {ptr, i64, i64});
+    auto call =
+        make<mlir::LLVM::CallOp>(rw, loc, fnType,
+                                 mlir::FlatSymbolRefAttr::get(rw.getStringAttr(
+                                     (kHeapLease + "$give").str())),
+                                 mlir::ValueRange{none, size, align});
+    rw.replaceOpWithNewOp<mlir::LLVM::PtrToIntOp>(op, i64, call.getResult());
+    return mlir::success();
+  }
+};
+
+// Gives an out-of-line object's block back through the lease the box's
+// words 1 and 2 hold, at `slot`: `take (allocator, block)` from its table.
+void giveBack(OpBuilder &b, Location loc, Value slot, Value block) {
+  auto ptr = mlir::LLVM::LLVMPointerType::get(b.getContext());
+  Value allocator =
+      make<mlir::LLVM::LoadOp>(b, loc, ptr, bytesAfter(b, loc, slot, 8));
+  Value table =
+      make<mlir::LLVM::LoadOp>(b, loc, ptr, bytesAfter(b, loc, slot, 16));
+  Value take =
+      make<mlir::LLVM::LoadOp>(b, loc, ptr, bytesAfter(b, loc, table, 8));
+  auto fnType = mlir::LLVM::LLVMFunctionType::get(
+      mlir::LLVM::LLVMVoidType::get(b.getContext()), {ptr, ptr});
+  make<mlir::LLVM::CallOp>(b, loc, fnType,
+                           mlir::ValueRange{take, allocator, block});
+}
 
 // `pia.box_call`: the requirement's entry, loaded from the descriptor the
 // box's first word points to, called with the object's address and the
@@ -1584,17 +1701,23 @@ struct BoxUnpackLowering : mlir::OpConversionPattern<BoxUnpackOp> {
              << "a box over a concept holds integers, floats, bools and "
                 "records of them for now";
     int64_t words = static_cast<int64_t>(box.size());
-    if (layout.size > (words - kBoxObjectWord) * 8)
-      return op.emitError() << "this object does not fit a box's inline "
-                               "storage, so no box holds it inline";
+    bool outline = layout.size > (words - kBoxObjectWord) * 8;
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
     Value slot = boxSlot(rw, loc, words);
     for (int64_t w = 0; w < words; ++w)
       make<mlir::LLVM::StoreOp>(rw, loc, box[w],
                                 bytesAfter(rw, loc, slot, w * 8));
+    // An object out of line is copied from its block, which then goes
+    // back to the lease: the box is emptied next.
+    Value base = bytesAfter(rw, loc, slot, kBoxObject);
+    if (outline)
+      base = make<mlir::LLVM::LoadOp>(rw, loc, ptr, base);
     llvm::SmallVector<Value> out;
     for (auto [t, off] : llvm::zip_equal(leaves, layout.offsets))
-      out.push_back(make<mlir::LLVM::LoadOp>(
-          rw, loc, t, bytesAfter(rw, loc, slot, kBoxObject + off)));
+      out.push_back(
+          make<mlir::LLVM::LoadOp>(rw, loc, t, bytesAfter(rw, loc, base, off)));
+    if (outline)
+      giveBack(rw, loc, slot, base);
     rw.replaceOp(op, out);
     return mlir::success();
   }
@@ -2697,6 +2820,73 @@ void eraseContracts(mlir::ModuleOp module) {
       f.erase();
 }
 
+// The heap's lease, `pia$l$heap` (BoxGiveLowering), defined before the
+// conversion when anything boxes through it: `give` is `malloc`, whose
+// blocks are aligned for every field a box holds, and `take` is `free`.
+static void addHeapLease(mlir::ModuleOp module) {
+  bool used = false;
+  module.walk([&](BoxGiveOp) { used = true; });
+  if (!used || module.lookupSymbol(kHeapLease))
+    return;
+  mlir::MLIRContext *ctx = module.getContext();
+  OpBuilder b(ctx);
+  Location loc = module.getLoc();
+  auto ptr = mlir::LLVM::LLVMPointerType::get(ctx);
+  auto i64 = b.getI64Type();
+  auto none = mlir::LLVM::LLVMVoidType::get(ctx);
+  b.setInsertionPointToEnd(module.getBody());
+  auto declare = [&](llvm::StringRef name, mlir::LLVM::LLVMFunctionType t) {
+    if (!module.lookupSymbol(name))
+      make<mlir::LLVM::LLVMFuncOp>(b, loc, name, t);
+  };
+  declare("malloc", mlir::LLVM::LLVMFunctionType::get(ptr, {i64}));
+  declare("free", mlir::LLVM::LLVMFunctionType::get(none, {ptr}));
+  auto define = [&](llvm::StringRef name, mlir::LLVM::LLVMFunctionType t) {
+    mlir::OpBuilder::InsertionGuard guard(b);
+    auto f = make<mlir::LLVM::LLVMFuncOp>(b, loc, name, t,
+                                          mlir::LLVM::Linkage::LinkonceODR);
+    mlir::Block *body = f.addEntryBlock(b);
+    b.setInsertionPointToStart(body);
+    return body;
+  };
+  std::string give = (kHeapLease + "$give").str();
+  std::string take = (kHeapLease + "$take").str();
+  {
+    mlir::Block *body =
+        define(give, mlir::LLVM::LLVMFunctionType::get(ptr, {ptr, i64, i64}));
+    OpBuilder in = OpBuilder::atBlockBegin(body);
+    auto call = make<mlir::LLVM::CallOp>(
+        in, loc, mlir::LLVM::LLVMFunctionType::get(ptr, {i64}),
+        mlir::FlatSymbolRefAttr::get(in.getStringAttr("malloc")),
+        mlir::ValueRange{body->getArgument(1)});
+    make<mlir::LLVM::ReturnOp>(in, loc, call.getResult());
+  }
+  {
+    mlir::Block *body =
+        define(take, mlir::LLVM::LLVMFunctionType::get(none, {ptr, ptr}));
+    OpBuilder in = OpBuilder::atBlockBegin(body);
+    make<mlir::LLVM::CallOp>(
+        in, loc, mlir::LLVM::LLVMFunctionType::get(none, {ptr}),
+        mlir::FlatSymbolRefAttr::get(in.getStringAttr("free")),
+        mlir::ValueRange{body->getArgument(1)});
+    make<mlir::LLVM::ReturnOp>(in, loc, mlir::ValueRange{});
+  }
+  auto type = mlir::LLVM::LLVMStructType::getLiteral(ctx, {ptr, ptr});
+  auto g = make<mlir::LLVM::GlobalOp>(b, loc, type, /*isConstant=*/true,
+                                      mlir::LLVM::Linkage::LinkonceODR,
+                                      kHeapLease, mlir::Attribute());
+  OpBuilder in =
+      OpBuilder::atBlockBegin(b.createBlock(&g.getInitializerRegion()));
+  Value v = make<mlir::LLVM::UndefOp>(in, loc, type);
+  v = make<mlir::LLVM::InsertValueOp>(
+      in, loc, v, make<mlir::LLVM::AddressOfOp>(in, loc, ptr, give),
+      llvm::ArrayRef<int64_t>{0});
+  v = make<mlir::LLVM::InsertValueOp>(
+      in, loc, v, make<mlir::LLVM::AddressOfOp>(in, loc, ptr, take),
+      llvm::ArrayRef<int64_t>{1});
+  make<mlir::LLVM::ReturnOp>(in, loc, v);
+}
+
 // The entries of each box descriptor (ADR 0046, the cache-line amendment):
 // for each requirement, a function that takes the object's address and
 // the requirement's other arguments, loads the object's fields from their
@@ -2740,6 +2930,24 @@ static LogicalResult addBoxEntries(mlir::ModuleOp module) {
                            mlir::cast<mlir::StringAttr>(t).getValue());
     if (auto drop = g->getAttrOfType<mlir::StringAttr>("pia.box_drop"))
       entries.emplace_back("drop", drop.getValue());
+    // An object out of line is at the address its box's inline storage
+    // holds; dropping it also gives its block back through the lease.
+    bool outline = g->hasAttr("pia.box_outline");
+    if (outline && !g->hasAttr("pia.box_drop")) {
+      b.setInsertionPointToEnd(module.getBody());
+      auto entry =
+          make<mlir::func::FuncOp>(b, loc, (g.getSymName() + "$drop").str(),
+                                   b.getFunctionType({ptr}, {}));
+      entry.setPrivate();
+      mlir::Block *body = entry.addEntryBlock();
+      b.setInsertionPointToStart(body);
+      Value at = body->getArgument(0);
+      Value block = make<mlir::LLVM::LoadOp>(b, loc, ptr, at);
+      giveBack(b, loc, bytesAfter(b, loc, at, -kBoxObject), block);
+      make<mlir::func::ReturnOp>(b, loc, mlir::ValueRange{});
+      // The descriptor's drop entry is now this one (defineBoxDescriptors).
+      g->setAttr("pia.box_drop", b.getStringAttr(kBoxNoDrop));
+    }
     for (auto [k, name] : entries) {
       auto thunk = module.lookupSymbol<mlir::func::FuncOp>(name);
       if (!thunk)
@@ -2763,14 +2971,19 @@ static LogicalResult addBoxEntries(mlir::ModuleOp module) {
       entry.setPrivate();
       mlir::Block *body = entry.addEntryBlock();
       b.setInsertionPointToStart(body);
+      Value at = body->getArgument(0);
+      Value base =
+          outline ? Value(make<mlir::LLVM::LoadOp>(b, loc, ptr, at)) : at;
       llvm::SmallVector<Value> callArgs;
       for (unsigned i = 0; i < n; ++i)
         callArgs.push_back(make<mlir::LLVM::LoadOp>(
             b, loc, mlir::cast<mlir::TypeAttr>(leaves[i]).getValue(),
-            bytesAfter(b, loc, body->getArgument(0), offsets[i])));
+            bytesAfter(b, loc, base, offsets[i])));
       for (unsigned i = 1; i < body->getNumArguments(); ++i)
         callArgs.push_back(body->getArgument(i));
       auto call = make<mlir::func::CallOp>(b, loc, thunk, callArgs);
+      if (outline && k == "drop")
+        giveBack(b, loc, bytesAfter(b, loc, at, -kBoxObject), base);
       make<mlir::func::ReturnOp>(b, loc, call.getResults());
     }
   }
@@ -2820,7 +3033,7 @@ static void defineBoxDescriptors(mlir::ModuleOp module) {
     g.setLinkage(mlir::LLVM::Linkage::LinkonceODR);
     for (llvm::StringRef a :
          {"pia.box_thunks", "pia.box_leaves", "pia.box_offsets", "pia.box_size",
-          "pia.box_align", "pia.box_drop"})
+          "pia.box_align", "pia.box_drop", "pia.box_outline"})
       g->removeAttr(a);
   }
 }
@@ -3068,7 +3281,8 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       RecMakeLowering, RecTagLowering, RecPayloadLowering,
       FunctionConstantLowering, CallIndirectLowering, ClosureEnvLowering,
       ClosureUnpackLowering, BoxPackLowering, BoxCallLowering, BoxDropLowering,
-      BoxHoldsLowering, BoxUnpackLowering, BoxEmptyLowering>(types, ctx);
+      BoxHoldsLowering, BoxUnpackLowering, BoxEmptyLowering, BoxGiveLowering>(
+      types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,
@@ -3082,6 +3296,7 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
   mlir::populateReturnOpTypeConversionPattern(patterns, types);
   mlir::scf::populateSCFStructuralTypeConversionsAndLegality(types, patterns,
                                                              target);
+  addHeapLease(module);
   if (mlir::failed(
           mlir::applyPartialConversion(module, target, std::move(patterns))))
     return mlir::failure();

@@ -171,6 +171,28 @@ std::vector<uint32_t> contractEnds(const std::vector<const Node *> &cs,
   return out;
 }
 
+// The allocator `make` boxes through (ADR 0046, the 2026-11-30
+// amendment), as the program names it: `heap` and `oom` defined here, or
+// Pia.Mem.Alloc's when the program imports it. Empty when it has neither,
+// and then there is no `make`.
+struct LeaseNames {
+  std::string heap, oom;
+};
+
+LeaseNames leaseNames(const Node &program) {
+  bool heap = false, oom = false;
+  for (const NodePtr &item : program.kids) {
+    if (item->kind == NodeKind::Import &&
+        item->text.rfind("Pia.Mem.Alloc", 0) == 0)
+      return {"Pia.Mem.Alloc.heap", "Pia.Mem.Alloc.oom"};
+    heap |= item->text == "heap";
+    oom |= item->text == "oom";
+  }
+  if (heap && oom)
+    return {"heap", "oom"};
+  return {};
+}
+
 // The source of the items that make `box C` (ADR 0046, steps 2 to 4).
 std::string erasedSource(const std::string &cname, const Node &concept,
                          const std::string &box, Text &text,
@@ -179,14 +201,15 @@ std::string erasedSource(const std::string &cname, const Node &concept,
                          const std::set<std::string> &drops,
                          std::map<std::string, BoxOp> &ops,
                          std::set<std::string> &directs,
-                         syntax::Diagnostics &diags) {
+                         const LeaseNames &lease, syntax::Diagnostics &diags) {
   const std::string m = mangle(cname);
   const std::string theory = "erased_" + m;
   const std::string boxType = "box_" + m;
   // A box owns its object, so a box that may hold one with a drop has a
   // drop of its own, through its descriptor; it is then not copied, and
   // the functions that only read it borrow it.
-  bool owning = false;
+  // A box `make` may put out of line gives its block back when dropped.
+  bool owning = !lease.heap.empty();
   if (closed)
     for (const std::string &t : *closed)
       owning |= drops.count(t) != 0;
@@ -497,6 +520,10 @@ std::string erasedSource(const std::string &cname, const Node &concept,
            "Mismatch\n";
     src += "let is (t : type where " + conceptRef(cname) +
            " t) (b : " + boxType + ") : bool\n= false\n";
+    if (!lease.heap.empty())
+      src += "let make (t : type where " + conceptRef(cname) +
+             " t) (h : " + lease.heap + ") (v : t) : result " + boxType + " " +
+             lease.oom + "\n= Err OutOfMemory\n";
   } else {
     src += "let " + theory + "_check (t : type where " + conceptRef(cname) +
            " t) (b : borrowed " + box + " t) : unit = ()\n\n";
@@ -571,6 +598,34 @@ std::string erasedSource(const std::string &cname, const Node &concept,
                " result\n  ensures len b.slot = 1 && b.state = 0\n= " + theory +
                "_check b;\n  let r = " + pack +
                " b.slot.[0] in\n  b.state <- 0;\n  r\n\n";
+      }
+      // Making one through the lease (the 2026-11-30 amendment): a block
+      // from the heap when the object is too large for the line, which
+      // codegen knows, or none; and `Err` when the heap has no room, which
+      // drops `v`.
+      if (!lease.heap.empty()) {
+        const std::string give = theory + "_give_" + t;
+        const std::string place = theory + "_place_" + t;
+        BoxOp g;
+        g.kind = BoxOp::Give;
+        g.lease = "pia$l$heap";
+        g.words = words;
+        ops[give] = g;
+        BoxOp pl = op;
+        pl.lease = g.lease;
+        ops[place] = pl;
+        src +=
+            "let " + give + " (v : borrowed " + t + ") : u64\n= abort ()\n\n";
+        src += "let " + place +
+               " (blk : u64) (v : " + (dropped ? "moved " : "") + t +
+               ") : " + boxType + "\n  requires blk > 0\n  ensures " + holdsT +
+               " result\n= abort ()\n\n";
+        src += "let make (h : " + lease.heap + ") (v : moved " + t +
+               ") : result " + boxType + " " + lease.oom +
+               "\n  ensures (match result with | Ok b -> " + holdsT +
+               " b | Err _ -> true)\n= let blk = " + give +
+               " v in\n  if blk = 0 then Err OutOfMemory else Ok (" + place +
+               " blk v)\n\n";
       }
       // Taking it out (Dean, 2026-11-28): when the box's descriptor is
       // `t`'s, `take b d` copies its object into the caller's empty box
@@ -949,6 +1004,7 @@ void expandErasedBoxes(
   text.tokens = syntax::tokenize(source, diags, lex);
   std::string box = *unsized.begin();
   std::set<std::string> drops = droppedTypes(program);
+  LeaseNames lease = leaseNames(program);
   // What `take` and `consume` return when the box holds another type:
   // one error for every concept.
   bool defined = false;
@@ -995,7 +1051,7 @@ void expandErasedBoxes(
     }
     conceptBoxes().insert("box_" + mangle(c));
     std::string src = erasedSource(c, *concept, box, *from, whyNot, closed,
-                                   words, drops, ops, directs, diags);
+                                   words, drops, ops, directs, lease, diags);
     if (diags.hasErrors()) return;
     syntax::Diagnostics local;
     NodePtr extra = syntax::parseProgram(src, local);
