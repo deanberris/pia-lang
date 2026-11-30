@@ -14796,9 +14796,12 @@ class Gen {
         return {};
       }
       Type t = types_.resolve(*d->kids[1]);
-      if (!scalar(t)) {
-        fail(*d, "a stored function reference takes integers, bools and "
-                 "floats for now (ADR 0071)");
+      // A fixed array travels as its first element's address, as C passes
+      // `const T *`.
+      auto array = mlir::dyn_cast_or_null<ArrayType>(t);
+      if (!scalar(t) && !(array && scalar(array.getElementType()))) {
+        fail(*d, "a stored function reference takes integers, bools, floats "
+                 "and fixed arrays of them for now (ADR 0071)");
         return {};
       }
       inputs.push_back(t);

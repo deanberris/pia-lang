@@ -1,0 +1,42 @@
+(* C's qsort over a Pia comparator (ADR 0071, step 3). A reference's fixed
+   array parameter is the address of its first element, as C passes
+   `const int32_t *`, so qsort calls `compare$ref`, which reads the
+   element there and calls `compare`. C also calls a comparator Pia gives
+   it, and Pia calls one C gives it. fn_c_qsort_test.c runs all three.
+// RUN: piac --emit=llvm -O2 %s | FileCheck %s
+*)
+
+(* CHECK-LABEL: define {{.*}} @sort(
+   CHECK: call void @qsort(ptr {{.*}}, ptr {{.*}}@"compare@{{[^"]*}}$ref")
+   CHECK-LABEL: define {{.*}}i1 @less_c(
+   CHECK: call i32 %{{[0-9]+}}(i64 {{.*}}, i64
+   CHECK: define internal {{.*}}i32 @"compare@{{[^"]*}}$ref"(i64 %0, i64 %1)
+*)
+module FnCQsort : Sorts
+
+interface Sorts @abi(c) = sig
+  let order = type (a : [i32; 1]) -> (b : [i32; 1]) -> i32
+  let sort : (xs : inout [i32]) -> unit
+  let ascending : (k : u8) -> order
+  let less_c : (a : [i32; 1]) -> (b : [i32; 1]) -> bool
+end
+
+let order = type (a : [i32; 1]) -> (b : [i32; 1]) -> i32
+
+let compare (a : [i32; 1]) (b : [i32; 1]) : i32 =
+  if a.[0] < b.[0] then -1 else if a.[0] > b.[0] then 1 else 0
+
+(* qsort reorders `base` in place, calling `cmp` on two of its elements. *)
+let qsort (base : inout [i32]) (n : usize) (size : usize) (cmp : order) : unit
+  requires n = len base && size = 4 ensures true = extern "qsort"
+
+let sort (xs : inout [i32]) : unit = qsort xs (len xs) 4 (order compare)
+
+let ascending (k : u8) : order = order compare
+
+(* C's own comparator, which it hands back. *)
+let c_order (k : u8) : order ensures true = extern "c_order"
+
+let less_c (a : [i32; 1]) (b : [i32; 1]) : bool =
+  let f = c_order 0 in
+  f a b < 0
