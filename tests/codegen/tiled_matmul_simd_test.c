@@ -6,7 +6,8 @@
 // kernel wraps each lane as unsigned arithmetic does, so it must equal
 // the naive product in uint32_t bit for bit. Then it prints each kernel's
 // time beside its scalar-register tile's (sgemm_4x4 and imatmul_4x4 of
-// tiled_matmul.pia), as a report: nothing is checked about the times.
+// tiled_matmul.pia), as a report: nothing is checked about the times. At
+// 1024 the operands are out of cache, which is what the k block is for.
 
 #include <math.h>
 #include <stdint.h>
@@ -192,6 +193,8 @@ int main(void) {
   static const uint64_t shapes[][3] = {
       {4, 16, 1},   {4, 16, 7},    {8, 48, 33},
       {16, 16, 64}, {64, 32, 257}, {4, 64, 0},
+      // Either side of the k block's edge, 64.
+      {4, 16, 63},  {4, 32, 65},   {8, 16, 128},
   };
   for (size_t s = 0; s < sizeof shapes / sizeof shapes[0]; ++s) {
     check(shapes[s][0], shapes[s][1], shapes[s][2]);
@@ -204,6 +207,7 @@ int main(void) {
   printf("tiled_matmul_simd: all shapes match\n");
   report(64);
   report(288);
+  report(1024);
   ireport(64);
   ireport(288);
   return 0;
