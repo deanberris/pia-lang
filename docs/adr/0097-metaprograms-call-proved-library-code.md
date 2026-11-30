@@ -1,4 +1,4 @@
-# 94. Metaprograms call proved, compiled library code, run through ORC in a per-expansion arena
+# 97. Metaprograms call proved, compiled library code, run through ORC in a per-expansion arena
 
 Date: 2026-11-30
 
