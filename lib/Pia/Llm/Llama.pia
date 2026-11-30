@@ -734,6 +734,44 @@ let matvec_checked (gpu : bool) (y : borrowed inout mutable [f32]) (w : [f32]) (
     Pia.Float.Matvec.matvec y w x 100.0 bx;
     if check_bound y lim by then Ok () else Err ActivationOverflow)
 
+(* Two products of one shape against the same x. On the GPU they are
+   fused into one dispatch (Pia.Float.MatvecGpu.matvec2), since at a small
+   model's sizes the fixed cost of a dispatch is most of a product's time. *)
+let matvec2_checked (gpu : bool) (y1 : borrowed inout mutable [f32]) (y2 : borrowed inout mutable [f32]) (w1 : [f32]) (w2 : [f32]) (x : [f32]) (bx : real) (lim : f32) (by : real) : result unit llama_error
+  requires len x <= 65536 && len y1 * len x = len w1 && len y2 * len x = len w2 && len y2 = len y1
+  requires 0.0 <= bx && bx <= 1.0e12 && finite lim && 0.0 <= to_real lim && to_real lim <= by
+  requires bounded_vec w1 100.0 && bounded_vec w2 100.0 && bounded_vec x bx
+  ensures (match result with
+    | Ok -> bounded_vec y1 by && bounded_vec y2 by
+    | Err _ -> true)
+  with bounded_vec
+= if gpu then
+    (match Pia.Float.MatvecGpu.matvec2 y1 y2 w1 w2 x 100.0 bx with
+     | Ok -> if check_bound y1 lim by && check_bound y2 lim by then Ok () else Err ActivationOverflow
+     | Err _ -> Err GpuFailed)
+  else (
+    matvec_checked false y1 w1 x bx lim by ?;
+    matvec_checked false y2 w2 x bx lim by)
+
+(* The query, key and value projections: one dispatch on the GPU when the
+   three have one shape, and otherwise (grouped-query attention, with
+   fewer key and value rows) the query's and a fused pair. *)
+let matvec3_checked (gpu : bool) (y1 : borrowed inout mutable [f32]) (y2 : borrowed inout mutable [f32]) (y3 : borrowed inout mutable [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (x : [f32]) (bx : real) (lim : f32) (by : real) : result unit llama_error
+  requires len x <= 65536 && len y1 * len x = len w1 && len y2 * len x = len w2 && len y3 * len x = len w3 && len y3 = len y2
+  requires 0.0 <= bx && bx <= 1.0e12 && finite lim && 0.0 <= to_real lim && to_real lim <= by
+  requires bounded_vec w1 100.0 && bounded_vec w2 100.0 && bounded_vec w3 100.0 && bounded_vec x bx
+  ensures (match result with
+    | Ok -> bounded_vec y1 by && bounded_vec y2 by && bounded_vec y3 by
+    | Err _ -> true)
+  with bounded_vec
+= if gpu && len y2 = len y1 then
+    (match Pia.Float.MatvecGpu.matvec3 y1 y2 y3 w1 w2 w3 x 100.0 bx with
+     | Ok -> if check_bound y1 lim by && check_bound y2 lim by && check_bound y3 lim by then Ok () else Err ActivationOverflow
+     | Err _ -> Err GpuFailed)
+  else (
+    matvec_checked gpu y1 w1 x bx lim by ?;
+    matvec2_checked gpu y2 y3 w2 w3 x bx lim by)
+
 (* Calls Pia.Float.Nn.rmsnorm and verifies the output bound without
    altering any element. *)
 let rmsnorm_checked (y : borrowed inout mutable [f32]) (x : [f32]) (w : [f32]) : result unit llama_error
@@ -797,9 +835,7 @@ let layer_forward (gpu : bool) (pos : usize) (seq_len : int{1..65536}) (n_heads 
     | Ok -> bounded_vec x 1.0e11
     | Err _ -> true)
 = rmsnorm_checked xb x rms_att_l ?;
-  matvec_checked gpu q wq_l xb 1.0e5 1.0e11 1.0e11 ?;
-  matvec_checked gpu k wk_l xb 1.0e5 1.0e11 1.0e11 ?;
-  matvec_checked gpu v wv_l xb 1.0e5 1.0e11 1.0e11 ?;
+  matvec3_checked gpu q k v wq_l wk_l wv_l xb 1.0e5 1.0e11 1.0e11 ?;
   rope_b q k pos head_size;
   kv_store_b kcache_l k pos seq_len 2.1e11;
   kv_store_b vcache_l v pos seq_len 1.0e11;
@@ -810,8 +846,7 @@ let layer_forward (gpu : bool) (pos : usize) (seq_len : int{1..65536}) (n_heads 
   if check_bound x 1.0e11 1.0e11 = false then Err ActivationOverflow
   else (
     rmsnorm_checked xb x rms_ffn_l ?;
-    matvec_checked gpu hb w1_l xb 1.0e5 1.0e11 1.0e11 ?;
-    matvec_checked gpu hb2 w3_l xb 1.0e5 1.0e11 1.0e11 ?;
+    matvec2_checked gpu hb hb2 w1_l w3_l xb 1.0e5 1.0e11 1.0e11 ?;
     swiglu_mul hb hb2;
     if check_bound hb 1.0e11 1.0e11 = false then Err ActivationOverflow
     else (

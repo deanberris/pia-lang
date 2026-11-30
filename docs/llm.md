@@ -114,6 +114,17 @@ the three feed-forward products and the classifier, is
 with one thread per output row ([placed spreads](placed.pia.md)). The rest
 of the pass stays on the CPU.
 
+Products that share an input are fused into one kernel. A dispatch has a
+fixed cost that, at a small model's sizes, is most of a product's time. So
+the query, key and value projections are one dispatch (`matvec3`, whose
+thread `r` computes row `r` of all three), and so are the two feed-forward
+products that read the same vector (`matvec2`). A layer is four dispatches
+where it has seven products. With grouped-query attention the key and value
+projections have fewer rows than the query's, so the query's runs alone and
+the other two are a fused pair. What separates the remaining dispatches is
+work the GPU's proved float model does not cover yet: RMSNorm and the
+softmax divide, and the softmax and SiLU call `exp`.
+
 The GPU does not compute what the CPU does. It may read a subnormal as
 zero, and it sums each row in order where the CPU's licensed kernel
 reorders. So the GPU product is proved from the GPU's own float model
