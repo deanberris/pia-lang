@@ -6,6 +6,8 @@ load("//tools/piac:targets.bzl", "PIA_TARGETS", "PIAC_TARGET_FLAGS")
 lit_tests(
     name = "codegen_tests",
     srcs = glob(["*.pia"], exclude = ["floats.pia", "saturate.pia", "bits.pia", "bit_counts.pia", "ffi_run.pia", "slices.pia", "consts.pia", "variants.pia", "record_buffers.pia", "arena.pia", "pages.pia", "spec_state.pia", "box_concept.pia", "box_error_payload.pia", "rec_run.pia", "slice_buffers_run.pia", "local_arrays.pia", "spread.pia", "collectives.pia"]),
+    # tiled_matmul_simd.pia makes Pia.Simd's interface from its source.
+    data = ["//lib/Pia:Simd.pia"],
     tools = [
         "//tools/pia-cert",
         "//tools/pia-opt",
@@ -98,6 +100,38 @@ cc_test(
     srcs = [
         "tiled_matmul_test.c",
         ":tiled_matmul_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# tiled_matmul_simd.pia (#616): the same kernel on Pia.Simd's vector
+# registers, against the chain of fmaf calls it must equal bit for bit. The
+# test also prints its time beside the scalar-register tile's. An importer's
+# interface path is a directory beside the object.
+genrule(
+    name = "tiled_matmul_simd_obj",
+    srcs = [
+        "tiled_matmul_simd.pia",
+        "//lib/Pia:Simd.pia",
+    ],
+    outs = ["tiled_matmul_simd.o"],
+    cmd = ("d=$(@D)/tiled_matmul_simd_iface && mkdir -p $$d && " +
+           "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Simd.pia) && " +
+           "$(location //tools/piac) --emit=obj --iface-path=$$d " + PIAC_TARGET_FLAGS +
+           " -o $@ $(location tiled_matmul_simd.pia)"),
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "tiled_matmul_simd_run_test",
+    srcs = [
+        "tiled_matmul_simd_test.c",
+        ":tiled_matmul_obj",
+        ":tiled_matmul_simd_obj",
+        "//lib/Pia:simd",
     ],
     copts = ["-ffp-contract=off"],
     linkopts = ["-lm"],
