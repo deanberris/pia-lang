@@ -63,9 +63,14 @@ int32_t pia_stories_run(
   if (rc != 0)
     return rc;
 
+  // Generation stops at BOS (token 1), as run.c's does, and like run.c the
+  // text leaves that token out: it ends the story, it is not part of it.
+  uint64_t n_text = n_emitted;
+  if (n_text > 0 && out_tokens[n_text - 1] == 1)
+    --n_text;
   uint64_t n_bytes = 0;
   rc = pia_tok_decode(tok_file, tok_len, p_start, p_len, p_stop, p_key,
-                      out_tokens, out_tokens_len, n_emitted, out_text,
+                      out_tokens, out_tokens_len, n_text, out_text,
                       out_text_len, &n_bytes, 1);
   if (rc != 0)
     return rc;

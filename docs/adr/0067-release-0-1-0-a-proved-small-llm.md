@@ -117,7 +117,7 @@ Sizes: **S** is about a day of work and one PR, **M** two to three days, **L** a
 
 | # | PR | Size | Status |
 | --- | --- | --- | --- |
-| E1 | CPU SIMD: `@fp(reassoc)` kernels vectorised to NEON, tokens-per-second benchmark against `run.c` | M | needs F5, M4 |
+| E1 | CPU SIMD: `@fp(reassoc)` kernels vectorised to NEON, tokens-per-second benchmark against `run.c` | M | done: `tools/llm/bench_stories.sh`, numbers in [llm.md](../llm.md#speed-against-llama2c) |
 | E2 | ADR 0065 steps 1-4 with float `linalg.generic` meanings (`arith.addf`/`mulf` under the `round` encoding), `Pia.Linalg.matvec` and `matmul` | L | ADR 0065 thread; needs F3 for the float meaning |
 | E3 | ADR 0065 step 5: `@schedule` on CPU | M | ADR 0065 thread |
 | E4 | The GPU ADR, then ADR 0065 step 7: SPIR-V, SPIRV-Cross, the Metal shim, `@place(gpu)` for the projections | L | GPU demo thread and ADR 0065 thread |

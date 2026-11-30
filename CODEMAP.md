@@ -168,7 +168,7 @@ Line counts are as of 2026-11-23. For a file over 1,500 lines, run `outline.py` 
 - `tools/imac/bazelq` is the machine-wide FIFO build queue for the shared iMac, and `tools/imac/install.sh` installs it with a `bazel` shim and the 4-job limits in `~/.bazelrc`.
 - `tools/cloud/setup.sh` sets up a Claude Code cloud session to build with Bazel (Bazelisk, `--config=cloud` in `user.bazelrc`), and `tools/cloud/buildbuddy-credential-helper` hands Bazel the `BUILDBUDDY_API_KEY` variable as BuildBuddy's API key header (`docs/getting-started.md`).
 - `tools/codemap/outline.py` outlines a file. `tools/codemap/check.py` checks this map.
-- `tools/llm/export.py` converts a llama2.c checkpoint (karpathy/tinyllamas) to safetensors with the config in `__metadata__` (ADR 0067). It is not run by the build.
+- `tools/llm/export.py` converts a llama2.c checkpoint (karpathy/tinyllamas) to safetensors with the config in `__metadata__` (ADR 0067). It is not run by the build. `tools/llm/bench_stories.sh` measures the `stories` command's tokens per second against llama2.c's `run.c` (built `-O3 -ffast-math` at a pinned commit), after checking they generate the same text (ADR 0067, E1).
 - `tools/bindings/gen.py` writes `lib/Pia/Sys/Gen/<target>.pia` from the host's C headers, for the names in `tools/bindings/posix.toml` and the rows of `lib/Pia/Sys/Posix.pia`, which it checks against the headers (ADRs 0051 and 0057). `--check` is the drift check that `.github/workflows/bindings.yml` runs on both targets.
 
 ### lib: the standard library, written in Pia (ADR 0023, ADR 0040)

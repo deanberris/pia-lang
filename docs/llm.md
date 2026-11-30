@@ -162,11 +162,43 @@ the flag set, on a Mac:
 bazel test //examples/llm:llama_gpu_diff_test
 ```
 
+## Speed against llama2.c
+
+`tools/llm/bench_stories.sh` measures the `stories` command against
+llama2.c's `run.c`. It fetches `run.c` at a pinned commit and builds it with
+`-O3 -ffast-math`. Both programs run greedily from "Once upon a time" for
+256 steps. The script first checks that they generate the same text, then
+reports each one's best tokens per second over several runs:
+
+```sh
+examples/llm/fetch_stories.sh data --15m
+bazel build -c opt //examples/llm:stories
+tools/llm/bench_stories.sh bazel-bin/examples/llm/stories data --gpu
+```
+
+The flags are not equal. `-ffast-math` lets the C compiler reorder and fuse
+any float operation, and assume no value is a NaN or an infinity. Pia's
+kernels may only reassociate the sums and fuse the products that their `@fp`
+licences name, and every activation is still checked against its proved
+bound.
+
+On a 4-core Intel Xeon cloud container (2.30 GHz, x86-64 with no `-march`,
+five runs each, noisy), the text matches, and:
+
+| Model | `run.c -O3 -ffast-math` | Pia, CPU |
+| --- | --- | --- |
+| stories15M | 269 tokens/s (198 to 269) | 268 tokens/s (209 to 268) |
+| stories260K | 15,000 tokens/s (9,444 to 15,000) | 4,029 tokens/s (3,357 to 4,029) |
+
+At stories15M's size the products dominate a token, and Pia keeps up with
+`run.c`. At stories260K's, which are 64 wide, each product is so small that
+the fixed cost of a call takes over. That cost is the bounds checks on each
+activation, plus passing every buffer as a slice. There, `run.c` is about
+four times faster.
+
 ## What comes next
 
 These are the rest of release 0.1.0, and none of them is built yet:
 
-- **A CPU benchmark.** Tokens per second against llama2.c's `run.c` on the
-  same machine, with the vectorised kernels.
 - **A literate walkthrough** of the port, beside llama2.c's code, with the
   proof report and the trust report.
