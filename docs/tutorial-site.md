@@ -1,12 +1,12 @@
 # The tutorial site (design)
 
-This page designs **Learn Pia**, a tutorial at `pia-lang.dev/learn/` where every example proves and runs in your browser. Nothing here is built yet. The decisions, and what was measured to make them, are in [ADR 0094](adr/0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md).
+This page designs **Learn Pia**, a tutorial app at `learn.pia-lang.dev` where every example proves and runs in your browser. Nothing here is built yet. The decisions, and what was measured to make them, are in [ADR 0094](adr/0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md).
 
 The site takes a reader from their first `let` to writing their own domain language and extending the compiler with MLIR. It is a static site: the REPL, the verifier and Z3 are compiled to WebAssembly and run in the page, and programs are compiled to WebAssembly by piac and run there too.
 
 ## What a lesson looks like
 
-A lesson is a Markdown page in `docs/learn/`. Its prose explains one idea, and its code blocks are cells. Each cell has three parts on screen:
+A lesson is a Markdown page in `learn/lessons/`, shown by the app beside its cells. Its prose explains one idea, and its code blocks are cells. Each cell has three parts on screen:
 
 - **The editor**, holding the cell's code. Before you edit it, the cell shows the result CI got for it natively: the goal report and any output.
 - **The goal list**, one line per obligation, as `piac --verify` prints it: proved (and by what: intervals, Presburger or Z3), failed with a counterexample, or skipped. Clicking a goal highlights the code it is about.

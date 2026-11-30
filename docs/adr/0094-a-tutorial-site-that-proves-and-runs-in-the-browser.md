@@ -36,9 +36,16 @@ Nothing here is GPL. Z3 is MIT; LLVM, MLIR and lld are Apache 2.0 with the LLVM 
 
 ## Decision
 
-### 1. One site, one rule
+### 1. A separate app at learn.pia-lang.dev, tested like the docs
 
-The tutorial is a section of pia-lang.dev, at `/learn/`, written as Markdown pages in `docs/learn/` and built by the same MkDocs. Every lesson's code is an `ocaml` block, so the existing doc test (`tests/docs:doc_examples_test`) proves it natively in CI, exactly like the tour. A page script turns each block into a live editor. The page is readable, with its proved results already shown, before any wasm arrives.
+The tutorial is its own static app at `learn.pia-lang.dev` (Dean, 2026-11-30), not a section of the MkDocs site. It is built for this job: a lesson beside its live cells, the goal list and the MLIR tabs, keyboard-first, with progress across lessons.
+
+- **Source.** The app (`learn/app/`, TypeScript, CodeMirror 6 and a small static build with no framework runtime) and the lessons (`learn/lessons/*.md`) live in this repository, so a change to the compiler and the lessons it breaks land in the same PR.
+- **One rule.** Every lesson's code is an `ocaml` block, and `tests/docs:doc_examples_test` proves it natively in CI, exactly like the tour. `tools/docs/check.py` counts lesson pages as public pages.
+- **Hosting.** A GitHub repository serves one Pages site, and pia-lang.dev already uses this one's. So the app deploys from this repository's CI to the Pages site of a second, content-free repository, `deanberris/pia-learn`, whose custom domain is `learn.pia-lang.dev` (a DNS `CNAME` to `deanberris.github.io`). Dean creates that repository and the DNS record once; CI pushes with a deploy key.
+- **Links both ways.** The docs link each tour section to its lesson, and each lesson to the reference page it teaches.
+
+The page is readable, with its proved results already shown, before any wasm arrives.
 
 ### 2. The REPL, compiled to wasm
 
@@ -94,7 +101,7 @@ An exercise gives an interface: a signature and its contract. The learner writes
 ## Steps
 
 0. **Measure** (one PR, no product code): build the front end, then MLIR with the WebAssembly backend, then Z3 with the patch, with Emscripten through Bazel (`--config=cloud`). Record each wasm's size, gzipped and brotli, and the time to prove the tour's goals in Chromium against native. The result sets the budgets in section 7, or reopens this ADR.
-1. **Browser verifier**: `pia-web` with `--no-run`, the `GoalSolver` boundary and the worker pool, the editor script for `docs/learn/`, baked results and the shipped proof cache, the service worker.
+1. **Browser verifier**: `pia-web` with `--no-run`, the `GoalSolver` boundary and the worker pool, the app shell for `learn/lessons/`, the deploy to `deanberris/pia-learn` (which Dean creates once, with Pages from Actions, the custom domain `learn.pia-lang.dev` and its DNS `CNAME`), baked results and the shipped proof cache, the service worker.
 2. **The wasm32 target**: the `Pia.Target` model, codegen, `Pia.Sys` over WASI, run tests under Node in CI.
 3. **Running in the page**: wasm-ld in the bundle, cells as side modules, the slot table, `:redef`.
 4. **Units 0 to 7** of the curriculum, with the Playwright differential job.
@@ -108,9 +115,7 @@ Steps 1 and 2 are independent; 3 needs both.
 1. **Programs run as wasm from a real wasm32 target** (Dean, 2026-11-30). The alternatives were an interpreter of LLVM IR in the page, or proofs only with outputs baked in at build time.
 2. **It ships with 0.2.0, the REPL release** (Dean, 2026-11-30). Phase 0 starts after the 0.1.0 tag, and the site is a 0.2.0 gate ([ADR 0081](0081-release-0-2-0-gates.md)).
 
-## Questions for Dean
-
-1. Where the tutorial lives: `pia-lang.dev/learn/` in MkDocs (recommended) or a separate app.
+3. **A separate app at `learn.pia-lang.dev`** (Dean, 2026-11-30), deployed through a second repository's Pages site. The alternative was a `/learn/` section of the MkDocs site.
 
 ## Later: the Pia solver in the page
 
