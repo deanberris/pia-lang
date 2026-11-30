@@ -1,0 +1,117 @@
+(* A vector of boxes over a concept, `vec (box Shape)` (ADR 0046, a box's
+   state, step 3). Each box in its buffer is a box of its own (Dean,
+   2026-11-28), so the vector's invariant states each one's state, a
+   quantified `full v.buf.[i]` below the length, and every operation
+   keeps it: `push` stores a full box, `pop` hands one out full, `grow`
+   moves every box into a larger buffer, and `total` calls through each.
+   `squares` asks each box at run time which type it holds. Nothing is
+   assumed of a box the invariant does not cover, so `careless`, which
+   calls through the box at the length, fails.
+// RUN: not piac --verify --no-lint %s | FileCheck %s
+*)
+let oom = type | OutOfMemory
+let bump = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; used : usize }
+
+let alloc (t : type) (r : region) (m : inout mutable bump t r) (n : usize) : result (borrowed(r) out mutable [t]) oom
+  requires m.used <= len m.mem
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures (match result with
+           | Ok b -> len b = n
+           | Err _ -> true)
+= if n <= len m.mem - m.used then
+    (let start = m.used in
+     m.used <- start + n;
+     Ok m.mem.[start .. start + n])
+  else Err OutOfMemory
+
+let box = let (@unsized t : type) (r : region) => type { slot : borrowed(r) mutable [t]; state : int }
+
+let meta Shape (t : type) : concept = sig
+  let area : (s : t) -> u32 ensures result <= 10000
+end
+
+let square = type { side : u8 }
+let area (s : square) : u32 ensures result <= 10000 =
+  if s.side <= 100 then s.side * s.side else 10000
+let rect = type { w : u8; h : u8 }
+let area (s : rect) : u32 ensures result <= 10000 =
+  if s.w <= 100 && s.h <= 100 then s.w * s.h else 10000
+
+(* A vector of boxes over Shape: each element below the length is full. *)
+let shapes = let (r : region) => type { buf : borrowed(r) mutable [box Shape]; len : usize }
+
+let spec good (r : region) (v : shapes r) : bool =
+  v.len <= len v.buf && forall (i in 0 .. v.len). full v.buf.[i]
+
+let push (r : region) (v : inout mutable shapes r) (b : box Shape) : unit
+  requires good v && v.len < len v.buf && full b
+  ensures good v && v.len = old v.len + 1 && len v.buf = old (len v.buf)
+= (let n = v.len in v.buf.[n] <- b; v.len <- n + 1)
+
+let area_at (r : region) (v : borrowed shapes r) (i : usize) : u32
+  requires good v && i < v.len
+  ensures result <= 10000
+= area v.buf.[i]
+
+let total (r : region) (v : borrowed shapes r) : u64
+  requires good v && v.len <= 1000
+  ensures result <= v.len * 10000
+= let s : mutable u64 = 0 in
+  for i in 0 .. v.len
+    invariant s <= i * 10000
+  do s <- s + area v.buf.[i] done;
+  s
+
+(* The last box, handed out full; the vector keeps the rest. *)
+let pop (r : region) (v : inout mutable shapes r) : box Shape
+  requires good v && v.len > 0
+  ensures good v && v.len = old v.len - 1 && len v.buf = old (len v.buf)
+  ensures full result
+= (let n = v.len - 1 in v.len <- n; v.buf.[n])
+
+(* How many boxes hold a square, asked of each at run time. *)
+let squares (r : region) (v : borrowed shapes r) : usize
+  requires good v
+  ensures result <= v.len
+= let k : mutable usize = 0 in
+  for i in 0 .. v.len
+    invariant k <= i
+  do (if is<square> v.buf.[i] then k <- k + 1) done;
+  k
+
+(* A vector's boxes are full only as `good` says, so with no state
+   stated a call through one is a failed goal. *)
+let careless (r : region) (v : borrowed shapes r) : u32
+  requires v.len < len v.buf
+(* CHECK: vec_box_concept.pia:[[@LINE+2]]:3: failed: the precondition of 'area(box_Shape)' holds
+*)
+= area v.buf.[v.len]
+
+(* Moves every box into a larger buffer. *)
+let grow (r : region) (v : inout mutable shapes r) (m : inout mutable bump (box Shape) r) (n : usize) : result unit oom
+  requires good v && m.used <= len m.mem && n >= len v.buf
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures good v && v.len = old v.len
+= let nb = alloc m n? in
+  let ob = v.buf in
+  for i in 0 .. v.len
+    invariant len nb = n && v.len <= len ob
+    invariant forall (j in 0 .. i). full nb.[j]
+    invariant forall (j in 0 .. v.len). full ob.[j]
+  do nb.[i] <- ob.[i] done;
+  v.buf <- nb;
+  Ok ()
+
+let run (sq : borrowed mutable [square]) (rc : borrowed mutable [rect]) (xs : borrowed mutable [box Shape]) : u64
+  requires len sq = 1 && len rc = 1 && len xs = 2
+  requires forall (k in 0 .. len xs). unknown xs.[k]
+  ensures forall (k in 0 .. len xs). unknown xs.[k]
+= let v : mutable shapes = { buf = xs; len = 0 } in
+  let a : box square = { slot = sq; state = 1 } in
+  let c : box rect = { slot = rc; state = 1 } in
+  push v (widen a);
+  push v (widen c);
+  total v
+
+(* CHECK: 67 proved, 1 failed, 0 skipped
+*)
