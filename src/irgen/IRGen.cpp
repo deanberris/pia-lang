@@ -13340,8 +13340,8 @@ class Gen {
   }
 
   // Whether a gathered argument is the same function of the iteration in
-  // every iteration (ADR 0086, amended): it names only what an invariant shared at a
-  // collective may (ownValueIn), reads only buffers the spread does not
+  // every iteration (ADR 0086, amended): it names only what an invariant shared
+  // at a collective may (ownValueIn), reads only buffers the spread does not
   // write or that a collective published, and is made of reads,
   // comparisons, `&&`, `||` and `if`, with no other call and no arithmetic, so
   // the spec reading of it is the value the code computes.
