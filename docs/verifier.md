@@ -197,7 +197,9 @@ A function with a clause that calls itself needs a `decreases` measure, since it
 
 **Loops in a costed function.** Bounds multiply loop variables, as in `spent iterations <= i + i * m` for nested loops, and after the loop Z3 would bit-blast `exit * m` and `n * m` as two products it cannot tell are equal. So in a function with a cost clause, a `for` loop with a step of one also states `exit = hi` outright, unconditionally when the bounds' ranges say `lo <= hi`, as for `0..n`. A product of two `usize` values still widens the function to 132 bits and is slow to prove: nested loops over two slices need a lemma that does the multiplication, which is step 2's business with `Pia.Math.Log`.
 
-**Not yet** (ADR 0062's later steps): `Pia.Math.Log`, cost clauses in interfaces, amortised bounds with `old`, and a `spread` in a function with a cost clause, which is an error. tests/verify/costs.pia has proved bounds and a failing one, and tests/irgen/cost_errors.pia and cost_bound_errors.pia the errors.
+**Logarithmic bounds.** `Pia.Math.Log` has `bits m`, the number of binary digits of `m` (`floor (log2 m) + 1`, and 0 for 0), with `log2` and `clog2`, over `usize` so a bound adds to a counter. They are defined by the count of leading zeros, so their laws are bit-vector facts: `bits_half m` says `bits (m / 2) + 1 = bits m`, and `bits_mono` that a smaller number has no more digits. A binary search states `costs less <= Pia.Math.Log.bits (len xs)` and keeps `spent less + bits (hi - lo) <= bits (len xs)` as its invariant, calling the two lemmas in each step, and the goal stays linear (tests/std/log_edges.pia).
+
+**Not yet** (ADR 0062's later steps): cost clauses in interfaces, amortised bounds with `old`, and a `spread` in a function with a cost clause, which is an error. tests/verify/costs.pia has proved bounds and a failing one, and tests/irgen/cost_errors.pia and cost_bound_errors.pia the errors.
 
 ## Spec functions and lemmas
 
