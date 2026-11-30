@@ -150,5 +150,5 @@ Steps 2 and 4 to 6 can go in any order after step 1. Steps 3 and 8 follow in 0.2
 
 1. **Dense and sparse** mean what section 1 says: a slot per bucket, and sparsehash's bitmap groups.
 2. **The `[…]` builder builds both**: words in brackets choose the type, and a literal, `[1 => 10; 2 => 20]`, fills it.
-3. **Construction from a list stays in 0.1.1**: "They should work with lists of tuples though at construction time" (section 4).
+3. **Construction from a list stays in 0.1.1**: "They should work with lists of tuples though at construction time" (section 4). Until core tuples arrive with the rest of the syntax in 0.2.0, the pairs are `entry` records (Dean's choice on a card, 2026-11-30).
 4. **The syntax waits for 0.2.0**: "we should make the syntax changes in 0.2.0 instead". The containers ship in 0.1.1 under the plain names of section 4, and the builder (step 3) and the literal (step 8) come in 0.2.0. Then the words name the same types, so nothing written in 0.1.1 changes meaning.
