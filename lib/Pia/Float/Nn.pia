@@ -5,7 +5,8 @@
      and the outputs sum to within 5 gamma n of 1. e is a scratch buffer
      of x's length, which holds the exponentials. It subtracts the
      maximum first, so exp is only taken of x <= 0 and the largest term
-     is at least 0.25, and the sum is Pia.Float.Error.sum.
+     is at least 0.25, and the sum is Pia.Float.Error.sum. The maximum is
+     found as four independent running maxima, one per lane of i mod 4.
    - sigmoid x and silu x = x * sigmoid x: finite, sigmoid in [0, 1] and
      silu no larger in magnitude than x. sigmoid takes exp of -|x|, so it
      never overflows.
@@ -147,18 +148,49 @@ let shift (x : f32) (m : f32) : f32
   ensures to_real x = to_real m ==> -0.34 <= to_real result
 = let d = x - m in if d > 0.0 then 0.0 else d
 
+(* The index of a largest element of x. Four running maxima, one per
+   lane of i mod 4, so the comparisons form four independent chains
+   rather than one, which a core runs side by side; then the best of the
+   four, and the elements past the last whole group of four. *)
+let max_index (x : [f32]) : usize
+  requires 0 < len x && len x <= 65536
+  requires forall (i in 0..len x). finite x.[i]
+  ensures result < len x && forall (q in 0..len x). to_real x.[q] <= to_real x.[result]
+= let n = len x in
+  let quads : usize = n / 4 in
+  let j0 : mutable usize = 0 in
+  let j1 : mutable usize = 0 in
+  let j2 : mutable usize = 0 in
+  let j3 : mutable usize = 0 in
+  for p in 0..quads
+    invariant j0 < n && j1 < n && j2 < n && j3 < n
+    invariant forall (q in 0..p + p + p + p). to_real x.[q] <= to_real x.[j0] || to_real x.[q] <= to_real x.[j1] || to_real x.[q] <= to_real x.[j2] || to_real x.[q] <= to_real x.[j3]
+  do
+    let i : usize = p + p + p + p in
+    if x.[i] > x.[j0] then j0 <- i else ();
+    if x.[i + 1] > x.[j1] then j1 <- i + 1 else ();
+    if x.[i + 2] > x.[j2] then j2 <- i + 2 else ();
+    if x.[i + 3] > x.[j3] then j3 <- i + 3 else ()
+  done;
+  let j : mutable usize = j0 in
+  if x.[j1] > x.[j] then j <- j1 else ();
+  if x.[j2] > x.[j] then j <- j2 else ();
+  if x.[j3] > x.[j] then j <- j3 else ();
+  let start : usize = quads + quads + quads + quads in
+  for i in start..n
+    invariant j < n && forall (q in 0..i). to_real x.[q] <= to_real x.[j]
+  do
+    if x.[i] > x.[j] then j <- i else ()
+  done;
+  j
+
 (* Three passes: the maximum's index j, the exponentials of x - x.[j]
    into e, whose j-th is at least 0.25, then each e over their sum. *)
 let softmax (y : borrowed inout mutable [f32]) (e : borrowed inout mutable [f32]) (x : [f32]) : unit
   with qnear
 =
   let n = len x in
-  let j : mutable usize = 0 in
-  for i in 1..n
-    invariant j < i && forall (q in 0..i). to_real x.[q] <= to_real x.[j]
-  do
-    if x.[i] > x.[j] then j <- i else ()
-  done;
+  let j = max_index x in
   let m = x.[j] in
   for i in 0..n
     invariant forall (q in 0..i). finite e.[q] && 0.0 <= to_real e.[q] && to_real e.[q] <= 1.0
