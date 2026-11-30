@@ -214,4 +214,4 @@ nav:
       - adr/0092-maps-and-sets.md
       - adr/0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md
       - adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md
-      - adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-6.md
+      - adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md

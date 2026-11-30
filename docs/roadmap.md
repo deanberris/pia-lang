@@ -1,6 +1,6 @@
 # Roadmap to 1.0
 
-Pia reaches 1.0 in five releases, with a sixth, a GUI, alongside the last. Each one is defined by a demo: a working program, proved before it compiles, that shows something other languages cannot show at that cost. Each release also builds what the next one needs.
+Pia reaches 1.0 in five releases. Each one is defined by a demo: a working program, proved before it compiles, that shows something other languages cannot show at that cost. Each release also builds what the next one needs.
 
 | Release | The demo that completes it | What it brings you |
 | --- | --- | --- |
@@ -9,7 +9,6 @@ Pia reaches 1.0 in five releases, with a sixth, a GUI, alongside the last. Each 
 | [0.3.0](#030-a-sql-dsl-and-a-proved-embedded-database) | A small SQL server written in Pia, using every core, the SIMD units and the GPU | Queries checked against their schema at compile time; a crash-safe embedded database; block I/O |
 | [0.4.0](#040-calling-c) | Pia driving MLIR and LLVM through their C++ APIs | Bindings to C++ libraries, with templates, exceptions and ownership carried across |
 | [0.5.0](#050-a-sat-and-smt-solver-written-in-pia) | A SAT, then SMT, solver written in Pia, running beside Z3 | A proved solver, parallel and vectorised, that certificates can name |
-| [0.6.0](#060-a-gpu-drawn-gui) | A desktop proof explorer in Pia, the same on Linux and macOS, drawn on the GPU | Windows from Wayland, X11 and AppKit; Metal and OpenGL rendering; layout solved from contracts |
 | [1.0](#10-pia-written-in-pia) | Pia's front end, written in Pia, compiling the standard library and every earlier demo | A self-hosted compiler over Pia IR, still lowering through MLIR and LLVM |
 
 ## How releases ship
@@ -45,7 +44,7 @@ The demo is a small SQL server written in Pia. It takes SQL (or the same queries
 
 A second demo follows in a 0.3.x or 0.4.x release: a small operating system written in Pia whose only job is to serve a Pia REPL over HTTP/2, which needs the raw block devices 0.3.0 builds. [ADR 0082](adr/0082-release-0-3-0-gates.md) gives the gates.
 
-The SQL server's shell is written in Pia with `Pia.Tui`, a terminal UI library whose layout rules are proved for every terminal size, over the `Pia.Ui` theory ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-6.md), proposed).
+The SQL server's shell is written in Pia with `Pia.Tui`, a terminal UI library whose layout rules are proved for every terminal size, over the `Pia.Ui` theory ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), proposed).
 
 ## 0.4.0: calling C++
 
@@ -61,11 +60,7 @@ The demo is a CDCL SAT solver whose `unsat` answers carry checkable proofs, usin
 
 The same solver, compiled to WebAssembly, then runs in the browser: UI components whose layout rules are contracts in a Pia theory, proved for every screen size at compile time, solved and checked in the page, and drawn as DOM. That is a second 0.5.x demo, and it shapes the solver: an incremental interface, checked models and weighted preferences ([ADR 0095](adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md), proposed). The tutorial site's proofs move from Z3 to this solver as it covers their goals.
 
-## 0.6.0: a GPU-drawn GUI
-
-A desktop GUI library, `Pia.Gui`, that draws on the GPU and opens its windows through the compositors people already run: Wayland and X11 on Linux, AppKit on macOS. Rendering is Pia compute kernels, on Metal on macOS and OpenGL on Linux. Layout is `Pia.Ui`, solved by the 0.5 solver from each component's contracts and checked before it is drawn.
-
-The demo is a proof explorer for `piac`'s output: source, goals and counterexamples, the same program on both systems. It depends on 0.5.0 and runs beside the 1.0 work rather than in front of it. [ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-6.md) (proposed) gives the plan.
+A third 0.5.x demo uses it on the desktop: `Pia.Gui`, a GUI library that opens its windows through Wayland, X11 and AppKit, draws with Pia compute kernels on Metal (macOS) and OpenGL (Linux), and lays out from contracts with the same solver. Its demo is a proof explorer for `piac`'s output, the same on both systems. These patch releases run beside the 1.0 work and do not gate it ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), proposed).
 
 ## 1.0: Pia written in Pia
 
