@@ -28,8 +28,9 @@ inline constexpr const char *kWarmSymbol = "pia$gpu$warm";
 // memref, scf and func), with a call of `pia_gpu_run` from the Metal shim:
 //
 // - the calls in its body are inlined, and the body must then use only
-//   integer arithmetic, loads and stores of integer buffers and structured
-//   control flow (the device rules of ADR 0068, section 1);
+//   integer arithmetic, f32 +, -, * and comparisons, loads and stores of
+//   buffers of them and structured control flow (the device rules of ADR
+//   0068, section 1, and the float model of section 7);
 // - the body becomes a gpu.func, one thread per iteration, lowered to
 //   SPIR-V, translated to the Metal Shading Language by SPIRV-Cross and
 //   compiled by Xcode's Metal toolchain (`xcrun metal`, fast math off);
@@ -38,6 +39,10 @@ inline constexpr const char *kWarmSymbol = "pia$gpu$warm";
 // - `kWarmSymbol` asks the shim to build every kernel's pipeline in the
 //   background when the program loads.
 mlir::LogicalResult lowerPlacedSpreads(mlir::ModuleOp module);
+
+// With a sink, kernels are not compiled for Metal: each one's MSL is
+// appended to it, after a `// kernel <name>` line (`piac --emit=msl`).
+void collectMsl(std::string *sink);
 
 // Compiles MSL to a .metallib with xcrun. False with `error` set if the
 // toolchain is missing or the compiler fails.

@@ -1,0 +1,91 @@
+(* The litmus battery for the Apple GPU's float model (ADR 0068, sections
+   6 and 7). Each kernel is the same spread on the CPU and, with
+   @place(gpu), on the GPU; float_litmus_test.c runs both on inputs that
+   cover the normal range, subnormals, zeros, the overflow edge, infinities
+   and NaNs, and counts the cells whose bits differ. The model says that
+   +, - and * are correctly rounded, that subnormals are kept, and that a
+   strict `a * b + c` rounds twice, so every count must be zero. A fused
+   kernel, licensed by @fp(contract), may round once or twice. *)
+module FloatLitmus : Litmus
+
+interface Litmus @abi(c) = sig
+  let add_cpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> unit
+    requires len a = len c && len b = len c
+  let add_gpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+  let sub_cpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> unit
+    requires len a = len c && len b = len c
+  let sub_gpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+  let mul_cpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> unit
+    requires len a = len c && len b = len c
+  let mul_gpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+  let muladd_cpu : (a : [f32]) -> (b : [f32]) -> (d : [f32]) -> (c : out mutable [f32]) -> unit
+    requires len a = len c && len b = len c && len d = len c
+  let muladd_gpu : (a : [f32]) -> (b : [f32]) -> (d : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c && len d = len c
+  let fused_gpu : (a : [f32]) -> (b : [f32]) -> (d : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c && len d = len c
+  let rows_cpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> unit
+    requires len c <= 1'000'000 && len a = len c * 8 && len b = len c * 8
+  let rows_gpu : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len c <= 1'000'000 && len a = len c * 8 && len b = len c * 8
+end
+
+(* 0, or 1 + the Gpu.error in its order. *)
+let status (r : result unit gpu_error) : i32
+= match r with
+  | Ok -> 0
+  | Err e ->
+    (match e with
+     | Gpu_unavailable -> 1
+     | Gpu_out_of_memory -> 2
+     | Gpu_fault -> 3
+     | Gpu_timeout -> 4)
+
+let add_cpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : unit
+= spread i in 0 .. len c do c.[i] <- a.[i] + b.[i] done
+
+let add_gpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : i32
+= status (spread i in 0 .. len c @place(gpu) do c.[i] <- a.[i] + b.[i] done)
+
+let sub_cpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : unit
+= spread i in 0 .. len c do c.[i] <- a.[i] - b.[i] done
+
+let sub_gpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : i32
+= status (spread i in 0 .. len c @place(gpu) do c.[i] <- a.[i] - b.[i] done)
+
+let mul_cpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : unit
+= spread i in 0 .. len c do c.[i] <- a.[i] * b.[i] done
+
+let mul_gpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : i32
+= status (spread i in 0 .. len c @place(gpu) do c.[i] <- a.[i] * b.[i] done)
+
+(* Strict: the product is rounded, then the sum. *)
+let muladd_cpu (a : [f32]) (b : [f32]) (d : [f32]) (c : out mutable [f32]) : unit
+= spread i in 0 .. len c do c.[i] <- a.[i] * b.[i] + d.[i] done
+
+let muladd_gpu (a : [f32]) (b : [f32]) (d : [f32]) (c : out mutable [f32]) : i32
+= status (spread i in 0 .. len c @place(gpu) do c.[i] <- a.[i] * b.[i] + d.[i] done)
+
+(* Licensed: the GPU may fuse the two into one rounding. *)
+let fused_gpu (a : [f32]) (b : [f32]) (d : [f32]) (c : out mutable [f32]) : i32 @fp(contract)
+= status (spread i in 0 .. len c @place(gpu) do c.[i] <- a.[i] * b.[i] + d.[i] done)
+
+(* A reduction inside each thread, in order: the shape of a matrix-vector
+   product's row. *)
+let row (a : [f32]) (b : [f32]) (i : usize) : f32
+  requires i < 1'000'000 && i * 8 + 8 <= len a && len b = len a
+=
+  let s : mutable f32 = 0.0 in
+  for j in 0 .. 8 do
+    s <- s + a.[i * 8 + j] * b.[i * 8 + j]
+  done;
+  s
+
+let rows_cpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : unit
+= spread i in 0 .. len c do c.[i] <- row a b i done
+
+let rows_gpu (a : [f32]) (b : [f32]) (c : out mutable [f32]) : i32
+= status (spread i in 0 .. len c @place(gpu) do c.[i] <- row a b i done)

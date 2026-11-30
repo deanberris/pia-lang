@@ -20,6 +20,7 @@ piac=bazel-bin/tools/piac/piac
 | `piac --dump-tokens`, `--dump-ast`, `--dump-expanded f.pia` | lexing, parsing, metaprogram expansion (`--comments` keeps comment nodes, `--meta-cycles=N` caps expansion) |
 | `piac --emit=mlir f.pia` | the Pia dialects; with `--verify`, proved ops are marked `pia.proved` |
 | `piac --verify f.pia` | the proof, with a report |
+| `piac --emit=msl f.pia` | the proof, then the Metal source of each `@place(gpu)` spread, with no Metal toolchain needed; a strict f32 `+` or `-` shows as `spvFAdd` or `spvFSub`, which the Metal compiler may not fuse with a product |
 | `piac --emit=core\|llvm\|asm f.pia` | the proof, then the core MLIR dialects, LLVM IR or assembly |
 | `piac --emit=obj -o f.o f.pia` | the proof, then an object file |
 | `piac --emit=interface -o DIR m.pia` | a module's interface artifacts (`.piai`), from the source alone, with no proof |
