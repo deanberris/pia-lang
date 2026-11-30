@@ -101,6 +101,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -122,6 +123,7 @@
 #include "version/Version.h"
 
 #ifndef PIA_NO_MLIR
+#include "Refine.h"
 #include "cert/Advisory.h"
 #include "cert/Certificate.h"
 #include "codegen/Codegen.h"
@@ -631,6 +633,23 @@ void printGoalAxioms(const std::vector<pia::verify::Outcome> &outcomes) {
 // and `assume`s (ADR 0023). Lemmas proved in Lean are not trusted, but
 // they rest on Lean and on piac's translation, so they have a section of
 // their own (ADR 0061, section 4).
+// Whether the refinement goal of `l` was stated and every goal of it was
+// proved, so the lowering is not a trusted item (ADR 0065, section 3).
+bool loweringProved(const pia::codegen::Lowering &l,
+                    const std::vector<pia::verify::Outcome> &outcomes) {
+  std::string prefix =
+      "the lowering of '" + l.function + "' meets its contract: ";
+  bool stated = false;
+  for (const pia::verify::Outcome &o : outcomes) {
+    if (!llvm::StringRef(o.claim).starts_with(prefix))
+      continue;
+    if (o.status != pia::verify::Status::Proved)
+      return false;
+    stated = true;
+  }
+  return stated;
+}
+
 void printTrustReport(
     mlir::ModuleOp module, const pia::verify::Stats &stats,
     const std::vector<pia::verify::Outcome> &outcomes,
@@ -732,6 +751,11 @@ void printTrustReport(
             "items are not listed\n";
     } else {
       for (const pia::codegen::Lowering &l : *lowerings) {
+        if (loweringProved(l, outcomes)) {
+          os << l.where << ": proved: the lowering of '" << l.function
+             << "' to MLIR meets its contract (sha256 " << l.hash << ")\n";
+          continue;
+        }
         os << l.where << ": trusted: the lowering of '" << l.function
            << "' to MLIR (";
         for (size_t i = 0; i < l.ops.size(); ++i)
@@ -920,11 +944,17 @@ proofEngines(const std::vector<pia::verify::Outcome> &outcomes,
   return engines;
 }
 
+// Proves the refinement goals of a module's lowerings (ADR 0065,
+// section 3), adding their outcomes and statistics. False when they could
+// not be stated.
+using Refiner = std::function<bool(mlir::ModuleOp, pia::verify::Stats &,
+                                   std::vector<pia::verify::Outcome> &)>;
+
 int compile(mlir::ModuleOp module, const std::string &mode,
             const std::string &output, pia::codegen::Options options,
             const std::vector<std::string> &allowUnproved,
             const pia::verify::Options &verifyOptions, bool verifyStats,
-            bool lower, const std::string &reportPath) {
+            bool lower, const std::string &reportPath, const Refiner &refine) {
   using pia::verify::Outcome;
   using pia::verify::Status;
   pia::verify::Stats stats;
@@ -937,6 +967,8 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     return 1;
   std::vector<Outcome> outcomes =
       pia::verify::verifyModule(module, verifyOptions, &stats);
+  if (!refine(module, stats, outcomes))
+    return 1;
   if (verifyStats) {
     printStats(stats);
     printGoalAxioms(outcomes);
@@ -1014,7 +1046,8 @@ int compile(mlir::ModuleOp module, const std::string &mode,
       return 1;
     }
     for (const pia::codegen::Lowering &l : lowerings)
-      cert->trusted.push_back({"lowering", l.function, l.hash, l.ops});
+      if (!loweringProved(l, outcomes))
+        cert->trusted.push_back({"lowering", l.function, l.hash, l.ops});
     for (const auto &[lemma, p] : verifyOptions.leanProofs) {
       if (!p.proved)
         continue;
@@ -1734,9 +1767,140 @@ int main(int argc, char **argv) {
       // in proof cache entries for later runs to report (ADR 0036).
       options.trackAxioms =
           verifyStats || trustReport || checkVacuity || !proofCache.empty();
+      // The refinement goals of the lowerings (ADR 0065, section 3): the
+      // program again, with each goal appended as Pia, proved for those
+      // functions alone. Their goals are reported at the attribute.
+      Refiner refine = [&](mlir::ModuleOp m, pia::verify::Stats &stats,
+                           std::vector<pia::verify::Outcome> &outcomes) {
+        if (!lower)
+          return true;
+        mlir::FailureOr<std::vector<pia::codegen::Lowering>> lowerings;
+        {
+          mlir::ScopedDiagnosticHandler quiet(
+              m.getContext(),
+              [](mlir::Diagnostic &) { return mlir::success(); });
+          lowerings = pia::codegen::describeLowerings(m);
+        }
+        if (mlir::failed(lowerings) || lowerings->empty())
+          return true;
+        pia::piac::RefinementSource rs;
+        if (literate) {
+          for (const pia::codegen::Lowering &l : *lowerings)
+            rs.trusted.emplace_back(
+                l.function, "piac cannot restate a function of a literate "
+                            "file yet");
+        } else {
+          rs = pia::piac::refinementSource(*lowerings, *tree, source);
+        }
+        // A lowering piac cannot state the refinement goal of is a trusted
+        // item, which only a @trusted file may have: a failed goal.
+        auto untrusted = [&](const pia::codegen::Lowering &l,
+                             const std::string &why, const std::string &hint) {
+          pia::verify::Outcome o;
+          o.status = pia::verify::Status::Failed;
+          o.where = l.where;
+          o.function = l.function;
+          o.claim = "the lowering of '" + l.function +
+                    "' meets its contract: it is proved, since only a file "
+                    "marked '@trusted' may have a trusted lowering";
+          o.method = why;
+          o.hint = hint + " (ADR 0065)";
+          outcomes.push_back(std::move(o));
+        };
+        for (const auto &[function, why] : rs.trusted)
+          for (const pia::codegen::Lowering &l : *lowerings)
+            if (l.function == function && l.mustProve)
+              untrusted(l, why,
+                        "lower it to ops piac has a meaning for, or mark the "
+                        "file '@trusted' to keep the lowering as a trusted "
+                        "item");
+        if (rs.refinements.empty())
+          return true;
+        // The inserts go in from the end, so each offset still holds.
+        std::string combined = source;
+        std::sort(
+            rs.inserts.begin(), rs.inserts.end(),
+            [](const auto &x, const auto &y) { return x.first > y.first; });
+        for (const auto &[at, text] : rs.inserts)
+          combined.insert(at, text);
+        combined += rs.text;
+        pia::syntax::Diagnostics d2;
+        pia::syntax::NodePtr t2 =
+            pia::syntax::parseProgram(combined, d2, false);
+        if (!d2.hasErrors())
+          pia::syntax::resolveImports(*t2, ifacePaths, d2, nullptr);
+        if (!d2.hasErrors())
+          pia::meta::expand(*t2, d2, meta);
+        if (!d2.hasErrors())
+          pia::syntax::inheritInterfaceContracts(*t2, d2);
+        mlir::MLIRContext ctx2;
+        mlir::OwningOpRef<mlir::ModuleOp> m2;
+        if (!d2.hasErrors()) {
+          pia::irgen::Options o2 = irgenOptions;
+          o2.source = combined;
+          o2.explainLine = 0;
+          o2.explanations = nullptr;
+          m2 = pia::irgen::generate(*t2, file, ctx2, d2, o2);
+        }
+        if (d2.hasErrors() || !m2) {
+          std::cerr << "piac: internal error: the refinement goal of a "
+                       "lowering does not compile (ADR 0065):\n";
+          d2.print(std::cerr, file, combined);
+          std::cerr << rs.text << "\n";
+          return false;
+        }
+        pia::verify::Options o = options;
+        o.only.clear();
+        std::map<std::string, const pia::piac::Refinement *> goals;
+        for (const pia::piac::Refinement &r : rs.refinements) {
+          o.only.push_back(r.name);
+          goals[r.name] = &r;
+        }
+        if (mlir::failed(pia::verify::resolveOverloads(*m2, o)))
+          return false;
+        pia::verify::Stats s2;
+        std::set<std::string> stated;
+        for (pia::verify::Outcome out :
+             pia::verify::verifyModule(*m2, o, &s2)) {
+          auto g = goals.find(out.function);
+          if (g == goals.end())
+            continue;
+          out.where = g->second->where;
+          out.claim = "the lowering of '" + g->second->function +
+                      "' meets its contract: " + out.claim;
+          stated.insert(g->second->function);
+          outcomes.push_back(std::move(out));
+        }
+        // With no goals, the lowering met no contract: it stays trusted.
+        for (const pia::codegen::Lowering &l : *lowerings)
+          if (l.mustProve && !stated.count(l.function) &&
+              !std::count_if(
+                  rs.trusted.begin(), rs.trusted.end(),
+                  [&](const auto &t) { return t.first == l.function; })) {
+            untrusted(l, "'" + l.function + "' has no 'ensures' to meet",
+                      "give it an 'ensures', or mark the file '@trusted' to "
+                      "keep the lowering as a trusted item");
+          }
+        stats.goals += s2.goals;
+        stats.intervals += s2.intervals;
+        stats.skipped += s2.skipped;
+        stats.solved += s2.solved;
+        stats.cached += s2.cached;
+        stats.intBlasted += s2.intBlasted;
+        stats.cost += s2.cost;
+        stats.encodeMs += s2.encodeMs;
+        stats.solveMs += s2.solveMs;
+        stats.contractGoals += s2.contractGoals;
+        stats.contractSmt += s2.contractSmt;
+        stats.contractCost += s2.contractCost;
+        stats.typeGoals += s2.typeGoals;
+        stats.typeSmt += s2.typeSmt;
+        stats.typeCost += s2.typeCost;
+        return true;
+      };
       if (module && codegen) {
         return compile(*module, mode, output, cg, allowUnproved, options,
-                       verifyStats, lower, reportPath);
+                       verifyStats, lower, reportPath, refine);
       } else if (module && verify) {
         pia::verify::Stats stats;
         if (!chooseOverloads(*module, options)) {
@@ -1750,6 +1914,8 @@ int main(int argc, char **argv) {
           return 1;
         std::vector<pia::verify::Outcome> outcomes =
             pia::verify::verifyModule(*module, options, &stats);
+        if (!refine(*module, stats, outcomes))
+          return 1;
         if (verifyStats) {
           printStats(stats);
           printGoalAxioms(outcomes);

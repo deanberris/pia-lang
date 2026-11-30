@@ -183,6 +183,16 @@ LogicalResult PiaDialect::verifyRegionArgAttribute(Operation *op, unsigned,
     return op->emitError() << "'pia.lower_dest' on argument " << argIndex
                            << " must be a unit attribute";
   }
+  // `{pia.lower_access = {path, element, scalar?}}`: how the meaning of
+  // a lowering's ops names the parameter's elements in Pia (ADR 0065,
+  // section 3).
+  if (attr.getName() == "pia.lower_access") {
+    auto d = dyn_cast<DictionaryAttr>(attr.getValue());
+    if (d && d.getAs<StringAttr>("path") && d.getAs<StringAttr>("element"))
+      return success();
+    return op->emitError() << "'pia.lower_access' on argument " << argIndex
+                           << " must be a dictionary with path and element";
+  }
   if (attr.getName() == "pia.lower_threaded") {
     if (isa<UnitAttr>(attr.getValue()))
       return success();

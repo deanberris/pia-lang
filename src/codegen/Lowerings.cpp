@@ -52,6 +52,7 @@ namespace {
 
 constexpr llvm::StringLiteral kText = "pia.lower";
 constexpr llvm::StringLiteral kAt = "pia.lower_at";
+constexpr llvm::StringLiteral kProved = "pia.lower_proved";
 constexpr llvm::StringLiteral kName = "pia.lower_name";
 constexpr llvm::StringLiteral kView = "pia.lower_view";
 constexpr llvm::StringLiteral kThreaded = "pia.lower_threaded";
@@ -720,8 +721,13 @@ mlir::FailureOr<Lowering> lowerOne(mlir::func::FuncOp f) {
 
   // The views are part of the code, so the hash covers them.
   std::string code = s->views.empty() ? *spliced : s->views + "\n" + *spliced;
-  Lowering l{f.getSymName().str(), where(at), code, sha256(code),
-             std::move(ops)};
+  Lowering l{f.getSymName().str(),
+             where(at),
+             code,
+             sha256(code),
+             std::move(ops),
+             meaningOf(f, tmp, "${f}'"),
+             static_cast<bool>(f->getAttr(kProved))};
   // Errors in later passes, such as an op the pipeline cannot lower, point
   // at the attribute rather than at the parser's buffer.
   tmp.walk([&](mlir::Operation *op) { op->setLoc(at); });
@@ -736,11 +742,13 @@ void unmark(mlir::func::FuncOp f) {
   f->removeAttr(kText);
   f->removeAttr(kResultView);
   f->removeAttr(kAt);
+  f->removeAttr(kProved);
   for (unsigned i = 0; i < f.getNumArguments(); ++i) {
     f.removeArgAttr(i, kName);
     f.removeArgAttr(i, kView);
     f.removeArgAttr(i, kThreaded);
     f.removeArgAttr(i, kDest);
+    f.removeArgAttr(i, "pia.lower_access");
   }
 }
 
