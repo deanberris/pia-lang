@@ -79,6 +79,7 @@ nav:
   - "Demo: CPU and GPU, side by side": gpu-demo.md
   - "Demo: a proved small language model": llm.md
   - "Walkthrough: the model beside llama2.c": llm.pia.md
+  - "Matching llama2.c's speed": llm-speed.md
   - A tour of Pia: tour.md
   - Feature index: features.md
   - The standard library today: library.md

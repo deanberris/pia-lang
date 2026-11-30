@@ -193,29 +193,25 @@ kernels may only reassociate the sums and fuse the products that their `@fp`
 licences name, and every activation is still checked against its proved
 bound.
 
-On Dean's Apple M3 (macOS 27, five runs each, with the machine moderately
-loaded), the text matches on the CPU and on the GPU, and:
+On Dean's Apple M3 (macOS 27, `--runs 7`, best with the median in
+brackets), the text matches, and Pia's CPU path runs at least as fast as
+`run.c`:
 
-| Model | `run.c -O3 -ffast-math` | Pia, CPU | Pia, GPU (`-g 1`) |
+| Model | `run.c -O3 -ffast-math` | Pia, CPU | Pia/run.c |
 | --- | --- | --- | --- |
-| stories15M | 906 tokens/s (798 to 906) | 639 tokens/s (621 to 639) | 109 tokens/s (43 to 109) |
-| stories260K | 18,214 tokens/s (8,226 to 18,214) | 9,639 tokens/s (6,010 to 9,639) | 191 tokens/s (113 to 191) |
+| stories15M | 921 (906) tokens/s | 933 (911) tokens/s | 1.01 (1.01) |
+| stories260K | 25,500 (18,214) tokens/s | 23,668 (23,549) tokens/s | 0.93 (1.29) |
 
-On a 4-core Intel Xeon cloud container (2.30 GHz, x86-64 with no `-march`,
-five runs each, noisy), the text matches, and:
+`run.c`'s best on stories260K is a run its millisecond clock rounded down,
+so the median is the ratio to read. At stories15M's size the
+matrix-vector products are 93% of a token, and Pia's inner loop is the same
+as clang's. At stories260K's, attention, softmax and RoPE matter as much as
+the products, and Pia's kernels for them do less work than `run.c`'s.
+[Matching llama2.c's speed](llm-speed.md) has how this was measured, each
+change from 0.53 and 0.71 to here, and where the differences come from.
 
-| Model | `run.c -O3 -ffast-math` | Pia, CPU |
-| --- | --- | --- |
-| stories15M | 269 tokens/s (198 to 269) | 268 tokens/s (209 to 268) |
-| stories260K | 15,000 tokens/s (9,444 to 15,000) | 4,029 tokens/s (3,357 to 4,029) |
-
-At stories15M's size the products dominate a token. Pia keeps up with
-`run.c` on the Xeon and runs at about 0.7 times its speed on the M3, where
-`-ffast-math` lets clang fuse and vectorise more freely. At stories260K's,
-which are 64 wide, each product is so small that the fixed cost of a call
-takes over. That cost is the bounds checks on each activation, plus passing
-every buffer as a slice. There, `run.c` is about twice as fast on the M3
-and four times as fast on the Xeon.
+On the GPU path (`-g 1`), stories15M ran at 109 tokens/s and stories260K
+at 191 in an earlier round.
 
 The GPU path is slower than the CPU at both sizes. Each matrix-vector
 product is a dispatch, and a dispatch's round trip, about a third of a
