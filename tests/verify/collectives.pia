@@ -121,6 +121,50 @@ let claims (a : borrowed inout mutable [u32]) (b : [u32]) (n : u32) : unit
     done
   done
 
+(* A gathered argument made only of reads of published or read-only
+   buffers is the same function of the iteration in every iteration, so
+   every cell of the gathered array is known (#595): a collective's
+   precondition may say what each iteration passes, and its result is
+   exact. *)
+let spec term (a : [u32]) (w : [u32]) (k : usize) : u32
+= if k < len a && k < len w then (if a.[k] = 1 then w.[k] else 0) else 0
+
+let spec tsum (a : [u32]) (w : [u32]) (j : usize) : u64
+  requires j < 4'294'967'296
+  ensures result <= j << 32
+  decreases j
+= if j = 0 then 0 else tsum a w (j - 1) + term a w (j - 1)
+
+let total_of (r : range) (xs : [u32; r]) (a : [u32]) (w : [u32]) : u64
+  @collective(xs)
+  requires r.lo = 0 && len xs <= 4'294'967'295
+  requires forall (k in r.lo .. r.hi). xs.[k] = term a w k
+  ensures result = tsum a w r.hi
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant s = tsum a w j && s <= j << 32
+  do s <- s + xs.[j] done;
+  s
+
+let totals (a : borrowed inout mutable [u32]) (w : [u32]) : unit
+  requires len a = len w && len a < 4'294'967'295
+= spread i in 0 .. len a do
+    a.[i] <- 1;
+    exchange a;
+    let s = total_of (if a.[i] = 1 then w.[i] else 0) a w in
+    assert s = tsum a w (len a)
+  done
+
+(* Wrong: before the exchange, the other cells of `a` are their owners'
+   to write, so the argument is known only at this iteration's cell. *)
+let early (a : borrowed inout mutable [u32]) (w : [u32]) : unit
+  requires len a = len w && len a < 4'294'967'295
+= spread i in 0 .. len a do
+    a.[i] <- 1;
+    let s = total_of (if a.[i] = 1 then w.[i] else 0) a w in
+    ()
+  done
+
 (*
 // CHECK: 21:13: proved: '+' does not overflow usize
 // CHECK: 16:3: proved: the postcondition holds
@@ -135,5 +179,7 @@ let claims (a : borrowed inout mutable [u32]) (b : [u32]) (n : u32) : unit
 // CHECK: 104:7: proved: the assertion holds
 // CHECK: 117:7: failed: the loop invariant holds on entry
 // CHECK: 117:23: failed: the loop invariant holds for this iteration at the collective, whatever the others write
-// CHECK: 84 proved, 4 failed, 0 skipped
+// CHECK: 155:5: proved: the assertion holds
+// CHECK: 164:13: failed: the precondition of 'total_of' holds
+// CHECK: 114 proved, 5 failed, 0 skipped
 *)

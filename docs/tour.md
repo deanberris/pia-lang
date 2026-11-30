@@ -1040,6 +1040,39 @@ let counts (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32])
 
 A shared invariant may name the spread's variable, the loop's variable and names bound before the spread, but not a value the iteration computed, which would mean something else in another iteration. [pull_spread.pia.md](pull_spread.pia.md) proves the sediment step equal to the sequential one this way.
 
+A gathered argument that every iteration computes from shared data, such as a cell of a buffer an `exchange` has just published, is known at every position, not only the iteration's own. Then a collective can say what its gathered array holds, and what its result is exactly:
+
+```ocaml
+let exchange (b : [u32]) : unit @collective = ()
+
+let spec upto (w : [u32]) (j : usize) : u64
+  requires j <= len w && len w <= 4'294'967'295
+  ensures result <= j << 32
+  decreases j
+= if j = 0 then 0 else upto w (j - 1) + w.[j - 1]
+
+let add_all (r : range) (xs : [u32; r]) (w : [u32]) : u64
+  @collective(xs)
+  requires r.lo = 0 && r.hi = len w && len w <= 4'294'967'295
+  requires forall (k in r.lo .. r.hi). xs.[k] = w.[k]
+  ensures result = upto w r.hi
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant s = upto w j
+  do s <- s + xs.[j] done;
+  s
+
+let totals (a : borrowed inout mutable [u32]) (res : borrowed inout mutable [u64]) : unit
+  requires len res = len a && len a <= 4'294'967'295
+= spread i in 0 .. len a do
+    a.[i] <- 1;
+    exchange a;
+    res.[i] <- add_all a.[i] a
+  done
+```
+
+`add_all`'s precondition is proved because `a.[i]`, after `exchange a`, is the same expression in every iteration, so the gathered array is `a` itself; without the `exchange` it is a failed goal. `Pia.Par.Sums` has the same exact sum, `total`, over its spec fold `sum_upto`, and [pull_spread.pia.md](pull_spread.pia.md) adds up what leaves the map inside its spread this way.
+
 ## Metaprograms
 
 A metaprogram is a function marked `let meta` that runs at compile time. It takes and returns values, and code is one kind of value: `` `( ... ) `` quotes code, and `$x` splices a value into it. Whatever a metaprogram produces is type checked and proved like code you wrote.
