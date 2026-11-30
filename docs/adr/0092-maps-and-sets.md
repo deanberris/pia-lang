@@ -99,6 +99,8 @@ In 0.1.1 each container has a plain name in `Pia.Mem.Map`. Each set is named the
 
 In 0.2.0 the builder below names the same types, and plain `map k v` stays the B-tree.
 
+Every container is also built from a list at construction time, in 0.1.1, with today's syntax (Dean, 2026-11-30: "They should work with lists of tuples though at construction time"). A map's `from_entries a xs` takes a slice of key and value pairs, and a set's `from_keys a xs` a slice of keys. Each returns `result _ oom`, and its model holds every key of `xs`; a key that appears twice keeps its first value, as repeated `insert`s would. `from_sorted` skips the sort when `xs` is proved to be in order already. Pia has no tuples yet ([ADR 0040](0040-cpp23-standard-library-in-pia.md), section 9, designs them), so a pair is a library record, `entry k v = type { key : k; value : v }`, written `[{ key = 1; value = 10 }; { key = 2; value = 20 }]`, which proves and compiles today. When core tuples land, `from_entries` takes `[(1, 10); (2, 20)]` as well.
+
 
 `map` and `set` are type-level metaprograms over a list of words, and plain `map k v` and `set k` are the B-tree:
 
@@ -123,7 +125,7 @@ The containers join the codegen benchmarks of [ADR 0075](0075-codegen-benchmarks
 
 Each step is one issue labelled `release: 0.1.1`, except steps 3 and 8, the syntax, which are `release: 0.2.0`. Each is one PR, proved in full, with its `docs/library.md` row, `docs/cpp-std.md` status, a tested example on the site and the skill pack updated.
 
-1. **Concepts and the flat ordered map and set.** ([#660](https://github.com/deanberris/pia-lang/issues/660)) `Map`, `Set` and the model in `Pia.Mem.Map`; the sorted-run kernels, proved once; `flat_map` and `flat_set` over two vectors; how the allocator serves several element types.
+1. **Concepts and the flat ordered map and set.** ([#660](https://github.com/deanberris/pia-lang/issues/660)) `Map`, `Set` and the model in `Pia.Mem.Map`; construction from a list (`from_entries`, `from_keys`, `from_sorted`), which every later container meets too; the sorted-run kernels, proved once; `flat_map` and `flat_set` over two vectors; how the allocator serves several element types.
 2. **The B-tree map and set** ([#661](https://github.com/deanberris/pia-lang/issues/661)), the default: struct-of-arrays node pool, insert with split, erase with merge or borrow, cursors, ordered and range walks.
 3. **The builder, in 0.2.0.** ([#662](https://github.com/deanberris/pia-lang/issues/662)) Compiler: type-level metaprograms that return generic type instances and take a list of words in a type; then `map [...]` and `set [...]` in `Pia.Mem.Map`.
 4. **Unordered dense map and set, node and flat.** ([#663](https://github.com/deanberris/pia-lang/issues/663)) The tokenizer's probe lifted to a generic kernel over `Hash k`, with "absent" proved, backward-shift erase, and growth.
@@ -146,4 +148,5 @@ Steps 2 and 4 to 6 can go in any order after step 1. Steps 3 and 8 follow in 0.2
 
 1. **Dense and sparse** mean what section 1 says: a slot per bucket, and sparsehash's bitmap groups.
 2. **The `[…]` builder builds both**: words in brackets choose the type, and a literal, `[1 => 10; 2 => 20]`, fills it.
-3. **The syntax waits for 0.2.0**: "we should make the syntax changes in 0.2.0 instead". The containers ship in 0.1.1 under the plain names of section 4, and the builder (step 3) and the literal (step 8) come in 0.2.0. Then the words name the same types, so nothing written in 0.1.1 changes meaning.
+3. **Construction from a list stays in 0.1.1**: "They should work with lists of tuples though at construction time" (section 4).
+4. **The syntax waits for 0.2.0**: "we should make the syntax changes in 0.2.0 instead". The containers ship in 0.1.1 under the plain names of section 4, and the builder (step 3) and the literal (step 8) come in 0.2.0. Then the words name the same types, so nothing written in 0.1.1 changes meaning.
