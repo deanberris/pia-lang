@@ -212,4 +212,4 @@ nav:
       - adr/0091-models-as-pipelines-of-layers-over-tile-theories.md
       - adr/0092-maps-and-sets.md
       - adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
-      - adr/0094-metaprograms-call-proved-library-code.md
+      - adr/0097-metaprograms-call-proved-library-code.md

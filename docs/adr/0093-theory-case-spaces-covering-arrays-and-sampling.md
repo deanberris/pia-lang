@@ -114,7 +114,7 @@ A theory says what values matter, through its operations. The new generators rea
 - **The budget is spent in order**: the boundary rows that `edges` marks as the corners of the space (all low, all high), then the covering array at the requested strength, and then, if rows are left, the covering array of the next strength or a sample (section 4). When the covering array alone is over the budget, its rows are kept in IPOG's order, which covers the most new tuples first, and the report says what fraction of the tuples the kept rows cover.
 - **Defaults.** Strength 2, 64 rows per function (step 2's budget) and 256 per theory or concept, since a law has few variables and many instances. Each is an option.
 
-`cover` is written in Pia, as an ordinary proved function over [ADR 0092](0092-maps-and-sets.md)'s sets, and generators call it at expansion time through [ADR 0094](0094-metaprograms-call-proved-library-code.md) (Dean, 2026-11-30). The prototype shows why it cannot be a metaprogram over lists: with lists as values and membership by `filter`, a covering array runs out of the interpreter's fuel at five parameters with four values each. Compiled, with a hashed or ordered set, its cost is the number of tuples to cover. Until ADR 0094 lands, step 2's pairwise `combine` stays as it is.
+`cover` is written in Pia, as an ordinary proved function over [ADR 0092](0092-maps-and-sets.md)'s sets, and generators call it at expansion time through [ADR 0097](0097-metaprograms-call-proved-library-code.md) (Dean, 2026-11-30). The prototype shows why it cannot be a metaprogram over lists: with lists as values and membership by `filter`, a covering array runs out of the interpreter's fuel at five parameters with four values each. Compiled, with a hashed or ordered set, its cost is the number of tuples to cover. Until ADR 0097 lands, step 2's pairwise `combine` stays as it is.
 
 ### 4. Sampling is seeded, and the seed is part of the case
 
@@ -146,7 +146,7 @@ import Pia.Test.Gen.Gen as G
 
 `G.terms`, `G.over`, `G.strength`, `G.budget`, `G.seed`, `G.ints` and `G.fill_sampled` are metaprograms that build the option values. A theory or concept named as an argument stands for its item, as a function's name does today.
 
-The reflection builtins the generators need (`cover`, `sample` and `hash` are ordinary Pia functions in `Pia.Test.Gen`, called through ADR 0094):
+The reflection builtins the generators need (`cover`, `sample` and `hash` are ordinary Pia functions in `Pia.Test.Gen`, called through ADR 0097):
 
 | Builtin | Meaning |
 | --- | --- |
@@ -162,7 +162,7 @@ Each is one issue, labelled `release: 0.1.1` and P1, and one PR with its tests, 
 
 1. **Test mode** (ADR 0056, step 3a): `@test` items dropped from ordinary builds, `piac --test` with the harness of section 1 for an `extern`'s cases, `--harness`, `--test-link`, `--dump-cases`, and the report.
 2. **`pia_test`, black-box cases, examples and `--run-proved`** (step 3b): the Bazel rule, run cases for proved functions through their C entry points, `G.cases` on an imported function, `G.examples`, and `Pia.Core.Bit`'s and `Pia.Core.Int`'s run files replaced by generated cases.
-3. **Covering arrays and sampling**: `cover`, `sample` and `hash` in Pia, called through ADR 0094 (after its step 3 and ADR 0092's sets), the budget order and options of sections 3 and 4, `--seed`, and coverage in the report. `combine` keeps its rows for strength 2, so step 2's tests do not change.
+3. **Covering arrays and sampling**: `cover`, `sample` and `hash` in Pia, called through ADR 0097 (after its step 3 and ADR 0092's sets), the budget order and options of sections 3 and 4, `--seed`, and coverage in the report. `combine` keeps its rows for strength 2, so step 2's tests do not change.
 4. **Theory reflection**: `name` on every named node, `members`, `member_kind`, `signature` and `models`.
 5. **`terms` and `laws`** over theories, with run cases for trusted and foreign models.
 6. **`laws` over concepts, `over`, and atom coverage.**
@@ -188,7 +188,7 @@ The rest of ADR 0056's steps (case files and the corpus, `paths` and `errors`, `
 
 1. Check each `ensures` at run time. Section 1 evaluates it over 128-bit integers with overflow checks, so the contract keeps its meaning over unbounded integers wherever a run can decide it, and reports where it cannot.
 2. A fixed seed per function, as section 4 says.
-3. Neither builtins nor metaprograms over lists: Dean asked whether making `Pia.Mem` usable from metaprograms would give them what libraries need, and agreed to [ADR 0094](0094-metaprograms-call-proved-library-code.md), where metaprograms call proved, compiled Pia through ORC. `cover` and `sample` are written in Pia on top of it.
+3. Neither builtins nor metaprograms over lists: Dean asked whether making `Pia.Mem` usable from metaprograms would give them what libraries need, and agreed to [ADR 0097](0097-metaprograms-call-proved-library-code.md), where metaprograms call proved, compiled Pia through ORC. `cover` and `sample` are written in Pia on top of it.
 
 ## Prior art
 
