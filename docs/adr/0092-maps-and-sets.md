@@ -1,0 +1,154 @@
+# 92. Maps and sets are one family over shared concepts, chosen by words in brackets, with a B-tree as the default
+
+Date: 2026-11-30
+
+Status: Proposed
+
+Builds on [ADR 0040](0040-cpp23-standard-library-in-pia.md) (the C++23 library in Pia, phase 2), [ADR 0026](0026-memory-manager.md) and [ADR 0041](0041-allocator-semantics-as-a-theory.md) (explicit, fallible allocators), [ADR 0034](0034-concepts-and-overload-resolution.md) and [ADR 0043](0043-generic-definitions-proved-once.md) (concepts, and generics proved once), [ADR 0035](0035-substitution-failure-and-total-constraints.md) (type-level metaprograms) and [ADR 0080](0080-release-0-1-0-gates.md) (libraries ship in a release, tracked by label).
+
+## Context
+
+Dean asked for the associative containers on 2026-11-30, for 0.1.1:
+
+> Looks like we also need some more containers for 0.1.1 like ordered and unordered map, dense and sparse unordered maps, ordered and unordered sets, flat variants of each, segmented variants of each, a btree backed map which would be the default with a mnemonic builder using the […] constructor
+
+ADR 0040 already places them. [docs/cpp-std.md](../cpp-std.md) maps `<map>` and `<set>` to B-trees with nodes in a pool, `<unordered_map>` and `<unordered_set>` to open addressing over `Hash` and `Eq`, and `<flat_map>` and `<flat_set>` to sorted vectors. ADR 0040 also says node-based containers expose a cursor of their own, an index into their pool proved valid by the container's invariant, instead of an iterator.
+
+What exists to build on:
+
+- **`Pia.Mem.Vec`** (`vec t a r`): a growable vector that holds its allocator, every growth fallible, and a failed push leaves it as it was.
+- **`Pia.Mem.Alloc`**: the `Allocator a t r` concept and `bump t r`. An allocator hands out buffers of one element type.
+- **`Pia.Core.Order`** (`Eq`, `Ord` with the strict weak order laws) and **`Pia.Core.Hash`** (`Hash`, whose law is that `same` values hash alike, with SplitMix64's `mix` on integers and FNV-1a on bytes).
+- **`Pia.Core.Algo.BinarySearch`**: `lower_bound` and friends, over `Ord` or a `less` argument.
+- **The tokenizer's index** (`lib/Pia/Llm/Tokenizer.pia`, PR #636): an open-addressed table of `id + 1`, 0 for empty, linear probing, built by the caller over a buffer twice the vocabulary. `find` checks every candidate against the key, so it is proved to return only matches; "absent means not in the table" is not proved, since a miss is safe for BPE. It is specific to byte-string keys, so it is a pattern to lift, not an API to reuse.
+
+A prototype with the latest prebuilt `piac` (2026-11-30, `/mnt/project-files/containers/`) measured what the language gives today:
+
+- **Search over a sorted slice proves once.** `lower` and `find`, generic over `Ord k` with keys compared by equivalence (`less a b = false && less b a = false`), proved 51 goals in 5.3 s, every one `[generic]`, and the `u32` instance was discharged by the generic proof.
+- **Insertion with a shift proves, except sortedness.** Shifting `ks.[p .. n]` right and writing `x` at `p` proved every frame, but `ensures sorted ks (n + 1)`, stated as "every earlier key is less than every later one", gave up after 6 minutes. Sortedness needs a cheaper form, below.
+- **Generic recursive types are not supported** (docs/tour.md), so a B-tree cannot be a `let rec` over `k` and `v` yet. Nodes in a pool, named by index, need no recursion.
+- **A type-level metaprogram cannot name a generic type or take a list of words.** `let meta pick (k : type) (v : type) : type = btree_map k v` fails with "unknown name 'btree_map' in a metaprogram", and `map [] u32 u64` with "only a generic type can take type arguments".
+- **A buffer of records with fixed-array fields cannot be indexed.** `m.nodes.[0].keys.[3]` fails its bounds goal even under `requires len m.nodes > 0`: the per-field buffers' lengths are not tied to the record buffer's. A struct-of-arrays pool avoids it, and it is filed as a bug ([#667](https://github.com/deanberris/pia-lang/issues/667)).
+- **A generic record over a type parameter is proved per instance** (ADR 0043, step 1 as built), so a function that takes a `flat_map k v` is re-proved for each `k` and `v`. A function over slices of `k` is proved once.
+
+## Decision
+
+### 1. The family: two kinds of order, three ways to store, maps and sets
+
+Every container is chosen by three independent choices, and a set is a map whose value is `unit`:
+
+| Choice | Words | Default |
+| --- | --- | --- |
+| **Order.** Ordered containers keep keys in `Ord` order and can walk a range; unordered ones find a key by its `Hash`. | `ordered`, `unordered` | `ordered` |
+| **Density, for unordered.** A dense table has one slot per bucket. A sparse table packs each group of 64 buckets as a 64-bit occupancy bitmap and only the occupied slots, found by `popcount` of the bits below, as Google's sparsehash does: about one bit per empty bucket, for big, mostly empty tables. | `dense`, `sparse` | `dense` |
+| **Storage.** Node containers keep entries in a pool and never move an entry once placed, so a cursor stays valid across inserts. Flat containers keep entries inline, in sorted vectors or in the probe table itself: fastest to search, and a growth moves everything. Segmented containers grow by adding a fixed-size segment and never copy or abandon a buffer: no latency spike, and nothing left behind in a bump allocator's region, which never frees. | `node`, `flat`, `segmented` | `node` |
+
+That gives these containers, all in `Pia.Mem`:
+
+| | node (default) | flat | segmented |
+| --- | --- | --- | --- |
+| **ordered** | B-tree, the default `map k v` and `set k` | sorted key and value vectors, binary search (C++ `flat_map`) | B-tree over a segmented node pool |
+| **unordered, dense** | probe table of entry ids, entries in a pool (C++ `unordered_map`'s stable references) | entries inline in the probe table, with a byte of hash per slot (Abseil's and Folly's flat tables) | probe table grown by splitting one segment at a time (linear hashing), entries in a segmented pool |
+| **unordered, sparse** | sparse groups of entry ids, entries in a pool | sparse groups holding the entries (sparsehash's `sparse_hash_map`) | sparse groups in segments, entries in a segmented pool |
+
+The ordered default is a B-tree rather than a node per entry, because its node holds many keys in a cache line or two and its height is a few levels. Its cursor is (node, slot): an insert that splits a node invalidates cursors into it, and the B-tree's contract says which ones.
+
+A word that makes no sense for a choice is an error at the type, from the metaprogram's `fail` (section 4): `sparse` with `ordered`, say.
+
+### 2. One pair of concepts, `Map` and `Set`, and one model
+
+Each container meets `Map m k v` (or `Set s k`), whose contracts are stated over a model, not over the container's layout. The model is a spec-only association: keys `keys m`, values `vals m` and a count `size m`, keys pairwise inequivalent. An ordered container's model also has its keys in order, which is what its range functions promise.
+
+The requirements, each with a contract over the model:
+
+- `empty a` makes an empty container over the allocator `a`, and `with_capacity a n` one with room for `n` without growing.
+- `size`, `contains m x`, `get m x : option v`, and `find m x`, a cursor or none.
+- `insert m x v : result inserted oom`, which adds `x` if no equivalent key is there and otherwise leaves the map as it was and says so; `assign` adds or overwrites; `erase m x : bool`. **A failed allocation changes nothing**: the model after `Err OutOfMemory` is the model before, as `vec`'s `push` promises.
+- Cursors: `first`, `next`, `key c`, `value c`, `set_value m c v`, each proved valid by the container's invariant. A walk visits each entry of the model once; an ordered walk visits them in order.
+- Ordered containers add `lower_bound`, `upper_bound`, `first_key`, `last_key` and a range walk. Unordered ones add `reserve` and `load`.
+
+The concepts' laws relate the requirements to the model, so a generic algorithm over `Map m k v` is proved once against the model and runs on every variant. A test proves that one sequence of operations gives the same model on every container in section 1.
+
+Keys are compared by equivalence under `Ord` (`less a b = false && less b a = false`), as `std::map` does, and by `same` under `Hash` for unordered containers, whose law already says equal keys hash alike. Nothing compares a type parameter with `=`, which a generic body cannot do.
+
+### 3. How it is proved: kernels over slices, proved once; thin records
+
+A generic function over slices of `k` is proved once over the sort `k` (the prototype's search), but one that takes a record over `k` is proved per instance. So the work is split:
+
+- **Kernels** take slices and counts: search in a sorted run, insert with a shift, probe a table, split a B-tree node, rank in a sparse group. Each is generic over `Ord k` or `Hash k`, proved once, and exported generic (ADR 0043, step 5).
+- **Containers** are records of a few slices and counts, whose functions call the kernels and prove only that the record's invariant passes the kernels' preconditions. Re-proving them per instance is cheap. When ADR 0043 encodes generic records over sorts, they become proved once too, with no change to their source.
+
+Two shapes keep the proofs fast:
+
+- **Sortedness is stated on neighbours**, `forall (i in 1 .. n). less ks.[i - 1] ks.[i]`, with a lemma that gives any earlier key less than any later one by transitivity when a search needs it. A shift then moves a pair of neighbours rather than every pair, which is what timed out in the prototype.
+- **Nodes and tables are structs of arrays.** A B-tree's pool is `keys : [k]`, `vals : [v]`, `kids : [u32]` and `fill : [u8]`, with node `i`'s keys at `keys.[i * b .. i * b + b]` for a literal order `b`. That avoids the buffer-of-records bug, keeps the index linear, and is the layout a cache wants. The B-tree's invariant (keys ordered in each node, separators bound each child, every leaf at the same depth, each node at least half full except the root) is a spec function over the pool, and its model is the in-order walk, defined by a spec function over the depth.
+
+Hash containers take the tokenizer's pattern and finish its proof: a lookup is proved to find a key exactly when the model has it. The table invariant that makes "absent" provable is the linear-probing one: every entry sits at or after its home bucket, with no empty slot between. Erasure shifts entries back (backward-shift deletion) to keep it, so there are no tombstones. Hashes come from `Pia.Core.Hash`; the probe uses the high bits for the bucket and keeps one byte of the hash per slot to skip most key comparisons.
+
+Every container holds its allocator and takes it as a value, as `vec` does, and every growth returns `result _ oom`. A container stores more than one element type (keys, values, entry ids), so its allocator must meet `Allocator a t r` at each of them. Step 1 settles how: a record of typed bumps that meets the concept at each type by overloads needs no compiler change, and an untyped arena meeting it at every `t` would need typed views of bytes.
+
+### 4. Plain names in 0.1.1; in 0.2.0, words in brackets and a literal
+
+In 0.1.1 each container has a plain name in `Pia.Mem.Map`. Each set is named the same way, with `set` for `map`:
+
+| | node | flat | segmented |
+| --- | --- | --- | --- |
+| ordered | `map` (the B-tree) | `flat_map` | `segmented_map` |
+| unordered, dense | `hash_map` | `flat_hash_map` | `segmented_hash_map` |
+| unordered, sparse | `sparse_hash_map` | `flat_sparse_hash_map` | `segmented_sparse_hash_map` |
+
+In 0.2.0 the builder below names the same types, and plain `map k v` stays the B-tree.
+
+Every container is also built from a list at construction time, in 0.1.1, with today's syntax (Dean, 2026-11-30: "They should work with lists of tuples though at construction time"). A map's `from_entries a xs` takes a slice of key and value pairs, and a set's `from_keys a xs` a slice of keys. Each returns `result _ oom`, and its model holds every key of `xs`; a key that appears twice keeps its first value, as repeated `insert`s would. `from_sorted` skips the sort when `xs` is proved to be in order already. Pia has no tuples yet ([ADR 0040](0040-cpp23-standard-library-in-pia.md), section 9, designs them), so a pair is a library record, `entry k v = type { key : k; value : v }`, written `[{ key = 1; value = 10 }; { key = 2; value = 20 }]`, which proves and compiles today. When core tuples land, `from_entries` takes `[(1, 10); (2, 20)]` as well.
+
+
+`map` and `set` are type-level metaprograms over a list of words, and plain `map k v` and `set k` are the B-tree:
+
+<!-- untested: a sketch of the surface this ADR designs -->
+```ocaml
+let index : mutable map u32 u64 = empty heap_pair in             (* B-tree *)
+let ids : mutable map [unordered] u64 u32 = empty heap_pair in   (* dense, node *)
+let seen : mutable set [unordered; sparse; flat] u64 = empty heap_trio in
+let sorted_names : map [flat] u32 str = from_sorted names_a names_b in
+let log : mutable map [segmented] u64 entry = empty arena in      (* B-tree, segmented pool *)
+```
+
+The words are the constructors of a library variant (`| Ordered | Unordered | Dense | Sparse | Node | Flat | Segmented`), each at most once, in any order, each choice defaulting as in section 1. The metaprogram returns the container's type, so every variant is an ordinary type with ordinary functions, and nothing is chosen at run time.
+
+This needs two things the compiler lacks (the prototype's findings): a type-level metaprogram that returns an instance of a generic type, and one that takes a list literal of constructors as an argument in a type. Both are general features of ADR 0035's metaprograms, not container builtins. A map literal, `[1 => 10; 2 => 20]`, makes whichever map the context expects, and `[a; b]` makes a set (step 8).
+
+The literal exists for speed, which a call of `from_entries` cannot match (Dean, 2026-11-30: "The only advantage of the dedicated map syntax is pre-hashing keys and static layout which will always beat runtime generation"). Its keys are constants, so the compiler builds the whole container at compile time: it hashes and places every key of a hash table, sorts a flat map, and lays out a B-tree's nodes. It proves the container's invariant and its model there, and emits the result as static data, so at run time there is no hashing, no sorting, no allocation and no `oom`. A literal whose keys are not all constants is built at run time, as `from_entries` would build it.
+
+### 5. Speed is measured against C++ and Rust
+
+The containers join the codegen benchmarks of [ADR 0075](0075-codegen-benchmarks-against-c-cpp-rust-zig.md) as a report, not a gate: `std::map`, `absl::btree_map`, `absl::flat_hash_map`, `ankerl::unordered_dense`, sparsehash's `sparse_hash_map`, `boost::container::flat_map` and Rust's `BTreeMap` and `HashMap`, on inserts, hits, misses, erasures and walks at 10^3 to 10^7 entries. Optimisation follows the project rule: on principle, never for one benchmark.
+
+## Steps
+
+Each step is one issue labelled `release: 0.1.1`, except steps 3 and 8, the syntax, which are `release: 0.2.0`. Each is one PR, proved in full, with its `docs/library.md` row, `docs/cpp-std.md` status, a tested example on the site and the skill pack updated.
+
+1. **Concepts and the flat ordered map and set.** ([#660](https://github.com/deanberris/pia-lang/issues/660)) `Map`, `Set` and the model in `Pia.Mem.Map`; construction from a list (`from_entries`, `from_keys`, `from_sorted`), which every later container meets too; the sorted-run kernels, proved once; `flat_map` and `flat_set` over two vectors; how the allocator serves several element types.
+2. **The B-tree map and set** ([#661](https://github.com/deanberris/pia-lang/issues/661)), the default: struct-of-arrays node pool, insert with split, erase with merge or borrow, cursors, ordered and range walks.
+3. **The builder, in 0.2.0.** ([#662](https://github.com/deanberris/pia-lang/issues/662)) Compiler: type-level metaprograms that return generic type instances and take a list of words in a type; then `map [...]` and `set [...]` in `Pia.Mem.Map`.
+4. **Unordered dense map and set, node and flat.** ([#663](https://github.com/deanberris/pia-lang/issues/663)) The tokenizer's probe lifted to a generic kernel over `Hash k`, with "absent" proved, backward-shift erase, and growth.
+5. **Unordered sparse map and set, node and flat.** ([#664](https://github.com/deanberris/pia-lang/issues/664)) Sparse groups ranked by `popcount`, from `Pia.Core.Bit`.
+6. **Segmented storage.** ([#665](https://github.com/deanberris/pia-lang/issues/665)) A segmented pool, and the segmented variant of every container, including linear hashing for the flat tables.
+7. **Benchmarks** ([#666](https://github.com/deanberris/pia-lang/issues/666)) against the libraries in section 5, as a report.
+8. **Map and set literals, in 0.2.0** ([#669](https://github.com/deanberris/pia-lang/issues/669)): `[k => v; ...]` and `[a; b]`. With constant keys, the container is hashed, laid out and proved at compile time and emitted as static data (section 4).
+
+Steps 2 and 4 to 6 can go in any order after step 1. Steps 3 and 8 follow in 0.2.0.
+
+## Consequences
+
+- Every container proves against the same model, so code can change containers by changing a word in brackets and keep every proof that depended only on the model.
+- The kernels are proved once in the library, so an importer's build proves only its own calls.
+- Two general compiler features arrive with the builder, and a bug is fixed on the way: metaprograms over generic types and word lists, and indexing a buffer of records with array fields.
+- Nothing is chosen at run time. A program that wants a container picked at run time puts it behind a `box` over `Map` (ADR 0046), which is what boxes are for.
+- 0.1.1 adds library modules only. 0.2.0 adds the builder and the literals, and breaks nothing, because the words name the 0.1.1 types: `no-migration: new modules, new metaprogram forms and a new literal; no accepted source changes meaning`.
+
+## Dean's answers (2026-11-30)
+
+1. **Dense and sparse** mean what section 1 says: a slot per bucket, and sparsehash's bitmap groups.
+2. **The `[…]` builder builds both**: words in brackets choose the type, and a literal, `[1 => 10; 2 => 20]`, fills it.
+3. **Construction from a list stays in 0.1.1**: "They should work with lists of tuples though at construction time" (section 4). Until core tuples arrive with the rest of the syntax in 0.2.0, the pairs are `entry` records (Dean's choice on a card, 2026-11-30).
+4. **The syntax waits for 0.2.0**: "we should make the syntax changes in 0.2.0 instead". The containers ship in 0.1.1 under the plain names of section 4, and the builder (step 3) and the literal (step 8) come in 0.2.0. Then the words name the same types, so nothing written in 0.1.1 changes meaning.

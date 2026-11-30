@@ -5419,9 +5419,13 @@ class Encoder {
         // An argument the spec body computed, `k - 1`, is exact, and may
         // be outside the parameter's type; a parameter, a load or a
         // constant is not.
-        if (Operation *def = actual.getDefiningOp())
-          if (!mlir::isa<LoadOp>(def) && !def->hasTrait<mlir::OpTrait::ConstantLike>())
-            args.computed.insert(formal);
+        // `old` of one of those is the same value as it was on entry.
+        Operation *def = actual.getDefiningOp();
+        while (auto o = mlir::dyn_cast_or_null<contract::OldOp>(def))
+          def = o.getOperand().getDefiningOp();
+        if (def && !mlir::isa<LoadOp>(def) &&
+            !def->hasTrait<mlir::OpTrait::ConstantLike>())
+          args.computed.insert(formal);
       }
     }
     return specCall(callee, k, args);
