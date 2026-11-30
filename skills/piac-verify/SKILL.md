@@ -80,6 +80,7 @@ The flag repeats. Accepted goals still print as warnings, and a flag that accept
 | `piac --emit=mlir f.pia` | print the Pia dialects; with `--verify`, proved ops are marked `pia.proved` |
 | `piac --dump-smt f.pia` | prove, printing each SMT query sent to Z3 |
 | `piac --dump-ast f.pia`, `--dump-expanded` | the syntax tree, before or after metaprograms run |
+| `piac --test --test-link=f.c f.pia` | prove, then run each `extern`'s generated cases and check its `ensures` at run time; `--harness=h.c` writes the C harness instead of running it, `--dump-cases` lists each case's inputs, and `@test` before an item keeps it only in test mode |
 | `piac --check f.pia` | parse only |
 | `piac --emit=lean f.pia -o Statements.lean` | the statements of the lemmas proved in Lean (`= by lean T`), as Lean 4; `--verify --lean-receipt=<file>` reads the receipts that prove them (the `pia-lean` skill) |
 

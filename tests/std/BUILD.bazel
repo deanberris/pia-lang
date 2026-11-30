@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
 load("//tools/piac:pia.bzl", "pia_binary", "pia_library")
@@ -1219,4 +1219,37 @@ cc_test(
     ],
     linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,
+)
+
+# Run cases (ADR 0093): piac --test writes the C harness for
+# test_gen_run.pia's externs, which is linked with their C definitions and
+# run. The pia_test rule (#689) will make this one target.
+genrule(
+    name = "test_gen_run_harness",
+    srcs = [
+        "test_gen_run.pia",
+        "//lib/Pia/Test:Gen.pia",
+    ],
+    outs = ["test_gen_run_harness.c"],
+    cmd = "mkdir -p $(@D)/test_gen_run_iface && " +
+          "$(location //tools/piac) --emit=interface -o $(@D)/test_gen_run_iface " +
+          "$(location //lib/Pia/Test:Gen.pia) && " +
+          "$(location //tools/piac) --test --harness=$@ " +
+          "--iface-path=$(@D)/test_gen_run_iface $(location test_gen_run.pia)",
+    tools = ["//tools/piac"],
+)
+
+cc_binary(
+    name = "test_gen_run_cases",
+    srcs = [
+        "Inputs/test_gen_run.c",
+        ":test_gen_run_harness",
+    ],
+)
+
+sh_test(
+    name = "test_gen_run_cases_test",
+    srcs = ["test_gen_run_cases_test.sh"],
+    args = ["$(rootpath :test_gen_run_cases)"],
+    data = [":test_gen_run_cases"],
 )

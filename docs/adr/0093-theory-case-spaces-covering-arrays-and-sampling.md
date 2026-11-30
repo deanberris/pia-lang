@@ -1,8 +1,8 @@
-# 93. Generated tests: run cases are observed and then judged by the verifier; theories give case spaces; rows are covered n-wise and sampled from a seed
+# 93. Generated tests: run cases check their contracts at run time; theories give case spaces; rows are covered n-wise and sampled from a seed
 
 Date: 2026-11-30
 
-Status: Proposed
+Status: Proposed. Dean answered questions 1 and 2 on 2026-11-30, recorded at the end.
 
 ## Context
 
@@ -60,36 +60,37 @@ Lists in the interpreter are values, and membership is a linear `filter`, so eac
 
 ## Decision
 
-### 1. A run case is observed, and the verifier judges what it returned
+### 1. A run case checks its ensures at run time
 
-A case that only a run can decide is run, its result is written down, and the oracle is then proved with the result as a constant. The oracle stays a contract, read over unbounded integers as every contract is ([ADR 0056](0056-tests-generated-from-contracts-and-theories.md), step 2), so nothing has to evaluate a contract in code. The alternative, compiling the `ensures` into a run-time check, has the problem step 1 found: `result + 1 = d` on an `int{-3..1}` result overflows when it is run as code, and a check over a wider type has to choose one, which a quantifier or a `real` in a contract does not allow.
+A case that only a run can decide is run, and its `ensures` is checked in code, on what the call returned (Dean, 2026-11-30). The check has to keep the contract's meaning, since a contract is read over unbounded integers ([ADR 0056](0056-tests-generated-from-contracts-and-theories.md), step 2): `result + 1 = d` on an `int{-3..1}` result is true at `d = 2`, where the same expression in `int{-3..1}` arithmetic overflows. So the check is evaluated over 128-bit integers, with every addition, subtraction and multiplication checked for overflow, and with division by zero caught. Every operand of a contract over Pia's integer types fits in 64 bits, so an overflow needs a product of two 64-bit values or a longer chain, and is reported as "the check overflowed" with the case's inputs, never as a pass or a fail. A contract with no meaning in code, such as a quantifier, a `real`, or a call of another function, leaves its case not run, and the report says why.
 
-For a row `k` of an `extern` `f`, `cases` writes, besides the specification check, a **run case** in place of the oracle lemma:
+For a row `k` of an `extern` `f` whose `requires` the row's constants decide to be true, `cases` writes, besides the specification check, a **run case** in place of the oracle lemma:
 
-<!-- untested: proposed syntax -->
 ```ocaml
 let max_c (a : u8) (b : u8) : u8
   ensures result >= a && result >= b
 = extern "max_c"
 
-\ What `G.cases max_c` writes for row 16 (a = 255, b = 254), besides max_c_spec_16:
-let lemma max_c_seen_16 (a : u8) (b : u8) (max_c_result : u8) : unit @case(run, max_c, 16)
-  requires a = 255 && b = 254 && max_c_result = seen 16
+\ What `G.cases max_c` writes for row 15 (a = 255, b = 254), besides max_c_spec_15:
+let lemma max_c_run_15 (a : u8) (b : u8) (max_c_result : u8) : unit @case(run, max_c, 15)
+  requires a = 255 && b = 254
   ensures max_c_result >= a && max_c_result >= b
 = ()
 ```
 
-`seen 16` is a hole. `piac --test` fills it in three passes:
+A run case is never proved, and an ordinary `piac --verify` drops it. `piac --test`:
 
-1. **Expand and prove** as `piac --verify` does, with the `@test` items kept ([ADR 0056](0056-tests-generated-from-contracts-and-theories.md), section 4). A `seen` lemma is not proved in this pass.
-2. **Run.** For every `@case(run, f, k)`, a generated harness calls `f` at row `k`'s inputs and writes `k` and the result. The harness is one `main` per test file, compiled and linked like a `pia_binary` with the file's `extern` objects, and run once. A case whose call traps (a bounds check, an abort in foreign code) is reported as that, with its inputs, and the rest still run.
-3. **Judge.** Each hole is replaced by the value observed, and the `seen` lemmas are proved. A failure reads `case 16: 'max_c' returned 254 at a = 255, b = 254, which does not meet its ensures`, with the clause that failed.
+1. **Expands and proves** as `piac --verify` does, with the `@test` items kept ([ADR 0056](0056-tests-generated-from-contracts-and-theories.md), section 4), and stops if a goal fails.
+2. **Writes a harness**, one C `main` per test file, that binds each run case's parameters to its inputs, calls `f`, binds the lemma's last parameter to the result, evaluates the `ensures` as above, and prints `f k pass|fail|overflow result`.
+3. **Runs it.** By default piac compiles the harness with `$CC` and the `--test-link=` sources and objects that define the externs, runs it and reports each case, as `case 15: 'max_c' returned 254 at a = 255, b = 254, which breaks its ensures`. With `--harness=FILE` it only writes the harness, so a build system can compile, link and run it, as the `pia_test` rule does. A case the run never reached (the extern trapped or aborted) fails with its inputs.
+
+Only an `extern` row whose `requires` is decided true is run, because the harness calls `f` with no proof of its precondition. A row the constants leave undecided keeps its specification check only.
 
 `--run-proved` (ADR 0056, section 1) adds a run case for every proved oracle too, so the standard library's cases also check the compiled code: if IRGen or codegen is wrong, a function proved to meet its `ensures` returns a value that does not. That is how the compiler's own tests and both targets' CI use it.
 
-The results that can be observed are those that have a literal: integers, `bool`, floats (written exactly, as their bits), records and fixed arrays of these, and the final contents of an `inout` buffer up to a length the case sets. A function with another result type gets the specification check only, and the report says its cases were not run. `--dump-cases` prints each case with its generator, its row and how it was decided: proved, refuted, or run and judged. Observations are kept in the case file of step 4 of ADR 0056 when `--cases=DIR` is given.
+Step 1 runs functions whose parameters and result are integers or `bool`. Floats (checked with the contract's tolerance), records and fixed arrays of these, and the final contents of an `inout` buffer follow. A function with another type gets the specification check only, and the report says its cases were not run. `--dump-cases` prints each case with its inputs. When `--cases=DIR` (step 4 of ADR 0056) is given, the results of failed runs are kept in the case file.
 
-**Expected values.** Many of the hand-written `tests/std` run files check values that the contract allows but does not imply (`bit_floor 1000 = 512`). `G.examples f [[1000; 512]; ...]` writes, per row, a lemma that `f` at the inputs equals the expected result, and, under `--run-proved` or for an `extern`, a run case judged by the same equality. An example the contract does not imply, for a function with a body, is still proved from the body; when it is an `extern`'s, a run decides it.
+**Expected values.** Many of the hand-written `tests/std` run files check values that the contract allows but does not imply (`bit_floor 1000 = 512`). `G.examples f [[1000; 512]; ...]` writes, per row, a lemma that `f` at the inputs equals the expected result, and, under `--run-proved` or for an `extern`, a run case that checks the same equality at run time. An example the contract does not imply, for a function with a body, is still proved from the body; when it is an `extern`'s, a run decides it.
 
 **Black-box cases.** A separate test module calls `G.cases` on an imported function, so a generator reads the signature and contract of an item from an imported interface. A top-level call's argument that names an imported function (`G.cases Pia.Core.Bit.bit_floor`) stands for that item as the `.piai` gives it.
 
@@ -162,8 +163,8 @@ The builtins the generators need:
 
 Each is one issue, labelled `release: 0.1.1` and P1, and one PR with its tests, its docs on pia-lang.dev and its skills. The first two finish ADR 0056's step 3.
 
-1. **Test mode** (ADR 0056, step 3a): `@test` items dropped from ordinary builds, `piac --test` with the three passes of section 1 for an `extern`'s cases, `--run-proved`, `--dump-cases`, and the report.
-2. **`pia_test`, black-box cases and examples** (step 3b): the Bazel rule, `G.cases` on an imported function, `G.examples`, and `Pia.Core.Bit`'s and `Pia.Core.Int`'s run files replaced by generated cases.
+1. **Test mode** (ADR 0056, step 3a): `@test` items dropped from ordinary builds, `piac --test` with the harness of section 1 for an `extern`'s cases, `--harness`, `--test-link`, `--dump-cases`, and the report.
+2. **`pia_test`, black-box cases, examples and `--run-proved`** (step 3b): the Bazel rule, run cases for proved functions through their C entry points, `G.cases` on an imported function, `G.examples`, and `Pia.Core.Bit`'s and `Pia.Core.Int`'s run files replaced by generated cases.
 3. **Covering arrays and sampling**: `cover`, `sample` and `hash` in the interpreter, the budget order and options of sections 3 and 4, `--seed`, and coverage in the report. `combine` keeps its rows for strength 2, so step 2's tests do not change.
 4. **Theory reflection**: `name` on every named node, `members`, `member_kind`, `signature` and `models`.
 5. **`terms` and `laws`** over theories, with run cases for trusted and foreign models.
@@ -173,8 +174,8 @@ The rest of ADR 0056's steps (case files and the corpus, `paths` and `errors`, `
 
 ## Consequences
 
-- An `extern`'s contract is tested on every row its generator writes, and the verdict uses the contract's own meaning, so no case fails because the generator's copy of the arithmetic overflowed, and none passes because a check was compiled away.
-- Running every case costs one compile and one run per test file, and the judging pass is cached like any proof.
+- An `extern`'s contract is tested on every row its generator writes, at run time, over 128-bit integers, so no case fails because the contract's arithmetic overflowed the operands' types. A contract the harness cannot evaluate (quantifiers, reals) is reported as not run, until a later step gives it a meaning in code.
+- Running every case costs one compile and one run per test file.
 - A theory with a trusted or foreign model gets tests of its axioms without anyone writing one, and a function over a theory's sort is tested on the values the theory builds.
 - Strength and budget are the knobs for how many cases a function gets, and the report says how much of the space the rows covered, so a weaker setting is visible rather than silent.
 - Sampled rows are reproducible by default and can be varied on purpose. A failure found by a sample stays in the corpus.
@@ -182,9 +183,14 @@ The rest of ADR 0056's steps (case files and the corpus, `paths` and `errors`, `
 
 ## Questions for Dean
 
-1. **Judging a run.** Observe the result and prove the oracle with it as a constant (recommended), or compile each `ensures` into a run-time check, as the `contracts` sanitizer of ADR 0025 would?
+1. **Judging a run.** Observe the result and prove the oracle with it as a constant, or compile each `ensures` into a run-time check, as the `contracts` sanitizer of ADR 0025 would?
 2. **The default seed.** Fixed, from the module, function and options, so every build draws the same rows (recommended), or a fresh seed per build, printed with each failure?
 3. **Where covering arrays and sampling live.** Interpreter builtins in C++ (recommended), or Pia metaprograms in `Pia.Test.Gen` with a larger step budget for test files?
+
+## Answers (Dean, 2026-11-30)
+
+1. Check each `ensures` at run time. Section 1 evaluates it over 128-bit integers with overflow checks, so the contract keeps its meaning over unbounded integers wherever a run can decide it, and reports where it cannot.
+2. A fixed seed per function, as section 4 says.
 
 ## Prior art
 
@@ -193,4 +199,3 @@ The rest of ADR 0056's steps (case files and the corpus, `paths` and `errors`, `
 - QuickCheck's sized generators and Hypothesis's seeded, shrinkable sampling, with the seed printed on failure.
 - Algebraic specification testing (Gaudel; Bernot, Gaudel and Marre, 1991): test sets from the axioms of an abstract data type, over terms built by its constructors.
 - Category partition (Ostrand and Balcer, 1988): partitions from the conditions of a specification.
-- Translation validation and "observe, then check" testing of compilers, where a reference decides what a run produced.

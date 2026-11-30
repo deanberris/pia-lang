@@ -44,7 +44,7 @@ namespace pia::syntax {
   X(Theory)        /* text=name; SortItem|LetItem* (ADR 0036) */            \
   X(SortItem)      /* text=name; abbreviated type? */                        \
   X(Model)         /* text=name; TypeName theory, SortItem|LetItem*|ByLean */\
-  X(FileAttr)      /* text=name: `@trusted` on its own line, for the file */ \
+  X(FileAttr)      /* text=name: `@trusted` for the file; `@test` holds an item */ \
   X(Paths)         /* Path* */                                               \
   X(Path)          /* text=A.B.C */                                          \
   /* bindings */                                                             \
