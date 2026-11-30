@@ -31,7 +31,7 @@
 // CHECK: call @dec
 
 // LLVM: target triple = "arm64-apple-macosx14.0.0"
-// LLVM-LABEL: define zeroext i8 @dec(i8 zeroext %0)
+// LLVM-LABEL: define zeroext {{.*}}i8 @dec(i8 zeroext %0)
 // LLVM-LABEL: define zeroext i16 @add_trap(i16 zeroext %0, i16 zeroext %1)
 // LLVM: call void @llvm.trap()
 // LLVM-LABEL: @digit(i8 zeroext %0, i8 zeroext %1)

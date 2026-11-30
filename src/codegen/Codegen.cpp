@@ -675,6 +675,15 @@ struct ConstantLowering : mlir::OpConversionPattern<ConstantOp> {
   }
 };
 
+constexpr llvm::StringLiteral kUnprovedAccepted = "pia.unproved_accepted";
+
+// Whether codegen may rely on the goals of `op`'s module: every one was
+// proved, none accepted by `--allow-unproved` (#644).
+static bool provedFacts(mlir::Operation *op) {
+  auto m = op->getParentOfType<mlir::ModuleOp>();
+  return m && !m->hasAttr(kUnprovedAccepted);
+}
+
 template <typename OpTy, Arith kind>
 struct ArithLowering : mlir::OpConversionPattern<OpTy> {
   using mlir::OpConversionPattern<OpTy>::OpConversionPattern;
@@ -734,6 +743,23 @@ struct ArithLowering : mlir::OpConversionPattern<OpTy> {
                        : Value(make<mlir::arith::ShRUIOp>(rw, loc, a, b));
         break;
     }
+    // A proved result lies in the result type, which the computation
+    // width holds, so the operation cannot wrap there: `nsw` in a signed
+    // width and `nuw` in an unsigned one, which LLVM uses to widen
+    // induction variables and fold address arithmetic. Not when the build
+    // accepted unproved goals, since one of them may be this one.
+    if (mode == OverflowMode::proof &&
+        (kind == Arith::Add || kind == Arith::Sub || kind == Arith::Mul ||
+         kind == Arith::Shl) &&
+        provedFacts(op))
+      if (auto f = mlir::dyn_cast_or_null<
+              mlir::arith::ArithIntegerOverflowFlagsInterface>(
+              r.getDefiningOp()))
+        f->setAttr(f.getIntegerOverflowAttrName(),
+                   mlir::arith::IntegerOverflowFlagsAttr::get(
+                       rw.getContext(),
+                       c.isSigned ? mlir::arith::IntegerOverflowFlags::nsw
+                                  : mlir::arith::IntegerOverflowFlags::nuw));
     rw.replaceOp(op, finish(rw, loc, r, c, res, mode));
     return mlir::success();
   }
@@ -3799,6 +3825,42 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
 
 }  // namespace
 
+void markUnprovedAccepted(mlir::ModuleOp module) {
+  module->setAttr(kUnprovedAccepted, mlir::UnitAttr::get(module.getContext()));
+}
+
+// `noalias` on the pointers of each buffer argument IRGen marked
+// `pia.apart` (#644): every call proved that it shares no storage with any
+// buffer the callee may write, which is what LLVM's `noalias` promises, so
+// loops over it need no runtime overlap checks. A memref of rank r is
+// 3 + 2r arguments in LLVM's dialect, the allocated and aligned pointers
+// first; anything else is one. A function whose arguments do not add up is
+// left alone.
+template <typename Apart>
+static void markNoAlias(mlir::ModuleOp module,
+                        const std::vector<std::pair<std::string, Apart>> &fns) {
+  for (const auto &[name, a] : fns) {
+    auto lf = module.lookupSymbol<mlir::LLVM::LLVMFuncOp>(name);
+    if (!lf)
+      continue;
+    llvm::SmallVector<unsigned> start;
+    unsigned at = 0;
+    for (Type t : a.type.getInputs()) {
+      start.push_back(at);
+      auto m = mlir::dyn_cast<mlir::MemRefType>(t);
+      at += m ? 3 + 2 * m.getRank() : 1;
+    }
+    if (at != lf.getNumArguments())
+      continue;
+    mlir::OpBuilder b(module.getContext());
+    for (unsigned i : a.args)
+      for (unsigned k : {start[i], start[i] + 1})
+        if (mlir::isa<mlir::LLVM::LLVMPointerType>(lf.getArgumentTypes()[k]))
+          lf.setArgAttr(k, mlir::LLVM::LLVMDialect::getNoAliasAttrName(),
+                        b.getUnitAttr());
+  }
+}
+
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
@@ -3810,6 +3872,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   bool lowered = takeLoweredMark(module);
 
   std::vector<Entry> entries;
+  struct Apart {
+    mlir::func::FuncOp f;
+    mlir::FunctionType type;
+    llvm::SmallVector<unsigned> args;
+  };
+  std::vector<Apart> apart;
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>())) {
     Entry e{f.getSymName().str(), cName(f.getSymName()), f.getFunctionType(),
             {}, false, f.getLoc()};
@@ -3865,6 +3933,21 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
       if (!e.resultErased[i]) seen.push_back(i);
     e.resultSigned = seen.size() == 1 &&
                      static_cast<bool>(f.getResultAttr(seen[0], kSigned));
+    // The buffers every call proved apart (#644), which become `noalias`
+    // once the function is in LLVM's dialect.
+    if (auto marks = f->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart")) {
+      // The number of parameters IRGen saw, then the buffers' indices:
+      // if the count changed, the indices may no longer name the buffers.
+      llvm::ArrayRef<int64_t> m = marks.asArrayRef();
+      llvm::SmallVector<unsigned> marked;
+      if (!m.empty() && m[0] == int64_t(f.getNumArguments()))
+        for (int64_t i : m.drop_front())
+          if (mlir::isa<mlir::MemRefType>(f.getArgumentTypes()[i]))
+            marked.push_back(unsigned(i));
+      if (!marked.empty() && !f.isExternal())
+        apart.push_back({f, f.getFunctionType(), std::move(marked)});
+      f->removeAttr("pia.apart");
+    }
     // Pia's own attributes have no meaning in LLVM IR. A C declaration's
     // are LLVM's: the extensions C expects (#55).
     if (f->hasAttr("pia.c")) {
@@ -3932,7 +4015,14 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
   pm.addPass(mlir::createConvertFuncToLLVMPass());
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
+  std::vector<std::pair<std::string, Apart>> apartByName;
+  for (Apart &a : apart)
+    apartByName.push_back({a.f.getSymName().str(), std::move(a)});
+  apart.clear();
   if (mlir::failed(pm.run(module))) return mlir::failure();
+  if (!module->hasAttr(kUnprovedAccepted))
+    markNoAlias(module, apartByName);
+  module->removeAttr(kUnprovedAccepted);
   defineBoxDescriptors(module);
 
   std::map<std::string, std::string> cNames;
