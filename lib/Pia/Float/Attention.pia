@@ -467,9 +467,16 @@ let score_scale (s : f32) (inv : f32) (a : real) : f32
   ensures finite result && Pia.Float.Error.near (to_real result) 0.0 1.0e30
 = s * inv
 
-let lemma acc_succ (c : usize) (b : real) : unit @allow(nonlinear_contract)
+(* real (c + 1) = real c + 1, linear, apart from acc_succ's product:
+   the two in one lemma, over a usize, cost half the file's proof. *)
+let lemma real_succ (c : usize) : unit
   requires c < 65536
-  ensures real c * b + b = real (c + 1) * b
+  ensures real (c + 1) = real c + 1.0
+= ()
+
+let lemma acc_succ (x : real) (y : real) (b : real) : unit @allow(nonlinear_contract)
+  requires y = x + 1.0
+  ensures x * b + b = y * b
 = ()
 
 let lemma acc_le (x : real) (b : real) : unit @allow(nonlinear_contract)
@@ -506,7 +513,8 @@ let head_scores (scores : borrowed inout mutable [f32]) (q_h : [f32]) (key_cache
     invariant forall (t in 0..len scores). finite scores.[t] && Pia.Float.Error.near (to_real scores.[t]) 0.0 (real c * b)
   do
     acc_le (real c) b;
-    acc_succ c b;
+    real_succ c;
+    acc_succ (real c) (real (c + 1)) b;
     let c0 : usize = kv_column kv_h c seq_len n_kv_heads head_size (len key_cache) in
     score_axpy scores (key_cache.[c0 .. c0 + len scores]) q_h.[c] bq bk p (real c * b) (real (c + 1) * b)
   done;

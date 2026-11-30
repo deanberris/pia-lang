@@ -16,20 +16,6 @@
 #include <utility>
 
 #include "dialect/PiaDialect.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SetVector.h"
-#include "llvm/ADT/STLFunctionalExtras.h"
-#include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringExtras.h"
-#include "llvm/Config/llvm-config.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/Path.h"
-#include "llvm/Support/SHA256.h"
-#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -37,13 +23,28 @@
 #include "mlir/Dialect/SMT/IR/SMTOps.h"
 #include "mlir/Dialect/SMT/IR/SMTTypes.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/Target/SMTLIB/ExportSMTLIB.h"
 #include "sema/Sema.h"
 #include "transforms/ScalarizeRecords.h"
-#include "mlir/IR/Dominance.h"
 #include "verify/Strategy.h"
 #include "verify/Triggers.h"
 #include "z3++.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Config/llvm-config.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace pia::verify {
 
@@ -83,6 +84,72 @@ constexpr llvm::StringLiteral kRecPrefix = "rec.";
 constexpr llvm::StringLiteral kInterpreted[] = {
     "+", "-", "*", "/", "<", "<=", ">", ">=", "to_real", "bv2int"};
 
+// The symbols of `text`, an SMT-LIB script: what lies between whitespace
+// and parentheses, with a `|quoted|` symbol taken whole.
+static void addSymbols(llvm::StringRef text, llvm::StringSet<> &out) {
+  size_t i = 0;
+  while (i < text.size()) {
+    char c = text[i];
+    if (c == '(' || c == ')' || llvm::isSpace(c)) {
+      ++i;
+      continue;
+    }
+    size_t start = i;
+    if (c == '|') {
+      size_t close = text.find('|', i + 1);
+      i = close == llvm::StringRef::npos ? text.size() : close + 1;
+    } else {
+      while (i < text.size() && text[i] != '(' && text[i] != ')' &&
+             !llvm::isSpace(text[i]))
+        ++i;
+    }
+    out.insert(text.slice(start, i));
+  }
+}
+
+// `script` without the declarations of functions and constants it never
+// uses. The encoder declares every spec function of a module that uses a
+// theory, and the constants of facts a slice left out, and an unused
+// symbol of sort Real still makes Z3 treat a bit-vector goal as one over
+// reals: `real (c + 1) = real c + 1.0` on a usize cost 33.7M rlimit in
+// Pia.Float.Attention, which imports Pia.Float.Exp's theory, and 3k
+// without them.
+static std::string withoutUnusedSymbols(const std::string &script) {
+  static constexpr llvm::StringLiteral kDecls[] = {"(declare-fun ",
+                                                   "(declare-const "};
+  auto declPrefix = [](llvm::StringRef line) -> size_t {
+    for (llvm::StringRef d : kDecls)
+      if (line.starts_with(d))
+        return d.size();
+    return 0;
+  };
+  llvm::StringSet<> used;
+  llvm::SmallVector<llvm::StringRef> lines;
+  llvm::StringRef(script).split(lines, '\n');
+  for (llvm::StringRef line : lines)
+    if (!declPrefix(line))
+      addSymbols(line, used);
+  std::string out;
+  out.reserve(script.size());
+  for (size_t k = 0; k < lines.size(); ++k) {
+    llvm::StringRef line = lines[k];
+    if (size_t at = declPrefix(line)) {
+      llvm::StringRef rest = line.drop_front(at);
+      llvm::StringRef name = rest.starts_with("|")
+                                 ? rest.take_front(rest.find('|', 1) + 1)
+                                 : rest.take_until([](char c) {
+                                     return c == ' ' || c == '(' || c == ')';
+                                   });
+      if (!name.empty() && !used.count(name))
+        continue;
+    }
+    out.append(line.begin(), line.end());
+    if (k + 1 < lines.size())
+      out.push_back('\n');
+  }
+  return out;
+}
+
 // The exported query with the declarations of interpreted functions and of
 // the Real sort removed, so that Z3 reads them as SMT-LIB's own.
 std::string interpretedSMTLIB(const std::string &smtlib) {
@@ -105,7 +172,7 @@ std::string interpretedSMTLIB(const std::string &smtlib) {
     if (drop) continue;
     out.append(line.begin(), line.end()).push_back('\n');
   }
-  return out;
+  return withoutUnusedSymbols(out);
 }
 
 APInt bound(const APInt &v, unsigned width) { return v.sextOrTrunc(width); }
