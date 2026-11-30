@@ -154,7 +154,9 @@ It proves 502 goals in 21 s, with 0 trusted items.
    - **`read_file "config.json"`**, the one new builtin. It reads a file next to the source as bytes, as `@embed` does (ADR 0070), and returns them as a metaprogram list. The file is an input to the build, so the build tracks it.
    - **`parse_json bytes`**, a library metaprogram in `Pia.Text.Json`, written in Pia, not in C++. It returns a DOM made of metaprogram values: `["object"; [[key; value]; ...]]`, `["array"; [...]]`, `["string"; s]`, `["number"; n]`, `["bool"; b]` and `["null"]`. A metaprogram reads that DOM with list and string operations, so `from_hf` walks the config without new builtins. A malformed file is an expansion error at the byte where parsing stopped.
    
-   `read_json path = parse_json (read_file path)`. Other metaprograms reuse the two parts: `read_file` for any data file, and `parse_json` for a JSON string a metaprogram builds.
+   - **`stream_json bytes state handlers`** is the streaming form, with dispatch (Dean, 2026-11-30). It reads the bytes once and dispatches each event to a handler: object start and end, key, array start and end, string, number, bool and null. Each handler is a metaprogram function from the state and the event's value to a new state, and the result is the last state, a fold over the events. A handler can also stop the walk early. `parse_json` is `stream_json` with handlers that build the DOM. A metaprogram that needs a few fields, such as `from_hf` reading `hidden_size` and `num_hidden_layers`, can keep only those and never build the whole tree, which matters for a large index such as `model.safetensors.index.json`.
+   
+   `read_json path = parse_json (read_file path)`. Other metaprograms reuse each part: `read_file` for any data file, `stream_json` with handlers of their own, and `parse_json` for a JSON string a metaprogram builds.
 
 ## Consequences
 
