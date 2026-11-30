@@ -5081,10 +5081,84 @@ class Gen {
     return r;
   }
 
+  // The operands of `m` when it is `l op r` and generating it would reach
+  // genLogic with `op` and nothing else on the way: the infix form, or the
+  // core builtin a quote or the parser wrote (`and l r`), when no local,
+  // overload, imported function or constructor of that name takes the
+  // call first (see genApply).
+  std::optional<std::pair<const Node *, const Node *>>
+  logicOperands(const Node &m, const std::string &op) {
+    if (unmoveAt_.count(&m) || (spread_ && spread_->compounds.count(&m)) ||
+        (!frames_.empty() && frames_.back().tails.count(&m)))
+      return std::nullopt;
+    if (m.kind == NodeKind::Binary && m.text == op && m.kids.size() == 2)
+      return std::make_pair(m.kids[0].get(), m.kids[1].get());
+    if (m.kind != NodeKind::Apply || !m.flags.empty() || m.kids.size() != 3 ||
+        m.kids[0]->kind != NodeKind::Name)
+      return std::nullopt;
+    const Node &f = *m.kids[0];
+    const char *o = builtinOperator(f.text);
+    if (!o || op != o)
+      return std::nullopt;
+    if (f.flags != "prelude" &&
+        (!f.flags.empty() || lookup(f.text) || !overloadSet(f.text).empty() ||
+         findHof(f.text) != hofs_.end() || collectiveSig(f.text) ||
+         types_.isCtorName(f.text) || isAtomicBuiltin(f.text)))
+      return std::nullopt;
+    return std::make_pair(m.kids[1].get(), m.kids[2].get());
+  }
+
+  // `&&` and `||` in a contract, where they are plain `arith` logic. A
+  // metaprogram can write a chain of thousands of them, such as a litmus
+  // test's conjunction of its consistency facts (src/syntax/Prelude.cpp),
+  // nested on the left. Recursing through genExpr for each one takes
+  // kilobytes of stack a link and overflowed it (#642), so the left spine
+  // is walked here, a loop, and only the right operands recurse.
+  R genLogicChain(const Node &n, const std::string &op, const Node &lhsNode,
+                  const Node &rhsNode) {
+    struct Link {
+      const Node *node, *lhs, *rhs;
+    };
+    std::vector<Link> spine{{&n, &lhsNode, &rhsNode}};
+    while (auto inner = logicOperands(*spine.back().lhs, op))
+      spine.push_back({spine.back().lhs, inner->first, inner->second});
+    auto operand = [&](const Node &e) -> R {
+      R v = genExpr(e, boolType());
+      if (!v)
+        return v;
+      if (!isBool(v->type))
+        return fail(e, "'" + op + "' needs bool operands, found " +
+                           typeName(v->type));
+      return v;
+    };
+    R a = operand(*spine.back().lhs);
+    if (!a)
+      return a;
+    for (auto it = spine.rbegin(); it != spine.rend(); ++it) {
+      // What genExpr does on entry for the links it no longer visits.
+      if (it->node != &n) {
+        lent_.erase(it->node);
+        writable_.erase(it->node);
+      }
+      R c = operand(*it->rhs);
+      if (!c)
+        return c;
+      Location l = loc(*it->node);
+      Value v =
+          op == "&&"
+              ? create<mlir::arith::AndIOp>(l, a->value, c->value).getResult()
+              : create<mlir::arith::OrIOp>(l, a->value, c->value).getResult();
+      a = TV{v, boolType()};
+    }
+    return a;
+  }
+
   // `&&`, `||` and `==>` short-circuit in code, so they lower to `scf.if`.
   // In contracts, which have no effects, they are plain `arith` logic.
   R genLogic(const Node &n, const std::string &op, const Node &lhsNode,
              const Node &rhsNode) {
+    if (contract_ && (op == "&&" || op == "||"))
+      return genLogicChain(n, op, lhsNode, rhsNode);
     Location l = loc(n);
     R a = genExpr(lhsNode, boolType());
     if (!a) return a;
