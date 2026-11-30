@@ -90,7 +90,7 @@ let own_value (a : borrowed inout mutable [u32]) (n : u32) : unit
 // CHECK: 53:40: error: a gathered parameter is an array over a range parameter, '(r : range) (x : [t; r])', which holds every iterati
 // CHECK: 55:72: error: a collective takes no out, inout or mutable parameter: it runs once for every iteration, so what it writes wou
 // CHECK: 57:42: error: a gathered parameter is an array over a range parameter, '(r : range) (xs : [t; r])', which holds every iterat
-// CHECK: 59:1: error: a range parameter is for a collective, which gets the range of the spread that calls it (ADR 0086)
+// CHECK: 59:1: error: a range parameter is for a collective, which gets the range of the spread that calls it, or for a spec function or lemma that describes one (ADR 0086)
 // CHECK: 67:19: error: 'a' is written in this spread, so 'peek' could read a cell another iteration is writing: pass it after a collective publishes it
 // CHECK: 76:20: error: 'mine' is this iteration's own value, but every iteration learns this invariant at the collectives in the loop
 *)

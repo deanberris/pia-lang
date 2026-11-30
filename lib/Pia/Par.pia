@@ -15,8 +15,12 @@
    - exchange gathers nothing: it is a barrier, and the buffer it takes
      is published, readable by every iteration until the next
      collective. One overload per element type, since a generic with an
-     attribute is not exported yet. *)
-module Pia.Par : Collectives
+     attribute is not exported yet.
+
+   Sums is the exact sum, `total`, with the spec fold it is stated by. It
+   is an interface of its own so that a program that does not need it
+   sees no more names. *)
+module Pia.Par : Collectives, Sums
 
 interface Collectives = sig
   (** The sum of every iteration's u32, as a u64: at least each one. The
@@ -80,6 +84,31 @@ interface Collectives = sig
   let exchange : (b : [i64]) -> unit @collective
   let exchange : (b : [u8]) -> unit @collective
 end
+
+interface Sums = sig
+  (** The sum of the cells of `xs` from `r.lo` up to, not including, `j`. *)
+  let spec sum_upto : (r : range) -> (xs : [u32; r]) -> (j : usize) -> u64
+  (** The sum of every iteration's u32, as a u64, exactly: `sum_upto` over
+      the whole range. The range is shorter than 2^32, so it cannot
+      overflow. *)
+  let total : (r : range) -> (xs : [u32; r]) -> u64 @collective(xs)
+    requires len xs <= 4'294'967'295
+    ensures result = sum_upto r xs r.hi
+end
+
+let spec sum_upto (r : range) (xs : [u32; r]) (j : usize) : u64
+  requires r.lo <= j && j <= r.hi && r.hi - r.lo <= 4'294'967'295
+  ensures result <= (j - r.lo) << 32
+  decreases j - r.lo
+= if j = r.lo then 0 else sum_upto r xs (j - 1) + xs.[j - 1]
+
+let total (r : range) (xs : [u32; r]) : u64
+  @collective(xs)
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant s = sum_upto r xs j
+  do s <- s + xs.[j] done;
+  s
 
 let sum (r : range) (xs : [u32; r]) : u64
   @collective(xs)
