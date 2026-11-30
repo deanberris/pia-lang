@@ -23,9 +23,11 @@
      seq_len n_heads n_kv_heads head_size bq bk bv: computes grouped-query
      attention (kv_h = h / (n_heads / n_kv_heads)) over timesteps 0..pos
      using Pia.Float.Error.dot, Pia.Math.sqrt and Pia.Float.Nn.softmax.
-     key_cache is time-major, as kv_store writes it, and value_cache
-     coordinate-major, as kv_store_t writes it, so that both the scores and
-     the weighted sum of values are dot products over contiguous memory.
+     Both caches are coordinate-major, as kv_store_t writes them, so each
+     coordinate's values over time are one contiguous run: a head's scores
+     are head_size passes of score += q.[c] * k_c over its timesteps, which
+     vectorise across time, and each output coordinate is one dot product
+     of the weights with a run of the value cache.
      Because softmax's weights lie in [0, 1] and sum to within 5 gamma n
      of 1, every output is proved finite and within 1.1 * bv + 1.0 of 0,
      independent of sequence length. *)
@@ -378,14 +380,6 @@ let lemma q_at_end (n_heads : usize) (head_size : int{2..65536}) (dim : usize) (
   with q_layout, q_at
 = ()
 
-let kv_index (t : usize) (pos : usize) (seq_len : usize) (kv_h : usize) (n_kv_heads : usize) (head_size : usize) (cache_len : usize) : usize
-  requires kv_layout seq_len n_kv_heads head_size cache_len
-  requires t <= pos && pos < seq_len && kv_h < n_kv_heads
-  ensures result + head_size <= cache_len
-  with kv_layout
-= let kv_dim : usize = n_kv_heads * head_size in
-  t * kv_dim + kv_h * head_size
-
 (* Where coordinate coord of kv head kv_h starts in a coordinate-major
    cache: its values for times 0..seq_len follow one another. *)
 let kv_column (kv_h : usize) (coord : usize) (seq_len : usize) (n_kv_heads : usize) (head_size : usize) (cache_len : usize) : usize
@@ -425,29 +419,103 @@ let inv_sqrt_hs (head_size : int{2..65536}) : f32
   let r = 1.0 / s in
   if r >= 0.0 && r <= 1.0 then r else 1.0
 
-let lemma score_bound (dot_v : real) (dot_exact : real) (dot_abs_v : real) (hs : real) (bq : real) (bk : real) (inv : real) (res : real) : unit @allow(nonlinear_contract)
-  requires 2.0 <= hs && hs <= 65536.0 && 0.0 <= bq && 0.0 <= bk
-  requires hs * (bq * bk) <= 1.0e28
-  requires 0.0 <= dot_abs_v && dot_abs_v <= hs * (bq * bk)
-  requires Pia.Float.Error.near dot_exact 0.0 dot_abs_v
-  requires Pia.Float.Error.near dot_v dot_exact (Pia.Float.Error.gamma hs * dot_abs_v + 3.0 * hs * tiny f32)
-  requires 0.0 <= inv && inv <= 1.0
-  requires Pia.Float.Error.near res (dot_v * inv) (eps f32 * Pia.Float.Error.rabs (dot_v * inv) + tiny f32)
-  ensures Pia.Float.Error.near (dot_v * inv) 0.0 2.0e28
-  ensures Pia.Float.Error.near res 0.0 1.0e30
+(* Scores column by column. The key cache is coordinate-major, like the
+   value cache, so coordinate c of every timestep is one contiguous run,
+   and a head's scores are head_size passes of scores.[t] += q.[c] * k_c.[t]
+   over that run, which vectorise across timesteps with no horizontal
+   sums. Each score accumulates its terms in coordinate order, so after c
+   passes it is within c * (1.02 p + 2) of 0, for p = bq * bk. *)
+
+(* One term q * k, within 1.001 p of 0. *)
+let score_term (qc : f32) (kt : f32) (bq : real) (bk : real) (p : real) : f32 @allow(nonlinear_contract)
+  requires 0.0 <= bq && 0.0 <= bk && p = bq * bk && p <= 5.0e27
+  requires finite qc && Pia.Float.Error.near (to_real qc) 0.0 bq
+  requires finite kt && Pia.Float.Error.near (to_real kt) 0.0 bk
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 (1.001 * p + 1.0e-30)
+= Pia.Float.Error.mul_bound (to_real qc) (to_real kt) bq bk;
+  qc * kt
+
+(* A partial score plus one term: within one more step's bound. *)
+let score_add (s : f32) (m : f32) (acc : real) (p : real) : f32
+  requires 0.0 <= p && p <= 5.0e27 && 0.0 <= acc && acc <= 65536.0 * (1.02 * p + 2.0)
+  requires finite s && Pia.Float.Error.near (to_real s) 0.0 acc
+  requires finite m && Pia.Float.Error.near (to_real m) 0.0 (1.001 * p + 1.0e-30)
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 (acc + 1.02 * p + 2.0)
+= s + m
+
+(* scores.[t] += qc * col.[t] for every t. *)
+let score_axpy (scores : borrowed inout mutable [f32]) (col : [f32]) (qc : f32) (bq : real) (bk : real) (p : real) (acc : real) (acc1 : real) : unit @allow(nonlinear_contract)
+  requires len col = len scores && len scores <= 65536
+  requires 0.0 <= bq && 0.0 <= bk && p = bq * bk && p <= 5.0e27
+  requires 0.0 <= acc && acc <= 65536.0 * (1.02 * p + 2.0) && acc1 = acc + 1.02 * p + 2.0
+  requires finite qc && Pia.Float.Error.near (to_real qc) 0.0 bq
+  requires forall (t in 0..len col). finite col.[t] && Pia.Float.Error.near (to_real col.[t]) 0.0 bk
+  requires forall (t in 0..len scores). finite scores.[t] && Pia.Float.Error.near (to_real scores.[t]) 0.0 acc
+  ensures forall (t in 0..len scores). finite scores.[t] && Pia.Float.Error.near (to_real scores.[t]) 0.0 acc1
+= for t in 0..len scores
+    invariant forall (j in 0..t). finite scores.[j] && Pia.Float.Error.near (to_real scores.[j]) 0.0 acc1
+    invariant forall (j in t..len scores). finite scores.[j] && Pia.Float.Error.near (to_real scores.[j]) 0.0 acc
+  do
+    scores.[t] <- score_add scores.[t] (score_term qc col.[t] bq bk p) acc p
+  done
+
+(* A whole score times 1 / sqrt(head_size), within 1e30 of 0. *)
+let score_scale (s : f32) (inv : f32) (a : real) : f32
+  requires 0.0 <= a && a <= 2.0e28
+  requires finite s && Pia.Float.Error.near (to_real s) 0.0 a
+  requires finite inv && 0.0 <= to_real inv && to_real inv <= 1.0
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 1.0e30
+= s * inv
+
+let lemma acc_succ (c : usize) (b : real) : unit @allow(nonlinear_contract)
+  requires c < 65536
+  ensures real c * b + b = real (c + 1) * b
 = ()
 
-let score_step (q_h : [f32]) (k_t : [f32]) (inv : f32) (bq : real) (bk : real) : f32 @allow(nonlinear_contract)
-  requires len q_h = len k_t && 2 <= len q_h && len q_h <= 65536
-  requires 0.0 <= bq && 0.0 <= bk && real (len q_h) * (bq * bk) <= 1.0e28
+let lemma acc_le (x : real) (b : real) : unit @allow(nonlinear_contract)
+  requires 0.0 <= x && x <= 65536.0 && 0.0 <= b
+  ensures 0.0 <= x * b && x * b <= 65536.0 * b
+= ()
+
+let lemma acc_total (hs : real) (p : real) : unit @allow(nonlinear_contract)
+  requires 2.0 <= hs && hs <= 65536.0 && 0.0 <= p && hs * p <= 1.0e28
+  ensures hs * (1.02 * p + 2.0) <= 2.0e28 && p <= 5.0e27
+= ()
+
+(* The scores of one head over timesteps 0..len scores - 1, from the
+   coordinate-major key cache. *)
+let head_scores (scores : borrowed inout mutable [f32]) (q_h : [f32]) (key_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (kv_h : usize) (n_kv_heads : usize) (head_size : int{2..65536}) (inv : f32) (bq : real) (bk : real) : unit @allow(nonlinear_contract)
+  requires kv_layout seq_len n_kv_heads head_size (len key_cache)
+  requires kv_h < n_kv_heads && len q_h = head_size
+  requires pos < seq_len && len scores = pos + 1
   requires finite inv && 0.0 <= to_real inv && to_real inv <= 1.0
+  requires 0.0 <= bq && 0.0 <= bk
+  requires real head_size * (bq * bk) <= 1.0e28
   requires forall (i in 0..len q_h). finite q_h.[i] && Pia.Float.Error.near (to_real q_h.[i]) 0.0 bq
-  requires forall (i in 0..len k_t). finite k_t.[i] && Pia.Float.Error.near (to_real k_t.[i]) 0.0 bk
-  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 1.0e30
-= let s = Pia.Float.Error.dot q_h k_t bq bk (bq * bk) in
-  let r = s * inv in
-  score_bound (to_real s) (Pia.Float.Error.dot_r q_h k_t (len q_h)) (Pia.Float.Error.dot_abs q_h k_t (len q_h)) (real (len q_h)) bq bk (to_real inv) (to_real r);
-  r
+  requires forall (i in 0..len key_cache). finite key_cache.[i] && Pia.Float.Error.near (to_real key_cache.[i]) 0.0 bk
+  ensures forall (t in 0..len scores). finite scores.[t] && Pia.Float.Error.near (to_real scores.[t]) 0.0 1.0e30
+= let p : real = bq * bk in
+  acc_total (real head_size) p;
+  let b : real = 1.02 * p + 2.0 in
+  for t in 0..len scores
+    invariant forall (j in 0..t). finite scores.[j] && Pia.Float.Error.near (to_real scores.[j]) 0.0 0.0
+  do
+    scores.[t] <- 0.0
+  done;
+  for c in 0..len q_h
+    invariant forall (t in 0..len scores). finite scores.[t] && Pia.Float.Error.near (to_real scores.[t]) 0.0 (real c * b)
+  do
+    acc_le (real c) b;
+    acc_succ c b;
+    let c0 : usize = kv_column kv_h c seq_len n_kv_heads head_size (len key_cache) in
+    score_axpy scores (key_cache.[c0 .. c0 + len scores]) q_h.[c] bq bk p (real c * b) (real (c + 1) * b)
+  done;
+  for t in 0..len scores
+    invariant forall (j in 0..t). finite scores.[j] && Pia.Float.Error.near (to_real scores.[j]) 0.0 1.0e30
+    invariant forall (j in t..len scores). finite scores.[j] && Pia.Float.Error.near (to_real scores.[j]) 0.0 (real head_size * b)
+  do
+    scores.[t] <- score_scale scores.[t] inv (real head_size * b)
+  done
 
 (* For nonnegative weights ps and values bounded by bv, dot_abs <= sum_r * bv. *)
 let lemma dot_abs_le_sum (ps : [f32]) (vs : [f32]) (n : usize) (bv : real) : unit
@@ -511,12 +579,7 @@ let attend_head (dst : borrowed inout mutable [f32]) (q_off : usize) (scores : b
   requires forall (i in 0..len key_cache). finite key_cache.[i] && Pia.Float.Error.near (to_real key_cache.[i]) 0.0 bk
   requires forall (i in 0..len value_cache). finite value_cache.[i] && Pia.Float.Error.near (to_real value_cache.[i]) 0.0 bv
   ensures forall (j in 0..q_off + head_size). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 (1.1 * bv + 1.0)
-= for t in 0..len scores
-    invariant forall (j in 0..t). finite scores.[j] && Pia.Float.Error.near (to_real scores.[j]) 0.0 1.0e30
-  do
-    let base : usize = kv_index t pos seq_len kv_h n_kv_heads head_size (len key_cache) in
-    scores.[t] <- score_step q_h (key_cache.[base .. base + head_size]) inv bq bk
-  done;
+= head_scores scores q_h key_cache pos seq_len kv_h n_kv_heads head_size inv bq bk;
   Pia.Float.Nn.softmax probs exp_buf scores;
   for i in 0..len q_h
     invariant forall (j in 0..q_off + i). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 (1.1 * bv + 1.0)

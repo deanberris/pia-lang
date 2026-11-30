@@ -163,9 +163,10 @@ static int test_geometry(const char *name, int n_heads, int n_kv_heads,
       }
     }
 
-    if (pia_kv_store(kcache_pia, (uint64_t)cache_len, k_pia, (uint64_t)kv_dim,
-                     (uint64_t)pos, (uint64_t)seq_len) != 0 ||
-        // The value cache is coordinate-major (kv_store_t).
+    // Both caches are coordinate-major (kv_store_t).
+    if (pia_kv_store_t(kcache_pia, (uint64_t)cache_len, k_pia,
+                       (uint64_t)kv_dim, (uint64_t)pos,
+                       (uint64_t)seq_len) != 0 ||
         pia_kv_store_t(vcache_pia, (uint64_t)cache_len, v_vec, (uint64_t)kv_dim,
                        (uint64_t)pos, (uint64_t)seq_len) != 0) {
       printf("%s pos=%d: pia_kv_store returned error\n", name, pos);

@@ -800,15 +800,7 @@ let rope_b (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32])
   else
     Pia.Float.Attention.rope q k pos head_size 1.0e11 1.0e11
 
-let kv_store_b (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : int{1..65536}) (b : real) : unit
-  requires 0 < len vec && len vec <= 65536 && pos < seq_len
-  requires seq_len * len vec = len cache && 0.0 <= b && b <= 1.0e20
-  requires bounded_vec cache b && bounded_vec vec b
-  ensures bounded_vec cache b
-  with bounded_vec
-= Pia.Float.Attention.kv_store cache vec pos seq_len b
-
-(* The value cache is coordinate-major (Pia.Float.Attention.kv_store_t),
+(* Both caches are coordinate-major (Pia.Float.Attention.kv_store_t),
    so each coordinate's weighted sum over time reads contiguous memory. *)
 let kv_store_tb (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : int{1..65536}) (b : real) : unit
   requires 0 < len vec && len vec <= 65536 && pos < seq_len
@@ -853,7 +845,7 @@ let layer_forward (gpu : bool) (pos : usize) (seq_len : int{1..65536}) (n_heads 
 = rmsnorm_checked xb x rms_att_l ?;
   matvec3_checked gpu q k v wq_l wk_l wv_l xb 1.0e5 1.0e11 1.0e11 ?;
   rope_b q k exp_buf pos head_size;
-  kv_store_b kcache_l k pos seq_len 2.1e11;
+  kv_store_tb kcache_l k pos seq_len 2.1e11;
   kv_store_tb vcache_l v pos seq_len 1.0e11;
   gqa_b xb scores probs exp_buf q kcache_l vcache_l pos seq_len n_heads n_kv_heads head_size;
   matvec_checked gpu xb2 wo_l xb 2.0e11 1.0e12 1.0e12 ?;
