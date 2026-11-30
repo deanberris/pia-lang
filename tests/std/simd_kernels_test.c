@@ -45,9 +45,12 @@ static float dot(const float *xs, const float *ys, uint64_t n) {
 }
 
 static float clamp01(float x) {
-  if (isnan(x)) return x;
-  if (x > 1.0f) return 1.0f;
-  if (x > 0.0f) return x;
+  if (isnan(x))
+    return x;
+  if (x > 1.0f)
+    return 1.0f;
+  if (x > 0.0f)
+    return x;
   return 0.0f;
 }
 
@@ -63,25 +66,25 @@ int main(void) {
     xs[i] = (float)(i % 37) / 12.0f - 1.0f;
     ys[i] = (float)((i * 13) % 29) / 7.0f - 2.0f + (float)i * 1e-3f;
   }
-  float specials[] = {0.0f, -0.0f, 1.0f, 0x1p-140f, -0x1p-140f,
-                      INFINITY, -INFINITY, NAN, 0.5f, 1.5f};
+  float specials[] = {0.0f,     -0.0f,     1.0f, 0x1p-140f, -0x1p-140f,
+                      INFINITY, -INFINITY, NAN,  0.5f,      1.5f};
   // Lengths below, at and past four lanes, with every remainder.
-  static const uint64_t lengths[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
-                                     15, 16, 17, 33, 100, 1001, kMax};
+  static const uint64_t lengths[] = {0, 1,  2,  3,  4,  5,   6,    7,   8,
+                                     9, 15, 16, 17, 33, 100, 1001, kMax};
   for (size_t l = 0; l < sizeof lengths / sizeof *lengths; ++l) {
     uint64_t n = lengths[l];
     float want = dot(xs, ys, n);
     float d = simd_dot(xs, n, ys, n);
     if (!same(d, want)) {
-      printf("simd_dot(n = %llu) = %a, C %a\n", (unsigned long long)n, d,
-             want);
+      printf("simd_dot(n = %llu) = %a, C %a\n", (unsigned long long)n, d, want);
       ++failures;
     }
   }
   static float cs[kMax];
   memcpy(cs, xs, sizeof cs);
   for (size_t s = 0; s < sizeof specials / sizeof *specials; ++s)
-    for (int i = (int)s; i < kMax; i += 11) cs[i] = specials[s];
+    for (int i = (int)s; i < kMax; i += 11)
+      cs[i] = specials[s];
   for (size_t l = 0; l < sizeof lengths / sizeof *lengths; ++l) {
     uint64_t n = lengths[l];
     float k = 2.5f;
