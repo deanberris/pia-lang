@@ -212,16 +212,16 @@ let softmax (y : borrowed inout mutable [f32]) (e : borrowed inout mutable [f32]
   total (Pia.Float.Error.sum_r y n) (Pia.Float.Error.sum_r e n) (to_real s) (Pia.Float.Error.sum_r e n / to_real s) (Pia.Float.Error.gamma (real n)) (3.0 * Pia.Float.Error.gamma (real n)) 1.0e-30
 
 
-(* The logistic function, from exp of -|x| so it never overflows. *)
+(* The logistic function, from exp of -|x| so it never overflows: 1 / (1 + t)
+   for x >= 0 and t / (1 + t) below, with t = exp (-|x|). One exp and
+   selects rather than a branch to each of two, so a loop of them, such as
+   SwiGLU's, vectorises. *)
 let sigmoid (x : f32) : f32
-= if x >= 0.0 then (
-    let t = Pia.Float.Exp.exp (-x) in
-    let s = 1.0 / (1.0 + t) in
-    if s > 1.0 then 1.0 else if s < 0.0 then 0.0 else s)
-  else (
-    let t = Pia.Float.Exp.exp x in
-    let s = t / (1.0 + t) in
-    if s > 1.0 then 1.0 else if s < 0.0 then 0.0 else s)
+= let a = if x >= 0.0 then -x else x in
+  let t = Pia.Float.Exp.exp a in
+  let num : f32 = if x >= 0.0 then 1.0 else t in
+  let s = num / (1.0 + t) in
+  if s > 1.0 then 1.0 else if s < 0.0 then 0.0 else s
 
 (* x * sigmoid x, no larger in magnitude than x. *)
 let silu (x : f32) : f32

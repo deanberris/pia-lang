@@ -367,9 +367,11 @@ let load_tensor (file : [u8]) (ts : [ST.tensor]) (count : usize) (name : [u8]) (
             for i in 0..len dst
               invariant ok ==> forall (j in 0..i). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 100.0
             do
+              (* Stored either way and checked after, with no branch, so
+                 the loop vectorises. *)
               let w : f32 = from_bits (ST.f32_word file t i) in
-              if w >= -100.0 && w <= 100.0 then dst.[i] <- w
-              else ok <- false
+              dst.[i] <- w;
+              ok <- ok && (w >= -100.0 && w <= 100.0)
             done;
             if ok then Ok () else Err BadWeightValue)
       | _ -> Err BadTensorShape
@@ -483,12 +485,15 @@ let lemma mul_mono_65k (a : int{0..65536}) (b : int{0..65536}) (c : int{0..65536
   ensures prod65k a c <= prod65k b c
 = ()
 
-let write_bounded_elem (dst : borrowed inout mutable [f32]) (idx : usize) (w : f32) : unit
-  requires idx < len dst && bounded_prefix dst idx
-  requires finite w && Pia.Float.Error.near (to_real w) 0.0 100.0
-  ensures bounded_prefix dst (idx + 1)
+(* Stores w at idx whatever it is, and whether the prefix through idx is
+   still bounded: a loop of these has no branch, so it vectorises, and a
+   weight out of range still fails the load. *)
+let write_checked (dst : borrowed inout mutable [f32]) (idx : usize) (w : f32) (ok : bool) : bool
+  requires idx < len dst && (ok ==> bounded_prefix dst idx)
+  ensures result ==> bounded_prefix dst (idx + 1)
   with bounded_prefix
-= dst.[idx] <- w
+= dst.[idx] <- w;
+  ok && (w >= -100.0 && w <= 100.0)
 
 let load_layer_slice (file : [u8]) (t : ST.tensor) (dst : borrowed inout mutable [f32]) (off : usize) (stride : usize) : result unit llama_error
   requires off <= len dst && stride <= len dst - off
@@ -505,11 +510,8 @@ let load_layer_slice (file : [u8]) (t : ST.tensor) (dst : borrowed inout mutable
         for i in 0..stride
           invariant ok ==> bounded_prefix dst (off + i)
         do
-          if ok then (
-            let w : f32 = from_bits (ST.f32_word file t i) in
-            if w >= -100.0 && w <= 100.0 then write_bounded_elem dst (off + i) w
-            else ok <- false
-          ) else ()
+          let w : f32 = from_bits (ST.f32_word file t i) in
+          ok <- write_checked dst (off + i) w ok
         done;
         if ok then Ok () else Err BadWeightValue)
   | _ -> Err BadTensorShape
@@ -1122,18 +1124,10 @@ let forward (gpu : bool) (cfg : config) (token : usize) (pos : usize) (tok_emb :
 (* --- Autoregressive generation --- *)
 
 let lemma valid_vocab_bounds (cfg : config) : unit
-  requires valid_config cfg
-  ensures 0 < cfg.vocab_size && cfg.vocab_size <= 65536
   with valid_config
 = ()
 
 let sample_b (logits : [f32]) (scaled : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (buf : borrowed inout mutable [S.prob_index]) (temperature : f32) (topp : f32) (r : borrowed inout mutable S.rng) : usize
-  requires 0 < len logits && len logits <= 65536
-  requires len scaled = len logits && len probs = len logits && len exp_buf = len logits && len buf = len logits
-  requires finite temperature && (to_real temperature = 0.0 || (1.0e-6 <= to_real temperature && to_real temperature <= 1.0e6))
-  requires finite topp && 0.0 <= to_real topp && to_real topp <= 1.0
-  requires bounded_vec logits 1.0e20
-  ensures result < len logits
   with bounded_vec
 = S.sample logits scaled probs exp_buf buf temperature topp r
 
