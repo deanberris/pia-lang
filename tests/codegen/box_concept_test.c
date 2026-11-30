@@ -3,7 +3,8 @@
 // areas sum to 19 through the boxes. A buffer of records is one buffer per
 // field, and `box Shape` is one cache line of 64-bit words (ADR 0046, the
 // cache-line amendment): 8 words on x86_64, 16 on Apple silicon. Word 0 is
-// the boxed type's descriptor, and the object starts at word 1 in its C
+// the boxed type's descriptor, words 1 and 2 the lease (0 for a box made
+// by widen, which has none), and the object starts at word 3 in its C
 // layout: square's side is its low byte, and rect's w and h its two low
 // bytes. `peek` and `side_of` take a square out of a box, and find that a
 // rectangle's box holds no square. `kind` asks which type a box holds.
@@ -50,9 +51,9 @@ int main(void) {
             (unsigned long long)w[0][1]);
     ++failures;
   }
-  if ((w[1][0] & 0xff) != 3 || (w[1][1] & 0xffff) != (2 | 5 << 8)) {
-    fprintf(stderr, "objects: %llx %llx\n", (unsigned long long)w[1][0],
-            (unsigned long long)w[1][1]);
+  if ((w[3][0] & 0xff) != 3 || (w[3][1] & 0xffff) != (2 | 5 << 8)) {
+    fprintf(stderr, "objects: %llx %llx\n", (unsigned long long)w[3][0],
+            (unsigned long long)w[3][1]);
     ++failures;
   }
   // take and consume copy the square out of box 0, and box 1, a

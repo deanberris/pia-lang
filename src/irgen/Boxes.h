@@ -67,6 +67,9 @@ struct BoxOp {
   std::string descriptor; // Pack, Holds, Empty: the descriptor's symbol
   std::vector<std::string> thunks; // Pack: one per callable requirement
   std::string drop; // Pack: the thunk that drops the object, if it has one
+  // Call: the entry to call by name, when the call's type is proved, as
+  // `pia$t$square$Shape$0`; empty for a call through the descriptor.
+  std::string direct;
   int entry = 0; // Call: which requirement; Empty, and Holds of the empty
                  // block: how many
   int words = 0; // Call: the box's words

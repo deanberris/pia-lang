@@ -178,6 +178,7 @@ std::string erasedSource(const std::string &cname, const Node &concept,
                          const std::vector<std::string> *closed, int words,
                          const std::set<std::string> &drops,
                          std::map<std::string, BoxOp> &ops,
+                         std::set<std::string> &directs,
                          syntax::Diagnostics &diags) {
   const std::string m = mangle(cname);
   const std::string theory = "erased_" + m;
@@ -448,6 +449,32 @@ std::string erasedSource(const std::string &cname, const Node &concept,
            "\n  ensures result = " + theory + "." + q.name + "_of" +
            args(q, recv) + "\n= " + theory + "_call_" + q.name + args(q, recv) +
            "\n\n";
+    // A call whose box is proved to hold a `t` costs nothing (Dean,
+    // 2026-11-30): an overload for each type, told apart by its
+    // precondition, `holds_t`, calls that type's entry by name. The
+    // verifier picks it where it proves the precondition, and the call
+    // through the descriptor is left only where it cannot.
+    if (closed)
+      for (const std::string &t : *closed) {
+        const std::string direct = theory + "_direct_" + q.name + "_" + t;
+        BoxOp d;
+        d.kind = BoxOp::Call;
+        d.entry = ops[call].entry;
+        d.words = words;
+        d.direct = "pia$t$" + t + "$" + m + "$" + std::to_string(d.entry);
+        ops[direct] = d;
+        const std::string holds = theory + ".holds_" + t;
+        src += "let " + direct + params(q, lent) + " : " + q.result +
+               requires(onSelf) + "\n  requires " + holds + " " + self +
+               "\n  ensures result = " + theory + "." + q.name + "_of" +
+               args(q, self) + "\n= abort ()\n\n";
+        src += "let " + q.name + ps + " : " + q.result + requires(onBox) +
+               "\n  requires " + theory + ".full_box " + recv +
+               "\n  requires " + holds + " " + recv +
+               "\n  ensures result = " + theory + "." + q.name + "_of" +
+               args(q, recv) + "\n= " + direct + args(q, recv) + "\n\n";
+        directs.insert(q.name);
+      }
   }
   // The use check, the constraint `C t`, at each instance of widen.
   std::string full = "\n  requires len b.slot = 1 && b.state = 1";
@@ -939,6 +966,7 @@ void expandErasedBoxes(
   for (const std::string &c : used) {
     std::map<std::string, std::string> whyNot;
     std::map<std::string, BoxOp> ops;
+    std::set<std::string> directs;
     const std::vector<std::string> *closed = nullptr;
     // The second pass knows what the module widens, which may be nothing:
     // a box it only receives, from a module that boxed values.
@@ -967,7 +995,7 @@ void expandErasedBoxes(
     }
     conceptBoxes().insert("box_" + mangle(c));
     std::string src = erasedSource(c, *concept, box, *from, whyNot, closed,
-                                   words, drops, ops, diags);
+                                   words, drops, ops, directs, diags);
     if (diags.hasErrors()) return;
     syntax::Diagnostics local;
     NodePtr extra = syntax::parseProgram(src, local);
@@ -977,9 +1005,15 @@ void expandErasedBoxes(
                                  src);
       return;
     }
+    std::map<std::string, int> seen;
     for (NodePtr &k : extra->kids) {
       if (k->kind == NodeKind::FileAttr) continue;
       renameConcept(*k, c);
+      // A requirement's overloads after the first call a type's entry by
+      // name, each for the one type its precondition proves.
+      if (k->kind == NodeKind::LetItem && directs.count(k->text) &&
+          seen[k->text]++ > 0)
+        k->flags += k->flags.empty() ? "box_direct" : " box_direct";
       // Its axioms hold of every type `widen` boxes, by the use check. The
       // box's theory is consistent when its shape's is, which the verifier
       // checks, so only the shape's is checked.
