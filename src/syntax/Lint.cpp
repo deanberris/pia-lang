@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <vector>
 
 namespace pia::syntax {
 
@@ -136,34 +137,47 @@ struct Span {
 };
 
 // The source bytes a node covers, from its leaves. Parentheses around the
-// node are not included; edits check the text they keep or remove.
-void spanInto(const Node &n, std::string_view src, Span &s) {
-  if (n.kind == N::None)
-    return;
-  s.b = std::min(s.b, n.loc.offset);
-  uint32_t e =
-      n.loc.offset + static_cast<uint32_t>(std::max<size_t>(n.text.size(), 1));
-  if (n.kind == N::Field && !n.kids.empty()) {
-    Span o;
-    spanInto(*n.kids[0], src, o);
-    size_t at = src.find(n.text, o.e);
-    s.b = std::min(s.b, o.b);
-    e = at == std::string_view::npos
-            ? o.e
-            : static_cast<uint32_t>(at + n.text.size());
-  } else {
-    for (const NodePtr &k : n.kids)
-      spanInto(*k, src, s);
+// node are not included; edits check the text they keep or remove. The walk
+// keeps its own stack: a chain of operators is one node deeper per link,
+// and a recursion overflowed the stack (#642).
+void spanInto(const Node &root, std::string_view src, Span &s) {
+  std::vector<std::pair<const Node *, bool>> todo{{&root, false}};
+  while (!todo.empty()) {
+    auto [np, kidsDone] = todo.back();
+    todo.pop_back();
+    const Node &n = *np;
+    if (n.kind == N::None)
+      continue;
+    uint32_t e = n.loc.offset +
+                 static_cast<uint32_t>(std::max<size_t>(n.text.size(), 1));
+    if (!kidsDone) {
+      s.b = std::min(s.b, n.loc.offset);
+      if (n.kind == N::Field && !n.kids.empty()) {
+        Span o;
+        spanInto(*n.kids[0], src, o);
+        size_t at = src.find(n.text, o.e);
+        s.b = std::min(s.b, o.b);
+        e = at == std::string_view::npos
+                ? o.e
+                : static_cast<uint32_t>(at + n.text.size());
+        s.e = std::max(s.e, e);
+        continue;
+      }
+      todo.push_back({np, true});
+      for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+        todo.push_back({k->get(), false});
+      continue;
+    }
+    if (n.kind == N::Index || n.kind == N::RangeType ||
+        n.kind == N::ArrayType || n.kind == N::SliceType) {
+      // Closed by `]` or `}` after the last child.
+      char close = n.kind == N::RangeType ? '}' : ']';
+      size_t at = src.find(close, std::max(s.e, e));
+      if (at != std::string_view::npos)
+        e = static_cast<uint32_t>(at + 1);
+    }
+    s.e = std::max(s.e, e);
   }
-  if (n.kind == N::Index || n.kind == N::RangeType || n.kind == N::ArrayType ||
-      n.kind == N::SliceType) {
-    // Closed by `]` or `}` after the last child.
-    char close = n.kind == N::RangeType ? '}' : ']';
-    size_t at = src.find(close, std::max(s.e, e));
-    if (at != std::string_view::npos)
-      e = static_cast<uint32_t>(at + 1);
-  }
-  s.e = std::max(s.e, e);
 }
 
 Span spanOf(const Node &n, std::string_view src) {
@@ -276,19 +290,38 @@ bool writable(const std::string &mods) {
          mods.find("out") != std::string::npos;
 }
 
+// Whether some node of `root` has `test` hold, visiting each with its own
+// stack rather than a recursion (#642). `test` may return std::nullopt to
+// go on into the node's children, or a verdict for the node; a false one
+// skips them.
+template <typename Test> bool anyNode(const Node &root, Test test) {
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node &n = *todo.back();
+    todo.pop_back();
+    std::optional<bool> v = test(n);
+    if (v && *v)
+      return true;
+    if (v)
+      continue;
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      todo.push_back(k->get());
+  }
+  return false;
+}
+
 // Whether `name` is an operand of arithmetic in `n`.
 bool arithmeticOn(const Node &n, const std::string &name) {
-  if (n.kind == N::Binary && isArith(n.text))
-    for (const NodePtr &k : n.kids)
-      if (k->kind == N::Name && k->text == name)
-        return true;
-  if (n.kind == N::Neg && !n.kids.empty() && n.kids[0]->kind == N::Name &&
-      n.kids[0]->text == name)
-    return true;
-  for (const NodePtr &k : n.kids)
-    if (arithmeticOn(*k, name))
+  return anyNode(n, [&](const Node &m) -> std::optional<bool> {
+    if (m.kind == N::Binary && isArith(m.text))
+      for (const NodePtr &k : m.kids)
+        if (k->kind == N::Name && k->text == name)
+          return true;
+    if (m.kind == N::Neg && !m.kids.empty() && m.kids[0]->kind == N::Name &&
+        m.kids[0]->text == name)
       return true;
-  return false;
+    return std::nullopt;
+  });
 }
 
 // Whether `name` is an operand of arithmetic where nothing expects a wider
@@ -296,27 +329,28 @@ bool arithmeticOn(const Node &n, const std::string &name) {
 // operand types with the expected type): the value of an unannotated
 // `let ... in`, an operand of a comparison, or an index.
 bool arithmeticAtOwnType(const Node &n, const std::string &name) {
-  // Arithmetic in loop invariants and assertions is exact (docs/verifier.md).
-  if (n.kind == N::LoopAnnots || n.kind == N::Assert || n.kind == N::Assume)
-    return false;
-  if (n.kind == N::LetIn && n.kids.size() >= 5) {
-    const Node &ret = *n.kids[1];
-    bool annotated = ret.kind == N::RetAnnot && !ret.kids.empty() &&
-                     ret.kids[0]->kind == N::Annot;
-    if (!annotated && n.kids[0]->kids.empty() && arithmeticOn(*n.kids[3], name))
-      return true;
-  }
-  if (n.kind == N::Binary && isComparison(n.text))
-    for (const NodePtr &k : n.kids)
-      if (arithmeticOn(*k, name))
+  return anyNode(n, [&](const Node &m) -> std::optional<bool> {
+    // Arithmetic in loop invariants and assertions is exact
+    // (docs/verifier.md).
+    if (m.kind == N::LoopAnnots || m.kind == N::Assert || m.kind == N::Assume)
+      return false;
+    if (m.kind == N::LetIn && m.kids.size() >= 5) {
+      const Node &ret = *m.kids[1];
+      bool annotated = ret.kind == N::RetAnnot && !ret.kids.empty() &&
+                       ret.kids[0]->kind == N::Annot;
+      if (!annotated && m.kids[0]->kids.empty() &&
+          arithmeticOn(*m.kids[3], name))
         return true;
-  if (n.kind == N::Index && n.kids.size() == 2 &&
-      arithmeticOn(*n.kids[1], name))
-    return true;
-  for (const NodePtr &k : n.kids)
-    if (arithmeticAtOwnType(*k, name))
+    }
+    if (m.kind == N::Binary && isComparison(m.text))
+      for (const NodePtr &k : m.kids)
+        if (arithmeticOn(*k, name))
+          return true;
+    if (m.kind == N::Index && m.kids.size() == 2 &&
+        arithmeticOn(*m.kids[1], name))
       return true;
-  return false;
+    return std::nullopt;
+  });
 }
 
 std::string joinNames(const std::vector<std::string> &names) {
@@ -330,31 +364,49 @@ std::string joinNames(const std::vector<std::string> &names) {
 }
 
 // A structural key for a subtree, without locations.
-void keyOf(const Node &n, std::string &out, bool maskTypes, bool maskLits) {
+void keyOf(const Node &root, std::string &out, bool maskTypes, bool maskLits) {
   static const std::set<N> typeKinds = {
       N::TypeName,  N::RangeType,  N::TypeInst,       N::SliceType,
       N::ArrayType, N::RecordType, N::RefinementType, N::UnionType,
       N::ArrowType, N::TypeApp};
-  if (maskTypes && typeKinds.count(n.kind)) {
-    out += "(T)";
-    return;
+  // Its own stack (#642); a null entry closes the node opened before it.
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node *np = todo.back();
+    todo.pop_back();
+    if (!np) {
+      out += ')';
+      continue;
+    }
+    const Node &n = *np;
+    if (maskTypes && typeKinds.count(n.kind)) {
+      out += "(T)";
+      continue;
+    }
+    out += '(';
+    out += nodeKindName(n.kind);
+    if (!n.text.empty()) {
+      out += ' ';
+      out += maskLits && (n.kind == N::IntLit || n.kind == N::FloatLit)
+                 ? "#"
+                 : n.text;
+    }
+    todo.push_back(nullptr);
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      todo.push_back(k->get());
   }
-  out += '(';
-  out += nodeKindName(n.kind);
-  if (!n.text.empty()) {
-    out += ' ';
-    out += maskLits && (n.kind == N::IntLit || n.kind == N::FloatLit) ? "#"
-                                                                      : n.text;
-  }
-  for (const NodePtr &k : n.kids)
-    keyOf(*k, out, maskTypes, maskLits);
-  out += ')';
 }
 
-size_t sizeOf(const Node &n) {
-  size_t s = 1;
-  for (const NodePtr &k : n.kids)
-    s += sizeOf(*k);
+size_t sizeOf(const Node &root) {
+  size_t s = 0;
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node &n = *todo.back();
+    todo.pop_back();
+    ++s;
+    for (const NodePtr &k : n.kids)
+      todo.push_back(k.get());
+  }
   return s;
 }
 
@@ -363,7 +415,7 @@ public:
   Linter(std::string_view src) : src_(src) {}
 
   std::vector<Lint> run(const Node &program) {
-    walk(program, /*topLevel=*/true);
+    walk(program);
     families(program);
     needlessRec(program);
     repeatedContracts(program);
@@ -512,14 +564,21 @@ private:
            c.kind == N::Costs || c.kind == N::Reads;
   }
 
-  void walk(const Node &n, bool topLevel) {
-    // A quote is a template for a metaprogram to fill in, not code.
-    if (n.kind == N::Quote)
-      return;
-    if (n.kind == N::LetItem || n.kind == N::LetIn)
-      function(n);
-    for (const NodePtr &k : n.kids)
-      walk(*k, topLevel && (n.kind == N::Program || n.kind == N::Module));
+  void walk(const Node &root) {
+    // Its own stack: a chain of operators is one node deeper per link
+    // (#642).
+    std::vector<const Node *> todo{&root};
+    while (!todo.empty()) {
+      const Node &n = *todo.back();
+      todo.pop_back();
+      // A quote is a template for a metaprogram to fill in, not code.
+      if (n.kind == N::Quote)
+        continue;
+      if (n.kind == N::LetItem || n.kind == N::LetIn)
+        function(n);
+      for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+        todo.push_back(k->get());
+    }
   }
 
   // --- one function --------------------------------------------------
@@ -931,16 +990,18 @@ private:
     // reasoning, while `result = a * b` is a definition the solver can
     // usually match against the code.
     const Node *found = nullptr;
-    bool inInequality = false;
-    std::function<void(const Node &)> look = [&](const Node &n) {
-      if (found)
-        return;
+    // Each node with whether it is inside an inequality; its own stack, in
+    // the order a recursion would visit them (#642).
+    std::vector<std::pair<const Node *, bool>> todo{
+        {clause.kids[0].get(), false}};
+    while (!todo.empty() && !found) {
+      auto [np, inInequality] = todo.back();
+      todo.pop_back();
+      const Node &n = *np;
       if (n.kind == N::Binary && isComparison(n.text) && !inInequality) {
-        inInequality = true;
-        for (const NodePtr &k : n.kids)
-          look(*k);
-        inInequality = false;
-        return;
+        for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+          todo.push_back({k->get(), true});
+        continue;
       }
       if (inInequality && n.kind == N::Binary && n.kids.size() == 2 &&
           (n.text == "*" || n.text == "/" || n.text == "%")) {
@@ -958,13 +1019,12 @@ private:
         // the specification itself, as for a saturating multiply.
         if (n.text == "*" ? (!lc && !rc && clause.kind == N::Requires) : !rc) {
           found = &n;
-          return;
+          break;
         }
       }
-      for (const NodePtr &k : n.kids)
-        look(*k);
-    };
-    look(*clause.kids[0]);
+      for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+        todo.push_back({k->get(), inInequality});
+    }
     if (!found)
       return;
     Lint l;
@@ -982,20 +1042,26 @@ private:
     add(std::move(l));
   }
 
-  void assumes(const Node &n) {
-    if (n.kind == N::Assume) {
-      Lint l;
-      l.name = "assume";
-      l.loc = n.loc;
-      l.end = spanOf(n, src_).e;
-      l.message =
-          "'assume' is never checked: if callers can promise it, make it a "
-          "'requires'; if it follows from what is known, prove it with "
-          "'assert' or a lemma";
-      add(std::move(l));
+  void assumes(const Node &root) {
+    // Its own stack (#642).
+    std::vector<const Node *> todo{&root};
+    while (!todo.empty()) {
+      const Node &n = *todo.back();
+      todo.pop_back();
+      if (n.kind == N::Assume) {
+        Lint l;
+        l.name = "assume";
+        l.loc = n.loc;
+        l.end = spanOf(n, src_).e;
+        l.message =
+            "'assume' is never checked: if callers can promise it, make it "
+            "a 'requires'; if it follows from what is known, prove it with "
+            "'assert' or a lemma";
+        add(std::move(l));
+      }
+      for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+        todo.push_back(k->get());
     }
-    for (const NodePtr &k : n.kids)
-      assumes(*k);
   }
 
   // --- families of functions -----------------------------------------
