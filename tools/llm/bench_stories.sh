@@ -18,14 +18,17 @@
 #   tools/llm/bench_stories.sh bazel-bin/examples/llm/stories data [--gpu] [--runs N]
 #
 # It prints a Markdown table: model, run.c tok/s, Pia tok/s (CPU, and GPU
-# with --gpu), each the best of N runs (default 5) with the range in
-# brackets, and whether the text matched.
+# with --gpu), each the best of N runs (default 5) with the median in
+# brackets, Pia's best and median over run.c's, and whether the text
+# matched. The runs alternate between the programs, so a change in the
+# machine's load falls on both. A stories260K run lasts about 10 ms, too
+# short for one run to resolve a few percent, so it gets 10 N runs.
 set -eu
 
 llama2c_commit=350e04fe35433e6d2941dce5a1f53308f87058eb
 
 if [ "$#" -lt 2 ]; then
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 fi
 stories="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -52,21 +55,23 @@ cc -O3 -ffast-math -o "$work/run" "$work/run.c" -lm
 prompt="Once upon a time"
 steps=256
 
-# Runs one command `runs` times; prints "best min max" tok/s and leaves the
-# last run's text in $work/$2.txt.
-measure() {
+# One run of a command, named $1: appends its tok/s to $work/$1.rates and
+# leaves its text in $work/$1.txt.
+once() {
   name="$1"
   shift
-  : > "$work/$name.rates"
-  i=0
-  while [ "$i" -lt "$runs" ]; do
-    "$@" > "$work/$name.txt" 2> "$work/$name.err"
-    sed -n 's/^achieved tok\/s: \([0-9.]*\).*/\1/p' "$work/$name.err" >> "$work/$name.rates"
-    i=$((i + 1))
-  done
-  sort -n "$work/$name.rates" | awk '
-    NR == 1 { lo = $1 } { hi = $1 }
-    END { printf "%.0f %.0f %.0f\n", hi, lo, hi }'
+  "$@" > "$work/$name.txt" 2> "$work/$name.err"
+  sed -n 's/^achieved tok\/s: \([0-9.]*\).*/\1/p' "$work/$name.err" >> "$work/$name.rates"
+}
+
+# Prints "best median" of the rates in $work/$1.rates.
+summary() {
+  sort -n "$work/$1.rates" | awk '
+    { v[NR] = $1 }
+    END {
+      m = (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
+      printf "%.0f %.0f\n", v[NR], m
+    }'
 }
 
 # run.c prints the prompt and the generated text, then its speed; the
@@ -77,27 +82,48 @@ same_text() {
 
 fmt() {
   set -- $1
-  echo "$1 ($2 to $3)"
+  echo "$1 ($2)"
 }
 
-echo "| Model | run.c -O3 -ffast-math | Pia, CPU |$( [ "$gpu" -eq 1 ] && echo ' Pia, GPU |') Same text |"
-echo "| --- | --- | --- |$( [ "$gpu" -eq 1 ] && echo ' --- |') --- |"
+# Pia over run.c, best and median: "0.97 (0.96)".
+ratio() {
+  echo "$1 $2" | awk '{ printf "%.2f (%.2f)\n", $3 / $1, $4 / $2 }'
+}
+
+echo "| Model | run.c -O3 -ffast-math | Pia, CPU |$( [ "$gpu" -eq 1 ] && echo ' Pia, GPU |') Pia/run.c | Same text |"
+echo "| --- | --- | --- |$( [ "$gpu" -eq 1 ] && echo ' --- |') --- | --- |"
 for model in stories260K stories15M; do
   [ -f "$data/$model.bin" ] || continue
-  if [ "$model" = stories260K ]; then tok="$data/tok512.bin"; else tok="$data/tokenizer.bin"; fi
-  c=$(measure "c_$model" "$work/run" "$data/$model.bin" -z "$tok" \
-    -t 0 -n "$steps" -i "$prompt")
-  p=$(measure "p_$model" "$stories" "$data/$model.safetensors" "$tok" \
-    -t 0 -n "$steps" -i "$prompt" -g 0)
+  if [ "$model" = stories260K ]; then
+    tok="$data/tok512.bin"
+    n=$((runs * 10))
+  else
+    tok="$data/tokenizer.bin"
+    n=$runs
+  fi
+  for name in c p g; do : > "$work/${name}_$model.rates"; done
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    once "c_$model" "$work/run" "$data/$model.bin" -z "$tok" \
+      -t 0 -n "$steps" -i "$prompt"
+    once "p_$model" "$stories" "$data/$model.safetensors" "$tok" \
+      -t 0 -n "$steps" -i "$prompt" -g 0
+    if [ "$gpu" -eq 1 ]; then
+      once "g_$model" "$stories" "$data/$model.safetensors" "$tok" \
+        -t 0 -n "$steps" -i "$prompt" -g 1
+    fi
+    i=$((i + 1))
+  done
+  c=$(summary "c_$model")
+  p=$(summary "p_$model")
   same=$(same_text "c_$model" "p_$model")
   row="| $model | $(fmt "$c") | $(fmt "$p") |"
   if [ "$gpu" -eq 1 ]; then
-    g=$(measure "g_$model" "$stories" "$data/$model.safetensors" "$tok" \
-      -t 0 -n "$steps" -i "$prompt" -g 1)
+    g=$(summary "g_$model")
     [ "$same" = yes ] && same=$(same_text "c_$model" "g_$model")
     row="$row $(fmt "$g") |"
   fi
-  echo "$row $same |"
+  echo "$row $(ratio "$c" "$p") | $same |"
   if [ "$same" = no ]; then
     echo "text differs for $model:" >&2
     diff "$work/c_$model.txt" "$work/p_$model.txt" >&2 || true

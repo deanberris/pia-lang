@@ -167,8 +167,11 @@ bazel test //examples/llm:llama_gpu_diff_test
 `tools/llm/bench_stories.sh` measures the `stories` command against
 llama2.c's `run.c`. It fetches `run.c` at a pinned commit and builds it with
 `-O3 -ffast-math`. Both programs run greedily from "Once upon a time" for
-256 steps. The script first checks that they generate the same text, then
-reports each one's best tokens per second over several runs:
+256 steps. The script checks that they generate the same text, and reports
+each one's best and median tokens per second, and Pia's over run.c's. The
+runs alternate between the two programs, so a change in the machine's load
+falls on both, and `stories260K` gets ten times as many, since one of its
+runs lasts about 10 ms:
 
 ```sh
 examples/llm/fetch_stories.sh data --15m
