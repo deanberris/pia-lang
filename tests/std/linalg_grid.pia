@@ -1,0 +1,67 @@
+(* Pia.Linalg's ops over a type whose shape is a value parameter (ADR
+   0090, step 2). Each wrapper's body calls the op proved once in
+   Pia.Linalg, and its trusted @lower is the named linalg op on a memref
+   of the instance's shape. An instance proves only the call's
+   precondition, from its literal shape; the loops are not proved again.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Linalg.pia
+// RUN: piac --verify --trust-report --iface-path=%t %s | FileCheck %s
+// RUN: piac --emit=core --iface-path=%t %s | FileCheck %s --check-prefix=CORE
+*)
+module LinalgGrid @trusted : Exported
+
+import Pia.Linalg.Linalg
+
+interface Exported @abi(c) = sig
+  let run : (x : borrowed mutable [i32]) -> (y : borrowed mutable [i8]) -> (z : borrowed mutable [i8]) -> u32
+end
+
+(* An m x n matrix of t, row-major, viewed as a memref of its shape. *)
+let grid = let (t : type) (s : shape) (r : region) => type {
+  data : borrowed(r) mutable [t]
+} where len s = 2 && len data = s.[0] * s.[1]
+  @lower("memref<$s x $t>", data)
+
+(* c = a b, as linalg.matmul on c filled with zero. *)
+let matmul (r : region) (c : inout grid i32 [m; n] r) (a : grid i8 [m; k] r) (b : grid i8 [k; n] r) : unit
+  @lower("%zero = arith.constant 0 : i32\nlinalg.fill ins(%zero : i32) outs($c : $c.type)\nlinalg.matmul ins($a, $b : $a.type, $b.type) outs($c : $c.type)")
+  ensures forall (i in 0 .. m) (j in 0 .. n). c.data.[Pia.Linalg.at2 i j m n] = Pia.Linalg.cell a.data b.data 0i32 i j k m k n
+= Pia.Linalg.size_of m k (len a.data);
+  Pia.Linalg.size_of k n (len b.data);
+  Pia.Linalg.size_of m n (len c.data);
+  Pia.Linalg.matmul c.data a.data b.data m k n
+
+(* c = a + b, as a linalg.generic that adds. *)
+let plus (r : region) (c : inout grid i32 [m; n] r) (a : grid i32 [m; n] r) (b : grid i32 [m; n] r) : unit
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = [\"parallel\", \"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: i32, %y: i32, %o: i32): %s = arith.addi %x, %y : i32  linalg.yield %s : i32 }")
+  ensures forall (i in 0 .. len c.data). c.data.[i] = Pia.Linalg.sum a.data.[i] b.data.[i]
+= Pia.Linalg.plus c.data a.data b.data
+
+(* Every element of c is v, as linalg.fill. *)
+let fill (r : region) (c : inout grid i32 [m; n] r) (v : i32) : unit
+  @lower("linalg.fill ins($v : i32) outs($c : $c.type)")
+  ensures forall (i in 0 .. len c.data). c.data.[i] = v
+= Pia.Linalg.fill c.data v
+
+(* A 64 x 128 by 128 x 32 product, then c + c, then zero: 1, or 0 when
+   a buffer has the wrong length. *)
+let run (x : borrowed mutable [i32]) (y : borrowed mutable [i8]) (z : borrowed mutable [i8]) : u32
+= if len x = 2048 && len y = 8192 && len z = 4096 then
+    (let a : grid i8 [64; 128] = { data = y } in
+     let b : grid i8 [128; 32] = { data = z } in
+     let c : mutable grid i32 [64; 32] = { data = x } in
+     matmul c a b;
+     plus c c c;
+     fill c 0i32;
+     1)
+  else 0
+
+(*
+// CHECK-DAG: trusted: the lowering of 'matmul<64, 32, 128>' to MLIR
+// CHECK-DAG: trusted: the lowering of 'plus<64, 32>' to MLIR
+// CHECK-DAG: trusted: the lowering of 'fill<64, 32>' to MLIR
+// CHECK: 0 failed, 0 skipped
+
+// CORE-LABEL: func.func private @"matmul<64, 32, 128>"(
+// CORE: linalg.fill ins(%{{.*}} : i32) outs(%{{.*}} : memref<64x32xi32
+// CORE: linalg.matmul ins(%{{.*}}, %{{.*}} : memref<64x128xi8{{.*}}, memref<128x32xi8{{.*}}) outs(%{{.*}} : memref<64x32xi32
+*)

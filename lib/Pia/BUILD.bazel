@@ -9,6 +9,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "Fn.pia",
     "Gpu.pia",
+    "Linalg.pia",
     "Math.pia",
     "Par.pia",
     "Simd.pia",
@@ -18,6 +19,17 @@ exports_files([
 pia_library(
     name = "fn",
     src = "Fn.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Linalg (ADR 0090, step 2): matmul, plus and fill over row-major
+# buffers with their extents as arguments, proved once for every shape.
+# tests/std/linalg.pia checks its goals, linalg_use.pia calls it through
+# its interface, and linalg_grid.pia wraps it in a shape-typed grid
+# lowered to linalg.
+pia_library(
+    name = "linalg",
+    src = "Linalg.pia",
     target_compatible_with = PIA_TARGETS,
 )
 
