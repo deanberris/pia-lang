@@ -8,6 +8,8 @@ lit_tests(
     srcs = glob(["*.pia"], exclude = ["floats.pia", "saturate.pia", "bits.pia", "bit_counts.pia", "ffi_run.pia", "slices.pia", "consts.pia", "variants.pia", "record_buffers.pia", "arena.pia", "pages.pia", "spec_state.pia", "box_concept.pia", "box_error_payload.pia", "rec_run.pia", "slice_buffers_run.pia", "local_arrays.pia", "spread.pia", "collectives.pia"]),
     # tiled_matmul_simd.pia makes Pia.Simd's interface from its source.
     data = ["//lib/Pia:Simd.pia"],
+    # Its 636 goals take about a minute, and it compiles twice more.
+    sizes = {"tiled_matmul_simd.pia": "large"},
     tools = [
         "//tools/pia-cert",
         "//tools/pia-opt",
