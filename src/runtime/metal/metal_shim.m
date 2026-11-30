@@ -140,6 +140,18 @@ void pia_gpu_run_times(uint64_t *runs, uint64_t *bind_ns, uint64_t *encode_ns,
   *back_ns = time_back;
 }
 
+// How long a dispatch watches for its command buffer to finish before it
+// sleeps: PIA_GPU_SPIN_US microseconds, 500 if unset, and 0 never spins.
+static uint64_t spin_ns(void) {
+  static uint64_t ns;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const char *us = getenv("PIA_GPU_SPIN_US");
+    ns = (us ? strtoull(us, NULL, 10) : 500) * 1000;
+  });
+  return ns;
+}
+
 // One synchronous dispatch, each buffer bound at its offset (all zero
 // when `offsets` is null).
 static int32_t dispatch_at(uint64_t device, uint64_t kernel,
@@ -177,7 +189,17 @@ static int32_t dispatch_at(uint64_t device, uint64_t kernel,
     dispatch_time_t limit =
         timeout_ms ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC)
                    : DISPATCH_TIME_FOREVER;
-    if (dispatch_semaphore_wait(done, limit) != 0) return PIA_GPU_TIMEOUT;
+    // A small kernel finishes in a fraction of a millisecond, and waking
+    // a sleeping thread costs a good part of that. So watch the command
+    // buffer's status for a moment before sleeping on the handler.
+    bool finished = false;
+    for (uint64_t until = t1 + spin_ns(); !finished && now_ns() < until;) {
+      MTLCommandBufferStatus st = cb.status;
+      finished = st == MTLCommandBufferStatusCompleted ||
+                 st == MTLCommandBufferStatusError;
+    }
+    if (!finished && dispatch_semaphore_wait(done, limit) != 0)
+      return PIA_GPU_TIMEOUT;
     time_wait += now_ns() - t1;
     return cb.status == MTLCommandBufferStatusCompleted ? PIA_GPU_OK : PIA_GPU_FAULT;
   }
