@@ -500,6 +500,7 @@ pia_binary(
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
         "//lib/Pia/Core/Algo:binary_search",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -585,6 +586,7 @@ pia_binary(
         "//lib/Pia/Core/Algo:set",
         "//lib/Pia/Core/Algo:set_symmetric",
         "//lib/Pia/Core/Algo:set_union",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -692,6 +694,40 @@ cc_test(
         target_compatible_with = PIA_TARGETS,
     )
     for name, test in [("ops", "simd"), ("kernels", "simd_kernels")]
+    for suffix in ["", "_body"]
+]
+
+# Pia.Linalg's ops lowered to linalg and vectorised in MLIR at the target's
+# width (src/codegen/Vectorize.h), and as their Pia bodies (--lower=off),
+# against C loops.
+[
+    genrule(
+        name = "linalg_vec" + suffix + "_obj",
+        srcs = [
+            "Inputs/linalg_vec.pia",
+            "//lib/Pia:Linalg.pia",
+        ],
+        outs = ["linalg_vec" + suffix + ".o"],
+        cmd = ("d=$(@D)/linalg_vec" + suffix + "_iface && mkdir -p $$d && " +
+               "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Linalg.pia) && " +
+               "$(location //tools/piac) --emit=obj " + flag + " --iface-path=$$d " + PIAC_TARGET_FLAGS +
+               " -o $@ $(location Inputs/linalg_vec.pia)"),
+        target_compatible_with = PIA_TARGETS,
+        tools = ["//tools/piac"],
+    )
+    for suffix, flag in [("", ""), ("_body", "--lower=off")]
+]
+
+[
+    cc_test(
+        name = "linalg_vec" + suffix + "_run_test",
+        srcs = [
+            "linalg_vec_test.c",
+            ":linalg_vec" + suffix + "_obj",
+            "//lib/Pia:linalg",
+        ],
+        target_compatible_with = PIA_TARGETS,
+    )
     for suffix in ["", "_body"]
 ]
 

@@ -36,6 +36,11 @@ inline constexpr const char *kAppleSiliconCpu = "apple-m1";
 inline constexpr const char *kLinuxX86Triple = "x86_64-unknown-linux-gnu";
 inline constexpr const char *kLinuxX86Cpu = "x86-64-v3";
 
+// The CPU piac is running on, as LLVM names it ("apple-m3", "znver4"), for
+// the default build: one for the machine it runs on (Dean, 2026-11-30).
+// The target's oldest supported CPU when LLVM cannot tell.
+std::string hostCpu();
+
 struct Options {
 #if defined(__x86_64__) && defined(__linux__)
   std::string triple = kLinuxX86Triple;
@@ -44,12 +49,17 @@ struct Options {
   std::string triple = kAppleSiliconTriple;
   std::string cpu = kAppleSiliconCpu;
 #endif
-  unsigned optLevel = 2;
+  // LLVM's full -O3 pipeline, vectorisers included, by default (Dean,
+  // 2026-11-30): Pia is held to C's speed.
+  unsigned optLevel = 3;
   // Witness symbols (docs/abi.md, Layer 1): one byte each, defined for
   // every interface the module provides and referenced for every interface
   // it imports, so a link or load against a module whose interface hash
   // differs fails with an undefined `pia$w$...` symbol.
   std::vector<std::string> providedWitnesses, requiredWitnesses;
+  // With --emit=obj, also write the module's unoptimised LLVM bitcode here,
+  // for `piac --link` (ADR 0076, step 6). Empty writes none.
+  std::string bitcode;
   // The object's certificate (src/cert/Certificate.h), encoded, put in the
   // target's certificate section. Empty writes none.
   std::string certificate;
@@ -79,16 +89,36 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 // "C ABI"). With `exportsOnly`, as when piac compiles a module, only the
 // functions a module exports get entry points (ADR 0039): with their C
 // name from an `@abi(c)` interface, or mangled with the module's path,
-// `pia$Pixels$blend`. Every other function stays internal.
-mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module,
-                                bool exportsOnly = false);
+// `pia$Pixels$blend`. Every other function stays internal. Above
+// `optLevel` 0, the MLIR passes fold, hoist and unroll first.
+//
+// `vectorBits`, the target's vector width (its `Target` model's
+// `vector_bits`), lets a lowering's linalg ops be vectorised in MLIR
+// (src/codegen/Vectorize.h); 0 leaves them to become loops.
+mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly = false,
+                                unsigned optLevel = 3, unsigned vectorBits = 0);
 
-// Translates to LLVM IR for the target and optimises it. Returns null and
-// sets `error` on failure.
-std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
-                                        llvm::LLVMContext &llvmCtx,
-                                        const Options &options,
-                                        std::string &error);
+// Translates to LLVM IR for the target and, with `optimise`, optimises
+// it. Returns null and sets `error` on failure.
+std::unique_ptr<llvm::Module>
+translate(mlir::ModuleOp module, llvm::LLVMContext &llvmCtx,
+          const Options &options, std::string &error, bool optimise = true);
+
+// Writes the module's LLVM bitcode to `path`, for linkBitcode. Returns
+// false and sets `error` on failure.
+bool writeBitcode(const llvm::Module &module, const std::string &path,
+                  std::string &error);
+
+// Links the bitcode of a program's Pia modules into one module and
+// optimises it as one unit (ADR 0076, step 6): LLVM inlines and vectorises
+// across module boundaries. A Pia link symbol (`__pia$...`) is internal to
+// the unit, since only Pia modules call it and all of them are here; a C
+// entry point and a witness symbol stay external. Returns null and sets
+// `error` on failure.
+std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
+                                          llvm::LLVMContext &llvmCtx,
+                                          const Options &options,
+                                          std::string &error);
 
 // Writes an object file, or assembly. Returns false and sets `error` on
 // failure.

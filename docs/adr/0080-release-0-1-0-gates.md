@@ -46,16 +46,17 @@ A new issue gets a release and a priority when it is filed. An issue moves betwe
 - Floats: ADR 0067's F1 to F6, so `f32` and `f64` have real-valued specifications, rounding error, γₙ reduction lemmas, `@fp(reassoc)` and `~= within` (ADR 0038, ADR 0012). Milestone M11 ([#12](https://github.com/deanberris/pia-lang/issues/12)) is closed.
 - `Pia.Math` without libm: `sqrt` through `@lower` (ADR 0078), `exp`, `sin` and `cos` with Lean lemmas (X1 to X3).
 - `Pia.Nn`'s kernels (K1 to K3) and `Pia.Llm` (M1 to M4), with the scalar path matching `run.c`'s greedy tokens on `stories260K`.
-- `@lower` and `@schedule` (ADR 0065) steps 1 to 5, with proved integer and float `linalg.generic`, and `Pia.Linalg`.
+- `@lower` (ADR 0065) steps 1 to 3: trusted and computed lowerings, and proved lowerings for integer `linalg.generic`. Steps 4 and 5 (`Pia.Linalg` and `@schedule`) and float `linalg.generic` moved to 0.2.0 (Dean, 2026-11-30).
 - `spread` with collectives (M12, [#13](https://github.com/deanberris/pia-lang/issues/13)) on the CPU.
 - Boxes of a concept (the ADR 0046 amendment), which Dean asked for before 0.1.0.
+- **Speed** (Dean, 2026-11-30): on Dean's M3, the `stories` command's CPU path generates within 3% of `run.c`'s tokens per second, built `-O3 -ffast-math`, for both `stories260K` and `stories15M`, with the same text, as `tools/llm/bench_stories.sh` measures it. This is reached by optimising on principle, never for the benchmark. piac optimises as hard as it can by default: MLIR folds, hoists and unrolls before LLVM, LLVM runs its full `-O3` pipeline, and a program's modules are optimised as one unit (ADR 0076, step 6). A cost model per target is 0.2.0 work.
 - The gates in section 1.
 
 **The 0.1.x series closes when the demos are complete:**
 
 - Stream delineation and sediment transport ([streams.pia.md](../streams.pia.md), [sediment.pia.md](../sediment.pia.md)) run sequentially, on every core with `spread`, and on the GPU, on Dean's M3, with the sediment run's animated GIF written by Pia's own encoder.
 - ADR 0067's release checklist (section 6): `stories260K` on the scalar, SIMD and GPU paths, `stories15M` on the GPU with tokens per second against `run.c`, and the trust report listing exactly the items ADR 0067 names.
-- GPU code generation through SPIR-V, SPIRV-Cross and Metal (ADR 0065 step 7 and the GPU ADR), with the matmuls on the GPU.
+- The matmuls on the GPU, which shipped through `@place(gpu)` and the Metal shim (#625, #628). GPU code generation from `linalg` through SPIR-V and SPIRV-Cross (ADR 0065 step 7), and the rest of the model's GPU work, moved to 0.2.0 (Dean, 2026-11-30).
 - `docs/llm.pia.md` on the site and doc-tested.
 
 This amends ADR 0067's section 6 and its answer 2: the GPU matmuls still gate the end of 0.1.x, but no longer the 0.1.0 tag.

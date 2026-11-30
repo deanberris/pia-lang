@@ -4,8 +4,8 @@
 
    exp reduces x by n ln 2, n = round(-x / ln 2), in f64, evaluates the
    degree-7 Taylor polynomial on the remainder r, |r| <= 0.36, in f64,
-   scales it by 2^-n with one multiplication per bit of n, and rounds once
-   to f32. Its error against the real exp is proved: within 1e-7 of
+   scales it by 2^-n with one multiplication, by the f64 whose exponent
+   field is 1023 - n, and rounds once to f32. Its error against the real exp is proved: within 1e-7 of
    exp x, relative, plus 2^-149, absolute, below f32's normals. The real
    exp is the theory RealExp, whose Lean model is Mathlib's Real.exp, so
    nothing of it is trusted (ExpProofs.lean, ADR 0061). The interface
@@ -177,16 +177,18 @@ let lemma at_reduce (x : real) (n : int) (r : real) : unit
   ensures 0.0 < RealExp.rexp x && RealExp.rexp x <= 1.0
 = ()
 
-(* s * c when bit b of k is set, tracking s against its exact value a
-   relative to it: c is a power of two at least 2^-128 and a stays far
-   from f64's subnormals, so each step adds one f64 rounding. *)
+(* s * c when bit b of k is set, and s * 1.0 when it is not, tracking s
+   against its exact value a relative to it: c is a power of two at least
+   2^-128 and a stays far from f64's subnormals, so each step adds one f64
+   rounding. Choosing the factor rather than the product leaves no branch:
+   a branch on a bit of k mispredicts on half the calls in a softmax. *)
 let halve (s : f64) (k : u8) (b : u8) (c : f64) (a : real) (d : real) : f64
   requires finite s && finite c && 1.0e-39 <= to_real c && to_real c <= 0.5
   requires a >= 1.0e-200 && 0.0 <= d && d <= 1.0e-14 && near (to_real s) a (d * a)
   ensures finite result
   ensures near (to_real result) (a * bit_f (int k) (int b) (to_real c)) ((d + 2.3e-16) * (a * bit_f (int k) (int b) (to_real c)))
   ensures a * bit_f (int k) (int b) (to_real c) >= a * to_real c
-= if k >= b then s * c else s
+= s * (if k >= b then c else 1.0)
 
 (* The errors put together: reduction 2e-8, Taylor 8e-9 over exp r >= 0.6,
    f64 work 2e-15, and the final rounding to f32, eps f32. *)
@@ -233,37 +235,32 @@ let remainder (x : f32) (n : u8) : f64
   assert near (to_real t) (real (int n) * 0.6931471805599453) 1.0e-12;
   d + t
 
-(* v * 2^-n, a multiplication by 2^-b for each bit b of n. *)
+(* 2^-n, built from its exponent field: the f64 whose biased exponent is
+   1023 - n and whose fraction is zero. *)
+let pow2neg (n : u8) : f64
+  requires int n <= 150
+  ensures finite result && to_real result = scaled 1.0 (int n) && 7.0e-46 <= to_real result && to_real result <= 1.0
+  with scaled
+= let m : u64 = n in
+  let e : u64 = 1023 - m in
+  let f : f64 = from_bits (e << 52) in
+  f
+
+let lemma prod_range (a : real) (b : real) : unit @allow(nonlinear_contract)
+  requires 0.5 <= a && a <= 2.0 && 7.0e-46 <= b && b <= 1.0
+  ensures 3.5e-46 <= a * b && a * b <= 2.0
+= ()
+
+(* p * 2^-n: one multiplication by the power of two, which is exact
+   here, since p * 2^-n stays among f64's normals. *)
 let scale (p : f64) (n : u8) : f64
-  requires finite p && 0.5 <= to_real p && to_real p <= 2.0
+  requires finite p && 0.5 <= to_real p && to_real p <= 2.0 && int n <= 150
   ensures finite result
   ensures near (to_real result) (scaled (to_real p) (int n)) (1.9e-15 * scaled (to_real p) (int n))
-  with scaled
-=
-  let c128 : f64 = 2.938735877055719e-39 in
-  let s128 = halve p n 128 c128 (to_real p) 0.0 in
-  let k128 = if n >= 128 then n - 128 else n in
-  let c64 : f64 = 5.421010862427522e-20 in
-  let s64 = halve s128 k128 64 c64 (to_real p * bit_f (int n) 128 (to_real c128)) (2.30e-16) in
-  let k64 = if k128 >= 64 then k128 - 64 else k128 in
-  let c32 : f64 = 2.3283064365386963e-10 in
-  let s32 = halve s64 k64 32 c32 (to_real p * bit_f (int n) 128 (to_real c128) * bit_f (int k128) 64 (to_real c64)) (4.60e-16) in
-  let k32 = if k64 >= 32 then k64 - 32 else k64 in
-  let c16 : f64 = 1.52587890625e-05 in
-  let s16 = halve s32 k32 16 c16 (to_real p * bit_f (int n) 128 (to_real c128) * bit_f (int k128) 64 (to_real c64) * bit_f (int k64) 32 (to_real c32)) (6.90e-16) in
-  let k16 = if k32 >= 16 then k32 - 16 else k32 in
-  let c8 : f64 = 0.00390625 in
-  let s8 = halve s16 k16 8 c8 (to_real p * bit_f (int n) 128 (to_real c128) * bit_f (int k128) 64 (to_real c64) * bit_f (int k64) 32 (to_real c32) * bit_f (int k32) 16 (to_real c16)) (9.20e-16) in
-  let k8 = if k16 >= 8 then k16 - 8 else k16 in
-  let c4 : f64 = 0.0625 in
-  let s4 = halve s8 k8 4 c4 (to_real p * bit_f (int n) 128 (to_real c128) * bit_f (int k128) 64 (to_real c64) * bit_f (int k64) 32 (to_real c32) * bit_f (int k32) 16 (to_real c16) * bit_f (int k16) 8 (to_real c8)) (1.15e-15) in
-  let k4 = if k8 >= 4 then k8 - 4 else k8 in
-  let c2 : f64 = 0.25 in
-  let s2 = halve s4 k4 2 c2 (to_real p * bit_f (int n) 128 (to_real c128) * bit_f (int k128) 64 (to_real c64) * bit_f (int k64) 32 (to_real c32) * bit_f (int k32) 16 (to_real c16) * bit_f (int k16) 8 (to_real c8) * bit_f (int k8) 4 (to_real c4)) (1.38e-15) in
-  let k2 = if k4 >= 2 then k4 - 2 else k4 in
-  let c1 : f64 = 0.5 in
-  let s1 = halve s2 k2 1 c1 (to_real p * bit_f (int n) 128 (to_real c128) * bit_f (int k128) 64 (to_real c64) * bit_f (int k64) 32 (to_real c32) * bit_f (int k32) 16 (to_real c16) * bit_f (int k16) 8 (to_real c8) * bit_f (int k8) 4 (to_real c4) * bit_f (int k4) 2 (to_real c2)) (1.61e-15) in
-  s1
+= let q = pow2neg n in
+  scaled_lin (to_real p) (int n);
+  prod_range (to_real p) (to_real q);
+  p * q
 
 (* exp, its error against the real exp proved: the theory's axioms bound
    each step, and the rounding facts each operation. *)

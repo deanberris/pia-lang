@@ -9,6 +9,7 @@ interface Run @abi(c) = sig
   let pia_rope_freq : (head_dim : usize) -> (head_size : usize) -> f32
   let pia_rope : (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (pos : usize) -> (head_size : usize) -> i32
   let pia_kv_store : (cache : borrowed inout mutable [f32]) -> (vec : [f32]) -> (pos : usize) -> (seq_len : usize) -> i32
+  let pia_kv_store_t : (cache : borrowed inout mutable [f32]) -> (vec : [f32]) -> (pos : usize) -> (seq_len : usize) -> i32
   let pia_gqa_attention : (dst : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (q : [f32]) -> (key_cache : [f32]) -> (value_cache : [f32]) -> (pos : usize) -> (seq_len : usize) -> (n_heads : usize) -> (n_kv_heads : usize) -> (head_size : usize) -> i32
 end
 
@@ -43,6 +44,15 @@ let pia_kv_store (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usi
   else if seq_len * len vec <> len cache then -1
   else if all_bounded_1e6 cache && all_bounded_1e6 vec then (
     A.kv_store cache vec pos seq_len 1.0e6;
+    0
+  )
+  else -1
+
+let pia_kv_store_t (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : usize) : i32
+= if len vec = 0 || len vec > 65536 || seq_len = 0 || seq_len > 65536 || pos >= seq_len then -1
+  else if seq_len * len vec <> len cache then -1
+  else if all_bounded_1e6 cache && all_bounded_1e6 vec then (
+    A.kv_store_t cache vec pos seq_len 1.0e6;
     0
   )
   else -1
