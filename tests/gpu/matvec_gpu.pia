@@ -2,7 +2,8 @@
    same matrix-vector product on the GPU, one thread per row, and on the
    CPU. Both need their inputs finite and bounded, which a C caller cannot
    promise, so each entry checks them first and answers -1 if they are
-   not. matvec_gpu_test.c compares the two. *)
+   not. matvec_gpu_test.c compares the two. time_cpu and time_gpu are the
+   products alone, for timing, on inputs an entry above has checked. *)
 module MatvecGpuTest : Entries
 
 import Pia.Float.Error.Error
@@ -11,7 +12,14 @@ import Pia.Float.MatvecGpu.MatvecGpu
 
 interface Entries @abi(c) = sig
   let mv_cpu : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> i32
-  let mv_gpu : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> i32
+  let mv_gpu : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> i32  let time_cpu : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> unit
+    requires len x <= 65536 && len y * len x = len w
+    requires forall (i in 0..len w). finite w.[i] && Pia.Float.Error.near (to_real w.[i]) 0.0 100.0
+    requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 100.0
+  let time_gpu : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> i32
+    requires len x <= 65536 && len y * len x = len w
+    requires forall (i in 0..len w). finite w.[i] && Pia.Float.Error.near (to_real w.[i]) 0.0 100.0
+    requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 100.0
 end
 
 (* Every element finite and within 100 of zero. *)
@@ -37,14 +45,23 @@ let mv_cpu (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) : i32
   else -1
 
 (* 0, or 1 + the Gpu.error in its order. *)
+let status (r : result unit gpu_error) : i32
+= match r with
+  | Ok -> 0
+  | Err e ->
+    (match e with
+     | Gpu_unavailable -> 1
+     | Gpu_out_of_memory -> 2
+     | Gpu_fault -> 3
+     | Gpu_timeout -> 4)
+
 let mv_gpu (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) : i32
 = if shaped y w x && bounded w && bounded x then
-    (match Pia.Float.MatvecGpu.matvec y w x 100.0 100.0 with
-     | Ok -> 0
-     | Err e ->
-       (match e with
-        | Gpu_unavailable -> 1
-        | Gpu_out_of_memory -> 2
-        | Gpu_fault -> 3
-        | Gpu_timeout -> 4))
+    status (Pia.Float.MatvecGpu.matvec y w x 100.0 100.0)
   else -1
+
+let time_cpu (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) : unit
+= Pia.Float.Matvec.matvec y w x 100.0 100.0
+
+let time_gpu (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) : i32
+= status (Pia.Float.MatvecGpu.matvec y w x 100.0 100.0)
