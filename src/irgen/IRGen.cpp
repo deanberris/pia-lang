@@ -5096,39 +5096,55 @@ class Gen {
     return f.flags.empty() && !lookup(f.text) && overloadSet(f.text).empty();
   }
 
-  // A chain of `&&` or of `||` in a contract, generated as a list of its
-  // operands, left to right. Recursing once per link overflowed the stack
-  // on the conjunctions a litmus test expands to (tests/memory/sb.pia).
+  // A chain of `&&` or of `||` in a contract, generated without recursing
+  // once per link, which overflowed the stack on the conjunctions a litmus
+  // test expands to (tests/memory/sb.pia). The operands are generated left
+  // to right and combined in the tree's own shape, so the goals are the
+  // terms the recursive version made.
   R genLogicChain(Location l, const std::string &op, const Node &lhsNode,
                   const Node &rhsNode) {
     const char *name = op == "&&" ? "and" : "or";
-    llvm::SmallVector<const Node *> operands;
-    llvm::SmallVector<const Node *> work{&rhsNode, &lhsNode};
+    // The chain in postfix order: an operand, or nullptr to combine the
+    // top two values.
+    llvm::SmallVector<const Node *> postfix;
+    struct Frame {
+      const Node *e;
+      bool expanded;
+    };
+    llvm::SmallVector<Frame> work{{nullptr, true}, {&rhsNode, false},
+                                  {&lhsNode, false}};
     while (!work.empty()) {
-      const Node *e = work.pop_back_val();
-      if (isLogicLink(*e, name)) {
-        work.push_back(e->kids[2].get());
-        work.push_back(e->kids[1].get());
+      Frame f = work.pop_back_val();
+      if (f.expanded) {
+        postfix.push_back(nullptr);
         continue;
       }
-      operands.push_back(e);
+      if (!isLogicLink(*f.e, name)) {
+        postfix.push_back(f.e);
+        continue;
+      }
+      work.push_back({nullptr, true});
+      work.push_back({f.e->kids[2].get(), false});
+      work.push_back({f.e->kids[1].get(), false});
     }
-    Value v;
-    for (const Node *e : operands) {
+    llvm::SmallVector<Value> values;
+    for (const Node *e : postfix) {
+      if (!e) {
+        Value c = values.pop_back_val(), a = values.pop_back_val();
+        values.push_back(op == "&&"
+                             ? create<mlir::arith::AndIOp>(l, a, c).getResult()
+                             : create<mlir::arith::OrIOp>(l, a, c).getResult());
+        continue;
+      }
       R c = genExpr(*e, boolType());
       if (!c)
         return c;
       if (!isBool(c->type))
         return fail(*e, "'" + op + "' needs bool operands, found " +
                             typeName(c->type));
-      if (!v)
-        v = c->value;
-      else if (op == "&&")
-        v = create<mlir::arith::AndIOp>(l, v, c->value);
-      else
-        v = create<mlir::arith::OrIOp>(l, v, c->value);
+      values.push_back(c->value);
     }
-    return TV{v, boolType()};
+    return TV{values.back(), boolType()};
   }
 
   R genLogic(const Node &n, const std::string &op, const Node &lhsNode,
