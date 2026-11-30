@@ -1113,7 +1113,7 @@ let chosen (y : u8) (pick : bool) : u8 requires y < 100 ensures result > y =
   call_op h y
 ```
 
-A stored reference takes integers, bools, floats and fixed arrays of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None`, which an export and an `extern` alike take and return ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator. Copies of a mutable reference into a local, and references whose parameters are slices, come later.
+A stored reference takes integers, bools, floats, and fixed arrays and slices of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None`, which an export and an `extern` alike take and return ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator, and a slice parameter is that pointer and its length. Copies of a mutable reference into a local come later.
 
 ## Parallel loops
 

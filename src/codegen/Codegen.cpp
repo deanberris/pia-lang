@@ -424,11 +424,17 @@ class CoreTypes : public mlir::TypeConverter {
       if (mlir::failed(convertTypes(t.getInputs(), inputs)) ||
           mlir::failed(convertTypes(t.getResults(), results)))
         return std::nullopt;
-      for (Type &u : inputs)
-        u = referenceWidth(u);
+      llvm::SmallVector<Type> wide;
+      for (Type u : inputs) {
+        wide.push_back(referenceWidth(u));
+        // A slice is its first element's address and its length.
+        if (auto m = mlir::dyn_cast<mlir::MemRefType>(u);
+            m && m.isDynamicDim(0))
+          wide.push_back(mlir::IntegerType::get(t.getContext(), 64));
+      }
       for (Type &u : results)
         u = referenceWidth(u);
-      return mlir::FunctionType::get(t.getContext(), inputs, results);
+      return mlir::FunctionType::get(t.getContext(), wide, results);
     });
     auto cast = [](OpBuilder &b, Type t, mlir::ValueRange in,
                    Location loc) -> Value {
@@ -597,8 +603,19 @@ struct FunctionConstantLowering
       mlir::Block *body = thunk.addEntryBlock();
       rw.setInsertionPointToStart(body);
       llvm::SmallVector<Value> args;
-      for (auto [a, t] : llvm::zip_equal(body->getArguments(), inputs))
+      unsigned k = 0;
+      for (Type t : inputs) {
+        Value a = body->getArgument(k++);
+        // A slice came as its address and its length.
+        if (auto m = mlir::dyn_cast<mlir::MemRefType>(t);
+            m && m.isDynamicDim(0)) {
+          Value n = make<mlir::arith::IndexCastOp>(rw, loc, rw.getIndexType(),
+                                                   body->getArgument(k++));
+          args.push_back(sliceAt(rw, loc, m, a, n));
+          continue;
+        }
         args.push_back(ownArg(rw, loc, a, t));
+      }
       auto call =
           make<mlir::func::CallOp>(rw, loc, op.getValue(), results, args);
       llvm::SmallVector<Value> rets;
@@ -623,9 +640,17 @@ struct CallIndirectLowering
     auto wide = mlir::cast<mlir::FunctionType>(adaptor.getCallee().getType());
     Location loc = op.getLoc();
     llvm::SmallVector<Value> args;
-    for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands()))
-      args.push_back(referenceArg(rw, loc, a, wide.getInput(i),
+    unsigned k = 0;
+    for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands())) {
+      args.push_back(referenceArg(rw, loc, a, wide.getInput(k++),
                                   isSignedValue(pia.getInput(i))));
+      // A slice passes its length after its address.
+      if (auto m = mlir::dyn_cast<mlir::MemRefType>(a.getType());
+          m && m.isDynamicDim(0))
+        args.push_back(make<mlir::arith::IndexCastOp>(
+            rw, loc, wide.getInput(k++),
+            make<mlir::memref::DimOp>(rw, loc, a, 0)));
+    }
     auto call =
         make<mlir::func::CallIndirectOp>(rw, loc, adaptor.getCallee(), args);
     llvm::SmallVector<Value> results;

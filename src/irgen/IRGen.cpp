@@ -15454,11 +15454,14 @@ class Gen {
       }
       Type t = types_.resolve(*d->kids[1]);
       // A fixed array travels as its first element's address, as C passes
-      // `const T *`.
+      // `const T *`, and a slice as that address and its length.
       auto array = mlir::dyn_cast_or_null<ArrayType>(t);
-      if (!scalar(t) && !(array && scalar(array.getElementType()))) {
-        fail(*d, "a stored function reference takes integers, bools, floats "
-                 "and fixed arrays of them for now (ADR 0071)");
+      auto slice = mlir::dyn_cast_or_null<SliceType>(t);
+      if (!scalar(t) && !(array && scalar(array.getElementType())) &&
+          !(slice && scalar(slice.getElementType()))) {
+        fail(*d, "a stored function reference takes integers, bools, "
+                 "floats, and fixed arrays and slices of them, for now "
+                 "(ADR 0071)");
         return {};
       }
       inputs.push_back(t);
