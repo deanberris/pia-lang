@@ -210,3 +210,4 @@ nav:
       - adr/0089-shared-loop-invariants.md
       - adr/0090-shape-generic-linalg-through-theories-and-metaprograms.md
       - adr/0091-models-as-pipelines-of-layers-over-tile-theories.md
+      - adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
