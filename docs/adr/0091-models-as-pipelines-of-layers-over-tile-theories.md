@@ -145,6 +145,12 @@ It proves 502 goals in 21 s, with 0 trusted items.
 3. **Layers and `|>`.** The layer theory with shapes and bounds; `then`, `residual` and `repeat`; and `execute` on the CPU. Test: stories15M's forward written as a pipeline, proved to the same bounds as `Pia.Llm.Llama`, and matching its tokens.
 4. **Residual streams.** Banks, `keep`, `attn_res` and `streams`, with a small K3-shaped model as the test.
 5. **Fusion and placement.** `execute` fuses each layer's tiles and runs the whole model as one GPU command buffer (#634).
+6. **Models from Hugging Face** (Dean, 2026-11-30: "can we download a hugging face model and turn it into a Pia model?"). A model repository holds three things:
+   - `config.json`: the architecture and its sizes;
+   - weights in safetensors;
+   - `tokenizer.json`.
+   
+   A metaprogram, `from_hf "config.json"`, reads the config when the program is compiled and writes the pipeline: `embed |> repeat n block |> head`, at the config's literal shapes. It picks each block from a library of layers by the config's `architectures` and fields: GQA or MLA, MoE, RoPE variants, and attention residuals. So the model is fixed at compile time and fused, and its shapes, bounds and cost are proved for that config. At run time, `Pia.Format.Safetensors` loads the weights and checks each tensor's name, dtype and shape against the types. It also checks the bounds the proofs assume: finite, and within the bound each layer requires. A config field or tensor that no library layer understands is a compile-time error that names it. The model's Python code is never run. The first test is stories260K, from llama2.c's `model.py`, then a small Hugging Face Llama such as SmolLM.
 
 ## Consequences
 
