@@ -695,6 +695,40 @@ cc_test(
     for suffix in ["", "_body"]
 ]
 
+# Pia.Linalg's ops lowered to linalg and vectorised in MLIR at the target's
+# width (src/codegen/Vectorize.h), and as their Pia bodies (--lower=off),
+# against C loops.
+[
+    genrule(
+        name = "linalg_vec" + suffix + "_obj",
+        srcs = [
+            "Inputs/linalg_vec.pia",
+            "//lib/Pia:Linalg.pia",
+        ],
+        outs = ["linalg_vec" + suffix + ".o"],
+        cmd = ("d=$(@D)/linalg_vec" + suffix + "_iface && mkdir -p $$d && " +
+               "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Linalg.pia) && " +
+               "$(location //tools/piac) --emit=obj " + flag + " --iface-path=$$d " + PIAC_TARGET_FLAGS +
+               " -o $@ $(location Inputs/linalg_vec.pia)"),
+        target_compatible_with = PIA_TARGETS,
+        tools = ["//tools/piac"],
+    )
+    for suffix, flag in [("", ""), ("_body", "--lower=off")]
+]
+
+[
+    cc_test(
+        name = "linalg_vec" + suffix + "_run_test",
+        srcs = [
+            "linalg_vec_test.c",
+            ":linalg_vec" + suffix + "_obj",
+            "//lib/Pia:linalg",
+        ],
+        target_compatible_with = PIA_TARGETS,
+    )
+    for suffix in ["", "_body"]
+]
+
 pia_binary(
     name = "ratio_run",
     src = "Inputs/ratio_run.pia",
