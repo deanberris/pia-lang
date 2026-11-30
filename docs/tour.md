@@ -910,7 +910,7 @@ let first_below (xs : [u8]) (lim : u8) : usize
   find xs b
 ```
 
-A lambda lists what it **captures**, in brackets after `let`, and says how: a bare name is **copied** when the lambda is made, `borrowed x` is a shared read-only loan, and `inout x` is an exclusive loan the lambda may write. A local the body uses but does not list is an error that suggests the three forms. While the lambda is live, a borrowed variable cannot be written, and a referenced one cannot be touched at all; its writes are seen after the lambda's last use. A lambda with an `inout` capture has an effect, so it is never called in a contract, and it can be passed only for a parameter whose function type is written `(f : inout t -> unit)`. Each lambda has its own type, a record of its captures that meets `Function`, so passing one costs what passing its captures does, and its body is still known at the call:
+A lambda lists what it **captures**, in brackets after `let`, and says how: a bare name is **copied** when the lambda is made, `borrowed x` is a shared read-only loan, and `inout x` is an exclusive loan the lambda may write. A local the body uses but does not list is an error that suggests the three forms. While the lambda is live, a borrowed variable cannot be written, and a referenced one cannot be touched at all; its writes are seen after the lambda's last use. A lambda with an `inout` capture has an effect, so it is never called in a contract, and it can be passed only for a parameter whose function type is written `(f : inout t -> unit)`, or for a `borrowed` reference (see below). Each lambda has its own type, a record of its captures that meets `Function`, so passing one costs what passing its captures does, and its body is still known at the call:
 
 ```ocaml
 let find (xs : [u8]) (p : u8 -> bool) : usize
@@ -1082,7 +1082,20 @@ let captured (y : u8) (k : u8) : u8 requires y < 100 ensures result > y =
              if x < k then x + 2 else x + 1) y
 ```
 
-A borrowed reference lasts only for the call it is passed to, so it can be called and passed on to another `borrowed` parameter of the same arrow, but not stored. A lambda that writes what it captures, and a stored reference passed for a borrowed one, come later.
+A borrowed reference lasts only for the call it is passed to, so it can be called and passed on to another `borrowed` parameter of the same arrow, but not stored. It may hold a lambda that writes what it captures. The arrow cannot say how often the callee calls it, so after the call the variables it writes are any values of their types, and the caller checks what it needs:
+
+```ocaml
+let twice (f : borrowed (u8 -> unit)) (y : u8) : unit =
+  f y;
+  f y
+
+let counted (y : u8) : u32 =
+  let n : mutable u32 = 0 in
+  twice (let [inout n] (x : u8) : unit => if n < 1000 then n <- n + 1) y;
+  n
+```
+
+A stored reference passed for a borrowed one comes later.
 
 A stored reference takes integers, bools, floats and fixed arrays of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator. Copies of a mutable reference into a local, and references whose parameters are slices, come later.
 
