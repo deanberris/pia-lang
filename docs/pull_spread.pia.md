@@ -32,7 +32,9 @@ earlier wave holds that function's value, and every iteration learns the
 others' invariant at each collective ([ADR
 0089](adr/0089-shared-loop-invariants.md)). Then the step keeps the
 promise pull.pia.md's theorem turns into equality with the sequential step
-(section 6). `examples/streams/streams_test.c` also runs it against the
+(section 6). What leaves the map is added up inside the spread too, by a
+collective whose gathered argument every iteration can compute after
+`exchange flux` (section 5). `examples/streams/streams_test.c` also runs it against the
 pull step.
 
 ```pia
@@ -55,6 +57,7 @@ interface PullSpreadStep @abi(c) = sig
     requires forall (a in 0 .. len order) (b in 0 .. len order). a < b ==> fill.[order.[b]] <= fill.[order.[a]]
     requires forall (k in 0 .. len down). down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
     requires forall (k in 0 .. len down). down.[k] < len fill
+    ensures len fill > 0 ==> result = P.osum order down flux (len fill)
 end
 ```
 
@@ -378,6 +381,29 @@ let lemma dir_done (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize
 
 ## 5. The step
 
+What leaves the map is a collective of this page's own. Each iteration
+passes what its cell sends off the map, `P.oterm` at its position, and
+the precondition says so of every position: the argument reads only
+`down`, `order` and `flux` after `exchange flux` has published it, so
+every cell of the gathered array is known ([ADR 0086's amendment](adr/0086-spread-collectives.md#amendment-2026-11-30-gathered-arguments-every-iteration-can-compute-and-exact-sums)). The body adds them up
+along the order, once, between two phases.
+
+```pia
+let outflow (r : range) (xs : [u32; r]) (order : [usize]) (down : [usize]) (flux : [u32]) : u64
+  @collective(xs)
+  requires r.lo = 0 && r.hi = len order && len down = len order && len flux = len order && len order < max u32
+  requires forall (k in r.lo .. r.hi). xs.[k] = P.oterm order down flux k
+  ensures result = P.osum order down flux r.hi
+= let g : mutable u64 = 0 in
+  for q in r.lo .. r.hi
+    invariant g = P.osum order down flux q
+  do
+    P.osum_next order down flux q;
+    g <- g + xs.[q]
+  done;
+  g
+```
+
 One spread over the positions of the height order. Iteration `q` is cell
 `order.[q]`. For each wave `t`, every iteration joins `exchange flux`,
 then the cells of wave `t` pull their inflow into their own slot of
@@ -401,6 +427,7 @@ let step_spread (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) 
   requires forall (k in 0 .. len down). down.[k] < len fill
   ensures forall (q in 0 .. len fill). flux.[order.[q]] = sflux fill down acc order pos w bed0 (order.[q])
     && bed.[order.[q]] = sbed fill down acc order pos w bed0 (order.[q]) && seen.[order.[q]] = sin fill down acc order pos w bed0 (order.[q])
+  ensures forall (q in 0 .. len fill). gathered.[q] = P.osum order down flux (len fill)
 =
   facts fill down order pos;
   orders_in fill down order pos;
@@ -409,6 +436,7 @@ let step_spread (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) 
   spread q in 0 .. n @owns(bed, pos) @owns(flux, pos) @owns(seen, pos)
     ensures flux.[order.[q]] = sflux fill down acc order pos w bed0 (order.[q])
       && bed.[order.[q]] = sbed fill down acc order pos w bed0 (order.[q]) && seen.[order.[q]] = sin fill down acc order pos w bed0 (order.[q])
+    ensures gathered.[q] = P.osum order down flux (len fill)
   do
     at_pos fill down order pos q;
     for t in 0 .. waves
@@ -448,7 +476,9 @@ let step_spread (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) 
       ) else ()
     done;
     at_pos fill down order pos q;
-    assert wave.[q] < waves
+    assert wave.[q] < waves;
+    Pia.Par.exchange flux;
+    gathered.[q] <- outflow (if down.[order.[q]] = order.[q] then flux.[order.[q]] else 0) order down flux
   done
 ```
 
@@ -521,24 +551,6 @@ let lemma settled_from (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [u
   cells_upto fill down acc order pos w bed0 bed flux seen (len fill)
 ```
 
-What leaves the map, added up along the order.
-
-```pia
-let outflow (order : [usize]) (down : [usize]) (flux : [u32]) : u64
-  requires len down = len order && len flux = len order && len order < max u32
-  requires forall (r in 0 .. len order). order.[r] < len down
-  ensures result = P.osum order down flux (len order)
-= let g : mutable u64 = 0 in
-  for q in 0 .. len order
-    invariant g = P.osum order down flux q
-  do
-    P.osum_next order down flux q;
-    let c = order.[q] in
-    g <- g + (if down.[c] = c then flux.[c] else 0)
-  done;
-  g
-```
-
 The interface's facts are `good`, and a fact at every position is one at
 every cell.
 
@@ -592,7 +604,7 @@ let pull_step_spread (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usi
   packed fill down acc order pos w bed0 bed flux seen;
   by_cell_upto fill down acc order pos w bed0 bed flux seen (len fill);
   settled_from fill down acc order pos w bed0 bed flux seen;
-  outflow order down flux
+  if len fill = 0 then 0 else gathered.[0]
 ```
 
 ## 6. The same step as the sequential one
@@ -626,5 +638,6 @@ let lemma same_as_sequential (fill : [u16]) (down : [usize]) (acc : [u32]) (orde
 | No iteration writes a cell another iteration reads or writes | `@owns(bed, pos)`, `@owns(flux, pos)`, `@owns(seen, pos)`, and the exchanges that publish `flux` and `gathered` |
 | Every cell holds the step's function of the input: its load, bed and inflow | `step_spread`, through the shared loop invariant |
 | The step keeps pull.pia.md's promise, settled and linked | `settled_from` |
+| What leaves the map, added up inside the spread, is the sequential sum `P.osum` | `outflow`, `step_spread` |
 | It leaves the same bed and loads as the sequential step, and sends the same mass off the map | `same_as_sequential`, with pull.pia.md's `same_step` |
 | No index is out of bounds and no sum overflows | every goal of the page |

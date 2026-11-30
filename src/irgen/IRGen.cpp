@@ -1723,9 +1723,13 @@ class Gen {
       return;
     if (collective_ && !markCollective(*collective_, sig, fn, isExtern))
       return;
-    if (hasRange && !collective_) {
+    // A spec function or lemma may take one too: it only describes, so a
+    // collective's contract can say what it computes over its gathered
+    // array, such as a sum's exact total (ADR 0086, amended).
+    if (hasRange && !collective_ && !isSpec && !isLemma) {
       fail(item, "a range parameter is for a collective, which gets the "
-                 "range of the spread that calls it (ADR 0086)");
+                 "range of the spread that calls it, or for a spec function "
+                 "or lemma that describes one (ADR 0086)");
       return;
     }
     if (deref_ && !isExtern) {
@@ -11269,6 +11273,10 @@ class Gen {
     std::string what;              // "moved to 'take'"
     bool maybe = false;
     const Node *node = nullptr;    // the use that moved it
+    // Emptied by `take` or `consume` on every path that moved it, so the
+    // box is there, full or empty, and its drop, through its descriptor,
+    // is right in either state.
+    bool emptied = false;
   };
 
   struct Deeper {
@@ -11430,7 +11438,7 @@ class Gen {
                "loop, or bind it inside the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg};
+    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg, true};
     lastEmptied_ = {b, &arg};
     return true;
   }
@@ -11868,9 +11876,9 @@ class Gen {
   }
 
   // The body of a box's own op (ADR 0046): one `pia.box_pack`,
-  // `pia.box_call`, `pia.box_holds`, `pia.box_unpack` or `pia.box_empty` of
-  // the parameters,
-  // which codegen lowers through the boxed type's descriptor.
+  // `pia.box_call`, `pia.box_holds`, `pia.box_unpack`, `pia.box_empty` or
+  // `pia.box_drop` of the parameters, which codegen lowers through the
+  // boxed type's descriptor.
   R genBoxOp(const Node &body, const BoxOp &box, const sema::FuncSig &sig,
              Block *entry) {
     llvm::SmallVector<Type> results;
@@ -11883,9 +11891,12 @@ class Gen {
       llvm::SmallVector<mlir::Attribute> thunks;
       for (const std::string &t : box.thunks)
         thunks.push_back(b_.getStringAttr(t));
+      mlir::StringAttr drop;
+      if (!box.drop.empty())
+        drop = b_.getStringAttr(box.drop);
       op = create<BoxPackOp>(loc(body), results,
                              b_.getStringAttr(box.descriptor),
-                             b_.getArrayAttr(thunks), args)
+                             b_.getArrayAttr(thunks), drop, args)
                .getOperation();
     } else if (box.kind == BoxOp::Holds) {
       mlir::IntegerAttr entries;
@@ -11896,6 +11907,8 @@ class Gen {
                .getOperation();
     } else if (box.kind == BoxOp::Unpack) {
       op = create<BoxUnpackOp>(loc(body), results, args).getOperation();
+    } else if (box.kind == BoxOp::Drop) {
+      op = create<BoxDropOp>(loc(body), args).getOperation();
     } else if (box.kind == BoxOp::Empty) {
       op = create<BoxEmptyOp>(loc(body), results,
                               b_.getStringAttr(box.descriptor),
@@ -12071,7 +12084,9 @@ class Gen {
     BindingPtr b = lookup(arg.text);
     if (!b) return unit();
     auto m = moved_.find(b);
-    if (m != moved_.end()) {
+    // A box over a concept that `take` or `consume` may have emptied is
+    // dropped through its descriptor, which does nothing when it is empty.
+    if (m != moved_.end() && !(m->second.maybe && m->second.emptied)) {
       if (!m->second.maybe) return unit();
       return fail(n, "'" + arg.text + "' is consumed on only some paths to "
                      "here, so whether to drop it at the end of its scope "
@@ -12080,7 +12095,13 @@ class Gen {
     auto call = syntax::clone(n);
     call->flags.clear();
     const Node &c = *keep(std::move(call));
-    return genApply(c, Type());
+    if (m == moved_.end())
+      return genApply(c, Type());
+    Move was = m->second;
+    moved_.erase(m);
+    R r = genApply(c, Type());
+    moved_[b] = was;
+    return r;
   }
 
   // --- Borrows (#70) ----------------------------------------------------
@@ -12533,6 +12554,7 @@ class Gen {
       auto e = moved_.find(b);
       Move merged = m;
       merged.maybe = m.maybe || e == moved_.end() || e->second.maybe;
+      merged.emptied = m.emptied && (e == moved_.end() || e->second.emptied);
       out[b] = merged;
     }
     for (auto &[b, m] : moved_)
@@ -13240,9 +13262,12 @@ class Gen {
         r = std::nullopt;
       // Each `ensures` is proved at the end of one iteration, with every
       // cell of a written buffer that another iteration owns forgotten,
-      // so it holds whatever the others write (ADR 0060).
+      // so it holds whatever the others write (ADR 0060). A buffer the
+      // last collective published is written by no iteration after it.
       if (r && !annots.kids.empty()) {
         for (const std::string &name : spread_->written) {
+          if (spread_->halo.count(name))
+            continue;
           BindingPtr wb = lookup(name);
           if (!wb || !spread_->outside.count(wb.get()))
             continue;
@@ -13457,10 +13482,14 @@ class Gen {
 
   // At a collective, and around an if, for or while that holds one, the
   // other iterations may have written their cells: forget them, and close
-  // the halo window (ADR 0086, section 3).
+  // the halo window (ADR 0086, section 3). A buffer the last collective
+  // published was written by no iteration since, so it keeps its cells.
   bool spreadBarrier(Location l) {
+    std::set<std::string> published = std::move(spread_->halo);
     spread_->halo.clear();
     for (const std::string &name : spread_->written) {
+      if (published.count(name))
+        continue;
       BindingPtr wb = lookup(name);
       if (!wb || !spread_->outside.count(wb.get()))
         continue;
@@ -13472,6 +13501,111 @@ class Gen {
     for (const Node *inv : std::vector<const Node *>(spread_->shared))
       if (!shareInvariant(l, *inv))
         return false;
+    return true;
+  }
+
+  // Whether a gathered argument is the same function of the iteration in
+  // every iteration (ADR 0086, amended): it names only what an invariant shared
+  // at a collective may (ownValueIn), reads only buffers the spread does not
+  // write or that a collective published, and is made of reads,
+  // comparisons, `&&`, `||` and `if`, with no other call and no arithmetic, so
+  // the spec reading of it is the value the code computes.
+  bool sharedArgument(const Node &arg) {
+    if (ownValueIn(arg, {}))
+      return false;
+    std::function<bool(const Node &)> ok = [&](const Node &n) -> bool {
+      switch (n.kind) {
+      case NodeKind::Name:
+      case NodeKind::IntLit:
+      case NodeKind::BoolLit:
+        return true;
+      case NodeKind::Index: {
+        const Node &base = *n.kids[0];
+        if (base.kind != NodeKind::Name)
+          return false;
+        if (spread_->written.count(base.text) &&
+            !spread_->halo.count(base.text))
+          return false;
+        return ok(*n.kids[1]);
+      }
+      case NodeKind::Binary: {
+        static const std::set<std::string> ops = {"&&", "||"};
+        return ops.count(n.text) && ok(*n.kids[0]) && ok(*n.kids[1]);
+      }
+      // A comparison, which expansion makes a call of the prelude's.
+      case NodeKind::Apply: {
+        static const std::set<std::string> ops = {"eq", "ne", "lt",  "gt",
+                                                  "le", "ge", "and", "or"};
+        const Node &head = *n.kids[0];
+        if (head.kind != NodeKind::Name || head.flags != "prelude" ||
+            !ops.count(head.text))
+          return false;
+        for (size_t k = 1; k < n.kids.size(); ++k)
+          if (!ok(*n.kids[k]))
+            return false;
+        return true;
+      }
+      case NodeKind::If:
+        for (const syntax::NodePtr &k : n.kids)
+          if (!k || !ok(*k))
+            return false;
+        return true;
+      default:
+        return false;
+      }
+    };
+    return ok(arg);
+  }
+
+  // Every cell of the gathered array `tmp` is that argument as the
+  // iteration at its position computes it: `forall (i' in lo .. hi).
+  // tmp.[i' - lo] = arg[i := i']`. Every iteration evaluates it in the
+  // same phase, over buffers no iteration writes in it, so this holds
+  // with the other iterations' cells forgotten (ADR 0086, amended).
+  bool shareGathered(Location l, const Node &arg, const std::string &tmp) {
+    std::string var = spread_->var;
+    std::string all = "$every_" + var;
+    std::function<void(Node &)> rename = [&](Node &k) {
+      if (k.kind == NodeKind::Name && k.text == var)
+        k.text = all;
+      for (syntax::NodePtr &c : k.kids)
+        if (c)
+          rename(*c);
+    };
+    const Node &range = *spread_->range;
+    auto at = syntax::makeNode(NodeKind::Binary, arg.loc, "-");
+    at->add(syntax::makeNode(NodeKind::Name, arg.loc, all));
+    at->add(syntax::clone(*range.kids[0]));
+    auto cell = syntax::makeNode(NodeKind::Index, arg.loc, "");
+    cell->add(syntax::makeNode(NodeKind::Name, arg.loc, tmp));
+    cell->add(std::move(at));
+    syntax::NodePtr value = syntax::clone(arg);
+    rename(*value);
+    auto eq = syntax::makeNode(NodeKind::Binary, arg.loc, "=");
+    eq->add(std::move(cell));
+    eq->add(std::move(value));
+    auto q = std::make_unique<Node>();
+    q->kind = NodeKind::Quantifier;
+    q->text = "forall";
+    q->loc = arg.loc;
+    auto binder = std::make_unique<Node>();
+    binder->kind = NodeKind::RangeBinder;
+    binder->text = all;
+    binder->loc = arg.loc;
+    binder->kids.push_back(syntax::clone(range));
+    q->kids.push_back(std::move(binder));
+    q->kids.push_back(std::move(eq));
+    SpreadScope saved = *spread_;
+    spread_.reset();
+    struct Restore {
+      std::optional<SpreadScope> &to;
+      SpreadScope &from;
+      ~Restore() { to = from; }
+    } restore{spread_, saved};
+    R every = genPredicate(*keep(std::move(q)));
+    if (!every)
+      return false;
+    create<contract::AssumeOp>(l, every->value);
     return true;
   }
 
@@ -13658,6 +13792,7 @@ class Gen {
         if (auto sl = mlir::dyn_cast<SliceType>(lone->params[p].type))
           elem = sl.getElementType();
       R x = genExpr(arg, elem);
+      Type argType = x ? x->type : Type();
       if (x && !elem)
         if (auto xt = mlir::dyn_cast<IntType>(x->type)) {
           IntType best;
@@ -13725,6 +13860,11 @@ class Gen {
       create<contract::AssumeOp>(l, same);
       std::string tmp = "$gathered" + std::to_string(p);
       bind(tmp, xs, st, false);
+      if (argType == x->type && sharedArgument(arg) &&
+          !shareGathered(l, arg, tmp)) {
+        popScope();
+        return std::nullopt;
+      }
       call->add(syntax::makeNode(NodeKind::Name, arg.loc, tmp));
     }
     if (unitCall)

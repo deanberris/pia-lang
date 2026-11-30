@@ -1,0 +1,97 @@
+(* A box over a concept owns its object, and dropping the box drops the
+   object through its descriptor (ADR 0046, the cache-line amendment): the
+   descriptor's drop entry calls the type's drop on the object in the
+   box, and for a type with no drop, and for the empty box's control
+   block, does nothing. A `file` has a drop that tells C, `closed_c`, so
+   box_drop_test.c counts each file's drops. Where the descriptor is
+   known, straight after widen, LLVM folds the drop to a direct call, as it
+   does a requirement's. Every goal is proved.
+// RUN: piac --verify --no-lint %s | FileCheck %s --check-prefix=PROVED
+// PROVED: 35 proved, 0 failed, 0 skipped
+// RUN: piac --emit=llvm --no-lint -O2 %s | FileCheck %s
+// CHECK-LABEL: define {{.*}} @kept(
+// CHECK: call void @closed_c(
+// CHECK-NOT: call
+// CHECK: ret
+// CHECK-LABEL: define {{.*}} @taken(
+// CHECK-NOT: closed_c
+// CHECK: ret
+// CHECK-LABEL: define {{.*}} @consumed(
+// CHECK: call void @closed_c(
+// CHECK-NOT: call
+// CHECK: ret
+// CHECK-LABEL: define {{.*}} @mismatched(
+// CHECK-NOT: closed_c
+// CHECK: ret
+*)
+module BoxDrop : Run
+
+interface Run @abi(c) = sig
+  let file = type { fd : i32 }
+  let square = type { side : u8 }
+  let kept : (s : borrowed mutable [file]) -> u32
+    requires len s = 1
+  let taken : (s : borrowed mutable [file]) -> (t : borrowed mutable [file]) -> u32
+    requires len s = 1 && len t = 1
+  let consumed : (s : borrowed mutable [file]) -> i32
+    requires len s = 1
+  let mismatched : (q : borrowed mutable [square]) -> (t : borrowed mutable [file]) -> u32
+    requires len q = 1 && len t = 1
+end
+
+let box = let (@unsized t : type) (r : region) => type { slot : borrowed(r) mutable [t]; state : int }
+
+let meta Shape (t : type) : concept = sig
+  let area : (s : t) -> u32 ensures result <= 10000
+end
+
+let square = type { side : u8 }
+let area (s : square) : u32 ensures result <= 10000 =
+  if s.side <= 100 then s.side * s.side else 10000
+
+let file = type { fd : i32 }
+let area (s : file) : u32 ensures result <= 10000 = 1
+let closed (fd : i32) : unit
+  ensures true
+= extern "closed_c"
+let drop (h : moved file) : unit = closed h.fd
+
+(* The file is dropped once, through the box's descriptor, as the box
+   goes out of scope. *)
+let kept (s : borrowed mutable [file]) : u32
+  requires len s = 1
+= let d : mutable box file = { slot = s; state = 1 } in
+  let b : box Shape = widen d in
+  area b
+
+(* Taken out into another box: the box is empty at the end of its scope,
+   and dropping it does nothing. *)
+let taken (s : borrowed mutable [file]) (t : borrowed mutable [file]) : u32
+  requires len s = 1 && len t = 1
+= let d : mutable box file = { slot = s; state = 1 } in
+  let b : mutable box Shape = widen d in
+  let e : mutable box file = { slot = t; state = 0 } in
+  match take b e with
+  | Ok -> 1
+  | Err _ -> 0
+
+(* Consumed: the file is the caller's, here dropped at the end of `v`'s
+   scope, and the empty box's drop does nothing. *)
+let consumed (s : borrowed mutable [file]) : i32
+  requires len s = 1
+= let d : mutable box file = { slot = s; state = 1 } in
+  let b : mutable box Shape = widen d in
+  match consume<file> b with
+  | Ok v -> v.fd
+  | Err _ -> -1
+
+(* A box holding a square has nothing to take into a box of files, so it
+   stays full, and its drop, a square's, does nothing. *)
+let mismatched (q : borrowed mutable [square]) (t : borrowed mutable [file]) : u32
+  requires len q = 1 && len t = 1
+= let d : box square = { slot = q; state = 1 } in
+  let b : mutable box Shape = widen d in
+  let e : mutable box file = { slot = t; state = 0 } in
+  match take b e with
+  | Ok -> 1
+  | Err _ -> area b
