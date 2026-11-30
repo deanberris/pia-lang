@@ -36,11 +36,12 @@
      alone is the opaque `kept`, so a goal holds the quantifiers it uses
      and no others.
 
-   On arm64 the inner loops are 16 `fmla.4s` and 16 `mla.4s` with no load
-   or store of an accumulator. Four lanes are a type on x86-64-v3 too,
-   where the 16 accumulators and the operands are more than its 16
-   registers; a width chosen by the target waits for target values in a
-   metaprogram.
+   The lane count is the target's: each instance passes
+   `target_value "vector_bits" / 32`, four lanes on arm64 and eight on
+   x86-64-v3, so a tile row is four `v` registers or two `ymm`s, and the
+   same source proves at either width. On arm64 the inner loops are 16
+   `fmla.4s` and 16 `mla.4s`, and on x86-64-v3 eight `vfmadd231ps` and
+   eight `vpmulld` on `ymm`s, with no load or store of an accumulator.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Simd.pia
 // RUN: piac --verify --proof-cache=%t/pc --iface-path=%t %s | FileCheck %s
@@ -49,7 +50,7 @@
 // RUN: grep -c fmla.4s %t/arm.s | FileCheck --check-prefix=FMAS %s
 // RUN: grep -c "	mla.4s" %t/arm.s | FileCheck --check-prefix=MLAS %s
 // RUN: piac --emit=asm -O2 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --proof-cache=%t/pc --iface-path=%t %s | FileCheck --check-prefix=AVX %s
-// CHECK: 676 proved, 0 failed, 0 skipped
+// CHECK: 682 proved, 0 failed, 0 skipped
 
    The inner loops: from the first multiply-add to the branch nothing
    touches the stack and nothing is called. Each kernel has two loops of
@@ -66,9 +67,9 @@
 // MLAS: 32
 
 // AVX-LABEL: {{^}}__pia$TiledMatmulSimd$sgemm_4x16:
-// AVX-COUNT-32: vfmadd{{[0-9]+}}ps
+// AVX-COUNT-16: vfmadd{{[0-9]+}}ps{{.*}}%ymm
 // AVX-LABEL: {{^}}__pia$TiledMatmulSimd$imatmul_4x16:
-// AVX-COUNT-32: vpmulld
+// AVX-COUNT-16: vpmulld{{.*}}%ymm
 *)
 module TiledMatmulSimd : Kernels
 
@@ -176,7 +177,7 @@ let meta tiled_matmul_simd (name : string) (elem : string) (madd : syntax -> syn
            done
          done ) ]
 
-tiled_matmul_simd "sgemm_4x16" "f32" (let (x) (y) (s) => `( V.fma $x $y $s )) 4 16 4 64
+tiled_matmul_simd "sgemm_4x16" "f32" (let (x) (y) (s) => `( V.fma $x $y $s )) 4 16 (target_value "vector_bits" / 32) 64
 
 (* The vocabulary of the proof, as Pia.Linalg's: the index and the
    element count are opaque, so no goal sees a product. *)
@@ -336,6 +337,9 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
   let pass0 = f "_pass0" in
   let pass = f "_pass" in
   let kernel = f "_kernel" in
+  let step_q = f "_step_q" in
+  let put_q = f "_put_q" in
+  let get_q = f "_get_q" in
   let span_one = span 1 in
   let putn_one = putn 1 in
   let getn_one = getn 1 in
@@ -387,9 +391,6 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
          = $half $!c $!i $!acc $!off;
            $half $!c ($!i + $(h * w)) $!acc ($!off + $(h * w)) ))
     levels in
-  let step_asserts = fold (let (s) (l) => `( $s; assert $!acc.[$!off + $l] = term (old ($!acc.[$!off + $l])) $!av.lanes.[$l] $!b.[$!j + $l] )) `( () ) (range w) in
-  let get_asserts = fold (let (s) (l) => `( $s; assert $!acc.[$!off + $l] = $!c.[$!i + $l] )) `( () ) (range w) in
-  let put_asserts = fold (let (s) (l) => `( $s; assert $!c.[$!i + $l] = $!acc.[$!off + $l] )) `( () ) (range w) in
   let done_rows = let (p) => fold (let (s) (i) =>
       `( $s && (forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at ($!r0 + $i) $!j $!m $!n] = dot $!a $!b ($!r0 + $i) $!j $p $!m $!n $!k) ))
     `( true ) (range tm) in
@@ -429,14 +430,35 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
            do $call done
          done ) in
   concat
-  [ `( let $step ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+  [ `( let lemma $step_q ($!s0 : [i32; $cells]) ($!acc : [i32; $cells]) ($!off : usize) ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) : unit
+         requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
+         requires forall ($!l in 0 .. $w). $!acc.[$!off + $!l] = term $!s0.[$!off + $!l] $!av.lanes.[$!l] $!b.[$!j + $!l]
+         ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = term $!s0.[$!q] $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!off .. $!off + $!l). $!acc.[$!q] = term $!s0.[$!q] $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+         do (assert $!acc.[$!off + $!l] = term $!s0.[$!off + $!l] $!av.lanes.[$!l] $!b.[$!j + $!l]) done );
+    `( let lemma $put_q ($!acc : [i32; $cells]) ($!off : usize) ($!c : [i32]) ($!i : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         requires forall ($!l in 0 .. $w). $!c.[$!i + $!l] = $!acc.[$!off + $!l]
+         ensures forall ($!q in $!i .. $!i + $w). $!c.[$!q] = $!acc.[$!off + ($!q - $!i)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!i .. $!i + $!l). $!c.[$!q] = $!acc.[$!off + ($!q - $!i)]
+         do (assert $!c.[$!i + $!l] = $!acc.[$!off + $!l]) done );
+    `( let lemma $get_q ($!c : [i32]) ($!i : usize) ($!acc : [i32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         requires forall ($!l in 0 .. $w). $!acc.[$!off + $!l] = $!c.[$!i + $!l]
+         ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = $!c.[$!i + ($!q - $!off)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!off .. $!off + $!l). $!acc.[$!q] = $!c.[$!i + ($!q - $!off)]
+         do (assert $!acc.[$!off + $!l] = $!c.[$!i + $!l]) done );
+    `( let $step ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
          requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
          ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = term (old ($!acc.[$!q])) $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
          ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
        = let $!bv : V.simd i32 $w = V.load $!b $!j in
          let $!s : V.simd i32 $w = V.load $!acc $!off in
          V.store $!acc $!off (V.wrap_plus $!s (V.wrap_times $!av $!bv));
-         $step_asserts );
+         $step_q (old $!acc) $!acc $!off $!av $!b $!j );
     `( let $span_one ($!x : i32) ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
          requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
          requires forall ($!l in 0 .. $w). $!av.lanes.[$!l] = $!x
@@ -450,14 +472,14 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
          ensures forall ($!q in 0 .. len $!c). $!q < $!i || $!i + $w <= $!q ==> $!c.[$!q] = old ($!c.[$!q])
        = let $!v : V.simd i32 $w = V.load $!acc $!off in
          V.store $!c $!i $!v;
-         $put_asserts );
+         $put_q $!acc $!off $!c $!i );
     `( let $getn_one ($!c : [i32]) ($!i : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
          requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
          ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = $!c.[$!i + ($!q - $!off)]
          ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
        = let $!v : V.simd i32 $w = V.load $!c $!i in
          V.store $!acc $!off $!v;
-         $get_asserts ) ]
+         $get_q $!c $!i $!acc $!off ) ]
   (concat span_items (concat put_items (concat get_items
   [ `( let $row_step ($!x : i32) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
          requires $!off + $tn <= $cells && len $!b <= 16'777'216 && $!j + $tn <= len $!b
@@ -647,4 +669,4 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
          size_is $!m $!n (len $!c);
          $kernel $!m $!n $!k $!a $!b $!c ) ])))
 
-tiled_imatmul_simd "imatmul_4x16" 4 16 4 64
+tiled_imatmul_simd "imatmul_4x16" 4 16 (target_value "vector_bits" / 32) 64
