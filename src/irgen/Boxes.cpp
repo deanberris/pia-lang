@@ -539,10 +539,10 @@ std::string erasedSource(const std::string &cname, const Node &concept,
         // An object with a drop has one owner: widen moves it out of the
         // `box t` into the new box and leaves the `box t` empty, as `take`
         // does the other way.
-        src += "let widen (b : inout mutable " + box + " " + t + ") : " +
-               boxType + full + "\n  ensures " + holdsT +
-               " result\n  ensures len b.slot = 1 && b.state = 0\n= " +
-               theory + "_check b;\n  let r = " + pack +
+        src += "let widen (b : inout mutable " + box + " " + t +
+               ") : " + boxType + full + "\n  ensures " + holdsT +
+               " result\n  ensures len b.slot = 1 && b.state = 0\n= " + theory +
+               "_check b;\n  let r = " + pack +
                " b.slot.[0] in\n  b.state <- 0;\n  r\n\n";
       }
       // Taking it out (Dean, 2026-11-28): when the box's descriptor is
@@ -563,8 +563,8 @@ std::string erasedSource(const std::string &cname, const Node &concept,
              ") : bool\n  ensures result "
              "= " +
              theory + ".holds_" + t + " b\n= abort ()\n\n";
-      src += "let " + unpack + " (b : " + lent + ") : " + t +
-             "\n  requires " + theory + ".holds_" + t + " b\n= abort ()\n\n";
+      src += "let " + unpack + " (b : " + lent + ") : " + t + "\n  requires " +
+             theory + ".holds_" + t + " b\n= abort ()\n\n";
       // On `Ok` the box is empty; on `Err`, its state is as it was.
       std::string unchanged =
           theory + ".full_box b = old (" + theory + ".full_box b)";

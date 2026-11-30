@@ -1285,8 +1285,7 @@ struct BoxDropLowering : mlir::OpConversionPattern<BoxDropOp> {
     auto fnType = mlir::LLVM::LLVMFunctionType::get(
         mlir::LLVM::LLVMVoidType::get(rw.getContext()), {ptr});
     make<mlir::LLVM::CallOp>(
-        rw, loc, fnType,
-        mlir::ValueRange{fn, bytesAfter(rw, loc, slot, 8)});
+        rw, loc, fnType, mlir::ValueRange{fn, bytesAfter(rw, loc, slot, 8)});
     rw.eraseOp(op);
     return mlir::success();
   }
@@ -2488,9 +2487,9 @@ static LogicalResult addBoxEntries(mlir::ModuleOp module) {
     b.setInsertionPointToEnd(module.getBody());
     auto fnType = mlir::LLVM::LLVMFunctionType::get(
         mlir::LLVM::LLVMVoidType::get(module.getContext()), {ptr});
-    auto none = make<mlir::LLVM::LLVMFuncOp>(b, module.getLoc(), kBoxNoDrop,
-                                             fnType,
-                                             mlir::LLVM::Linkage::LinkonceODR);
+    auto none =
+        make<mlir::LLVM::LLVMFuncOp>(b, module.getLoc(), kBoxNoDrop, fnType,
+                                     mlir::LLVM::Linkage::LinkonceODR);
     b.setInsertionPointToStart(none.addEntryBlock(b));
     make<mlir::LLVM::ReturnOp>(b, module.getLoc(), mlir::ValueRange{});
   }
@@ -2523,9 +2522,9 @@ static LogicalResult addBoxEntries(mlir::ModuleOp module) {
       for (Type a : ft.getInputs().drop_front(n))
         inputs.push_back(a);
       b.setInsertionPointToEnd(module.getBody());
-      auto entry = make<mlir::func::FuncOp>(
-          b, loc, (g.getSymName() + "$" + k).str(),
-          b.getFunctionType(inputs, ft.getResults()));
+      auto entry =
+          make<mlir::func::FuncOp>(b, loc, (g.getSymName() + "$" + k).str(),
+                                   b.getFunctionType(inputs, ft.getResults()));
       entry.setPrivate();
       mlir::Block *body = entry.addEntryBlock();
       b.setInsertionPointToStart(body);
@@ -2817,24 +2816,23 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       [&](mlir::Operation *op) { return types.isLegal(op); });
 
   mlir::RewritePatternSet patterns(ctx);
-  patterns
-      .add<ConstantLowering, ArithLowering<AddOp, Arith::Add>,
-           ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
-           ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
-           ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
-           ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
-           ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>,
-           BitLowering<CtzOp>, BitLowering<PopcountOp>, BitLowering<BSwapOp>,
-           RotateLowering<RotlOp>, RotateLowering<RotrOp>, ConvertLowering,
-           CmpLowering, ToIndexLowering, FromIndexLowering, LenLowering,
-           LoadLowering, StoreLowering, SliceLowering, EmptyLowering,
-           ErasedLowering, RegionLowering, CopyLowering, ViewLowering,
-           AtAddressLowering, AddressLowering, AbortLowering,
-           ConstArrayLowering, EmbedLowering, ForeignLowering, RecMakeLowering,
-           RecTagLowering, RecPayloadLowering, FunctionConstantLowering,
-           CallIndirectLowering, BoxPackLowering, BoxCallLowering,
-           BoxDropLowering,
-           BoxHoldsLowering, BoxUnpackLowering, BoxEmptyLowering>(types, ctx);
+  patterns.add<
+      ConstantLowering, ArithLowering<AddOp, Arith::Add>,
+      ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
+      ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
+      ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
+      ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
+      ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>, BitLowering<CtzOp>,
+      BitLowering<PopcountOp>, BitLowering<BSwapOp>, RotateLowering<RotlOp>,
+      RotateLowering<RotrOp>, ConvertLowering, CmpLowering, ToIndexLowering,
+      FromIndexLowering, LenLowering, LoadLowering, StoreLowering,
+      SliceLowering, EmptyLowering, ErasedLowering, RegionLowering,
+      CopyLowering, ViewLowering, AtAddressLowering, AddressLowering,
+      AbortLowering, ConstArrayLowering, EmbedLowering, ForeignLowering,
+      RecMakeLowering, RecTagLowering, RecPayloadLowering,
+      FunctionConstantLowering, CallIndirectLowering, BoxPackLowering,
+      BoxCallLowering, BoxDropLowering, BoxHoldsLowering, BoxUnpackLowering,
+      BoxEmptyLowering>(types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,
