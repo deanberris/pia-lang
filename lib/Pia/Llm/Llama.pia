@@ -785,14 +785,20 @@ let rmsnorm_checked (y : borrowed inout mutable [f32]) (x : [f32]) (w : [f32]) :
   if check_bound y 1.0e5 1.0e5 then Ok () else Err ActivationOverflow
 
 (* Thin wrappers over Pia.Float.Attention that accept and return bounded_vec. *)
-let rope_b (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (pos : int{0..65535}) (head_size : int{2..65536}) : unit
+(* `scratch` is any buffer free until attention; the layer passes exp_buf.
+   When it holds head_size values, each angle's cosine and sine are
+   computed once, into it, for every head of q and k. *)
+let rope_b (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (scratch : borrowed inout mutable [f32]) (pos : int{0..65535}) (head_size : int{2..65536}) : unit
   requires is_even head_size
   requires 0 < len q && len q <= 65536 && len q % head_size = 0
   requires 0 < len k && len k <= 65536 && len k % head_size = 0
   requires bounded_vec q 1.0e11 && bounded_vec k 1.0e11
   ensures bounded_vec q 2.1e11 && bounded_vec k 2.1e11
   with bounded_vec
-= Pia.Float.Attention.rope q k pos head_size 1.0e11 1.0e11
+= if head_size <= len scratch && len scratch <= 65536 then
+    Pia.Float.Attention.rope_t q k scratch pos head_size 1.0e11 1.0e11
+  else
+    Pia.Float.Attention.rope q k pos head_size 1.0e11 1.0e11
 
 let kv_store_b (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : int{1..65536}) (b : real) : unit
   requires 0 < len vec && len vec <= 65536 && pos < seq_len
@@ -846,7 +852,7 @@ let layer_forward (gpu : bool) (pos : usize) (seq_len : int{1..65536}) (n_heads 
     | Err _ -> true)
 = rmsnorm_checked xb x rms_att_l ?;
   matvec3_checked gpu q k v wq_l wk_l wv_l xb 1.0e5 1.0e11 1.0e11 ?;
-  rope_b q k pos head_size;
+  rope_b q k exp_buf pos head_size;
   kv_store_b kcache_l k pos seq_len 2.1e11;
   kv_store_tb vcache_l v pos seq_len 1.0e11;
   gqa_b xb scores probs exp_buf q kcache_l vcache_l pos seq_len n_heads n_kv_heads head_size;

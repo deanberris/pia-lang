@@ -9,6 +9,10 @@
      using Pia.Float.Trig.sin and cos; every output is finite and within
      2.01 * b + 1.0 of 0.
    - rope q k pos head_size bq bk: applies RoPE to query and key vectors.
+   - rope_t q k tab pos head_size bq bk: the same, with the same bounds,
+     computing each angle's cosine and sine once: an angle depends only on
+     pos and the coordinate within a head, so the head_size values go into
+     tab and every head of q and k reads them.
    - kv_store cache vec pos seq_len b: stores vec into slice pos of a
      bounded [seq_len * kv_dim] cache, preserving finiteness and magnitude
      bound b across the cache.
@@ -52,6 +56,18 @@ interface Attention = sig
     requires 2 <= head_size && head_size <= 65536 && head_size % 2 = 0
     requires 0 < len q && len q <= 65536 && len q % head_size = 0
     requires 0 < len k && len k <= 65536 && len k % head_size = 0
+    requires pos < 65536 && 0.0 <= bq && bq <= 1.0e20 && 0.0 <= bk && bk <= 1.0e20
+    requires forall (i in 0..len q). finite q.[i] && Pia.Float.Error.near (to_real q.[i]) 0.0 bq
+    requires forall (i in 0..len k). finite k.[i] && Pia.Float.Error.near (to_real k.[i]) 0.0 bk
+    ensures forall (i in 0..len q). finite q.[i] && Pia.Float.Error.near (to_real q.[i]) 0.0 (2.01 * bq + 1.0)
+    ensures forall (i in 0..len k). finite k.[i] && Pia.Float.Error.near (to_real k.[i]) 0.0 (2.01 * bk + 1.0)
+
+  (** rope, with each angle's cosine and sine computed once into tab. *)
+  let rope_t : (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (tab : borrowed inout mutable [f32]) -> (pos : usize) -> (head_size : usize) -> (bq : real) -> (bk : real) -> unit
+    requires 2 <= head_size && head_size <= 65536 && head_size % 2 = 0
+    requires 0 < len q && len q <= 65536 && len q % head_size = 0
+    requires 0 < len k && len k <= 65536 && len k % head_size = 0
+    requires head_size <= len tab && len tab <= 65536
     requires pos < 65536 && 0.0 <= bq && bq <= 1.0e20 && 0.0 <= bk && bk <= 1.0e20
     requires forall (i in 0..len q). finite q.[i] && Pia.Float.Error.near (to_real q.[i]) 0.0 bq
     requires forall (i in 0..len k). finite k.[i] && Pia.Float.Error.near (to_real k.[i]) 0.0 bk
@@ -195,6 +211,54 @@ let rope_vec (vec : borrowed inout mutable [f32]) (pos : usize) (head_size : usi
 let rope (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (pos : usize) (head_size : usize) (bq : real) (bk : real) : unit
 = rope_vec q pos head_size bq;
   rope_vec k pos head_size bk
+
+let spec even_size (n : usize) : bool = n % 2 = 0
+
+(* The cosine and sine of each angle of one head at pos, in pairs:
+   tab.[2j] and tab.[2j + 1] for coordinate pair j. *)
+let rope_table (tab : borrowed inout mutable [f32]) (pos : int{0..65535}) (head_size : usize) : unit @allow(range_requires)
+  requires 2 <= head_size && head_size <= 65536 && even_size head_size && head_size <= len tab
+  ensures forall (i in 0..head_size). finite tab.[i] && -1.0 <= to_real tab.[i] && to_real tab.[i] <= 1.0
+= for p in 0..head_size / 2
+    invariant forall (j in 0..p + p). finite tab.[j] && -1.0 <= to_real tab.[j] && to_real tab.[j] <= 1.0
+  do
+    let i : usize = p + p in
+    let val = rope_angle pos i head_size in
+    tab.[i] <- trig_cos val;
+    tab.[i + 1] <- trig_sin val
+  done
+
+(* rope_pairs, reading each angle's cosine and sine from tab. *)
+let rope_pairs_t (vec : borrowed inout mutable [f32]) (pairs : usize) (tab : [f32]) (head_size : usize) (b : real) : unit @allow(range_requires)
+  requires pairs + pairs = len vec && len vec <= 65536
+  requires 2 <= head_size && head_size <= 65536 && even_size head_size && head_size <= len tab
+  requires forall (i in 0..head_size). finite tab.[i] && -1.0 <= to_real tab.[i] && to_real tab.[i] <= 1.0
+  requires 0.0 <= b && b <= 1.0e20
+  requires forall (i in 0..len vec). finite vec.[i] && Pia.Float.Error.near (to_real vec.[i]) 0.0 b
+  ensures forall (i in 0..len vec). finite vec.[i] && Pia.Float.Error.near (to_real vec.[i]) 0.0 (2.01 * b + 1.0)
+= let head_dim : mutable usize = 0 in
+  for p in 0..pairs
+    invariant head_dim < head_size && even_size head_dim
+    invariant forall (j in 0..p + p). finite vec.[j] && Pia.Float.Error.near (to_real vec.[j]) 0.0 (2.01 * b + 1.0)
+    invariant forall (j in p + p..len vec). finite vec.[j] && Pia.Float.Error.near (to_real vec.[j]) 0.0 b
+  do
+    let i : usize = p + p in
+    let fcr = tab.[head_dim] in
+    let fci = tab.[head_dim + 1] in
+    let v0 = vec.[i] in
+    let v1 = vec.[i + 1] in
+    vec.[i] <- rot_x v0 v1 fcr fci b;
+    vec.[i + 1] <- rot_y v0 v1 fcr fci b;
+    let next_hd : usize = head_dim + 2 in
+    if next_hd < head_size then head_dim <- next_hd else head_dim <- 0
+  done
+
+let rope_t (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (tab : borrowed inout mutable [f32]) (pos : usize) (head_size : usize) (bq : real) (bk : real) : unit
+= rope_table tab pos head_size;
+  even_len (len q) head_size;
+  rope_pairs_t q (len q / 2) tab head_size bq;
+  even_len (len k) head_size;
+  rope_pairs_t k (len k / 2) tab head_size bk
 
 (* --- KV cache store --- *)
 
