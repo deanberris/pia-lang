@@ -4,6 +4,8 @@
 
 #include "examples/llm/pia_stories.h"
 
+#include <stdlib.h>
+
 int32_t pia_stories_run(
     const uint8_t *model_file, uint64_t model_len, const uint8_t *tok_file,
     uint64_t tok_len, const uint8_t *prompt, uint64_t prompt_len,
@@ -41,9 +43,16 @@ int32_t pia_stories_run(
 
   uint64_t vocab_size = cfg[5];
   uint64_t n_prompt = 0;
+  // The tokenizer's hash index: twice the vocabulary keeps probes short.
+  uint64_t table_len = 2 * vocab_size;
+  uint32_t *table = (uint32_t *)malloc((table_len > 0 ? table_len : 1) *
+                                       sizeof(uint32_t));
+  if (!table)
+    return -7;
   rc = pia_tok_encode(tok_file, tok_len, vocab_size, prompt, prompt_len,
-                      p_start, p_len, p_stop, p_key, tok_buf, tok_buf_len,
-                      at_buf, at_buf_len, &n_prompt, 1);
+                      p_start, p_len, p_stop, p_key, table, table_len, tok_buf,
+                      tok_buf_len, at_buf, at_buf_len, &n_prompt, 1);
+  free(table);
   if (rc != 0)
     return rc;
 

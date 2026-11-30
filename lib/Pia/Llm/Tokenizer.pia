@@ -34,9 +34,10 @@
      map to an i32 in the same order (`key_of`), -0 and +0 to the same
      value, so the comparisons agree, and load refuses a NaN score. Until
      floats exist (ADR 0067, F1) that keeps the tokenizer integer-only.
-   - Lookups scan the vocabulary for the first plain piece with the bytes
-     asked for, where run.c binary-searches a sorted copy. They agree when
-     no two pieces have the same bytes, as in every sentencepiece model.
+   - Lookups search a hash index of the plain pieces (`index`) for the
+     lowest id with the bytes asked for, where run.c binary-searches a
+     sorted copy. They agree when no two pieces have the same bytes, as in
+     every sentencepiece model.
    - A pair merges only when both are plain pieces (ids from 259). run.c
      also tries <s> and the byte-fallback pieces by their text ("<s>",
      "<0x41>"), which sentencepiece never merges: no piece of a trained
@@ -83,11 +84,17 @@ interface Tokenizer = sig
       | Ok v -> v.count = count && usable s ps v
                 && (forall (j in 0 .. count). wf (len s) ps.[j])
       | Err _ -> true)
+  (** The index encode searches for pieces by their bytes, into table:
+      run.c binary-searches a sorted copy of the vocabulary instead. A
+      table of twice v.count slots or more holds every plain piece; a
+      smaller one only makes encode merge less, never wrongly. *)
+  let index : (s : [u8]) -> (ps : [piece]) -> (v : vocab) -> (table : borrowed inout mutable [u32]) -> unit
+    requires v.count <= len ps
   (** run.c's encode: the tokens of text into toks, <s> first when bos
       and </s> last when eos, and how many. Token i stands for vt from
       at.[i] to at.[i + 1], so the tokens tile the space and text, in
-      order. *)
-  let encode : (s : [u8]) -> (ps : [piece]) -> (v : vocab) -> (text : [u8]) -> (bos : bool) -> (eos : bool)
+      order. table is index's. *)
+  let encode : (s : [u8]) -> (ps : [piece]) -> (v : vocab) -> (table : [u32]) -> (text : [u8]) -> (bos : bool) -> (eos : bool)
     -> (toks : borrowed inout mutable [u32]) -> (at : borrowed inout mutable [usize]) -> usize
     requires usable s ps v
     requires len toks >= len text + 3 && len at >= len text + 4
@@ -113,7 +120,7 @@ interface Tokenizer = sig
     ensures forall (k in 0 .. pos). dst.[k] = old (dst.[k])
   (** The round trip: text encoded with <s>, then each token after <s>
       decoded after the one before it, is text again, in dst. *)
-  let round_trip : (s : [u8]) -> (ps : [piece]) -> (v : vocab) -> (text : [u8])
+  let round_trip : (s : [u8]) -> (ps : [piece]) -> (v : vocab) -> (table : [u32]) -> (text : [u8])
     -> (toks : borrowed inout mutable [u32]) -> (at : borrowed inout mutable [usize]) -> (dst : borrowed inout mutable [u8]) -> usize
     requires usable s ps v
     requires len toks >= len text + 3 && len at >= len text + 4 && len dst >= len text
@@ -235,19 +242,89 @@ let same_bytes (s : [u8]) (p : piece) (xs : [u8]) (xa : usize) (xn : usize) (ys 
     ok)
 
 (* The first plain piece spelled by the two runs of bytes, or v.count. *)
-let find (s : [u8]) (ps : [piece]) (v : vocab) (xs : [u8]) (xa : usize) (xn : usize) (ys : [u8]) (ya : usize) (yn : usize) : usize
+(* FNV-1a over a run of bytes, continuing from h: the hash of a piece's
+   bytes is the hash of any split of them into two runs. *)
+let fnv_step (h : u32) (b : u8) : u32 @overflow(wrap)
+= let x : u32 = h ^ b in
+  x * 16777619
+
+let fnv_run (h0 : u32) (xs : [u8]) (a : usize) (n : usize) : u32
+= let h : mutable u32 = h0 in
+  if a <= len xs && n <= len xs - a then (
+    for k in 0 .. n do h <- fnv_step h xs.[a + k] done)
+  else ();
+  h
+
+let fnv_basis : u32 = 2166136261
+
+(* The slot where the search for a piece with hash h starts. *)
+let slot_of (h : u32) (m : usize) : usize
+  requires 0 < m
+  ensures result < m
+= let hw : usize = h in
+  hw % m
+
+(* An index of the plain pieces by their bytes, for find: an open-addressed
+   table of id + 1, or 0 for an empty slot, each piece in the first empty
+   slot from its hash's, in order of id, so a search meets the lowest id
+   with given bytes first. Twice the vocabulary's size keeps the searches
+   short. A piece that finds no slot is left out, and only makes find miss
+   it; what find returns it checks against the piece's bytes. *)
+let index (s : [u8]) (ps : [piece]) (v : vocab) (table : borrowed inout mutable [u32]) : unit
+= let m : usize = len table in
+  for t in 0 .. m do table.[t] <- 0 done;
+  if m > 0 then (
+    for j in 259 .. v.count do
+      let p = ps.[j] in
+      if p.start <= p.stop && p.stop <= len s && j < 4294967295 then (
+        let h = fnv_run fnv_basis s p.start (p.stop - p.start) in
+        let at : mutable usize = slot_of h m in
+        let tries : mutable usize = 0 in
+        while tries < m
+          invariant at < m
+          decreases m - tries
+        do
+          if table.[at] = 0 then (
+            let id : u32 = j + 1 in
+            table.[at] <- id;
+            tries <- m)
+          else (
+            at <- (if at + 1 = m then 0 else at + 1);
+            tries <- tries + 1)
+        done)
+      else ()
+    done)
+  else ()
+
+(* The first plain piece spelled by the two runs of bytes, as table's
+   search meets it, or v.count. *)
+let find (s : [u8]) (ps : [piece]) (v : vocab) (table : [u32]) (xs : [u8]) (xa : usize) (xn : usize) (ys : [u8]) (ya : usize) (yn : usize) : usize
   requires v.count <= len ps
   ensures result = v.count || (259 <= result && result < v.count && spells s ps.[result] xs xa xn ys ya yn)
-= let hit : mutable usize = v.count in
-  let j : mutable usize = 259 in
-  while j < v.count && hit = v.count
-    invariant 259 <= j && (hit = v.count || (259 <= hit && hit < v.count && spells s ps.[hit] xs xa xn ys ya yn))
-    decreases v.count - j
-  do
-    if same_bytes s ps.[j] xs xa xn ys ya yn then hit <- j else ();
-    j <- j + 1
-  done;
-  hit
+= let m : usize = len table in
+  if m = 0 then v.count
+  else (
+    let h = fnv_run (fnv_run fnv_basis xs xa xn) ys ya yn in
+    let hit : mutable usize = v.count in
+    let at : mutable usize = slot_of h m in
+    let tries : mutable usize = 0 in
+    while tries < m
+      invariant at < m
+      invariant hit = v.count || (259 <= hit && hit < v.count && spells s ps.[hit] xs xa xn ys ya yn)
+      decreases m - tries
+    do
+      let e : u32 = table.[at] in
+      if e = 0 then tries <- m
+      else (
+        let j : usize = e - 1 in
+        if 259 <= j && j < v.count && same_bytes s ps.[j] xs xa xn ys ya yn then (
+          hit <- j;
+          tries <- m)
+        else (
+          at <- (if at + 1 = m then 0 else at + 1);
+          tries <- tries + 1))
+    done;
+    hit)
 
 (* The text encode reads: a space, the dummy prefix sentencepiece adds,
    then text. *)
@@ -349,7 +426,7 @@ let byte_run (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8])
 (* The tokens of text before any merge, after toks.[0 .. n] and at the
    positions of at: the space, then each group as its piece, or as its
    bytes when no piece spells it. *)
-let split (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8])
+let split (s : [u8]) (ps : [piece]) (v : vocab) (table : [u32]) (text : [u8])
     (toks : borrowed inout mutable [u32]) (at : borrowed inout mutable [usize]) (n0 : int{0..1}) : usize
   requires usable s ps v
   requires 0 < len text
@@ -378,7 +455,7 @@ let split (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8])
     decreases len text - c
   do
     let g = group text c in
-    let id = find s ps v text c g text 0 0 in
+    let id = find s ps v table text c g text 0 0 in
     if id < v.count then (
       covers_found s ps v text id c g;
       toks.[n] <- id;
@@ -445,7 +522,7 @@ let pair = type { idx : usize; id : u32 }
 let floor_key : i32 = -1343554297
 
 (* The plain piece that merging toks a and b spells, or v.count. *)
-let pair_merge (s : [u8]) (ps : [piece]) (v : vocab) (a : u32) (b : u32) : usize
+let pair_merge (s : [u8]) (ps : [piece]) (v : vocab) (table : [u32]) (a : u32) (b : u32) : usize
   requires v.count <= len ps
   ensures result = v.count || (result < v.count && 259 <= a && merges s ps v a b result)
   with merges
@@ -453,11 +530,11 @@ let pair_merge (s : [u8]) (ps : [piece]) (v : vocab) (a : u32) (b : u32) : usize
     let pa = ps.[a] in
     let pb = ps.[b] in
     if pa.start <= pa.stop && pa.stop <= len s && pb.start <= pb.stop && pb.stop <= len s then
-      find s ps v s pa.start (pa.stop - pa.start) s pb.start (pb.stop - pb.start)
+      find s ps v table s pa.start (pa.stop - pa.start) s pb.start (pb.stop - pb.start)
     else v.count)
   else v.count
 
-let best_pair (s : [u8]) (ps : [piece]) (v : vocab) (toks : [u32]) (first : usize) (n : usize) : pair
+let best_pair (s : [u8]) (ps : [piece]) (v : vocab) (table : [u32]) (toks : [u32]) (first : usize) (n : usize) : pair
   requires usable s ps v
   requires first <= n && n <= len toks
   ensures result.idx = n || (first <= result.idx && result.idx + 1 < n && 259 <= toks.[result.idx]
@@ -471,7 +548,7 @@ let best_pair (s : [u8]) (ps : [piece]) (v : vocab) (toks : [u32]) (first : usiz
       invariant best_i = n || (first <= best_i && best_i + 1 < n && 259 <= toks.[best_i]
                                && merges s ps v toks.[best_i] toks.[best_i + 1] best_id)
     do
-      let id = pair_merge s ps v toks.[i] toks.[i + 1] in
+      let id = pair_merge s ps v table toks.[i] toks.[i + 1] in
       if id < v.count && ps.[id].key > best then (
         best <- ps.[id].key;
         best_i <- i;
@@ -530,14 +607,14 @@ let merge_at (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8])
     and </s> last when eos, and the result is how many. at.[i] is where
     token i starts in the text with sentencepiece's dummy-prefix space in
     front (vt), and at.[i + 1] where it stops. *)
-let encode (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8]) (bos : bool) (eos : bool)
+let encode (s : [u8]) (ps : [piece]) (v : vocab) (table : [u32]) (text : [u8]) (bos : bool) (eos : bool)
     (toks : borrowed inout mutable [u32]) (at : borrowed inout mutable [usize]) : usize
 = let f : int{0..1} = if bos then 1 else 0 in
   at.[0] <- 0;
   if bos then (covers_special s ps v text 1 0; toks.[0] <- 1; at.[1] <- 0) else ();
   let n : mutable usize = f in
   if len text > 0 then (
-    n <- split s ps v text toks at f;
+    n <- split s ps v table text toks at f;
     let going : mutable bool = true in
     while going
       invariant f < n && n <= f + len text + 1
@@ -549,7 +626,7 @@ let encode (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8]) (bos : bool) (eos
       invariant bos ==> toks.[0] = 1
       decreases n + (if going then 1 else 0)
     do
-      let bp = best_pair s ps v toks f n in
+      let bp = best_pair s ps v table toks f n in
       if bp.idx = n then going <- false
       else (
         merge_at s ps v text toks at f n bp.idx bp.id (len text + 1);
@@ -698,9 +775,9 @@ let decode_step (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8]) (prev : u32)
 
 (** The round trip, run.c's encode with <s> and then its decode of each
     token after the first: text comes back, byte for byte, into dst. *)
-let round_trip (s : [u8]) (ps : [piece]) (v : vocab) (text : [u8])
+let round_trip (s : [u8]) (ps : [piece]) (v : vocab) (table : [u32]) (text : [u8])
     (toks : borrowed inout mutable [u32]) (at : borrowed inout mutable [usize]) (dst : borrowed inout mutable [u8]) : usize
-= let n = encode s ps v text true false toks at in
+= let n = encode s ps v table text true false toks at in
   if len text = 0 then 0
   else (
     let m : mutable usize = 0 in
