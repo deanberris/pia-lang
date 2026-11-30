@@ -34,6 +34,8 @@ The demo is a service that hosts a Pia REPL. A control plane sends it new defini
 
 It brings the REPL as a library with a C ABI and a Pia interface, with many isolated sessions in one program; theories of TCP streams and HTTP/2; a fast HTTP/2 server and client proved against them; TLS through BoringSSL, with contracts checked where Pia calls it; and a gRPC plugin that turns `.proto` files into Pia types, proved encoders and decoders, and service interfaces. QUIC and HTTP/3 follow if the same TLS binding covers them. [ADR 0081](adr/0081-release-0-2-0-gates.md) gives the gates.
 
+The same REPL also comes to the browser: a tutorial at `pia-lang.dev/learn/` whose examples prove and run in the page, over a new `wasm32` target ([ADR 0094](adr/0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md), proposed; [design](tutorial-site.md)).
+
 ## 0.3.0: a SQL DSL and a proved embedded database
 
 Data processing at the scale of a whole machine, with the storage engine proved.
@@ -62,7 +64,7 @@ The demo is the Pia front end compiling the standard library and every earlier d
 
 ## After 1.0
 
-A growing catalogue of theories (numerics, geometry, network protocols, storage, concurrency, graphs and more), each domain starting as trusted items and proved step by step; domain languages built as separate projects on metaprograms and `@lower`; Windows, Linux on arm64 and WebAssembly as targets; and a solver path that no longer needs Z3.
+A growing catalogue of theories (numerics, geometry, network protocols, storage, concurrency, graphs and more), each domain starting as trusted items and proved step by step; domain languages built as separate projects on metaprograms and `@lower`; Windows and Linux on arm64 as targets (WebAssembly comes with 0.2.0); and a solver path that no longer needs Z3.
 
 ## How the work is tracked
 
