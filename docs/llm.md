@@ -8,7 +8,8 @@ generates text. It is the model that release 0.1.0 is built around
 ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)).
 
 This page says what is proved, how it was checked against llama2.c, how to
-run it, and what is still to come.
+run it, on the CPU or with its matrix products on the GPU, and what is
+still to come.
 
 ## What is proved
 
@@ -97,10 +98,41 @@ bazel run //examples/llm:stories -- \
 
 Its options are those of llama2.c's `run`: `-t` for the temperature (0 is
 greedy), `-p` for top-p, `-n` for the number of steps and `-s` for the seed.
+`-g 1` runs the matrix-vector products on the GPU, which the next section
+describes.
 The C in [`examples/llm/main.c`](../examples/llm/main.c) only reads the
 files, allocates the buffers and prints the result. Loading, the forward
 pass, sampling and tokenizing are all in the proved Pia of
 [`examples/llm/stories.pia`](../examples/llm/stories.pia) and the library.
+
+## On the GPU
+
+`forward` and `generate` take a `gpu` flag. With it, every matrix-vector
+product of the model, which is the query, key, value and output projections,
+the three feed-forward products and the classifier, is
+[`Pia.Float.MatvecGpu`](library.md#numerics)'s: a spread placed on the GPU
+with one thread per output row ([placed spreads](placed.pia.md)). The rest
+of the pass stays on the CPU.
+
+The GPU does not compute what the CPU does. It may read a subnormal as
+zero, and it sums each row in order where the CPU's licensed kernel
+reorders. So the GPU product is proved from the GPU's own float model
+([verifier](verifier.md#floats-as-reals)), and its bound is a little wider
+than the CPU's. The engine does not depend on which one ran: after either
+product it checks the activations against the same bound, so everything
+proved above holds with `gpu` set. The trust report of a build that uses
+it lists the GPU's float model once, for the placed loop.
+
+A GPU that cannot run a product is an error, `GpuFailed`, and never a
+silent run on the CPU. On a target with no Metal, such as Linux, `gpu`
+always gives that error.
+
+`examples/llm:llama_gpu_diff_test` runs the differential test above with
+the flag set, on a Mac:
+
+```sh
+bazel test //examples/llm:llama_gpu_diff_test
+```
 
 ## What comes next
 
@@ -108,8 +140,5 @@ These are the rest of release 0.1.0, and none of them is built yet:
 
 - **A CPU benchmark.** Tokens per second against llama2.c's `run.c` on the
   same machine, with the vectorised kernels.
-- **Matrix products on the GPU.** The model's projections on an Apple GPU,
-  through SPIR-V and Metal, as the [terrain demo](gpu-demo.md) already does
-  for its spreads. These gate the release.
 - **A literate walkthrough** of the port, beside llama2.c's code, with the
   proof report and the trust report.

@@ -38,15 +38,20 @@ pia_library(
 
 # Llama 2 transformer inference engine (ADR 0067, M4): safetensors config
 # and weight loading, full forward pass, and autoregressive generation.
+# With `gpu` its matrix-vector products are Pia.Float.MatvecGpu's, so on
+# macOS it builds with Xcode's Metal toolchain (outside the sandbox) and
+# links //src/runtime/metal.
 pia_library(
     name = "llama",
     src = "Llama.pia",
+    tags = ["no-sandbox"],
     target_compatible_with = PIA_TARGETS,
     deps = [
         ":sample",
         "//lib/Pia/Float:attention",
         "//lib/Pia/Float:error",
         "//lib/Pia/Float:matvec",
+        "//lib/Pia/Float:matvec_gpu",
         "//lib/Pia/Float:nn",
         "//lib/Pia/Format:safetensors",
         "//lib/Pia/Text/Json:read",
