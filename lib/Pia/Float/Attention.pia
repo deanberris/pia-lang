@@ -12,10 +12,16 @@
    - kv_store cache vec pos seq_len b: stores vec into slice pos of a
      bounded [seq_len * kv_dim] cache, preserving finiteness and magnitude
      bound b across the cache.
+   - kv_store_t cache vec pos seq_len b: stores vec into column pos of a
+     [kv_dim * seq_len] cache, coordinate-major: element i at
+     i * seq_len + pos. The value cache is kept this way.
    - gqa_attention dst scores probs exp_buf q key_cache value_cache pos
      seq_len n_heads n_kv_heads head_size bq bk bv: computes grouped-query
      attention (kv_h = h / (n_heads / n_kv_heads)) over timesteps 0..pos
      using Pia.Float.Error.dot, Pia.Math.sqrt and Pia.Float.Nn.softmax.
+     key_cache is time-major, as kv_store writes it, and value_cache
+     coordinate-major, as kv_store_t writes it, so that both the scores and
+     the weighted sum of values are dot products over contiguous memory.
      Because softmax's weights lie in [0, 1] and sum to within 5 gamma n
      of 1, every output is proved finite and within 1.1 * bv + 1.0 of 0,
      independent of sequence length. *)
@@ -61,7 +67,18 @@ interface Attention = sig
     ensures forall (i in 0..len cache). finite cache.[i] && Pia.Float.Error.near (to_real cache.[i]) 0.0 b
     ensures forall (i in 0..len vec). to_bits cache.[pos * len vec + i] = to_bits vec.[i]
 
-  (** Multi-head / grouped-query attention over a KV cache up to pos. *)
+  (** Stores vec into column pos of a [len vec * seq_len] cache, element i
+      at i * seq_len + pos: the value cache's layout, which makes each
+      coordinate's values over time one contiguous run. *)
+  let kv_store_t : (cache : borrowed inout mutable [f32]) -> (vec : [f32]) -> (pos : usize) -> (seq_len : usize) -> (b : real) -> unit
+    requires 0 < len vec && len vec <= 65536 && pos < seq_len && seq_len <= 65536
+    requires seq_len * len vec = len cache && 0.0 <= b && b <= 1.0e20
+    requires forall (i in 0..len cache). finite cache.[i] && Pia.Float.Error.near (to_real cache.[i]) 0.0 b
+    requires forall (i in 0..len vec). finite vec.[i] && Pia.Float.Error.near (to_real vec.[i]) 0.0 b
+    ensures forall (i in 0..len cache). finite cache.[i] && Pia.Float.Error.near (to_real cache.[i]) 0.0 b
+
+  (** Multi-head / grouped-query attention over a KV cache up to pos: the
+      keys as kv_store writes them, the values as kv_store_t does. *)
   let gqa_attention : (dst : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (exp_buf : borrowed inout mutable [f32]) -> (q : [f32]) -> (key_cache : [f32]) -> (value_cache : [f32]) -> (pos : usize) -> (seq_len : usize) -> (n_heads : usize) -> (n_kv_heads : usize) -> (head_size : usize) -> (bq : real) -> (bk : real) -> (bv : real) -> unit
     requires 0 < n_kv_heads && n_kv_heads <= n_heads && n_heads % n_kv_heads = 0
     requires 2 <= head_size && head_size <= 65536
@@ -206,6 +223,19 @@ let kv_store (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) 
   let base : usize = pos * len vec in
   kv_copy cache vec base b
 
+(* Where element i of a vector goes in a coordinate-major cache. *)
+let kv_slot (i : usize) (pos : usize) (seq_len : int{1..65536}) (kv_dim : int{1..65536}) (cache_len : usize) : usize @allow(nonlinear_contract)
+  requires pos < seq_len && seq_len * kv_dim = cache_len && i < kv_dim
+  ensures result < cache_len
+= i * seq_len + pos
+
+let kv_store_t (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : usize) (b : real) : unit
+= for i in 0..len vec
+    invariant forall (j in 0..len cache). finite cache.[j] && Pia.Float.Error.near (to_real cache.[j]) 0.0 b
+  do
+    cache.[kv_slot i pos seq_len (len vec) (len cache)] <- vec.[i]
+  done
+
 (* --- Grouped-query attention --- *)
 
 (* Opaque layout predicates keep 64-bit products and divisions out of
@@ -292,6 +322,15 @@ let kv_index (t : usize) (pos : usize) (seq_len : usize) (kv_h : usize) (n_kv_he
 = let kv_dim : usize = n_kv_heads * head_size in
   t * kv_dim + kv_h * head_size
 
+(* Where coordinate coord of kv head kv_h starts in a coordinate-major
+   cache: its values for times 0..seq_len follow one another. *)
+let kv_column (kv_h : usize) (coord : usize) (seq_len : usize) (n_kv_heads : usize) (head_size : usize) (cache_len : usize) : usize
+  requires kv_layout seq_len n_kv_heads head_size cache_len
+  requires kv_h < n_kv_heads && coord < head_size
+  ensures result + seq_len <= cache_len
+  with kv_layout
+= (kv_h * head_size + coord) * seq_len
+
 let gqa_kv_mul (n_heads : usize) (n_kv_heads : usize) : usize
   requires gqa_layout n_heads n_kv_heads
   ensures gqa_mul_ok n_heads n_kv_heads result
@@ -355,27 +394,35 @@ let lemma weighted_bound (res : real) (exact : real) (dabs : real) (s : real) (b
   ensures Pia.Float.Error.near res 0.0 (1.1 * bv + 1.0)
 = ()
 
-(* Gathers one coordinate column of value_cache across 0..pos into buf and
-   computes its probability-weighted dot product via Pia.Float.Error.dot. *)
-let weighted_coord (buf : borrowed inout mutable [f32]) (probs : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (kv_h : usize) (n_kv_heads : usize) (head_size : int{2..65536}) (coord : usize) (bv : real) : f32
+(* The probability-weighted sum of one run of values, through
+   Pia.Float.Error.dot: since the weights are in [0, 1] and sum to about 1,
+   it is bounded by 1.1 * bv + 1.0 whatever the run's length. *)
+let weighted_run (probs : [f32]) (run : [f32]) (bv : real) : f32
+  requires len run = len probs && 0 < len probs && len probs <= 65536
+  requires 0.0 <= bv && bv <= 1.0e12
+  requires forall (t in 0..len probs). finite probs.[t] && 0.0 <= to_real probs.[t] && to_real probs.[t] <= 1.0
+  requires Pia.Float.Error.near (Pia.Float.Error.sum_r probs (len probs)) 1.0 (5.0 * Pia.Float.Error.gamma (real (len probs)))
+  requires forall (t in 0..len run). finite run.[t] && Pia.Float.Error.near (to_real run.[t]) 0.0 bv
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 (1.1 * bv + 1.0)
+= let res = Pia.Float.Error.dot probs run 1.0 bv bv in
+  dot_abs_le_sum probs run (len probs) bv;
+  weighted_bound (to_real res) (Pia.Float.Error.dot_r probs run (len probs)) (Pia.Float.Error.dot_abs probs run (len probs)) (Pia.Float.Error.sum_r probs (len probs)) bv (real (len probs));
+  res
+
+(* One coordinate's probability-weighted sum of values over 0..pos: its
+   values over time are one contiguous run of the coordinate-major value
+   cache, so this is weighted_run over that run. *)
+let weighted_coord (probs : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (kv_h : usize) (n_kv_heads : usize) (head_size : int{2..65536}) (coord : usize) (bv : real) : f32
   requires kv_layout seq_len n_kv_heads head_size (len value_cache)
-  requires pos < seq_len && len probs = pos + 1 && len buf = pos + 1
+  requires pos < seq_len && len probs = pos + 1
   requires kv_h < n_kv_heads && coord < head_size
   requires 0.0 <= bv && bv <= 1.0e12
   requires forall (t in 0..len probs). finite probs.[t] && 0.0 <= to_real probs.[t] && to_real probs.[t] <= 1.0
   requires Pia.Float.Error.near (Pia.Float.Error.sum_r probs (len probs)) 1.0 (5.0 * Pia.Float.Error.gamma (real (len probs)))
   requires forall (i in 0..len value_cache). finite value_cache.[i] && Pia.Float.Error.near (to_real value_cache.[i]) 0.0 bv
   ensures finite result && Pia.Float.Error.near (to_real result) 0.0 (1.1 * bv + 1.0)
-= for t in 0..len buf
-    invariant forall (j in 0..t). finite buf.[j] && Pia.Float.Error.near (to_real buf.[j]) 0.0 bv
-  do
-    let base : usize = kv_index t pos seq_len kv_h n_kv_heads head_size (len value_cache) in
-    buf.[t] <- value_cache.[base + coord]
-  done;
-  let res = Pia.Float.Error.dot probs buf 1.0 bv bv in
-  dot_abs_le_sum probs buf (len probs) bv;
-  weighted_bound (to_real res) (Pia.Float.Error.dot_r probs buf (len probs)) (Pia.Float.Error.dot_abs probs buf (len probs)) (Pia.Float.Error.sum_r probs (len probs)) bv (real (len probs));
-  res
+= let c0 : usize = kv_column kv_h coord seq_len n_kv_heads head_size (len value_cache) in
+  weighted_run probs (value_cache.[c0 .. c0 + len probs]) bv
 
 let attend_head (dst : borrowed inout mutable [f32]) (q_off : usize) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q_h : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (kv_h : usize) (n_kv_heads : usize) (head_size : int{2..65536}) (scale : f32) (bq : real) (bk : real) (bv : real) : unit @allow(nonlinear_contract)
   requires kv_layout seq_len n_kv_heads head_size (len key_cache)
@@ -400,7 +447,7 @@ let attend_head (dst : borrowed inout mutable [f32]) (q_off : usize) (scores : b
   for i in 0..len q_h
     invariant forall (j in 0..q_off + i). finite dst.[j] && Pia.Float.Error.near (to_real dst.[j]) 0.0 (1.1 * bv + 1.0)
   do
-    dst.[q_off + i] <- weighted_coord scores probs value_cache pos seq_len kv_h n_kv_heads head_size i bv
+    dst.[q_off + i] <- weighted_coord probs value_cache pos seq_len kv_h n_kv_heads head_size i bv
   done
 
 (* Linear outer head loop: uses opaque layout predicates and integer helpers. *)

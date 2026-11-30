@@ -49,6 +49,7 @@ A new issue gets a release and a priority when it is filed. An issue moves betwe
 - `@lower` (ADR 0065) steps 1 to 3: trusted and computed lowerings, and proved lowerings for integer `linalg.generic`. Steps 4 and 5 (`Pia.Linalg` and `@schedule`) and float `linalg.generic` moved to 0.2.0 (Dean, 2026-11-30).
 - `spread` with collectives (M12, [#13](https://github.com/deanberris/pia-lang/issues/13)) on the CPU.
 - Boxes of a concept (the ADR 0046 amendment), which Dean asked for before 0.1.0.
+- **Speed** (Dean, 2026-11-30): on Dean's M3, the `stories` command's CPU path generates within 3% of `run.c`'s tokens per second, built `-O3 -ffast-math`, for both `stories260K` and `stories15M`, with the same text, as `tools/llm/bench_stories.sh` measures it. This is reached by optimising on principle, never for the benchmark. piac optimises as hard as it can by default: MLIR folds, hoists and unrolls before LLVM, LLVM runs its full `-O3` pipeline, and a program's modules are optimised as one unit (ADR 0076, step 6). A cost model per target is 0.2.0 work.
 - The gates in section 1.
 
 **The 0.1.x series closes when the demos are complete:**

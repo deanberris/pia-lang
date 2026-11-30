@@ -172,10 +172,12 @@ int usage() {
          "       piac --emit=interface -o <dir> <file.pia>\n"
          "       piac --emit=lean [-o <Statements.lean>] <file.pia>\n"
          "       piac --emit=spirv -o <out.spv> <file.mlir>\n"
+         "       piac --link [--emit=asm] -o <out.o> [--target=<triple>] "
+         "[--cpu=<name>] [-O<n>] <module.bc>...\n"
          "       piac --emit=(obj|asm|llvm|core|msl) [-o <out>] "
          "[--target=<triple>] [--cpu=<name>] [-O<n>] [--lower=on|off]\n"
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
-         "[--report=<file>] <file.pia>\n"
+         "[--report=<file>] [--bitcode=<out.bc>] <file.pia>\n"
          "       Every mode but --emit=interface takes "
          "[--iface-path=<dir>]... [--embed-path=<dir>]... "
          "[--embed=<logical>=<path>]... [--advisories=<dir>]...\n";
@@ -1060,6 +1062,18 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     llvmModule->print(out, nullptr);
     return 0;
   }
+  // The bitcode `piac --link` optimises with the program's other modules is
+  // the unoptimised IR: inlining across modules comes before vectorising.
+  if (!options.bitcode.empty()) {
+    llvm::LLVMContext bitcodeCtx;
+    std::unique_ptr<llvm::Module> unoptimised = pia::codegen::translate(
+        module, bitcodeCtx, options, error, /*optimise=*/false);
+    if (!unoptimised ||
+        !pia::codegen::writeBitcode(*unoptimised, options.bitcode, error)) {
+      std::cerr << "piac: " << error << "\n";
+      return 1;
+    }
+  }
   if (!pia::codegen::emitObject(*llvmModule, options, out, error,
                                 mode == "--emit=asm")) {
     std::cerr << "piac: " << error << "\n";
@@ -1231,6 +1245,63 @@ int migrateMain(int argc, char **argv) {
   return failed ? 1 : 0;
 }
 
+#ifndef PIA_NO_MLIR
+// `piac --link -o <out.o> <a.bc> <b.bc> ...`: links the bitcode that
+// `--emit=obj --bitcode=` wrote for each of a program's Pia modules, and
+// optimises and compiles it as one unit (ADR 0076, step 6). It proves
+// nothing: each module was proved when it was compiled, and the
+// certificates and witness symbols it carries still check the link.
+int linkMain(int argc, char **argv) {
+  pia::codegen::Options options;
+  std::string output;
+  std::vector<std::string> inputs;
+  bool assembly = false;
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--link")
+      continue;
+    if (arg == "-o" && i + 1 < argc)
+      output = argv[++i];
+    else if (arg == "--emit=asm")
+      assembly = true;
+    else if (arg.rfind("--target=", 0) == 0)
+      options.triple = arg.substr(9);
+    else if (arg.rfind("--cpu=", 0) == 0)
+      options.cpu = arg.substr(6);
+    else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
+             arg[2] <= '3')
+      options.optLevel = arg[2] - '0';
+    else if (!arg.empty() && arg[0] == '-')
+      return usage();
+    else
+      inputs.push_back(arg);
+  }
+  if (output.empty() || inputs.empty())
+    return usage();
+  llvm::LLVMContext llvmCtx;
+  std::string error;
+  std::unique_ptr<llvm::Module> unit =
+      pia::codegen::linkBitcode(inputs, llvmCtx, options, error);
+  if (!unit) {
+    std::cerr << "piac: " << error << "\n";
+    return 1;
+  }
+  std::error_code ec;
+  llvm::raw_fd_ostream out(
+      output, ec, assembly ? llvm::sys::fs::OF_Text : llvm::sys::fs::OF_None);
+  if (ec) {
+    std::cerr << "piac: cannot write " << output << ": " << ec.message()
+              << "\n";
+    return 2;
+  }
+  if (!pia::codegen::emitObject(*unit, options, out, error, assembly)) {
+    std::cerr << "piac: " << error << "\n";
+    return 1;
+  }
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   // The command is the first argument that is not a flag.
   for (int i = 1; i < argc; ++i) {
@@ -1246,6 +1317,11 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; ++i)
     if (std::string_view(argv[i]) == "--version")
       return printVersion(argc, argv);
+#ifndef PIA_NO_MLIR
+  for (int i = 1; i < argc; ++i)
+    if (std::string_view(argv[i]) == "--link")
+      return linkMain(argc, argv);
+#endif
   std::string mode, file, output;
   std::string reportPath; // --report: where to write the goal report too
   std::vector<std::string> allowUnproved;
@@ -1305,6 +1381,12 @@ int main(int argc, char **argv) {
       if (arg.size() == 9)
         return usage();
       reportPath = arg.substr(9);
+#ifndef PIA_NO_MLIR
+    } else if (arg.rfind("--bitcode=", 0) == 0) {
+      if (arg.size() == 10)
+        return usage();
+      cg.bitcode = arg.substr(10);
+#endif
     } else if (arg == "-o" && i + 1 < argc)
       output = argv[++i];
 #ifndef PIA_NO_MLIR
@@ -1479,6 +1561,10 @@ int main(int argc, char **argv) {
   if (!reportPath.empty() && !codegen && !verify)
     return usage();
   if (mode == "--emit=obj" && output.empty()) return usage();
+#ifndef PIA_NO_MLIR
+  if (!cg.bitcode.empty() && mode != "--emit=obj")
+    return usage();
+#endif
   bool emitInterface = mode == "--emit=interface";
   if (emitInterface && (output.empty() || verify || contracts ||
                         !ifacePaths.empty()))

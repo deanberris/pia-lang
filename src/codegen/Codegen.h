@@ -44,12 +44,17 @@ struct Options {
   std::string triple = kAppleSiliconTriple;
   std::string cpu = kAppleSiliconCpu;
 #endif
-  unsigned optLevel = 2;
+  // LLVM's full -O3 pipeline, vectorisers included, by default (Dean,
+  // 2026-11-30): Pia is held to C's speed.
+  unsigned optLevel = 3;
   // Witness symbols (docs/abi.md, Layer 1): one byte each, defined for
   // every interface the module provides and referenced for every interface
   // it imports, so a link or load against a module whose interface hash
   // differs fails with an undefined `pia$w$...` symbol.
   std::vector<std::string> providedWitnesses, requiredWitnesses;
+  // With --emit=obj, also write the module's unoptimised LLVM bitcode here,
+  // for `piac --link` (ADR 0076, step 6). Empty writes none.
+  std::string bitcode;
   // The object's certificate (src/cert/Certificate.h), encoded, put in the
   // target's certificate section. Empty writes none.
   std::string certificate;
@@ -83,12 +88,27 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module,
                                 bool exportsOnly = false);
 
-// Translates to LLVM IR for the target and optimises it. Returns null and
-// sets `error` on failure.
-std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
-                                        llvm::LLVMContext &llvmCtx,
-                                        const Options &options,
-                                        std::string &error);
+// Translates to LLVM IR for the target and, with `optimise`, optimises
+// it. Returns null and sets `error` on failure.
+std::unique_ptr<llvm::Module>
+translate(mlir::ModuleOp module, llvm::LLVMContext &llvmCtx,
+          const Options &options, std::string &error, bool optimise = true);
+
+// Writes the module's LLVM bitcode to `path`, for linkBitcode. Returns
+// false and sets `error` on failure.
+bool writeBitcode(const llvm::Module &module, const std::string &path,
+                  std::string &error);
+
+// Links the bitcode of a program's Pia modules into one module and
+// optimises it as one unit (ADR 0076, step 6): LLVM inlines and vectorises
+// across module boundaries. A Pia link symbol (`__pia$...`) is internal to
+// the unit, since only Pia modules call it and all of them are here; a C
+// entry point and a witness symbol stay external. Returns null and sets
+// `error` on failure.
+std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
+                                          llvm::LLVMContext &llvmCtx,
+                                          const Options &options,
+                                          std::string &error);
 
 // Writes an object file, or assembly. Returns false and sets `error` on
 // failure.

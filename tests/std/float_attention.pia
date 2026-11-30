@@ -12,5 +12,6 @@
 // IFACE: let rope_vec :
 // IFACE: let rope :
 // IFACE: let kv_store :
+// IFACE: let kv_store_t :
 // IFACE: let gqa_attention :
 *)
