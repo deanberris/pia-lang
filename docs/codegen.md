@@ -66,7 +66,7 @@ Each `pia.add`, `sub`, `mul`, `div` and `rem` is computed at one width. That wid
 
 | Mode | Lowering |
 | --- | --- |
-| `proof` | nothing: the verifier proved the value fits, so the result is truncated |
+| `proof` | nothing: the verifier proved the value fits, so the result is truncated. An `add`, `sub`, `mul` or `shl` is marked `nsw` at a signed width and `nuw` at an unsigned one, since the proof says it cannot wrap there, which lets LLVM widen induction variables and fold address arithmetic (#644). A build that accepts unproved goals with `--allow-unproved` gets neither flag, and no `noalias`, since the accepted goal may be the one the flag rests on |
 | `saturate` | clamp to `[lo, hi]` with `max` and `min`, then truncate |
 | `wrap` | truncate when the type covers a whole machine integer, as `u8` and `i32` do. Otherwise `lo + ((x - lo) mod size)` |
 | `trap` | `llvm.intr.trap` if the value is outside `[lo, hi]` |
@@ -79,7 +79,7 @@ LLVM recognises the widen-clamp-truncate pattern, so `add_px` on `u8` with `@ove
 
 ### Vectorisation
 
-Pia relies on LLVM's loop vectoriser (ADR 0013) and gives it loops with nothing in the way: the proof has already removed every bounds and overflow check, so a proved loop body is plain arithmetic on loads and stores, and slices passed to a function do not alias (ADR 0042). An elementwise loop therefore vectorises as written and stays strict IEEE, because each element is still rounded once: clamp-and-scale in `tests/codegen/vectorise.pia` becomes `fcmgt.4s`, `bsl.16b` and `fmul.4s` on an M1 and `vminps` and `vmulps` on `ymm` registers on x86-64-v3, and its `u8` version `umin.16b` and `vpminub`. `vectorise_test.c` checks both against C bit for bit at lengths around every vector width. A float reduction, such as a dot product, is the exception: its sum must be reordered to use lanes, which strict IEEE forbids, so it vectorises only under `@fp(reassoc)` (`tests/codegen/fp_licence.pia`, above).
+Pia relies on LLVM's loop vectoriser (ADR 0013) and gives it loops with nothing in the way: the proof has already removed every bounds and overflow check, so a proved loop body is plain arithmetic on loads and stores, and a buffer a function may write shares no storage with any other buffer argument, which every call proves (#644). Codegen marks each such parameter of scalars `noalias`, so LLVM vectorises the loop with no run-time check that the buffers overlap (`tests/codegen/noalias.pia`). An elementwise loop therefore vectorises as written and stays strict IEEE, because each element is still rounded once: clamp-and-scale in `tests/codegen/vectorise.pia` becomes `fcmgt.4s`, `bsl.16b` and `fmul.4s` on an M1 and `vminps` and `vmulps` on `ymm` registers on x86-64-v3, and its `u8` version `umin.16b` and `vpminub`. `vectorise_test.c` checks both against C bit for bit at lengths around every vector width. A float reduction, such as a dot product, is the exception: its sum must be reordered to use lanes, which strict IEEE forbids, so it vectorises only under `@fp(reassoc)` (`tests/codegen/fp_licence.pia`, above).
 
 ## Atomics
 
@@ -105,6 +105,8 @@ Each Pia function `f` becomes an internal function. Only the functions a module 
 | `[T]` | `const T *data, uint64_t len` (or `T *` when it is written) |
 | `[T; n]` | `const T *data` (or `T *`) |
 
+A C caller makes the same promise a Pia caller proves (#644): a buffer the function may write overlaps no other buffer it is passed, so `T *` is `T *restrict` in effect. Passing one buffer as both is undefined, as it is for `restrict` in C.
+
 A record parameter is passed as its fields, in declaration order, so `blend (p : pixel) (q : pixel) : pixel` takes eight `uint8_t` arguments. A record result is written through a pointer to a C struct of its fields, which is the last argument; a record that flattens to one scalar, such as a one-field record or a distinct type (ADR 0064), returns that scalar instead. Each field sits at its natural C offset, aligned to its own size:
 
 ```c
@@ -129,7 +131,7 @@ uint8_t apply(uint8_t (*h)(uint8_t), uint8_t y);
 uint8_t (*get(uint8_t k))(uint8_t);
 ```
 
-C passes `NULL` or an address a Pia function returned; a C function's address is a reference C vouches for, which comes with ADR 0071's step 3. A buffer of them keeps one buffer per field, tags and addresses.
+C passes `NULL` or an address a Pia function returned, or one of its own functions' addresses, which C vouches for (ADR 0071, step 3). An `extern` takes and returns one the same way ([foreign functions](#foreign-functions)). A buffer of them keeps one buffer per field, tags and addresses.
 
 A buffer of slices is passed the same way, as the buffer of its elements' addresses and the buffer of their lengths, which shares the first's count (tests/codegen/slice_buffers_run.pia, run by slice_buffers_run_test.c):
 
@@ -172,6 +174,20 @@ let run_twice (x : u8) : u8 = if x < 50 then twice_c (step half) x else x
 ```
 
 Pia proves `half` against `step` where `step half` makes the reference, as everywhere. What C does with a reference is trusted: that C calls one Pia passes only as its arrow requires, and that one C passes in or returns meets its arrow. `--trust-report` lists each of these beside the foreign function's own contract. A foreign function cannot take a bare arrow, `(f : (x : i32) -> i32)`, since that parameter would make each call a specialisation and C holds the function itself; the error says to name the arrow as a type.
+
+A foreign function may also take or return an `option` of one, C's nullable function pointer: IRGen turns the tag and the reference into one address with `pia.to_one_address`, `NULL` for `None`, and the address C returns back into a tag with `pia.from_one_address` (tests/codegen/fn_c_refs.pia, run by fn_c_refs_test.c):
+
+```ocaml
+let option = let (t : type) => type | None | Some of t
+let step = type (x : u8) -> u8 requires x < 100 ensures result < 200
+
+let find_c (k : u8) : option step ensures true = extern "find_c"
+
+let run_found (k : u8) (x : u8) : u8 =
+  match find_c k with
+  | Some f -> if x < 100 then f x else x
+  | None -> 255
+```
 
 So that C can call any reference and Pia can call C's, a reference's integers narrower than 32 bits, and its bools, are 32 bits in its function type, extended as C extends them on both targets. A function whose own signature has narrower types is referenced through a thunk, `f$ref`, which narrows the arguments, calls `f`, and widens the result, and a call through a reference widens its arguments and narrows its result. LLVM inlines the thunk wherever the call is direct. tests/codegen/fn_c_refs.pia runs both directions against fn_c_refs_test.c.
 

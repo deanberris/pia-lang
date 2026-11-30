@@ -146,6 +146,16 @@ task 2 (many 1000000) done: usize = 1497312000
 
 `chunk` still verifies with the new `step`, and `many` relies only on `chunk`'s contract, which did not change. So `step` and `chunk` are swapped together between two calls of `chunk`. Every call of `chunk` ran wholly on the old code or wholly on the new, which is why the value is a multiple of 1000.
 
+### Boxes
+
+A box over a concept, such as `box Shape` ([tour](tour.md#boxes-over-concepts)), works in the REPL as in a compiled program, and its table follows the redefinition rules above ([ADR 0071](adr/0071-function-references.md#6a-tables-in-the-repl)). The session derives each table from the type, the concept and the functions that implement it, and keeps it out of reach of cells and metaprograms:
+
+- **A table's entry calls the implementation through its slot.** Redefining `area` for `square` with a body proved against its old contract changes the slot, not the table, so a task's live boxes call the new body from their next call on.
+- **An implementation that no longer meets the concept is refused.** The use check of `square` against `Shape` is one of the definitions proved again, and its failed goal is named `Shape<square>`.
+- **A concept does not change while a task's code names it.** Adding, removing or reordering a requirement lays out every table for the concept again, and the running code indexes the old layout, so the change waits for the task. With no task running, the concept changes and every table is made again.
+
+Boxes live only in tasks and cells, since state holds integers and bools. So a type whose layout changes waits for the tasks that use it, as any type does (see [Limits](#limits)), and no table of an old layout outlives its task.
+
 ### Metaprograms that change the environment
 
 The REPL gives metaprograms the environment as data, through `Pia.Live`: `listing ()` lists every definition, and `redefine x` turns the definitions in the syntax `x` into replacements ([metaprograms](meta.md#comments-and-literate-programs)). A metaprogram's changes take exactly the same path as a `:redef` cell, so nothing it does can install code that is not proved, and a definition a running task uses is swapped in only if it refines the old one:

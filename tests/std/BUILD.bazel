@@ -71,6 +71,7 @@ filegroup(
         "//lib/Pia/Text/Json:spec",
         "//lib/Pia/Text/Json:write",
         "//lib/Pia:fn",
+        "//lib/Pia:linalg",
         "//lib/Pia:math",
         "//lib/Pia:par",
         "//lib/Pia/Math:log",
@@ -92,6 +93,7 @@ lit_tests(
         "Inputs/ratio_errors.pia",
         "Inputs/time_errors.pia",
         "Inputs/time_overflow.pia",
+        "Inputs/simd_kernels.pia",
         "Inputs/simd_ops.pia",
         ":library_goals",
         "Inputs/test_gen_spec.pia",
@@ -131,6 +133,7 @@ lit_tests(
         "//lib/Pia/Core/Algo:SetSymmetric.pia",
         "//lib/Pia/Core/Algo:SetUnion.pia",
         "//lib/Pia:Fn.pia",
+        "//lib/Pia:Linalg.pia",
         "//lib/Pia:Math.pia",
         "//lib/Pia:Simd.pia",
         "//lib/Pia/Math:Log.pia",
@@ -653,39 +656,42 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
-# Pia.Simd's ops, lowered and as their Pia bodies (--lower=off), against
-# the scalar C loop bit for bit (ADR 0087, step 2). The importer's
-# interface path is a directory beside the object.
+# Pia.Simd's ops (ADR 0087, step 2) and M10's kernels written with them
+# (step 3), lowered and as their Pia bodies (--lower=off), against the
+# scalar C loop bit for bit. The importer's interface path is a directory
+# beside the object.
 [
     genrule(
-        name = "simd_ops" + suffix + "_obj",
+        name = "simd_" + name + suffix + "_obj",
         srcs = [
-            "Inputs/simd_ops.pia",
+            "Inputs/simd_" + name + ".pia",
             "//lib/Pia:Simd.pia",
         ],
-        outs = ["simd_ops" + suffix + ".o"],
-        cmd = ("d=$(@D)/simd_ops" + suffix + "_iface && mkdir -p $$d && " +
+        outs = ["simd_" + name + suffix + ".o"],
+        cmd = ("d=$(@D)/simd_" + name + suffix + "_iface && mkdir -p $$d && " +
                "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Simd.pia) && " +
                "$(location //tools/piac) --emit=obj " + flag + " --iface-path=$$d " + PIAC_TARGET_FLAGS +
-               " -o $@ $(location Inputs/simd_ops.pia)"),
+               " -o $@ $(location Inputs/simd_" + name + ".pia)"),
         target_compatible_with = PIA_TARGETS,
         tools = ["//tools/piac"],
     )
+    for name in ["ops", "kernels"]
     for suffix, flag in [("", ""), ("_body", "--lower=off")]
 ]
 
 [
     cc_test(
-        name = "simd" + suffix + "_run_test",
+        name = test + suffix + "_run_test",
         srcs = [
-            "simd_test.c",
-            ":simd_ops" + suffix + "_obj",
+            test + "_test.c",
+            ":simd_" + name + suffix + "_obj",
             "//lib/Pia:simd",
         ],
-        copts = ["-ffp-contract=off"],
+        copts = ["-ffp-contract=off"] + (["-DPIA_BODY"] if suffix else []),
         linkopts = ["-lm"],
         target_compatible_with = PIA_TARGETS,
     )
+    for name, test in [("ops", "simd"), ("kernels", "simd_kernels")]
     for suffix in ["", "_body"]
 ]
 

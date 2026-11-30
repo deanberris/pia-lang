@@ -728,18 +728,92 @@ def Pia_ClosureEnvOp : Pia_Op<"closure_env"> {
   }];
 }
 
-def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack", [Pure]> {
+def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack"> {
   let summary = "the closure at an address `closure_env` gave";
   let description = [{
     The body of the function a borrowed reference's code calls to read
     its closure (ADR 0071, section 4): the operand is the address, the
     results the closure's fields, loaded as `closure_env` stored them. The
-    verifier never looks inside: the function is a proxy.
+    verifier never looks inside: the function is a proxy. It is not pure,
+    since a lambda that writes what it captures stores its closure back.
   }];
   let arguments = (ins AnyType:$env);
   let results = (outs Variadic<AnyType>:$closure);
   let assemblyFormat = [{
     `(` $env `)` attr-dict `:` functional-type($env, $closure)
+  }];
+}
+
+def Pia_ReferenceEnvOp : Pia_Op<"reference_env"> {
+  let summary = "a stored function reference as a borrowed one's word";
+  let description = [{
+    A stored function reference passed for a borrowed one (ADR 0071,
+    section 4): the operand is the reference, the result its address as
+    the borrowed reference's second word, which `pia.env_reference` turns
+    back into the reference. The verifier knows nothing of the result.
+  }];
+  let arguments = (ins AnyType:$reference);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    `(` $reference `)` attr-dict `:` functional-type($reference, $result)
+  }];
+}
+
+def Pia_EnvReferenceOp : Pia_Op<"env_reference"> {
+  let summary = "the stored function reference `reference_env` gave";
+  let description = [{
+    In the code of a borrowed reference made from a stored one: the
+    operand is the word `pia.reference_env` made, the result the stored
+    reference, which the code calls through.
+  }];
+  let arguments = (ins AnyType:$env);
+  let results = (outs AnyType:$reference);
+  let assemblyFormat = [{
+    `(` $env `)` attr-dict `:` functional-type($env, $reference)
+  }];
+}
+
+def Pia_ToOneAddressOp : Pia_Op<"to_one_address", [Pure]> {
+  let summary = "an `option` of a function reference as one address";
+  let description = [{
+    An `option` of a function reference passed to C (ADR 0071, amendment
+    of 2026-11-28): the operands are its tag and its reference, the result
+    the reference when the tag is `some`, and C's `NULL` otherwise.
+  }];
+  let arguments = (ins AnyType:$tag, AnyType:$reference, I64Attr:$some);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    $tag `,` $reference `some` $some attr-dict `:` type($tag) `,`
+    type($reference) `->` type($result)
+  }];
+}
+
+def Pia_FromOneAddressOp : Pia_Op<"from_one_address", [Pure]> {
+  let summary = "an `option` of a function reference C gave, as its tag";
+  let description = [{
+    An `option` of a function reference C returned: the operand is the
+    address, the result the tag, `none` for `NULL` and `some` otherwise;
+    the reference is the address itself.
+  }];
+  let arguments = (ins AnyType:$reference, I64Attr:$some, I64Attr:$none);
+  let results = (outs AnyType:$tag);
+  let assemblyFormat = [{
+    $reference `some` $some `none` $none attr-dict `:` type($reference) `->`
+    type($tag)
+  }];
+}
+
+def Pia_ClosureStoreOp : Pia_Op<"closure_store"> {
+  let summary = "a closure stored back at an address `closure_env` gave";
+  let description = [{
+    The body of the function a borrowed reference's code calls after a
+    lambda that writes what it captures (ADR 0071, section 4): the
+    closure's fields are stored at the address in the words
+    `closure_env` used, so its maker reads the writes back after the call.
+  }];
+  let arguments = (ins AnyType:$env, Variadic<AnyType>:$closure);
+  let assemblyFormat = [{
+    `(` $env `,` $closure `)` attr-dict `:` type($env) `,` type($closure)
   }];
 }
 

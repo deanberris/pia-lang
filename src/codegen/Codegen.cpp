@@ -424,11 +424,17 @@ class CoreTypes : public mlir::TypeConverter {
       if (mlir::failed(convertTypes(t.getInputs(), inputs)) ||
           mlir::failed(convertTypes(t.getResults(), results)))
         return std::nullopt;
-      for (Type &u : inputs)
-        u = referenceWidth(u);
+      llvm::SmallVector<Type> wide;
+      for (Type u : inputs) {
+        wide.push_back(referenceWidth(u));
+        // A slice is its first element's address and its length.
+        if (auto m = mlir::dyn_cast<mlir::MemRefType>(u);
+            m && m.isDynamicDim(0))
+          wide.push_back(mlir::IntegerType::get(t.getContext(), 64));
+      }
       for (Type &u : results)
         u = referenceWidth(u);
-      return mlir::FunctionType::get(t.getContext(), inputs, results);
+      return mlir::FunctionType::get(t.getContext(), wide, results);
     });
     auto cast = [](OpBuilder &b, Type t, mlir::ValueRange in,
                    Location loc) -> Value {
@@ -597,8 +603,19 @@ struct FunctionConstantLowering
       mlir::Block *body = thunk.addEntryBlock();
       rw.setInsertionPointToStart(body);
       llvm::SmallVector<Value> args;
-      for (auto [a, t] : llvm::zip_equal(body->getArguments(), inputs))
+      unsigned k = 0;
+      for (Type t : inputs) {
+        Value a = body->getArgument(k++);
+        // A slice came as its address and its length.
+        if (auto m = mlir::dyn_cast<mlir::MemRefType>(t);
+            m && m.isDynamicDim(0)) {
+          Value n = make<mlir::arith::IndexCastOp>(rw, loc, rw.getIndexType(),
+                                                   body->getArgument(k++));
+          args.push_back(sliceAt(rw, loc, m, a, n));
+          continue;
+        }
         args.push_back(ownArg(rw, loc, a, t));
+      }
       auto call =
           make<mlir::func::CallOp>(rw, loc, op.getValue(), results, args);
       llvm::SmallVector<Value> rets;
@@ -623,9 +640,17 @@ struct CallIndirectLowering
     auto wide = mlir::cast<mlir::FunctionType>(adaptor.getCallee().getType());
     Location loc = op.getLoc();
     llvm::SmallVector<Value> args;
-    for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands()))
-      args.push_back(referenceArg(rw, loc, a, wide.getInput(i),
+    unsigned k = 0;
+    for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands())) {
+      args.push_back(referenceArg(rw, loc, a, wide.getInput(k++),
                                   isSignedValue(pia.getInput(i))));
+      // A slice passes its length after its address.
+      if (auto m = mlir::dyn_cast<mlir::MemRefType>(a.getType());
+          m && m.isDynamicDim(0))
+        args.push_back(make<mlir::arith::IndexCastOp>(
+            rw, loc, wide.getInput(k++),
+            make<mlir::memref::DimOp>(rw, loc, a, 0)));
+    }
     auto call =
         make<mlir::func::CallIndirectOp>(rw, loc, adaptor.getCallee(), args);
     llvm::SmallVector<Value> results;
@@ -649,6 +674,15 @@ struct ConstantLowering : mlir::OpConversionPattern<ConstantOp> {
     return mlir::success();
   }
 };
+
+constexpr llvm::StringLiteral kUnprovedAccepted = "pia.unproved_accepted";
+
+// Whether codegen may rely on the goals of `op`'s module: every one was
+// proved, none accepted by `--allow-unproved` (#644).
+static bool provedFacts(mlir::Operation *op) {
+  auto m = op->getParentOfType<mlir::ModuleOp>();
+  return m && !m->hasAttr(kUnprovedAccepted);
+}
 
 template <typename OpTy, Arith kind>
 struct ArithLowering : mlir::OpConversionPattern<OpTy> {
@@ -709,6 +743,23 @@ struct ArithLowering : mlir::OpConversionPattern<OpTy> {
                        : Value(make<mlir::arith::ShRUIOp>(rw, loc, a, b));
         break;
     }
+    // A proved result lies in the result type, which the computation
+    // width holds, so the operation cannot wrap there: `nsw` in a signed
+    // width and `nuw` in an unsigned one, which LLVM uses to widen
+    // induction variables and fold address arithmetic. Not when the build
+    // accepted unproved goals, since one of them may be this one.
+    if (mode == OverflowMode::proof &&
+        (kind == Arith::Add || kind == Arith::Sub || kind == Arith::Mul ||
+         kind == Arith::Shl) &&
+        provedFacts(op))
+      if (auto f = mlir::dyn_cast_or_null<
+              mlir::arith::ArithIntegerOverflowFlagsInterface>(
+              r.getDefiningOp()))
+        f->setAttr(f.getIntegerOverflowAttrName(),
+                   mlir::arith::IntegerOverflowFlagsAttr::get(
+                       rw.getContext(),
+                       c.isSigned ? mlir::arith::IntegerOverflowFlags::nsw
+                                  : mlir::arith::IntegerOverflowFlags::nuw));
     rw.replaceOp(op, finish(rw, loc, r, c, res, mode));
     return mlir::success();
   }
@@ -1325,10 +1376,45 @@ Value boxSlot(OpBuilder &b, Location loc, int64_t words) {
                                     static_cast<unsigned>(words * 8));
 }
 
-// A closure a borrowed reference points to (ADR 0071, section 4), in a
-// slot of its maker's frame: one 8-byte word per field, and for a buffer
-// its first element's address and, for a slice, its length after it.
-// `pia.closure_unpack` reads the words back in the same order.
+// A closure a borrowed reference points to (ADR 0071, section 4), as
+// 8-byte words: one per field, and for a buffer its first element's
+// address and, for a slice, its length after it. `pia.closure_unpack`
+// reads the words back in the same order. An empty result means a field
+// of a kind not built yet, reported on `op`.
+std::optional<llvm::SmallVector<Value>>
+closureWords(mlir::ConversionPatternRewriter &rw, mlir::Operation *op,
+             mlir::ValueRange closure) {
+  Location loc = op->getLoc();
+  auto i64 = rw.getI64Type();
+  llvm::SmallVector<Value> words;
+  for (Value v : closure) {
+    if (auto m = mlir::dyn_cast<mlir::MemRefType>(v.getType())) {
+      words.push_back(make<mlir::arith::IndexCastOp>(rw, loc, i64,
+                                                     firstAddress(rw, loc, v)));
+      if (m.isDynamicDim(0))
+        words.push_back(make<mlir::arith::IndexCastOp>(
+            rw, loc, i64, make<mlir::memref::DimOp>(rw, loc, v, 0)));
+      continue;
+    }
+    if (!mlir::isa<mlir::IntegerType, mlir::FloatType, mlir::IndexType>(
+            v.getType())) {
+      op->emitError() << "a borrowed reference to a lambda that captures a "
+                      << v.getType() << " is not built yet";
+      return std::nullopt;
+    }
+    words.push_back(v);
+  }
+  return words;
+}
+
+void storeWords(mlir::ConversionPatternRewriter &rw, Location loc, Value base,
+                llvm::ArrayRef<Value> words) {
+  for (auto [k, w] : llvm::enumerate(words))
+    make<mlir::LLVM::StoreOp>(rw, loc, w,
+                              bytesAfter(rw, loc, base, 8 * int64_t(k)));
+}
+
+// The closure in a slot of its maker's frame.
 struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
@@ -1339,21 +1425,10 @@ struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
     auto i64 = rw.getI64Type();
     if (!fn)
       return mlir::failure();
-    llvm::SmallVector<std::pair<Value, bool>> words; // value, is an index
-    for (Value v : adaptor.getClosure()) {
-      if (auto m = mlir::dyn_cast<mlir::MemRefType>(v.getType())) {
-        words.push_back({firstAddress(rw, loc, v), true});
-        if (m.isDynamicDim(0))
-          words.push_back({make<mlir::memref::DimOp>(rw, loc, v, 0), true});
-        continue;
-      }
-      if (!mlir::isa<mlir::IntegerType, mlir::FloatType, mlir::IndexType>(
-              v.getType()))
-        return op.emitError() << "a borrowed reference to a lambda that "
-                                 "captures a "
-                              << v.getType() << " is not built yet";
-      words.push_back({v, false});
-    }
+    std::optional<llvm::SmallVector<Value>> words =
+        closureWords(rw, op, adaptor.getClosure());
+    if (!words)
+      return mlir::failure();
     Value slot;
     {
       // At the function's entry, so that a loop makes one slot.
@@ -1363,18 +1438,125 @@ struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
       Value one =
           make<mlir::LLVM::ConstantOp>(rw, loc, i64, rw.getI64IntegerAttr(1));
       auto line = mlir::LLVM::LLVMArrayType::get(
-          i64, std::max<int64_t>(1, words.size()));
+          i64, std::max<int64_t>(1, words->size()));
       slot = make<mlir::LLVM::AllocaOp>(rw, loc, ptr, line, one, 8);
     }
-    for (auto [k, w] : llvm::enumerate(words)) {
-      Value v =
-          w.second
-              ? Value(make<mlir::arith::IndexCastOp>(rw, loc, i64, w.first))
-              : w.first;
-      make<mlir::LLVM::StoreOp>(rw, loc, v,
-                                bytesAfter(rw, loc, slot, 8 * int64_t(k)));
-    }
+    storeWords(rw, loc, slot, *words);
     rw.replaceOp(op, make<mlir::LLVM::PtrToIntOp>(rw, loc, i64, slot));
+    return mlir::success();
+  }
+};
+
+// A stored function reference as a borrowed reference's second word,
+// and back (ADR 0071, section 4): its address.
+struct ReferenceEnvLowering : mlir::OpConversionPattern<ReferenceEnvOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ReferenceEnvOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value v = make<mlir::UnrealizedConversionCastOp>(rw, op.getLoc(), ptr,
+                                                     adaptor.getReference())
+                  .getResult(0);
+    rw.replaceOp(
+        op, make<mlir::LLVM::PtrToIntOp>(rw, op.getLoc(), rw.getI64Type(), v));
+    return mlir::success();
+  }
+};
+
+struct EnvReferenceLowering : mlir::OpConversionPattern<EnvReferenceOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(EnvReferenceOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Type want = getTypeConverter()->convertType(op.getType());
+    if (!want || !mlir::isa<mlir::FunctionType>(want))
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value v =
+        make<mlir::LLVM::IntToPtrOp>(rw, op.getLoc(), ptr, adaptor.getEnv());
+    rw.replaceOp(
+        op, make<mlir::UnrealizedConversionCastOp>(rw, op.getLoc(), want, v)
+                .getResult(0));
+    return mlir::success();
+  }
+};
+
+// An `option` of a function reference at a C call (ADR 0071, amendment
+// of 2026-11-28): one address, `NULL` for the constructor without one.
+struct ToOneAddressLowering : mlir::OpConversionPattern<ToOneAddressOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ToOneAddressOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    Type want = getTypeConverter()->convertType(op.getType());
+    Value tag = adaptor.getTag();
+    auto tt = mlir::dyn_cast<mlir::IntegerType>(tag.getType());
+    if (!want || !tt)
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value ref = make<mlir::UnrealizedConversionCastOp>(rw, loc, ptr,
+                                                       adaptor.getReference())
+                    .getResult(0);
+    Value some = make<mlir::arith::ConstantOp>(
+        rw, loc, rw.getIntegerAttr(tt, op.getSome()));
+    Value is = make<mlir::arith::CmpIOp>(
+        rw, loc, mlir::arith::CmpIPredicate::eq, tag, some);
+    Value null = make<mlir::LLVM::ZeroOp>(rw, loc, ptr);
+    Value v = make<mlir::LLVM::SelectOp>(rw, loc, is, ref, null);
+    rw.replaceOp(
+        op,
+        make<mlir::UnrealizedConversionCastOp>(rw, loc, want, v).getResult(0));
+    return mlir::success();
+  }
+};
+
+struct FromOneAddressLowering : mlir::OpConversionPattern<FromOneAddressOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(FromOneAddressOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    auto tt = mlir::dyn_cast_or_null<mlir::IntegerType>(
+        getTypeConverter()->convertType(op.getType()));
+    if (!tt)
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value ref = make<mlir::UnrealizedConversionCastOp>(rw, loc, ptr,
+                                                       adaptor.getReference())
+                    .getResult(0);
+    Value null = make<mlir::LLVM::ZeroOp>(rw, loc, ptr);
+    Value isNull = make<mlir::LLVM::ICmpOp>(
+        rw, loc, mlir::LLVM::ICmpPredicate::eq, ref, null);
+    Value none = make<mlir::arith::ConstantOp>(
+        rw, loc, rw.getIntegerAttr(tt, op.getNone()));
+    Value some = make<mlir::arith::ConstantOp>(
+        rw, loc, rw.getIntegerAttr(tt, op.getSome()));
+    rw.replaceOp(op, make<mlir::arith::SelectOp>(rw, loc, isNull, none, some));
+    return mlir::success();
+  }
+};
+
+// A closure stored back where `pia.closure_env` put it, after a lambda
+// that writes what it captures.
+struct ClosureStoreLowering : mlir::OpConversionPattern<ClosureStoreOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ClosureStoreOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    Value env = adaptor.getEnv();
+    if (env.getType() != rw.getI64Type())
+      return mlir::failure();
+    std::optional<llvm::SmallVector<Value>> words =
+        closureWords(rw, op, adaptor.getClosure());
+    if (!words)
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    storeWords(rw, loc, make<mlir::LLVM::IntToPtrOp>(rw, loc, ptr, env),
+               *words);
+    rw.eraseOp(op);
     return mlir::success();
   }
 };
@@ -3317,24 +3499,25 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       [&](mlir::Operation *op) { return types.isLegal(op); });
 
   mlir::RewritePatternSet patterns(ctx);
-  patterns
-      .add<ConstantLowering, ArithLowering<AddOp, Arith::Add>,
-           ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
-           ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
-           ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
-           ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
-           ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>,
-           BitLowering<CtzOp>, BitLowering<PopcountOp>, BitLowering<BSwapOp>,
-           RotateLowering<RotlOp>, RotateLowering<RotrOp>, ConvertLowering,
-           CmpLowering, ToIndexLowering, FromIndexLowering, LenLowering,
-           LoadLowering, StoreLowering, SliceLowering, EmptyLowering,
-           ErasedLowering, RegionLowering, CopyLowering, ViewLowering,
-           AtAddressLowering, AddressLowering, AbortLowering,
-           ConstArrayLowering, EmbedLowering, ForeignLowering, RecMakeLowering,
-           RecTagLowering, RecPayloadLowering, FunctionConstantLowering,
-           CallIndirectLowering, ClosureEnvLowering, ClosureUnpackLowering,
-           BoxPackLowering, BoxCallLowering, BoxDropLowering, BoxHoldsLowering,
-           BoxUnpackLowering, BoxEmptyLowering, BoxGiveLowering>(types, ctx);
+  patterns.add<
+      ConstantLowering, ArithLowering<AddOp, Arith::Add>,
+      ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
+      ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
+      ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
+      ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
+      ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>, BitLowering<CtzOp>,
+      BitLowering<PopcountOp>, BitLowering<BSwapOp>, RotateLowering<RotlOp>,
+      RotateLowering<RotrOp>, ConvertLowering, CmpLowering, ToIndexLowering,
+      FromIndexLowering, LenLowering, LoadLowering, StoreLowering,
+      SliceLowering, EmptyLowering, ErasedLowering, RegionLowering,
+      CopyLowering, ViewLowering, AtAddressLowering, AddressLowering,
+      AbortLowering, ConstArrayLowering, EmbedLowering, ForeignLowering,
+      RecMakeLowering, RecTagLowering, RecPayloadLowering,
+      FunctionConstantLowering, CallIndirectLowering, ClosureEnvLowering,
+      ClosureUnpackLowering, ClosureStoreLowering, ReferenceEnvLowering,
+      EnvReferenceLowering, ToOneAddressLowering, FromOneAddressLowering,
+      BoxPackLowering, BoxCallLowering, BoxDropLowering, BoxHoldsLowering,
+      BoxUnpackLowering, BoxEmptyLowering, BoxGiveLowering>(types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,
@@ -3642,6 +3825,42 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
 
 }  // namespace
 
+void markUnprovedAccepted(mlir::ModuleOp module) {
+  module->setAttr(kUnprovedAccepted, mlir::UnitAttr::get(module.getContext()));
+}
+
+// `noalias` on the pointers of each buffer argument IRGen marked
+// `pia.apart` (#644): every call proved that it shares no storage with any
+// buffer the callee may write, which is what LLVM's `noalias` promises, so
+// loops over it need no runtime overlap checks. A memref of rank r is
+// 3 + 2r arguments in LLVM's dialect, the allocated and aligned pointers
+// first; anything else is one. A function whose arguments do not add up is
+// left alone.
+template <typename Apart>
+static void markNoAlias(mlir::ModuleOp module,
+                        const std::vector<std::pair<std::string, Apart>> &fns) {
+  for (const auto &[name, a] : fns) {
+    auto lf = module.lookupSymbol<mlir::LLVM::LLVMFuncOp>(name);
+    if (!lf)
+      continue;
+    llvm::SmallVector<unsigned> start;
+    unsigned at = 0;
+    for (Type t : a.type.getInputs()) {
+      start.push_back(at);
+      auto m = mlir::dyn_cast<mlir::MemRefType>(t);
+      at += m ? 3 + 2 * m.getRank() : 1;
+    }
+    if (at != lf.getNumArguments())
+      continue;
+    mlir::OpBuilder b(module.getContext());
+    for (unsigned i : a.args)
+      for (unsigned k : {start[i], start[i] + 1})
+        if (mlir::isa<mlir::LLVM::LLVMPointerType>(lf.getArgumentTypes()[k]))
+          lf.setArgAttr(k, mlir::LLVM::LLVMDialect::getNoAliasAttrName(),
+                        b.getUnitAttr());
+  }
+}
+
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
@@ -3653,6 +3872,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   bool lowered = takeLoweredMark(module);
 
   std::vector<Entry> entries;
+  struct Apart {
+    mlir::func::FuncOp f;
+    mlir::FunctionType type;
+    llvm::SmallVector<unsigned> args;
+  };
+  std::vector<Apart> apart;
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>())) {
     Entry e{f.getSymName().str(), cName(f.getSymName()), f.getFunctionType(),
             {}, false, f.getLoc()};
@@ -3708,6 +3933,21 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
       if (!e.resultErased[i]) seen.push_back(i);
     e.resultSigned = seen.size() == 1 &&
                      static_cast<bool>(f.getResultAttr(seen[0], kSigned));
+    // The buffers every call proved apart (#644), which become `noalias`
+    // once the function is in LLVM's dialect.
+    if (auto marks = f->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart")) {
+      // The number of parameters IRGen saw, then the buffers' indices:
+      // if the count changed, the indices may no longer name the buffers.
+      llvm::ArrayRef<int64_t> m = marks.asArrayRef();
+      llvm::SmallVector<unsigned> marked;
+      if (!m.empty() && m[0] == int64_t(f.getNumArguments()))
+        for (int64_t i : m.drop_front())
+          if (mlir::isa<mlir::MemRefType>(f.getArgumentTypes()[i]))
+            marked.push_back(unsigned(i));
+      if (!marked.empty() && !f.isExternal())
+        apart.push_back({f, f.getFunctionType(), std::move(marked)});
+      f->removeAttr("pia.apart");
+    }
     // Pia's own attributes have no meaning in LLVM IR. A C declaration's
     // are LLVM's: the extensions C expects (#55).
     if (f->hasAttr("pia.c")) {
@@ -3730,6 +3970,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
       }
       e.noC = true;
     }
+    // Where every function gets an entry, as in the REPL, one that returns
+    // a buffer, such as a box's `take`, has no C type yet; Pia code still
+    // calls it, by its internal name.
+    if (!exportsOnly && llvm::any_of(f.getFunctionType().getResults(),
+                                     llvm::IsaPred<mlir::MemRefType>))
+      e.noC = true;
     if (mlir::failed(mlir::SymbolTable::replaceAllSymbolUses(
             f, mlir::StringAttr::get(ctx, e.internal), module)))
       return mlir::failure();
@@ -3769,7 +4015,14 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
   pm.addPass(mlir::createConvertFuncToLLVMPass());
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
+  std::vector<std::pair<std::string, Apart>> apartByName;
+  for (Apart &a : apart)
+    apartByName.push_back({a.f.getSymName().str(), std::move(a)});
+  apart.clear();
   if (mlir::failed(pm.run(module))) return mlir::failure();
+  if (!module->hasAttr(kUnprovedAccepted))
+    markNoAlias(module, apartByName);
+  module->removeAttr(kUnprovedAccepted);
   defineBoxDescriptors(module);
 
   std::map<std::string, std::string> cNames;

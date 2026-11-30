@@ -120,7 +120,7 @@ Each step is a PR with lit tests in `tests/verify`, `tests/irgen` and `tests/cod
 3. **The C boundary.** References as parameters of `extern`s and `@abi(c)` exports, with a test of `qsort` over a Pia comparator and of C calling back into Pia, and the trust report's entries.
 4. **Borrowed closures**: two-word references to capturing lambdas, with ADR 0042's loan checks.
 5. **Boxes over concepts through tables** (the ADR 0046 amendment, steps 2 and 3): one link-once table per type and concept, `widen` storing a reference to it, calls and drops through it, and a box made in one module used in another.
-6. **Tables in the REPL**: tables as derived definitions, slot thunks, old tables kept for live boxes of an old layout, and the refusal of a concept change while boxes are alive.
+6. **Tables in the REPL**: tables as derived definitions, slot thunks, old tables kept for live boxes of an old layout, and the refusal of a concept change while boxes are alive. Built (2026-11-30): boxes run in the REPL, each table's entries call the implementations through their slots, an implementation that stops meeting the concept fails its use check, and a concept that a running task's code names is refused until the task ends. REPL state holds only integers and bools, so boxes live only in tasks and cells, and a type's layout change waits for the tasks using it, as ADR 0031 has any layout change do; old tables kept beside new ones wait until state can hold a box.
 
 ## Consequences
 

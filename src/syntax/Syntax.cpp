@@ -21,15 +21,45 @@ NodePtr makeNode(NodeKind kind, SourceLoc loc, std::string text) {
   return n;
 }
 
+Node::~Node() {
+  std::vector<NodePtr> doomed = std::move(kids);
+  for (NodePtr &c : comments)
+    doomed.push_back(std::move(c));
+  while (!doomed.empty()) {
+    NodePtr n = std::move(doomed.back());
+    doomed.pop_back();
+    if (!n)
+      continue;
+    for (NodePtr &k : n->kids)
+      doomed.push_back(std::move(k));
+    for (NodePtr &c : n->comments)
+      doomed.push_back(std::move(c));
+    // `n` goes now, with nothing left under it.
+  }
+}
+
 NodePtr clone(const Node &node) {
-  auto n = std::make_unique<Node>();
-  n->kind = node.kind;
-  n->text = node.text;
-  n->flags = node.flags;
-  n->loc = node.loc;
-  for (const NodePtr &kid : node.kids) n->kids.push_back(clone(*kid));
-  for (const NodePtr &c : node.comments) n->comments.push_back(clone(*c));
-  return n;
+  // Its own stack, like ~Node: each entry is a node to copy and the slot
+  // its copy goes in.
+  NodePtr root;
+  std::vector<std::pair<const Node *, NodePtr *>> todo{{&node, &root}};
+  while (!todo.empty()) {
+    auto [from, to] = todo.back();
+    todo.pop_back();
+    auto n = std::make_unique<Node>();
+    n->kind = from->kind;
+    n->text = from->text;
+    n->flags = from->flags;
+    n->loc = from->loc;
+    n->kids.resize(from->kids.size());
+    n->comments.resize(from->comments.size());
+    for (size_t i = 0; i < from->kids.size(); ++i)
+      todo.push_back({from->kids[i].get(), &n->kids[i]});
+    for (size_t i = 0; i < from->comments.size(); ++i)
+      todo.push_back({from->comments[i].get(), &n->comments[i]});
+    *to = std::move(n);
+  }
+  return root;
 }
 
 bool isConceptItem(const Node &item) {

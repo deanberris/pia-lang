@@ -2,6 +2,7 @@
 
 #include "syntax/Tolerance.h"
 
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -55,9 +56,11 @@ canonical(const std::vector<Token> &tokens, size_t first,
   return out + "\n";
 }
 
-void relocate(Node &n, SourceLoc at) {
-  n.loc = at;
-  for (NodePtr &k : n.kids) relocate(*k, at);
+void relocate(Node &root, SourceLoc at) {
+  preorder(root, [&](Node &n) {
+    n.loc = at;
+    return true;
+  });
 }
 
 // `a.b.c` as written: a Field chain on a Name.
@@ -89,16 +92,21 @@ std::string unalias(const std::string &d, const Imported &imp) {
 
 // The names a program binds anywhere: its items, parameters and pattern
 // variables, which an unqualified import must not shadow (ADR 0022).
-void bindersIn(const Node &n, std::set<std::string> &out) {
-  if (n.kind == N::Param || n.kind == N::PVar || n.kind == N::LetItem)
-    out.insert(n.text);
-  for (const NodePtr &k : n.kids) bindersIn(*k, out);
+void bindersIn(const Node &root, std::set<std::string> &out) {
+  preorder(root, [&](const Node &n) {
+    if (n.kind == N::Param || n.kind == N::PVar || n.kind == N::LetItem)
+      out.insert(n.text);
+    return true;
+  });
 }
 
-void collectCtors(const Node &n, const std::string &module,
+void collectCtors(const Node &root, const std::string &module,
                   std::set<std::string> &out) {
-  if (n.kind == N::Ctor) out.insert(module + "." + n.text);
-  for (const NodePtr &k : n.kids) collectCtors(*k, module, out);
+  preorder(root, [&](const Node &n) {
+    if (n.kind == N::Ctor)
+      out.insert(module + "." + n.text);
+    return true;
+  });
 }
 
 // `M.f` in the program becomes the Name `M.f` of the imported item.
@@ -108,109 +116,131 @@ void collectCtors(const Node &n, const std::string &module,
 // Pia.Core.Algo.Search is constrained by, or a constructor of another
 // module's type. Nothing else is renamed: the
 // importer's own unqualified names must not capture the definition's.
-void resolveDotted(Node &n, const Imported &imp) {
-  if (n.kind == N::Field)
-    if (auto d = dotted(n)) {
-      std::string name = unalias(*d, imp);
-      if (imp.items.count(name)) {
-        n.kind = N::Name;
-        n.text = name;
-        n.kids.clear();
-        return;
+void resolveDotted(Node &root, const Imported &imp) {
+  preorder(root, [&](Node &n) {
+    if (n.kind == N::Field)
+      if (auto d = dotted(n)) {
+        std::string name = unalias(*d, imp);
+        if (imp.items.count(name)) {
+          n.kind = N::Name;
+          n.text = name;
+          n.kids.clear();
+          return false;
+        }
+        // `M.C` is the constructor `C`, as in the program's own items: a
+        // contract copied from Pia.Text.Json.Lex names
+        // Pia.Text.Json.Spec.End.
+        if (imp.ctors.count(name)) {
+          n.kind = N::Name;
+          n.text = name.substr(name.rfind('.') + 1);
+          n.kids.clear();
+          return false;
+        }
       }
-      // `M.C` is the constructor `C`, as in the program's own items: a
-      // contract copied from Pia.Text.Json.Lex names Pia.Text.Json.Spec.End.
-      if (imp.ctors.count(name)) {
-        n.kind = N::Name;
-        n.text = name.substr(name.rfind('.') + 1);
-        n.kids.clear();
-        return;
-      }
-    }
-  for (NodePtr &k : n.kids) resolveDotted(*k, imp);
+    return true;
+  });
 }
 
-void rewrite(Node &n, const Imported &imp, Diagnostics &diags) {
-  if (n.kind == N::TypeName || n.kind == N::TypeInst ||
-      n.kind == N::SigInclude) {
-    n.text = unalias(n.text, imp);
-    if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end())
-      n.text = u->second;
-  }
-  if (n.kind == N::Name && n.flags.empty())
-    if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end()) {
-      n.text = u->second;
-      return;
+void rewrite(Node &root, const Imported &imp, Diagnostics &diags) {
+  preorder(root, [&](Node &n) {
+    if (n.kind == N::TypeName || n.kind == N::TypeInst ||
+        n.kind == N::SigInclude) {
+      n.text = unalias(n.text, imp);
+      if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end())
+        n.text = u->second;
     }
-  if (n.kind == N::Field) {
-    if (auto d = dotted(n)) {
-      *d = unalias(*d, imp);
-      if (imp.items.count(*d)) {
-        n.kind = N::Name;
-        n.text = *d;
-        n.kids.clear();
-        return;
+    if (n.kind == N::Name && n.flags.empty())
+      if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end()) {
+        n.text = u->second;
+        return false;
       }
-      // `M.C` is the constructor `C`, which is also in scope as `C`.
-      if (imp.ctors.count(*d)) {
-        n.kind = N::Name;
-        n.text = d->substr(d->rfind('.') + 1);
-        n.kids.clear();
-        return;
-      }
-      size_t dot = d->rfind('.');
-      std::string mod = d->substr(0, dot);
-      if (imp.modules.count(mod)) {
-        diags.error(n.loc, "the module '" + mod + "' has no '" +
-                               d->substr(dot + 1) +
-                               "' in the interfaces this file imports");
-        return;
+    if (n.kind == N::Field) {
+      if (auto d = dotted(n)) {
+        *d = unalias(*d, imp);
+        if (imp.items.count(*d)) {
+          n.kind = N::Name;
+          n.text = *d;
+          n.kids.clear();
+          return false;
+        }
+        // `M.C` is the constructor `C`, which is also in scope as `C`.
+        if (imp.ctors.count(*d)) {
+          n.kind = N::Name;
+          n.text = d->substr(d->rfind('.') + 1);
+          n.kids.clear();
+          return false;
+        }
+        size_t dot = d->rfind('.');
+        std::string mod = d->substr(0, dot);
+        if (imp.modules.count(mod)) {
+          diags.error(n.loc, "the module '" + mod + "' has no '" +
+                                 d->substr(dot + 1) +
+                                 "' in the interfaces this file imports");
+          return false;
+        }
       }
     }
-  }
-  for (NodePtr &k : n.kids) rewrite(*k, imp, diags);
+    return true;
+  });
 }
 
 // Names of the interface's own items, inside its contracts, are its
 // module's: `f` is `M.f`, unless a parameter of the item has that name.
 // The same for the types it shows, in types and contracts, except a
 // generic type's own parameters.
-void qualify(Node &n, const std::string &module,
+void qualify(Node &root, const std::string &module,
              const std::set<std::string> &members,
-             const std::set<std::string> &params,
-             const std::set<std::string> &typeParams = {}) {
-  // Inside a quoted `let theory` or `let model` in an exported metaprogram,
-  // the theory's/model's own members stay unqualified (ADR 0088, section 3).
-  if (n.kind == N::Theory || n.kind == N::Model) {
-    std::set<std::string> innerParams = params;
-    std::set<std::string> innerTypes = typeParams;
-    if (!n.text.empty()) {
-      innerParams.insert(n.text);
-      innerTypes.insert(n.text);
-    }
-    size_t start = n.kind == N::Model ? 1 : 0;
-    for (size_t i = start; i < n.kids.size(); ++i) {
-      if (!n.kids[i]->text.empty()) {
-        innerParams.insert(n.kids[i]->text);
-        innerTypes.insert(n.kids[i]->text);
+             const std::set<std::string> &rootParams,
+             const std::set<std::string> &rootTypeParams = {}) {
+  // Its own stack (#642). Each entry carries the names bound around it;
+  // `scopes` keeps the sets a theory or model adds alive.
+  struct Item {
+    Node *node;
+    const std::set<std::string> *params, *typeParams;
+  };
+  std::deque<std::set<std::string>> scopes;
+  std::vector<Item> todo{{&root, &rootParams, &rootTypeParams}};
+  while (!todo.empty()) {
+    Item it = todo.back();
+    todo.pop_back();
+    Node &n = *it.node;
+    const std::set<std::string> *params = it.params;
+    const std::set<std::string> *typeParams = it.typeParams;
+    // Inside a quoted `let theory` or `let model` in an exported
+    // metaprogram, the theory's/model's own members stay unqualified (ADR
+    // 0088, section 3).
+    if (n.kind == N::Theory || n.kind == N::Model) {
+      std::set<std::string> innerParams = *params;
+      std::set<std::string> innerTypes = *typeParams;
+      if (!n.text.empty()) {
+        innerParams.insert(n.text);
+        innerTypes.insert(n.text);
       }
+      size_t start = n.kind == N::Model ? 1 : 0;
+      for (size_t i = start; i < n.kids.size(); ++i) {
+        if (!n.kids[i]->text.empty()) {
+          innerParams.insert(n.kids[i]->text);
+          innerTypes.insert(n.kids[i]->text);
+        }
+      }
+      if (n.kind == N::Model && !n.kids.empty() && !n.kids[0]->text.empty()) {
+        innerParams.insert(n.kids[0]->text);
+        innerTypes.insert(n.kids[0]->text);
+      }
+      params = &scopes.emplace_back(std::move(innerParams));
+      typeParams = &scopes.emplace_back(std::move(innerTypes));
+    } else {
+      if (n.kind == N::Name && n.flags.empty() && members.count(n.text) &&
+          !params->count(n.text))
+        n.text = module + "." + n.text;
+      if ((n.kind == N::TypeName || n.kind == N::TypeInst ||
+           n.kind == N::SigInclude) &&
+          members.count(n.text) && !typeParams->count(n.text))
+        n.text = module + "." + n.text;
     }
-    if (n.kind == N::Model && !n.kids.empty() && !n.kids[0]->text.empty()) {
-      innerParams.insert(n.kids[0]->text);
-      innerTypes.insert(n.kids[0]->text);
-    }
-    for (NodePtr &k : n.kids)
-      qualify(*k, module, members, innerParams, innerTypes);
-    return;
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      todo.push_back({k->get(), params, typeParams});
   }
-  if (n.kind == N::Name && n.flags.empty() && members.count(n.text) &&
-      !params.count(n.text))
-    n.text = module + "." + n.text;
-  if ((n.kind == N::TypeName || n.kind == N::TypeInst ||
-       n.kind == N::SigInclude) &&
-      members.count(n.text) && !typeParams.count(n.text))
-    n.text = module + "." + n.text;
-  for (NodePtr &k : n.kids) qualify(*k, module, members, params, typeParams);
 }
 
 // `let t = type ...` or `let t = let (a : type) => type ...` as the type
@@ -329,10 +359,25 @@ NodePtr importedFunction(const Node &val, const std::string &module,
 
 // A node's kinds and texts, as a key: two signatures with the same shape
 // have the same type.
-std::string shape(const Node &n) {
-  std::string s = std::to_string(static_cast<int>(n.kind)) + ":" + n.text + "(";
-  for (const NodePtr &k : n.kids) s += shape(*k) + ",";
-  return s + ")";
+std::string shape(const Node &root) {
+  // Its own stack (#642); a null entry closes the node opened before it.
+  std::string s;
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node *n = todo.back();
+    todo.pop_back();
+    if (!n) {
+      s += ")";
+      if (todo.size() > 0)
+        s += ",";
+      continue;
+    }
+    s += std::to_string(static_cast<int>(n->kind)) + ":" + n->text + "(";
+    todo.push_back(nullptr);
+    for (auto k = n->kids.rbegin(); k != n->kids.rend(); ++k)
+      todo.push_back(k->get());
+  }
+  return s;
 }
 
 std::optional<std::string> readFile(const std::string &path) {
@@ -394,50 +439,71 @@ bool inlinedItem(const Node &item) {
 }
 
 // The names an item uses, as names and as types.
-void namesIn(const Node &n, std::set<std::string> &out,
-             const std::set<std::string> &bound = {}) {
-  if (n.kind == N::Theory || n.kind == N::Model) {
-    std::set<std::string> inner = bound;
-    if (!n.text.empty())
-      inner.insert(n.text);
-    size_t start = n.kind == N::Model ? 1 : 0;
-    for (size_t i = start; i < n.kids.size(); ++i)
-      if (!n.kids[i]->text.empty())
-        inner.insert(n.kids[i]->text);
-    if (n.kind == N::Model && !n.kids.empty() && !n.kids[0]->text.empty())
-      inner.insert(n.kids[0]->text);
-    for (const NodePtr &k : n.kids)
-      namesIn(*k, out, inner);
-    return;
+void namesIn(const Node &root, std::set<std::string> &out,
+             const std::set<std::string> &rootBound = {}) {
+  // Its own stack (#642), each entry with the names bound around it.
+  std::deque<std::set<std::string>> scopes;
+  std::vector<std::pair<const Node *, const std::set<std::string> *>> todo{
+      {&root, &rootBound}};
+  while (!todo.empty()) {
+    auto [np, bound] = todo.back();
+    todo.pop_back();
+    const Node &n = *np;
+    if (n.kind == N::Theory || n.kind == N::Model) {
+      std::set<std::string> inner = *bound;
+      if (!n.text.empty())
+        inner.insert(n.text);
+      size_t start = n.kind == N::Model ? 1 : 0;
+      for (size_t i = start; i < n.kids.size(); ++i)
+        if (!n.kids[i]->text.empty())
+          inner.insert(n.kids[i]->text);
+      if (n.kind == N::Model && !n.kids.empty() && !n.kids[0]->text.empty())
+        inner.insert(n.kids[0]->text);
+      bound = &scopes.emplace_back(std::move(inner));
+    } else if (((n.kind == N::Name && n.flags.empty()) ||
+                n.kind == N::TypeName || n.kind == N::TypeInst ||
+                n.kind == N::SigInclude) &&
+               !bound->count(n.text)) {
+      out.insert(n.text);
+    }
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      todo.push_back({k->get(), bound});
   }
-  if (((n.kind == N::Name && n.flags.empty()) || n.kind == N::TypeName ||
-       n.kind == N::TypeInst || n.kind == N::SigInclude) &&
-      !bound.count(n.text))
-    out.insert(n.text);
-  for (const NodePtr &k : n.kids)
-    namesIn(*k, out, bound);
 }
 
 // Whether two trees are the same but for locations and comments: an
 // exported definition and what its interface's text parses back to.
-bool sameShape(const Node &a, const Node &b) {
-  if (a.kind != b.kind || a.text != b.text || a.flags != b.flags) return false;
-  std::vector<const Node *> x, y;
-  for (const NodePtr &k : a.kids)
-    if (k->kind != N::Comment) x.push_back(k.get());
-  for (const NodePtr &k : b.kids)
-    if (k->kind != N::Comment) y.push_back(k.get());
-  if (x.size() != y.size()) return false;
-  for (size_t i = 0; i < x.size(); ++i)
-    if (!sameShape(*x[i], *y[i])) return false;
+bool sameShape(const Node &a0, const Node &b0) {
+  // Its own stack of pairs to compare (#642).
+  std::vector<std::pair<const Node *, const Node *>> todo{{&a0, &b0}};
+  while (!todo.empty()) {
+    auto [a, b] = todo.back();
+    todo.pop_back();
+    if (a->kind != b->kind || a->text != b->text || a->flags != b->flags)
+      return false;
+    std::vector<const Node *> x, y;
+    for (const NodePtr &k : a->kids)
+      if (k->kind != N::Comment)
+        x.push_back(k.get());
+    for (const NodePtr &k : b->kids)
+      if (k->kind != N::Comment)
+        y.push_back(k.get());
+    if (x.size() != y.size())
+      return false;
+    for (size_t i = x.size(); i-- > 0;)
+      todo.push_back({x[i], y[i]});
+  }
   return true;
 }
 
 // The first offset in `n`'s subtree: where its text begins, since a node's
 // own location may be its operator's.
-uint32_t firstOffset(const Node &n) {
-  uint32_t first = n.loc.offset;
-  for (const NodePtr &k : n.kids) first = std::min(first, firstOffset(*k));
+uint32_t firstOffset(const Node &root) {
+  uint32_t first = root.loc.offset;
+  preorder(root, [&](const Node &n) {
+    first = std::min(first, n.loc.offset);
+    return true;
+  });
   return first;
 }
 
@@ -1180,19 +1246,21 @@ bool sameParamTypes(const Node &item, const std::vector<const Node *> &doms) {
 }
 
 // The names a contract binds itself: quantifier binders and patterns.
-void contractBinders(const Node &n, std::set<std::string> &out) {
-  if (n.kind == N::Binder || n.kind == N::RangeBinder || n.kind == N::PVar)
-    out.insert(n.text);
-  for (const NodePtr &k : n.kids)
-    contractBinders(*k, out);
+void contractBinders(const Node &root, std::set<std::string> &out) {
+  preorder(root, [&](const Node &n) {
+    if (n.kind == N::Binder || n.kind == N::RangeBinder || n.kind == N::PVar)
+      out.insert(n.text);
+    return true;
+  });
 }
 
-void renameParams(Node &n, const std::map<std::string, std::string> &to) {
-  if (n.kind == N::Name && n.flags.empty())
-    if (auto it = to.find(n.text); it != to.end())
-      n.text = it->second;
-  for (NodePtr &k : n.kids)
-    renameParams(*k, to);
+void renameParams(Node &root, const std::map<std::string, std::string> &to) {
+  preorder(root, [&](Node &n) {
+    if (n.kind == N::Name && n.flags.empty())
+      if (auto it = to.find(n.text); it != to.end())
+        n.text = it->second;
+    return true;
+  });
 }
 
 struct Entry {
