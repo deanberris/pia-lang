@@ -5083,9 +5083,59 @@ class Gen {
 
   // `&&`, `||` and `==>` short-circuit in code, so they lower to `scf.if`.
   // In contracts, which have no effects, they are plain `arith` logic.
+  // Whether `e` is another link of a chain of the core builtin `name`
+  // (`and` or `or`), resolved as genApply would resolve it.
+  bool isLogicLink(const Node &e, const char *name) {
+    if (e.kind != NodeKind::Apply || e.kids.size() != 3)
+      return false;
+    const Node &f = *e.kids[0];
+    if (f.kind != NodeKind::Name || f.text != name)
+      return false;
+    if (f.flags == "prelude")
+      return true;
+    return f.flags.empty() && !lookup(f.text) && overloadSet(f.text).empty();
+  }
+
+  // A chain of `&&` or of `||` in a contract, generated as a list of its
+  // operands, left to right. Recursing once per link overflowed the stack
+  // on the conjunctions a litmus test expands to (tests/memory/sb.pia).
+  R genLogicChain(Location l, const std::string &op, const Node &lhsNode,
+                  const Node &rhsNode) {
+    const char *name = op == "&&" ? "and" : "or";
+    llvm::SmallVector<const Node *> operands;
+    llvm::SmallVector<const Node *> work{&rhsNode, &lhsNode};
+    while (!work.empty()) {
+      const Node *e = work.pop_back_val();
+      if (isLogicLink(*e, name)) {
+        work.push_back(e->kids[2].get());
+        work.push_back(e->kids[1].get());
+        continue;
+      }
+      operands.push_back(e);
+    }
+    Value v;
+    for (const Node *e : operands) {
+      R c = genExpr(*e, boolType());
+      if (!c)
+        return c;
+      if (!isBool(c->type))
+        return fail(*e, "'" + op + "' needs bool operands, found " +
+                            typeName(c->type));
+      if (!v)
+        v = c->value;
+      else if (op == "&&")
+        v = create<mlir::arith::AndIOp>(l, v, c->value);
+      else
+        v = create<mlir::arith::OrIOp>(l, v, c->value);
+    }
+    return TV{v, boolType()};
+  }
+
   R genLogic(const Node &n, const std::string &op, const Node &lhsNode,
              const Node &rhsNode) {
     Location l = loc(n);
+    if (contract_ && (op == "&&" || op == "||"))
+      return genLogicChain(l, op, lhsNode, rhsNode);
     R a = genExpr(lhsNode, boolType());
     if (!a) return a;
     if (!isBool(a->type))
