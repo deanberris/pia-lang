@@ -37,6 +37,7 @@ let card (v : viewport) (title : text) (body : text) : node
   ensures no_overlap (children result.root)
   ensures every (children result.root) (let (b) => b.height >= 44px)
   ensures fits title (box_of result "title")
+  ensures prefer 10 (width (box_of result "image") = 320px)
 ```
 
 The theory also holds the facts that are not geometry:
@@ -47,7 +48,7 @@ The theory also holds the facts that are not geometry:
 
 ### 2. Hard rules are proved, soft ones are preferences
 
-A layout has rules that must hold, and wishes ("the image is 320 px wide if there is room"). The wishes are `ensures` clauses marked `@prefer(w)`, with a weight `w`. That is an attribute, not a new keyword. The solver satisfies every unmarked clause and as much of the marked ones as it can, heaviest first, as Cassowary's strengths do.
+A layout has rules that must hold, and wishes ("the image is 320 px wide if there is room"). A wish is written with `prefer w p`, a spec function from `Pia.Ui` with a weight `w` and a claim `p`, inside an ordinary `ensures` (Dean, 2026-11-30). Nothing is added to the language. To the verifier `prefer w p` is simply true, so a wish never fails a proof; `Pia.Ui`'s metaprogram that extracts a component's constraints for the solver reads each `prefer` term as a soft constraint with its weight. The solver satisfies every other clause and as many of the `prefer` claims as it can, heaviest first, as Cassowary's strengths do.
 
 At compile time, piac proves the hard rules can be met **for every input the `requires` allow**: every viewport from 320 px up and every text width the font can produce. It does this the way Pia proves anything exists: the component has a body, the **fallback layout**, written in plain Pia, and piac proves that the body meets the hard contracts. A component whose rules contradict each other at some width fails to compile, with that width as the counterexample.
 
@@ -96,9 +97,7 @@ Writing boxes by hand is verbose, so components are written in a small language 
 
 1. **A 0.5.x demo after the SAT demo** (Dean, 2026-11-30). Section 4's solver requirements join ADR 0084's library gates for 0.5.0; the UI demo closes a later 0.5.x. The alternative was its own release after 0.5.
 
-## Questions for Dean
-
-1. How preferences are written: `@prefer(w)` on an `ensures` clause (recommended), or a library `prefer` term inside a contract.
+2. **Preferences are a library term, `prefer w p`, inside a contract** (Dean, 2026-11-30), not an attribute on the clause.
 
 ## Consequences
 
