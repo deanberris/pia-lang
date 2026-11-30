@@ -20,6 +20,12 @@
 
 #include "examples/llm/pia_stories.h"
 
+#ifdef __APPLE__
+// src/runtime/metal/metal_shim.h: where pia_gpu_run's time has gone.
+void pia_gpu_run_times(uint64_t *runs, uint64_t *bind_ns, uint64_t *encode_ns,
+                       uint64_t *wait_ns, uint64_t *back_ns);
+#endif
+
 enum { kTensorFields = 11, kMaxTensors = 4096 };
 
 static uint8_t *read_entire_file(const char *path, uint64_t *out_len) {
@@ -317,6 +323,19 @@ int main(int argc, char **argv) {
               "the weights\n",
               (unsigned long long)n_tokens, whole);
     }
+#ifdef __APPLE__
+    // Where the GPU's share of that went, from the Metal shim's counters.
+    if (gpu) {
+      uint64_t runs, bind, encode, wait, back;
+      pia_gpu_run_times(&runs, &bind, &encode, &wait, &back);
+      double per = (double)(runs ? runs : 1) * 1e6;
+      fprintf(stderr,
+              "gpu: %llu dispatches; a dispatch: bind %.3f ms, encode %.3f "
+              "ms, commit and wait %.3f ms, copy back %.3f ms\n",
+              (unsigned long long)runs, (double)bind / per,
+              (double)encode / per, (double)wait / per, (double)back / per);
+    }
+#endif
   }
 
   free(out_text);

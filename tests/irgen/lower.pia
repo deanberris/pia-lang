@@ -8,8 +8,8 @@
 
 (*
 // CHECK-LABEL: func.func @copy4(
-// CHECK-SAME: {pia.lower_name = "a"}
-// CHECK-SAME: {pia.lower_name = "b", pia.modifiers = "out mutable"}
+// CHECK-SAME: {pia.lower_access = {element = "u8", path = "a"}, pia.lower_name = "a"}
+// CHECK-SAME: {pia.lower_access = {element = "u8", path = "b"}, pia.lower_name = "b", pia.modifiers = "out mutable"}
 // CHECK-SAME: pia.lower = "memref.copy {{.}}a, {{.}}b : {{.}}a.type to {{.}}b.type\0A"
 // CHECK-SAME: pia.lower_at = "{{.*}}lower.pia:[[@LINE+4]]:3"
 // CHECK: pia.store

@@ -473,6 +473,17 @@ class CoreTypes : public mlir::TypeConverter {
     // addresses are 64 bits (ADR 0049).
     if (c && mlir::isa<mlir::FunctionType>(c))
       return mlir::IntegerType::get(t.getContext(), 64);
+    // A buffer of fixed arrays holds each array in its C layout, an LLVM
+    // struct of one LLVM array, so the buffer is one block of rows: its
+    // length counts arrays, as C's does, and an element is one load.
+    if (auto a = mlir::dyn_cast<ArrayType>(t)) {
+      Type e = element(a.getElementType());
+      if (!e)
+        return {};
+      return mlir::LLVM::LLVMStructType::getLiteral(
+          t.getContext(), {mlir::LLVM::LLVMArrayType::get(
+                              e, static_cast<unsigned>(a.getLength()))});
+    }
     return {};
   }
 
@@ -508,15 +519,28 @@ Value narrowValue(OpBuilder &b, Location loc, Value v, Type to) {
   return make<mlir::arith::TruncIOp>(b, loc, to, v);
 }
 
+// An element's size in bytes, as LLVM stores it: a power of two for a
+// scalar, and for a fixed array (a struct of one LLVM array), its length
+// times its element's.
+int64_t elementBytes(Type t) {
+  if (auto s = mlir::dyn_cast<mlir::LLVM::LLVMStructType>(t)) {
+    int64_t bytes = 0;
+    for (Type f : s.getBody()) {
+      auto a = mlir::dyn_cast<mlir::LLVM::LLVMArrayType>(f);
+      bytes += a ? a.getNumElements() * elementBytes(a.getElementType())
+                 : elementBytes(f);
+    }
+    return bytes;
+  }
+  unsigned bits = t.isIndex() ? 64 : t.getIntOrFloatBitWidth();
+  return llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
+}
+
 // The address of a buffer's first element, in bytes: its storage's
 // aligned pointer plus its offset.
 Value firstAddress(OpBuilder &b, Location loc, Value src) {
   auto type = mlir::cast<mlir::MemRefType>(src.getType());
-  // An element's size in bytes, as LLVM stores it: a power of two.
-  unsigned bits = type.getElementType().isIndex()
-                      ? 64
-                      : type.getElementType().getIntOrFloatBitWidth();
-  int64_t bytes = llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
+  int64_t bytes = elementBytes(type.getElementType());
   auto meta = make<mlir::memref::ExtractStridedMetadataOp>(b, loc, src);
   Value base = make<mlir::memref::ExtractAlignedPointerAsIndexOp>(b, loc, src);
   Value size = make<mlir::arith::ConstantIndexOp>(b, loc, bytes);
@@ -896,6 +920,14 @@ struct LenLowering : mlir::OpConversionPattern<LenOp> {
   }
 };
 
+// A pointer to a fixed array's first element, to load or store it whole.
+Value arrayPointer(OpBuilder &b, Location loc, Value array) {
+  auto ptr = mlir::LLVM::LLVMPointerType::get(b.getContext());
+  Value at = make<mlir::arith::IndexCastOp>(b, loc, b.getI64Type(),
+                                            firstAddress(b, loc, array));
+  return make<mlir::LLVM::IntToPtrOp>(b, loc, ptr, at);
+}
+
 struct LoadLowering : mlir::OpConversionPattern<LoadOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(
@@ -904,9 +936,21 @@ struct LoadLowering : mlir::OpConversionPattern<LoadOp> {
     Value load =
         make<mlir::memref::LoadOp>(rw, op.getLoc(), adaptor.getBuffer(),
                                    mlir::ValueRange{adaptor.getIndex()});
+    Type want = getTypeConverter()->convertType(op.getType());
+    // An array from a buffer of arrays is a value: a copy, on the stack,
+    // of the row.
+    if (mlir::isa<ArrayType>(op.getType())) {
+      auto m = mlir::dyn_cast_or_null<mlir::MemRefType>(want);
+      if (!m || !mlir::isa<mlir::LLVM::LLVMStructType>(load.getType()))
+        return mlir::failure();
+      Value row = make<mlir::memref::AllocaOp>(rw, op.getLoc(), m);
+      make<mlir::LLVM::StoreOp>(rw, op.getLoc(), load,
+                                arrayPointer(rw, op.getLoc(), row));
+      rw.replaceOp(op, row);
+      return mlir::success();
+    }
     // A function reference is held as its address (ADR 0071), and is a
     // function value again once read.
-    Type want = getTypeConverter()->convertType(op.getType());
     if (want && mlir::isa<mlir::FunctionType>(want)) {
       auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
       load = make<mlir::LLVM::IntToPtrOp>(rw, op.getLoc(), ptr, load);
@@ -929,7 +973,9 @@ struct ConstArrayLowering : mlir::OpConversionPattern<ConstArrayOp> {
     auto type = mlir::dyn_cast_or_null<mlir::MemRefType>(
         getTypeConverter()->convertType(op.getType()));
     if (!type) return mlir::failure();
-    auto elem = mlir::cast<mlir::IntegerType>(type.getElementType());
+    auto elem = mlir::dyn_cast<mlir::IntegerType>(type.getElementType());
+    if (!elem)
+      return op.emitError() << "a constant array holds integers for now";
     llvm::SmallVector<APInt> values;
     for (mlir::Attribute a : op.getValues())
       values.push_back(
@@ -1968,6 +2014,12 @@ struct StoreLowering : mlir::OpConversionPattern<StoreOp> {
       StoreOp op, OpAdaptor adaptor,
       mlir::ConversionPatternRewriter &rw) const override {
     Value v = adaptor.getValue();
+    // An array into a buffer of arrays: its row, read whole.
+    auto buffer = mlir::cast<mlir::MemRefType>(adaptor.getBuffer().getType());
+    if (mlir::isa<mlir::MemRefType>(v.getType()) &&
+        mlir::isa<mlir::LLVM::LLVMStructType>(buffer.getElementType()))
+      v = make<mlir::LLVM::LoadOp>(rw, op.getLoc(), buffer.getElementType(),
+                                   arrayPointer(rw, op.getLoc(), v));
     // A function reference is stored as its address (ADR 0071).
     if (mlir::isa<mlir::FunctionType>(v.getType())) {
       auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());

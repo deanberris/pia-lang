@@ -127,6 +127,13 @@ void pia_gpu_warm_stats(uint64_t *warmed);
 void pia_gpu_run_stats(uint64_t *wrapped, uint64_t *copied,
                        uint64_t *copied_bytes);
 
+// Where the time of pia_gpu_run's dispatches has gone since the program
+// started, in nanoseconds: binding the buffers (wrapping or copying in),
+// encoding the command buffer, the commit and the wait for the GPU, and
+// copying results back; and how many dispatches that was.
+void pia_gpu_run_times(uint64_t *runs, uint64_t *bind_ns, uint64_t *encode_ns,
+                       uint64_t *wait_ns, uint64_t *back_ns);
+
 #ifdef __cplusplus
 }
 #endif

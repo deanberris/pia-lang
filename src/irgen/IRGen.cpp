@@ -11731,9 +11731,11 @@ class Gen {
   // escapes decoded, as `pia.lower`, the attribute's location as
   // `pia.lower_at` (file:line:col), and each parameter's name as the argument
   // attribute `pia.lower_name`, which the signature rewrites before codegen
-  // keep with the argument. Step 1 of ADR 0065 has trusted lowerings only, so
-  // the file must be @trusted, and the body stays: the verifier proves it,
-  // and it is what `--lower=off` and the REPL run.
+  // keep with the argument. Outside a @trusted file, `pia.lower_proved`
+  // says the lowering must be proved to refine the contract, since only a
+  // @trusted file may have a trusted item (ADR 0065, section 3). The body
+  // stays: the verifier proves it, and it is what `--lower=off` and the
+  // REPL run.
   bool markLowering(const Node &attr, const sema::FuncSig &sig,
                     mlir::func::FuncOp fn, bool isExtern) {
     const std::string &name = sig.source();
@@ -11750,20 +11752,14 @@ class Gen {
     }
     // A generic function's definition comes into an importer with its
     // @lower, which its own module, marked @trusted, already declared; its
-    // instances here are trusted items of this program's report too.
+    // instances here are trusted items of this program's report too, and
+    // need no proof here.
     bool importedDefinition = false;
     if (sig.item)
       for (llvm::StringRef w :
            llvm::split(llvm::StringRef(sig.item->flags), ' '))
         if (w.starts_with("from:"))
           importedDefinition = true;
-    if (!trusted_ && !importedDefinition) {
-      fail(attr, "@lower is only allowed in a file marked '@trusted' for "
-                 "now: piac does not yet prove that the MLIR does what the "
-                 "body does, so the lowering is a trusted item (ADR 0065, "
-                 "step 1)");
-      return false;
-    }
     const sema::TypeResolver::TypeLowering *resultLowering =
         sig.result ? typeLowering(sig.result) : nullptr;
     if (resultLowering && !resultLowering->vector)
@@ -11943,8 +11939,12 @@ class Gen {
                 b_.getStringAttr(file_.str() + ":" +
                                  std::to_string(attr.loc.line) + ":" +
                                  std::to_string(attr.loc.column)));
+    if (!trusted_ && !importedDefinition)
+      fn->setAttr("pia.lower_proved", b_.getUnitAttr());
     for (size_t i = 0; i < sig.params.size(); ++i) {
       fn.setArgAttr(i, "pia.lower_name", b_.getStringAttr(sig.params[i].name));
+      if (mlir::DictionaryAttr access = loweringAccess(sig.params[i]))
+        fn.setArgAttr(i, "pia.lower_access", access);
       if (llvm::is_contained(through, i))
         fn.setArgAttr(i, "pia.lower_threaded", b_.getUnitAttr());
       if (dest == i)
@@ -11960,6 +11960,35 @@ class Gen {
       fn->setAttr("pia.lower_result_view",
                   loweringView(sig.result, *resultLowering));
     return true;
+  }
+
+  // How the meaning of a lowering's ops names parameter `p`'s elements in
+  // Pia (ADR 0065, section 3): `path`, the expression that indexes them,
+  // `a` for a buffer or `a.data` for a value of a lowered type, and
+  // `element`, their type. A scalar has `scalar`. Null for a parameter
+  // whose elements are not integers, which no meaning reads.
+  mlir::DictionaryAttr loweringAccess(const sema::Param &p) {
+    std::string path = p.name;
+    Type elems = p.type;
+    bool scalar = mlir::isa<IntType>(p.type);
+    if (const sema::TypeResolver::TypeLowering *tl = typeLowering(p.type)) {
+      path += "." + tl->field;
+      elems = mlir::cast<RecordType>(p.type).getFieldTypes()[tl->fieldIndex];
+    }
+    if (auto a = mlir::dyn_cast<ArrayType>(elems))
+      elems = a.getElementType();
+    else if (auto sl = mlir::dyn_cast<SliceType>(elems))
+      elems = sl.getElementType();
+    else if (!scalar)
+      return {};
+    if (!mlir::isa<IntType>(elems))
+      return {};
+    llvm::SmallVector<mlir::NamedAttribute> d{
+        b_.getNamedAttr("path", b_.getStringAttr(path)),
+        b_.getNamedAttr("element", b_.getStringAttr(typeName(elems)))};
+    if (scalar)
+      d.push_back(b_.getNamedAttr("scalar", b_.getUnitAttr()));
+    return b_.getDictionaryAttr(d);
   }
 
   // What codegen needs to make a value of a lowered type from its buffer:
