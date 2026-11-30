@@ -259,14 +259,61 @@ let spec sbed (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) (p
   if g + bed0.[c] <= max u32 then P.eb g (P.cap_of fill down acc c) (bed0.[c]) else bed0.[c]
 ```
 
-`sflux`, unfolded once.
+A direction's term, in the shape `sflux` writes it inline.
 
 ```pia
-let lemma unfold (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) (pos : [usize]) (w : usize) (bed0 : [u32]) (c : usize) : unit
+let lemma sterm_is (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) (pos : [usize]) (w : usize) (bed0 : [u32]) (c : usize) (d : int{0..7}) : unit
+  requires good fill down order pos && len acc = len fill && len bed0 = len fill && c < len fill && w >= 3 && w < max usize
+  ensures sterm fill down acc order pos w bed0 c d = (let nb = P.nbr (len down) w c d in if nb < len down then (if nb <> c && down.[nb] = c then sflux fill down acc order pos w bed0 nb else 0) else 0)
+  with sterm
+= facts fill down order pos
+```
+
+The eight terms, added up as `sflux` adds them. With each term in that
+shape, the two sums are the same terms.
+
+```pia
+let lemma sin_is (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) (pos : [usize]) (w : usize) (bed0 : [u32]) (c : usize) : unit
+  requires good fill down order pos && len acc = len fill && len bed0 = len fill && c < len fill && w >= 3 && w < max usize
+  ensures sin fill down acc order pos w bed0 c =
+  ((((let nb0 = P.nbr (len down) w c 0 in
+     if nb0 < len down then (if nb0 <> c && down.[nb0] = c then sflux fill down acc order pos w bed0 nb0 else 0) else 0)
+    + (let nb1 = P.nbr (len down) w c 1 in
+     if nb1 < len down then (if nb1 <> c && down.[nb1] = c then sflux fill down acc order pos w bed0 nb1 else 0) else 0))
+   + ((let nb2 = P.nbr (len down) w c 2 in
+     if nb2 < len down then (if nb2 <> c && down.[nb2] = c then sflux fill down acc order pos w bed0 nb2 else 0) else 0)
+    + (let nb3 = P.nbr (len down) w c 3 in
+     if nb3 < len down then (if nb3 <> c && down.[nb3] = c then sflux fill down acc order pos w bed0 nb3 else 0) else 0)))
+  + (((let nb4 = P.nbr (len down) w c 4 in
+     if nb4 < len down then (if nb4 <> c && down.[nb4] = c then sflux fill down acc order pos w bed0 nb4 else 0) else 0)
+    + (let nb5 = P.nbr (len down) w c 5 in
+     if nb5 < len down then (if nb5 <> c && down.[nb5] = c then sflux fill down acc order pos w bed0 nb5 else 0) else 0))
+   + ((let nb6 = P.nbr (len down) w c 6 in
+     if nb6 < len down then (if nb6 <> c && down.[nb6] = c then sflux fill down acc order pos w bed0 nb6 else 0) else 0)
+    + (let nb7 = P.nbr (len down) w c 7 in
+     if nb7 < len down then (if nb7 <> c && down.[nb7] = c then sflux fill down acc order pos w bed0 nb7 else 0) else 0))))
+  with sin
+= facts fill down order pos;
+  sterm_is fill down acc order pos w bed0 c 0;
+  sterm_is fill down acc order pos w bed0 c 1;
+  sterm_is fill down acc order pos w bed0 c 2;
+  sterm_is fill down acc order pos w bed0 c 3;
+  sterm_is fill down acc order pos w bed0 c 4;
+  sterm_is fill down acc order pos w bed0 c 5;
+  sterm_is fill down acc order pos w bed0 c 6;
+  sterm_is fill down acc order pos w bed0 c 7
+```
+
+`sflux`, unfolded once: its sum is `sin`. `@solver(smt)` runs Z3's
+general solver, which sees that faster than the default strategy.
+
+```pia
+let lemma unfold (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) (pos : [usize]) (w : usize) (bed0 : [u32]) (c : usize) : unit @solver(smt)
   requires good fill down order pos && len acc = len fill && len bed0 = len fill && c < len fill && w >= 3 && w < max usize
   ensures sflux fill down acc order pos w bed0 c = (if sin fill down acc order pos w bed0 c + bed0.[c] <= max u32 then P.el (sin fill down acc order pos w bed0 c) (P.cap_of fill down acc c) (bed0.[c]) else 0)
-  with sflux, sin, sterm
-= facts fill down order pos
+  with sflux
+= facts fill down order pos;
+  sin_is fill down acc order pos w bed0 c
 ```
 
 A direction's term, where the neighbour's cell of `flux` holds its load if

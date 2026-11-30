@@ -83,6 +83,22 @@ constexpr llvm::StringLiteral kRecPrefix = "rec.";
 constexpr llvm::StringLiteral kInterpreted[] = {
     "+", "-", "*", "/", "<", "<=", ">", ">=", "to_real", "bv2int"};
 
+// Marks the declaration of a module's spec function in a query.
+constexpr llvm::StringLiteral kSpecFunAttr = "pia.spec_fun";
+
+// Every spec function of the module is declared for every query, but one
+// the query never applies is dropped before export. Z3's search depends on
+// what a query declares, so a function a library adds must not change the
+// cost of a proof that never uses it.
+void dropUnusedSpecFuns(mlir::Block &block) {
+  llvm::SmallVector<Operation *> dead;
+  for (Operation &op : block)
+    if (op.hasAttr(kSpecFunAttr) && op.use_empty())
+      dead.push_back(&op);
+  for (Operation *op : dead)
+    op->erase();
+}
+
 // The exported query with the declarations of interpreted functions and of
 // the Real sort removed, so that Z3 reads them as SMT-LIB's own.
 std::string interpretedSMTLIB(const std::string &smtlib) {
@@ -1159,6 +1175,17 @@ class Encoder {
   Value inRange(Value t, IntType ty) {
     using P = mlir::smt::BVCmpPredicate;
     return andOf(cmp(P::sle, bv(ty.getLo()), t), cmp(P::sle, t, bv(ty.getHi())));
+  }
+
+  // A spec function's SMT name comes from its own symbol, `spec.M.f`, not
+  // the query's counter. Z3's search depends on the names in a query, so a
+  // counter would rename every later term whenever a module or an import
+  // gained a function, and change the cost of proofs that never use it.
+  std::string specSymbol(mlir::func::FuncOp f, size_t result) {
+    std::string name = "spec." + smtSymbol(f.getSymName());
+    if (result > 0)
+      name += "!" + std::to_string(result);
+    return name;
   }
 
   Value declare(Type sort, const std::string &display, bool record = true) {
@@ -4502,8 +4529,13 @@ class Encoder {
         // A fixed array result is its fresh array (ADR 0088, section 5).
         if (mlir::isa<ArrayType>(call.getResult(k).getType()))
           r = arrays_.lookup(call.getResult(k));
+        // On every path, not only this one: the result is a fresh value
+        // only code on the call's path reads, and the application has its
+        // range everywhere. Guarded, a goal that adds up calls under `if`s
+        // would split cases over every guard before it saw that two such
+        // sums are the same terms.
         if (app && r && app.getType() == r.getType())
-          assume(eq(r, app));
+          assertTerm(eq(r, app));
       }
     } else if (hasBody && !call->hasAttr("pia.unsafe") &&
                isPureFunction(callee)) {
@@ -4830,7 +4862,8 @@ class Encoder {
         Type ft = domain.empty()
                       ? sort
                       : mlir::smt::SMTFuncType::get(ctx_, domain, sort);
-        funs.push_back(declare(ft, "", false));
+        funs.push_back(create<mlir::smt::DeclareFunOp>(
+            ft, b_.getStringAttr(specSymbol(callee, funs.size()))));
       }
       if (funs.empty())
         return false;
@@ -5040,7 +5073,9 @@ class Encoder {
           funs.push_back(create<mlir::smt::DeclareFunOp>(
               ft, b_.getStringAttr(smtSymbol(f.getSymName()))));
         else
-          funs.push_back(declare(ft, "", false));
+          funs.push_back(create<mlir::smt::DeclareFunOp>(
+              ft, b_.getStringAttr(specSymbol(f, funs.size()))));
+        funs.back().getDefiningOp()->setAttr(kSpecFunAttr, b_.getUnitAttr());
       }
       if (ok && !funs.empty()) specFuns_[f.getOperation()] = std::move(funs);
     }
@@ -6069,6 +6104,7 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
@@ -6126,6 +6162,7 @@ Query buildTheoryQuery(mlir::ModuleOp module, mlir::func::FuncOp axiom,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
