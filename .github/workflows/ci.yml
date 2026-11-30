@@ -457,13 +457,13 @@ jobs:
           grep -q '^#define PIA_PROVER_VERSION "[0-9][0-9.]*+[0-9]*\.[0-9a-f]*"$' bazel-bin/src/version/Stamp.inc
 
       # Nothing GPL in what the released binaries are built from (ADR 0080,
-      # section 1): every external repository they depend on must have a
-      # licence in tools/release/licences.json.
+      # section 1): every external repository they are built from, in this
+      # configuration, must have a licence in tools/release/licences.json.
       - name: Licence audit
         if: steps.build.outcome == 'success'
         run: |
-          env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel query --config=ci \
-            'deps(//tools/piac + //tools/pia + //tools/pia-lsp)' --output=package \
+          env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel cquery --config=ci \
+            --notool_deps 'deps(//tools/piac + //tools/pia + //tools/pia-lsp)' --output=label \
             | python3 tools/release/licence_audit.py
 
       - name: Package binaries

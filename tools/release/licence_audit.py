@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """The licence audit a release tag needs (ADR 0080, section 1).
 
-Reads, on stdin, the packages the released binaries depend on, as
-`bazel query 'deps(//tools/piac + //tools/pia + //tools/pia-lsp)'
---output=package` prints them, and checks every external repository among
+Reads, on stdin, the targets the released binaries depend on, as
+`bazel cquery --notool_deps 'deps(//tools/piac + //tools/pia +
+//tools/pia-lsp)' --output=label` prints them, and checks every external repository among
 them against tools/release/licences.json. It fails when a repository is
 not in the table, so a new dependency must state its licence, and when any
 licence in the table is a GPL that `exceptions` does not explain. Prints
 the table of what it found.
+
+It reads cquery's, not query's, because query takes every branch of a
+select: it lists LLVM libc's full-build Linux headers, which the build never
+compiles. Tools that run during the build, such as m4 for a configure step,
+are left out by --notool_deps; nothing of theirs is in a binary.
 """
 
 import json
@@ -25,7 +30,10 @@ def repo_of(package: str) -> str | None:
     if not m:
         return None
     # Canonical names carry the module's `+`, and extensions' `+ext+name`.
-    return m.group(1).split("+")[-1] or m.group(1).split("+")[0]
+    name = m.group(1).split("+")[-1] or m.group(1).split("+")[0]
+    # A downloaded tool's repository names its version and platform:
+    # `cmake-3.31.12-linux-x86_64` -> `cmake`.
+    return re.sub(r"-\d.*$", "", name)
 
 
 def main() -> int:
