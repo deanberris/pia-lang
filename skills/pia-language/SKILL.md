@@ -168,6 +168,7 @@ A definition that states no `requires`, `ensures`, `costs` or `reads` takes the 
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
+| `failed: the arguments for 'ys' and 'xs' of 'f' do not overlap`, or `... may share storage` | a buffer the callee may write (`out`, `inout`, `mutable`) shares storage with another buffer argument, as in `f zs zs`: the callee is proved as if each were its own buffer | pass views that overlap in no element, `f zs.[0 .. k] zs.[k .. n]`, or copy one first |
 | `'x' shadows a local of the same name` (or a function, type, constructor or core builtin) | no shadowing at all, of locals, parameters, functions or builtins (`add`, `sub`, `mul`, `div`, `rem`, `eq`, `lt`, `len`, `old`, `and`, `or`, `shl`, `clz`, `popcount`, `abort` and more) | the new name the error suggests: primes are identifier characters, as in `x'` |
 | `let d = x - 1` fails for `x : int{1..64}` | arithmetic with nothing wider expected happens at the operand's range | give the `let` a type: `let d : u8 = x - 1 in` |
 | a literal does not fit | a literal takes its context's type | add a suffix, `42u8`, or annotate |

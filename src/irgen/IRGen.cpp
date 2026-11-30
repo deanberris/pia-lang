@@ -1225,6 +1225,7 @@ class Gen {
       if (auto marks = oneAddresses(sig.params[i].type))
         fn.setArgAttr(i, PiaDialect::getOneAddressAttrName(), marks);
     }
+    markApart(fn, sig);
     if (sig.result && !isUnit(sig.result))
       if (auto marks = oneAddresses(sig.result))
         fn.setResultAttr(0, PiaDialect::getOneAddressAttrName(), marks);
@@ -5806,6 +5807,198 @@ class Gen {
     return fail(fn, "'" + fn.text + "' is not a function");
   }
 
+  // Lists in `pia.apart` each buffer parameter of `fn` that every call
+  // proves apart from the buffers the callee may write
+  // (checkDisjointArguments), so codegen may say `noalias`. Only where every
+  // call goes through that check and nothing else reaches the buffers during
+  // the call: no parameter is a function, a box or a record, which could write
+  // a buffer or hold two views of one, the function is never called through a
+  // reference, and its signature relates no two parameters.
+  void markApart(mlir::func::FuncOp fn, const sema::FuncSig &sig) {
+    if (references_.count(sig.name) ||
+        fn.getNumArguments() != sig.params.size())
+      return;
+    // Codegen erases spec parameters, which would move the indices.
+    for (const sema::Param &p : sig.params)
+      if (p.spec)
+        return;
+    for (const sema::Param &p : sig.params)
+      if (!p.type ||
+          (!mlir::isa<ArrayType, SliceType>(p.type) &&
+           !mlir::isa<IntType, mlir::FloatType>(p.type) && !isBool(p.type)))
+        return;
+    // The number of parameters first, so that codegen can tell the
+    // indices still mean what they meant here.
+    llvm::SmallVector<int64_t> marked{int64_t(sig.params.size())};
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+      // A buffer of scalars: one of slices holds addresses of storage
+      // that its own `noalias` would not cover (ADR 0048).
+      Type e = elementType(sig.params[i].type);
+      if (!mlir::isa<SliceType, ArrayType>(sig.params[i].type) || !e ||
+          !(mlir::isa<IntType, mlir::FloatType>(e) || isBool(e)))
+        continue;
+      bool alone = true;
+      for (size_t j = 0; j < sig.params.size(); ++j)
+        alone &= j == i || !related(sig.params[i], sig.params[j]);
+      if (alone)
+        marked.push_back(int64_t(i));
+    }
+    if (marked.size() > 1)
+      fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+  }
+
+  // Whether the callee may write through parameter `p`: `out`, `inout` or
+  // `mutable`.
+  static bool mayWriteThrough(const sema::Param &p) {
+    return writes(p) || sema::hasModifier(p.modifiers, "mutable");
+  }
+
+  // Whether a value of type `t` is, or holds, a buffer that a call
+  // passes by reference.
+  bool holdsBuffer(Type t) {
+    return t && (mlir::isa<ArrayType, SliceType>(t) || mayBorrow(t));
+  }
+
+  // The locals and parameters an argument's storage may belong to: its
+  // root name, through fields and indexing, and what any part of it
+  // borrows from. Empty for a fresh value.
+  std::vector<BindingPtr> storageOf(const Node &a) {
+    std::vector<BindingPtr> out = lendersOf(a);
+    const Node *r = &a;
+    while ((r->kind == NodeKind::Field || r->kind == NodeKind::Index) &&
+           !r->kids.empty()) {
+      r = r->kids[0].get();
+      addLenders(out, lendersOf(*r));
+    }
+    if (r->kind == NodeKind::Name && r->flags.empty())
+      if (BindingPtr b = lookup(r->text)) {
+        addLenders(out, {b});
+        addLenders(out, b->lenders);
+      }
+    return out;
+  }
+
+  // A buffer argument as elements [lo, hi) of a buffer that is not itself
+  // a slice of one, in `usize`: `zs.[2 .. 6].[1 .. 3]` is [3, 5) of `zs`.
+  struct Span {
+    Value buffer, lo, hi;
+  };
+  // The buffer a buffer value is a view of, through any number of
+  // slices; null for a value that is not a buffer.
+  static Value bufferOf(Value v) {
+    if (!mlir::isa<ArrayType, SliceType>(v.getType()))
+      return {};
+    while (auto s = v.getDefiningOp<SliceOp>())
+      v = s.getBuffer();
+    return v;
+  }
+
+  Span spanOf(Location l, Value v) {
+    auto usize = [&](Value i) {
+      return create<FromIndexOp>(l, types_.usize(), i).getResult();
+    };
+    auto s = v.getDefiningOp<SliceOp>();
+    if (!s) {
+      Value len = create<LenOp>(l, b_.getIndexType(), v);
+      Value zero = create<mlir::arith::ConstantIndexOp>(l, 0);
+      return Span{v, usize(zero), usize(len)};
+    }
+    Span outer = spanOf(l, s.getBuffer());
+    // The slice's bounds goals make these sums exact.
+    auto wrap = OverflowModeAttr::get(&ctx_, OverflowMode::wrap);
+    Value lo =
+        create<AddOp>(l, types_.usize(), outer.lo, usize(s.getLo()), wrap);
+    Value hi =
+        create<AddOp>(l, types_.usize(), outer.lo, usize(s.getHi()), wrap);
+    return Span{outer.buffer, lo, hi};
+  }
+
+  // Whether two buffer values are one: the same value, or the same field
+  // of one record, as two reads of `a.mem` are.
+  static bool sameStorage(Value a, Value b) {
+    if (a == b)
+      return true;
+    auto fa = a.getDefiningOp<FieldOp>(), fb = b.getDefiningOp<FieldOp>();
+    return fa && fb && fa.getField() == fb.getField() &&
+           sameStorage(fa->getOperand(0), fb->getOperand(0));
+  }
+
+  // Whether the callee's signature says two of its parameters may share
+  // storage, so that its proof already allows for it: one is borrowed
+  // from the other (`borrowed(m)`), or their types name a region in
+  // common (ADR 0042).
+  static bool related(const sema::Param &p, const sema::Param &q) {
+    if (p.lender == q.name || q.lender == p.name)
+      return true;
+    return llvm::any_of(p.regions, [&](const std::string &r) {
+      return llvm::is_contained(q.regions, r);
+    });
+  }
+
+  // The callee is proved with each parameter its own buffer, and code
+  // passes buffers by reference, so an argument it may write must share
+  // no storage with any other buffer argument: otherwise a write through
+  // one changes what the other reads, and the proof says nothing about
+  // the result. Arguments whose storage belongs to different locals and
+  // parameters are apart; two views of one buffer get a goal that they
+  // overlap in no element. This is also what lets codegen tell LLVM that
+  // the parameters do not alias.
+  bool checkDisjointArguments(const Node &n, const sema::FuncSig &sig,
+                              const std::vector<const Node *> &args,
+                              llvm::ArrayRef<Value> operands) {
+    if (args.size() != sig.params.size() || operands.size() != args.size())
+      return true;
+    std::vector<std::optional<std::vector<BindingPtr>>> storage(args.size());
+    auto storageAt = [&](size_t i) -> const std::vector<BindingPtr> & {
+      if (!storage[i])
+        storage[i] = storageOf(*args[i]);
+      return *storage[i];
+    };
+    for (size_t i = 0; i < args.size(); ++i) {
+      if (!mayWriteThrough(sig.params[i]) ||
+          !holdsBuffer(operands[i].getType()))
+        continue;
+      for (size_t j = 0; j < args.size(); ++j) {
+        if (j == i || !holdsBuffer(operands[j].getType()) ||
+            related(sig.params[i], sig.params[j]))
+          continue;
+        // Each pair once, when both may be written.
+        if (j < i && mayWriteThrough(sig.params[j]))
+          continue;
+        std::string what = "the arguments for '" + sig.params[i].name +
+                           "' and '" + sig.params[j].name + "' of '" +
+                           sig.name + "'";
+        Value bx = bufferOf(operands[i]), by = bufferOf(operands[j]);
+        if (!bx || !by || !sameStorage(bx, by)) {
+          const std::vector<BindingPtr> &a = storageAt(i), &b = storageAt(j);
+          if (llvm::none_of(a, [&](const BindingPtr &x) {
+                return llvm::is_contained(b, x);
+              }))
+            continue;
+          fail(*args[j], what + " may share storage, and '" +
+                             sig.params[i].name +
+                             "' may be written: pass views of one buffer "
+                             "that do not overlap, as in 'xs.[0 .. k]' and "
+                             "'xs.[k .. n]'");
+          return false;
+        }
+        Location l = loc(*args[j]);
+        Span x = spanOf(l, operands[i]), y = spanOf(l, operands[j]);
+        Value apart =
+            create<mlir::arith::OrIOp>(l, cmp(l, CmpPredicate::le, x.hi, y.lo),
+                                       cmp(l, CmpPredicate::le, y.hi, x.lo));
+        Value empty =
+            create<mlir::arith::OrIOp>(l, cmp(l, CmpPredicate::eq, x.lo, x.hi),
+                                       cmp(l, CmpPredicate::eq, y.lo, y.hi));
+        auto o = create<contract::ObligationOp>(
+            l, contract::ObligationKind::requires_,
+            create<mlir::arith::OrIOp>(l, apart, empty));
+        o->setAttr("pia.claim", b_.getStringAttr(what + " do not overlap"));
+      }
+    }
+    return true;
+  }
+
   R genCall(const Node &n, const sema::FuncSig &sig,
             const std::vector<const Node *> &args,
             const std::vector<std::optional<TV>> *early = nullptr) {
@@ -5980,6 +6173,11 @@ class Gen {
                            typeName(sig.params[i].type) + " = ...'");
       rebind.push_back({b, std::move(path)});
     }
+    if (!contract_ && !ghost_ &&
+        !(sig.item &&
+          (hasFlag(*sig.item, "spec") || hasFlag(*sig.item, "lemma"))) &&
+        !checkDisjointArguments(n, sig, args, operands))
+      return std::nullopt;
     // In a definition check, a requirement's precondition is a goal at
     // each call, which its uninterpreted function cannot raise itself
     // (ADR 0044: an arrow with `requires` proved once).
