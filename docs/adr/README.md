@@ -98,3 +98,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0092](0092-maps-and-sets.md) | Maps and sets are one family over shared concepts, chosen by words in brackets, with a B-tree as the default | Proposed |
 | [0094](0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md) | A tutorial site that proves and runs every example in the browser, over a wasm32 target | Proposed |
 | [0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) | UI components whose layout is solved from their contracts, by the Pia solver running in wasm | Proposed |
+| [0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-6.md) | A terminal UI library in 0.3.0 and a GPU-drawn GUI in 0.6.0, both on Pia.Ui | Proposed |
