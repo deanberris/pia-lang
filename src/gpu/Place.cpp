@@ -14,6 +14,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVAttributes.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVDialect.h"
+#include "mlir/Dialect/SPIRV/IR/SPIRVOps.h"
 #include "mlir/Dialect/SPIRV/IR/TargetAndABI.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/IRMapping.h"
@@ -55,9 +56,22 @@ OpTy make(OpBuilder &b, Location loc, Args &&...args) {
 // How an argument is passed, as the shim's PIA_GPU_ARG_* say.
 constexpr int64_t kArgRead = 0, kArgWritten = 1, kArgScalar = 2;
 
+// PIA_GPU_UNAVAILABLE of the shim, which IRGen's `__pia_gpu_result` reads
+// as Gpu_unavailable.
+constexpr int64_t kStatusUnavailable = 1;
+
 const char *const kRule =
-    " (a spread placed on the GPU runs integer arithmetic, loads and stores "
-    "of integer buffers, and if, for and while: ADR 0068, section 1)";
+    " (a spread placed on the GPU runs integer arithmetic, f32 +, -, * and "
+    "comparisons, loads and stores of buffers of them, and if, for and "
+    "while: ADR 0068, sections 1 and 7)";
+
+// Where `piac --emit=msl` collects each kernel's MSL; null otherwise.
+std::string *mslSink = nullptr;
+
+// Whether the target runs kernels through Metal. Where it does not, a
+// placed spread is checked and lowered as far as MSL, and then is the
+// error Gpu_unavailable.
+bool targetHasMetal = true;
 
 // Inlines every call in the spread's body: the GPU has no call stack. A
 // callee must have a body of one block; recursion is cut off by depth.
@@ -130,11 +144,36 @@ bool deviceInt(Type t) {
                i.getWidth() == 32 || i.getWidth() == 64);
 }
 
-// A buffer the device can hold: one dimension of 8- to 64-bit integers.
+// The one float the device has. Metal has no f64, and f16 is not in the
+// device's float model yet (ADR 0068, section 7).
+bool deviceFloat(Type t) { return mlir::isa<mlir::Float32Type>(t); }
+
+bool deviceScalar(Type t) { return deviceInt(t) || deviceFloat(t); }
+
+// A buffer the device can hold: one dimension of 8- to 64-bit integers or
+// of f32.
 bool deviceBuffer(Type t) {
   auto m = mlir::dyn_cast<mlir::MemRefType>(t);
-  return m && m.getRank() == 1 && deviceInt(m.getElementType()) &&
-         m.getElementType().getIntOrFloatBitWidth() >= 8;
+  if (!m || m.getRank() != 1)
+    return false;
+  Type e = m.getElementType();
+  return deviceFloat(e) || (deviceInt(e) && e.getIntOrFloatBitWidth() >= 8);
+}
+
+// The float operations the Apple GPU's model gives a meaning to (ADR 0068,
+// section 7): the ones Metal rounds correctly with fast math off, and the
+// ones that do not round at all. Division, remainder and conversions are
+// left out until the litmus battery has measured them, so a kernel that
+// uses one cannot be placed.
+bool modelledFloatOp(Operation *op) {
+  return mlir::isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::NegFOp,
+                   arith::CmpFOp, arith::ConstantOp, arith::SelectOp>(op);
+}
+
+bool touchesFloat(Operation *op) {
+  auto isFloat = [](Type t) { return mlir::isa<mlir::FloatType>(t); };
+  return llvm::any_of(op->getOperandTypes(), isFloat) ||
+         llvm::any_of(op->getResultTypes(), isFloat);
 }
 
 // The device rules (ADR 0068, section 1), on the inlined body.
@@ -153,8 +192,15 @@ mlir::LogicalResult checkBody(scf::ForOp f) {
                << op->getName() << "' cannot run on the GPU" << kRule;
       return;
     }
+    if (dialect == "arith" && touchesFloat(op) && !modelledFloatOp(op)) {
+      result = op->emitError("'")
+               << op->getName()
+               << "' is not in the GPU's float model, which has f32 +, -, * "
+                  "and comparisons (ADR 0068, section 7)";
+      return;
+    }
     auto checkType = [&](Type t) {
-      if (deviceInt(t) || mlir::isa<mlir::IndexType>(t))
+      if (deviceScalar(t) || mlir::isa<mlir::IndexType>(t))
         return true;
       if (mlir::isa<mlir::MemRefType>(t) &&
           mlir::isa<memref::LoadOp, memref::StoreOp>(op)) {
@@ -251,6 +297,8 @@ public:
     std::vector<uint8_t> metallib;
     if (mlir::failed(compileKernel(f, captures, name, metallib)))
       return mlir::failure();
+    if (!targetHasMetal)
+      return unavailable(f);
     return callShim(f, captures, name, metallib);
   }
 
@@ -274,7 +322,8 @@ private:
             if (s.getMemRef() == v && f->isAncestor(s))
               c.written = true;
       } else {
-        if (!deviceInt(v.getType()) && !mlir::isa<mlir::IndexType>(v.getType()))
+        if (!deviceScalar(v.getType()) &&
+            !mlir::isa<mlir::IndexType>(v.getType()))
           return f.emitError("a value of type ")
                  << v.getType() << " cannot be used on the GPU" << kRule;
         c.held = heldType(v.getType());
@@ -282,6 +331,44 @@ private:
       captures.push_back(c);
     }
     return mlir::success();
+  }
+
+  // Keeps the Metal compiler from fusing a multiply into an add or a
+  // subtract, which would round once where the proof rounded twice (ADR
+  // 0068, section 7). Each f32 + and - the program did not license for
+  // contraction (ADR 0012) becomes its SPIR-V op here, decorated
+  // NoContraction: the upstream conversion drops fast-math flags, so
+  // afterwards a licensed op could not be told from a strict one.
+  // SPIRV-Cross writes a decorated op as a call of a function the Metal
+  // compiler may not optimise, so a product reaches it already rounded.
+  // The multiply itself is left alone: SPIRV-Cross would write a decorated
+  // one as `fma(l, r, 0)`, which turns a product of -0 into +0.
+  static void forbidContraction(mlir::gpu::GPUFuncOp kernel) {
+    llvm::SmallVector<Operation *> strict;
+    auto licensed = [](arith::FastMathFlags flags) {
+      return arith::bitEnumContainsAll(flags, arith::FastMathFlags::contract);
+    };
+    kernel.walk([&](Operation *op) {
+      bool fuses = true;
+      if (auto add = mlir::dyn_cast<arith::AddFOp>(op))
+        fuses = licensed(add.getFastmath());
+      else if (auto sub = mlir::dyn_cast<arith::SubFOp>(op))
+        fuses = licensed(sub.getFastmath());
+      if (!fuses)
+        strict.push_back(op);
+    });
+    for (Operation *op : strict) {
+      OpBuilder b(op);
+      Location loc = op->getLoc();
+      Value l = op->getOperand(0), r = op->getOperand(1);
+      Operation *spv =
+          mlir::isa<arith::AddFOp>(op)
+              ? make<mlir::spirv::FAddOp>(b, loc, l, r).getOperation()
+              : make<mlir::spirv::FSubOp>(b, loc, l, r).getOperation();
+      spv->setAttr("no_contraction", b.getUnitAttr());
+      op->getResult(0).replaceAllUsesWith(spv->getResult(0));
+      op->erase();
+    }
   }
 
   // The body as a gpu.func `name`, through SPIR-V and MSL to a .metallib.
@@ -349,6 +436,7 @@ private:
     for (Operation &op : f.getBody()->without_terminator())
       ib.clone(op, map);
     make<mlir::gpu::ReturnOp>(kb, loc);
+    forbidContraction(kernel);
 
     if (mlir::failed(lowerToSpirv(*tmp)))
       return f.emitError("the spread could not be lowered to SPIR-V for the "
@@ -362,6 +450,15 @@ private:
       return f.emitError("SPIRV-Cross could not translate the kernel to "
                          "Metal: ")
              << error;
+    // `piac --emit=msl` stops here, so the kernel can be read, and tested
+    // on a host without Metal. The byte stands in for the library.
+    if (mslSink) {
+      *mslSink += "// kernel " + name + "\n" + msl;
+      metallib.assign(1, 0);
+      return mlir::success();
+    }
+    if (!targetHasMetal)
+      return mlir::success();
     if (!compileMetal(msl, metallib, error))
       return f.emitError("the kernel did not compile for Metal: ") << error;
     return mlir::success();
@@ -470,6 +567,24 @@ private:
     return nullptr;
   }
 
+  // On a target with no GPU backend, a placed loop runs nothing and is the
+  // error Gpu_unavailable (ADR 0068, section 5): an explicit placement
+  // never runs on the CPU instead, so the caller decides what to do. The
+  // loop has been checked and lowered to MSL by now, so a program that
+  // builds for such a target also builds for one with Metal.
+  static mlir::LogicalResult unavailable(scf::ForOp f) {
+    Operation *status = statusAfter(f);
+    if (!status)
+      return f.emitError("internal error: no status after the placed loop");
+    OpBuilder b(f);
+    Value code = make<arith::ConstantIntOp>(b, f.getLoc(), b.getI32Type(),
+                                            kStatusUnavailable);
+    status->getResult(0).replaceAllUsesWith(code);
+    status->erase();
+    f.erase();
+    return mlir::success();
+  }
+
   // Replaces the loop with `pia_gpu_run(lib, name, args, threads)`, and the
   // status after it with the run's status.
   mlir::LogicalResult callShim(scf::ForOp f,
@@ -531,6 +646,18 @@ public:
           [&](memref::StoreOp s) { written.insert(s.getMemRef()); });
     if (mlir::failed(checkHost(seq, spreads, written)))
       return mlir::failure();
+    if (!targetHasMetal) {
+      for (scf::ForOp f : spreads) {
+        std::vector<Capture> captures;
+        std::vector<uint8_t> metallib;
+        if (mlir::failed(checkBody(f)) || mlir::failed(capturesOf(f, captures)))
+          return mlir::failure();
+        std::string name = "pia_kernel_" + std::to_string(count_++);
+        if (mlir::failed(compileKernel(f, captures, name, metallib)))
+          return mlir::failure();
+      }
+      return unavailable(seq);
+    }
 
     Location loc = seq.getLoc();
     Operation *status = statusAfter(seq);
@@ -710,6 +837,36 @@ bool xcrun(llvm::ArrayRef<llvm::StringRef> args, const llvm::Twine &errFile,
 }
 
 } // namespace
+
+std::vector<mlir::Location> placedFloatLoops(mlir::ModuleOp module) {
+  std::vector<mlir::Location> loops;
+  module.walk([&](scf::ForOp loop) {
+    if (!loop->hasAttr("pia.place"))
+      return;
+    // The loop's body and every function it reaches.
+    llvm::SmallVector<Operation *> work = {loop.getOperation()};
+    llvm::DenseSet<Operation *> seen;
+    bool floats = false;
+    while (!work.empty() && !floats) {
+      work.pop_back_val()->walk([&](Operation *op) {
+        floats |= touchesFloat(op);
+        auto call = mlir::dyn_cast<mlir::func::CallOp>(op);
+        if (!call)
+          return;
+        auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+        if (callee && seen.insert(callee.getOperation()).second)
+          work.push_back(callee.getOperation());
+      });
+    }
+    if (floats)
+      loops.push_back(loop.getLoc());
+  });
+  return loops;
+}
+
+void collectMsl(std::string *sink) { mslSink = sink; }
+
+void setTargetHasMetal(bool has) { targetHasMetal = has; }
 
 bool compileMetal(const std::string &msl, std::vector<uint8_t> &metallib,
                   std::string &error) {

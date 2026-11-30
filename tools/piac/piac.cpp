@@ -7,6 +7,9 @@
 //   piac --emit=obj -o f.o f.pia    verify, then compile to an object (M6)
 //   piac --emit=asm|llvm|core ...   the same, stopping at assembly, LLVM IR
 //                                   or the core MLIR dialects
+//   piac --emit=msl file.pia        the same, printing the Metal Shading
+//                                   Language of each spread placed on the
+//                                   GPU instead of compiling it for Metal
 //   piac --report=FILE ...          with --emit=obj|asm|llvm|core or
 //                                   --verify, also write the goal report
 //                                   to FILE, as --verify prints it, so a
@@ -124,6 +127,7 @@
 #include "codegen/Codegen.h"
 #include "codegen/Lowerings.h"
 #include "dialect/PiaDialect.h"
+#include "gpu/Place.h"
 #include "gpu/Spirv.h"
 #include "irgen/IRGen.h"
 #include "irgen/Theories.h"
@@ -168,7 +172,7 @@ int usage() {
          "       piac --emit=interface -o <dir> <file.pia>\n"
          "       piac --emit=lean [-o <Statements.lean>] <file.pia>\n"
          "       piac --emit=spirv -o <out.spv> <file.mlir>\n"
-         "       piac --emit=(obj|asm|llvm|core) [-o <out>] "
+         "       piac --emit=(obj|asm|llvm|core|msl) [-o <out>] "
          "[--target=<triple>] [--cpu=<name>] [-O<n>] [--lower=on|off]\n"
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
          "[--report=<file>] <file.pia>\n"
@@ -542,6 +546,32 @@ std::string obligations(size_t n) {
   return std::to_string(n) + (n == 1 ? " obligation" : " obligations");
 }
 
+// Whether the box_dispatch lint is on (ADR 0046, 2026-11-30): set once
+// from the lint switches, before anything is compiled.
+bool gBoxDispatchLint = true;
+
+// Chooses between overloads told apart by their preconditions, and warns
+// at each call through a box whose type is not proved, since it costs a
+// load and an indirect call where a proved one costs nothing.
+bool chooseOverloads(mlir::ModuleOp module,
+                     const pia::verify::Options &options) {
+  std::vector<pia::verify::Dispatch> dispatch;
+  if (mlir::failed(pia::verify::resolveOverloads(module, options, &dispatch)))
+    return false;
+  if (gBoxDispatchLint)
+    for (const pia::verify::Dispatch &d : dispatch)
+      std::cerr << d.where << ": warning: '" << d.function << "' calls '"
+                << d.callee
+                << "' through a box whose type is not proved here, so the "
+                   "call loads its entry from the box's descriptor; state "
+                   "'is<t> b' in the contract, narrow it with 'if is<t> b "
+                   "then ...', or use generic code if the types are known "
+                   "when compiling, and mark the function "
+                   "'@allow(box_dispatch)' where it must be polymorphic at "
+                   "run time [box_dispatch]\n";
+  return true;
+}
+
 // Verifies, then compiles to `mode`'s output. Code is generated only when
 // every obligation is proved. A failed one stops it with the verifier's
 // report. So does an unproved one (v0 skips some, such as those in loops;
@@ -710,6 +740,16 @@ void printTrustReport(
         ++n;
       }
     }
+  }
+  // Float code placed on the GPU is proved from the device's float
+  // model, which the litmus battery measures on each GPU family and
+  // nothing proves (ADR 0068, section 7).
+  for (mlir::Location loop : pia::gpu::placedFloatLoops(module)) {
+    os << pia::verify::formatLoc(loop)
+       << ": trusted: the GPU's float model, for the floats of this placed "
+          "loop (f32 +, - and * rounded to nearest, subnormals read or "
+          "returned as zero; ADR 0068, section 7)\n";
+    ++n;
   }
   for (auto f : module.getOps<mlir::func::FuncOp>()) {
     if (auto sym = f->getAttrOfType<mlir::StringAttr>("pia.extern")) {
@@ -888,7 +928,7 @@ int compile(mlir::ModuleOp module, const std::string &mode,
   using pia::verify::Outcome;
   using pia::verify::Status;
   pia::verify::Stats stats;
-  if (mlir::failed(pia::verify::resolveOverloads(module, verifyOptions))) {
+  if (!chooseOverloads(module, verifyOptions)) {
     std::cerr << "piac: internal error: cannot choose between overloads\n";
     return 1;
   }
@@ -932,7 +972,26 @@ int compile(mlir::ModuleOp module, const std::string &mode,
                  "piac --verify\n";
 
   pia::codegen::eraseContracts(module);
+  // `--emit=msl` stops each placed spread at its Metal source, which needs
+  // no Metal toolchain, so the GPU lowering can be read and tested on any
+  // host (ADR 0068, section 6).
+  std::string msl;
+  if (mode == "--emit=msl")
+    pia::gpu::collectMsl(&msl);
   if (mlir::failed(pia::codegen::lowerToCore(module))) return 1;
+  if (mode == "--emit=msl") {
+    pia::gpu::collectMsl(nullptr);
+    std::error_code mslError;
+    llvm::raw_fd_ostream mslOut(output.empty() ? "-" : output, mslError,
+                                llvm::sys::fs::OF_Text);
+    if (mslError) {
+      std::cerr << "piac: cannot write " << output << ": " << mslError.message()
+                << "\n";
+      return 2;
+    }
+    mslOut << msl;
+    return 0;
+  }
   // Each lowering replaces a proved body with MLIR nothing proved, so the
   // certificate lists it as a trusted item (ADR 0065, docs/abi.md).
   std::vector<pia::codegen::Lowering> lowerings;
@@ -1228,7 +1287,7 @@ int main(int argc, char **argv) {
         arg == "--dump-tokens" || arg == "--check" || arg == "--emit=mlir" ||
         arg == "--emit=core" || arg == "--emit=llvm" || arg == "--emit=asm" ||
         arg == "--emit=obj" || arg == "--emit=interface" ||
-        arg == "--emit=spirv" || arg == "--emit=lean")
+        arg == "--emit=msl" || arg == "--emit=spirv" || arg == "--emit=lean")
       mode = arg;
     else if (arg.rfind("--lean-receipt=", 0) == 0) {
       if (arg.size() == 15)
@@ -1330,7 +1389,7 @@ int main(int argc, char **argv) {
       explainLine = static_cast<unsigned>(line);
     }
     else if (arg == "--no-lint")
-      lints.all = false;
+      lints.all = gBoxDispatchLint = false;
     else if (arg.rfind("--no-lint=", 0) == 0) {
       std::string name = arg.substr(10);
       bool known = false;
@@ -1340,6 +1399,8 @@ int main(int argc, char **argv) {
         return usage();
       }
       lints.off.push_back(name);
+      if (name == "box_dispatch")
+        gBoxDispatchLint = false;
     }
     else if (arg.rfind("--costly-goal=", 0) == 0) {
       char *end = nullptr;
@@ -1406,8 +1467,12 @@ int main(int argc, char **argv) {
   if (showComments && mode != "--dump-ast" && mode != "--dump-expanded")
     return usage();
   if (literate && contracts) return usage();
+  // Only Apple targets have a GPU backend, Metal; on any other a placed
+  // spread is the error Gpu_unavailable (ADR 0068, section 5).
+  pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
-                 mode == "--emit=asm" || mode == "--emit=obj";
+                 mode == "--emit=asm" || mode == "--emit=obj" ||
+                 mode == "--emit=msl";
   // A partial proof never justifies code, so --verify-only implies --verify.
   if (codegen && verify) return usage();
   if (!allowUnproved.empty() && !codegen && !verify) return usage();
@@ -1505,7 +1570,7 @@ int main(int argc, char **argv) {
     if (!diags.hasErrors() && !contracts &&
         (mode == "--check" || mode == "--verify" || mode == "--emit=mlir" ||
          mode == "--emit=core" || mode == "--emit=llvm" ||
-         mode == "--emit=asm" || mode == "--emit=obj"))
+         mode == "--emit=asm" || mode == "--emit=obj" || mode == "--emit=msl"))
       for (const pia::syntax::Lint &l : pia::syntax::lint(*tree, source))
         if (lints.on(l.name)) pia::syntax::printLint(std::cerr, l, file, source);
     // A deprecated form still compiles for one release, with a warning
@@ -1674,7 +1739,7 @@ int main(int argc, char **argv) {
                        verifyStats, lower, reportPath);
       } else if (module && verify) {
         pia::verify::Stats stats;
-        if (mlir::failed(pia::verify::resolveOverloads(*module, options))) {
+        if (!chooseOverloads(*module, options)) {
           std::cerr << "piac: internal error: cannot choose between "
                        "overloads\n";
           return 1;

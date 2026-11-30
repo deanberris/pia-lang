@@ -195,8 +195,21 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
 // to the last, the least specific. This is part of compiling, not of
 // optional verification: it runs with or without --verify, and
 // `options.only` does not limit it.
+//
+// A box's direct overloads (ADR 0046, 2026-11-30: one per type, by its
+// `holds_t`) are each tried with a small solver budget, since a call that
+// cannot be proved direct is the common case in code that must be
+// polymorphic at run time. Each call through a box left to its descriptor
+// is added to `dispatch`, when given, for the box_dispatch lint, unless
+// its function says `@allow(box_dispatch)`.
+struct Dispatch {
+  std::string where;    // the call, "file:line:col"
+  std::string function; // the function that makes it
+  std::string callee;   // the requirement, as "area"
+};
 mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
-                                     const Options &options = {});
+                                     const Options &options = {},
+                                     std::vector<Dispatch> *dispatch = nullptr);
 
 // "file:line:col" for the innermost file location in `loc`.
 std::string formatLoc(mlir::Location loc);

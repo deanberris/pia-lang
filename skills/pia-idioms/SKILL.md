@@ -25,6 +25,7 @@ Lints are opinions, never errors. They print to stderr as `file:line:col: warnin
 | `assume` | `assume p` | `requires p` if callers can promise it, `assert p` or a lemma if it follows | a `@trusted` file stating a platform fact |
 | `costly_goal` | a goal costing 10% or more of the solver limit | split it (below) | never; raise `--costly-goal` only to silence a known one in CI |
 | `needless_rec` | `let rec` on a type that is not recursive | `let` | never |
+| `box_dispatch` | `area b` on a `box Shape` nothing says the type of | `requires is<square> b`, `if is<square> b then area b else ...`, or a generic `(t : type where Shape t)` when the types are known when compiling | the code must be polymorphic at run time (a UI toolkit): `@allow(box_dispatch)` |
 | `repeated_contract` | a definition repeats its interface's contract exactly (parameter names aside) | delete the definition's `requires`/`ensures`/`costs`/`reads`; it takes the interface's (ADR 0077) | never; a stronger contract is not flagged |
 
 To keep a form deliberately, put `@allow(name)` on the function's return annotation, with a comment saying why:
