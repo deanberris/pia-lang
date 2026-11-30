@@ -145,7 +145,8 @@ static void *map_weights(size_t bytes, void **base, size_t *base_len) {
   *base = p;
   *base_len = len;
   // Start at a 2 MiB boundary so that every huge page is whole.
-  uint8_t *start = (uint8_t *)(((uintptr_t)p + huge - 1) & ~(uintptr_t)(huge - 1));
+  uint8_t *start =
+      (uint8_t *)(((uintptr_t)p + huge - 1) & ~(uintptr_t)(huge - 1));
 #ifdef MADV_HUGEPAGE
   madvise(start, len - (size_t)(start - (uint8_t *)p), MADV_HUGEPAGE);
 #endif
@@ -308,8 +309,8 @@ int main(int argc, char **argv) {
 
   // Each tensor starts on a 64-byte line, so the arena keeps the alignment
   // the separate allocations had.
-  uint64_t lens[12] = {tok_emb_len, rms_att_len, wq_len, wk_len,
-                       wv_len,      wo_len,      rms_ffn_len, w1_len,
+  uint64_t lens[12] = {tok_emb_len, rms_att_len, wq_len,        wk_len,
+                       wv_len,      wo_len,      rms_ffn_len,   w1_len,
                        w2_len,      w3_len,      rms_final_len, wcls_len};
   uint64_t offs[12];
   uint64_t arena_len = 0;
