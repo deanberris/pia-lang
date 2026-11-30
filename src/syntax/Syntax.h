@@ -166,11 +166,37 @@ struct Node {
   // are Comment nodes, and no pass but the meta engine looks at them.
   std::vector<NodePtr> comments;
 
+  Node() = default;
+  Node(Node &&) = default;
+  Node &operator=(Node &&) = default;
+  // Frees the subtree with its own stack: a chain of operators is one node
+  // deeper per link, and freeing it by recursion overflowed the stack
+  // (#642).
+  ~Node();
+
   Node *add(NodePtr kid) {
     kids.push_back(std::move(kid));
     return kids.back().get();
   }
 };
+
+// Calls `visit` on `root` and on each node under it, a parent before its
+// children and children in order, with an explicit stack rather than a
+// recursion, so a chain of thousands of operators, one node deeper per
+// link, cannot overflow the stack (#642). `visit` returns whether to go on
+// into the node's children, which it may change first.
+template <typename NodeT, typename Visit>
+void preorder(NodeT &root, Visit &&visit) {
+  std::vector<NodeT *> todo{&root};
+  while (!todo.empty()) {
+    NodeT &n = *todo.back();
+    todo.pop_back();
+    if (!visit(n))
+      continue;
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      todo.push_back(k->get());
+  }
+}
 
 NodePtr makeNode(NodeKind kind, SourceLoc loc, std::string text = "");
 

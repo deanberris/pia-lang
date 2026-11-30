@@ -1312,11 +1312,100 @@ class Expander {
     return changed;
   }
 
-  // Replaces each binary operator by its expansion, innermost first.
-  bool expandOperators(NodePtr &slot) {
-    if (slot->kind == NodeKind::Quote) return false;
+  // Replaces each binary operator by its expansion, innermost first. The
+  // walk keeps its own stack: a chain of thousands of operators is one node
+  // deeper per link, and a recursion overflowed the stack (#642).
+  bool expandOperators(NodePtr &root) {
     bool changed = false;
-    for (NodePtr &k : slot->kids) changed |= expandOperators(k);
+    std::vector<std::pair<NodePtr *, bool>> todo{{&root, false}};
+    while (!todo.empty()) {
+      auto [slot, kidsDone] = todo.back();
+      todo.pop_back();
+      if (kidsDone) {
+        changed |= expandOperator(*slot);
+        continue;
+      }
+      if ((*slot)->kind == NodeKind::Quote)
+        continue;
+      todo.push_back({slot, true});
+      for (auto k = (*slot)->kids.rbegin(); k != (*slot)->kids.rend(); ++k)
+        todo.push_back({&*k, false});
+    }
+    return changed;
+  }
+
+  // Whether operator `op`'s expansion uses its operands only by splicing
+  // each once into a quote, as every prelude operator does: `let (a) (b)
+  // => `( and $a $b )`. Its result then does not depend on what they are.
+  bool placesOperands(const std::string &op, const Node &decl) {
+    auto known = places_.find(op);
+    if (known != places_.end())
+      return known->second;
+    bool &places = places_[op];
+    const Node &fn = *decl.kids[2];
+    if (fn.kind != NodeKind::Lambda || fn.kids.size() != 3)
+      return places = false;
+    std::string names[2];
+    for (int i = 0; i < 2; ++i) {
+      const Node &p = *fn.kids[i];
+      if (p.kind != NodeKind::LParam || p.kids.size() != 2 ||
+          p.kids[0]->kind != NodeKind::PVar ||
+          p.kids[1]->kind != NodeKind::None)
+        return places = false;
+      names[i] = "$" + p.kids[0]->text;
+    }
+    const Node &quote = *fn.kids[2];
+    if (quote.kind != NodeKind::Quote || quote.kids.size() != 1)
+      return places = false;
+    int uses[2] = {0, 0};
+    std::vector<const Node *> todo{quote.kids[0].get()};
+    while (!todo.empty()) {
+      const Node &n = *todo.back();
+      todo.pop_back();
+      if (n.kind == NodeKind::Quote || n.kind == NodeKind::PSplice)
+        return places = false;
+      if (n.kind == NodeKind::Splice) {
+        if (!n.kids.empty() || (n.text != names[0] && n.text != names[1]))
+          return places = false;
+        ++uses[n.text == names[0] ? 0 : 1];
+        continue;
+      }
+      // Any other splice, such as a binder's `$x`, reads a value.
+      if (!n.text.empty() && n.text[0] == '$')
+        return places = false;
+      for (const NodePtr &k : n.kids)
+        todo.push_back(k.get());
+    }
+    return places = uses[0] == 1 && uses[1] == 1;
+  }
+
+  // The stand-in for operand `i`, a name no source can spell.
+  static NodePtr standIn(int i, syntax::SourceLoc loc) {
+    return makeNode(NodeKind::Name, loc, i == 0 ? "#operand-0" : "#operand-1");
+  }
+
+  // Replaces the stand-ins in `out` by `from`'s operands, moved, each
+  // keeping the comments its splice brought.
+  static void placeOperands(NodePtr &out, Node &from) {
+    std::vector<NodePtr *> todo{&out};
+    while (!todo.empty()) {
+      NodePtr &n = *todo.back();
+      todo.pop_back();
+      if (n->kind == NodeKind::Name &&
+          (n->text == "#operand-0" || n->text == "#operand-1")) {
+        NodePtr operand = std::move(from.kids[n->text == "#operand-0" ? 0 : 1]);
+        moveComments(*n, *operand);
+        n = std::move(operand);
+        continue;
+      }
+      for (NodePtr &k : n->kids)
+        todo.push_back(&k);
+    }
+  }
+
+  // Replaces `slot`, if it is a binary operator, by its expansion.
+  bool expandOperator(NodePtr &slot) {
+    bool changed = false;
     if (slot->kind != NodeKind::Binary) return changed;
     const std::string &op = slot->text;
     auto decl = operators_.find(op);
@@ -1331,15 +1420,23 @@ class Expander {
       interp_.setSite(slot->loc);
       ValuePtr &fn = closures_[op];
       if (!fn) fn = interp_.eval(*decl->second->kids[2]);
+      // An operator that only places its operands sees stand-ins, which
+      // are then replaced by the operands themselves, moved: copying them
+      // in and out made a chain of n operators cost n^2 (#642).
+      bool places = placesOperands(op, *decl->second);
       ValuePtr v = interp_.apply(
-          fn, {Interpreter::syntaxValue(clone(*slot->kids[0])),
-               Interpreter::syntaxValue(clone(*slot->kids[1]))});
+          fn, {Interpreter::syntaxValue(places ? standIn(0, slot->loc)
+                                               : clone(*slot->kids[0])),
+               Interpreter::syntaxValue(places ? standIn(1, slot->loc)
+                                               : clone(*slot->kids[1]))});
       if (v->kind != Value::Kind::Syntax || !v->syntax ||
           v->syntax->kind == NodeKind::Program) {
         diags_.error(slot->loc, who + " must produce an expression");
         return changed;
       }
       NodePtr replacement = clone(*v->syntax);
+      if (places)
+        placeOperands(replacement, *slot);
       moveComments(*slot, *replacement);
       slot = std::move(replacement);
       produced(who, slot->loc);
@@ -1358,6 +1455,8 @@ class Expander {
   Interpreter interp_;
   std::map<std::string, const Node *> operators_;
   std::map<std::string, ValuePtr> closures_;
+  // Whether each operator only places its operands (placesOperands).
+  std::map<std::string, bool> places_;
   std::set<std::string> types_;
   // The distinct types made so far, each with its underlying type, and
   // the names that unwrap one (makeDistinct).
