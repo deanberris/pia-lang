@@ -17,9 +17,13 @@
 
    Float lanes are strict IEEE: each lane is rounded once, as the scalar
    op is, and `fma` is the one op that rounds once for a multiply and an
-   add. Its lanes are unknown to the prover (ADR 0012's licence), as a
-   licensed scalar operation's are. `sum` adds the lanes in order, lane 0
-   first. Integer lanes have the lane ops (`splat`, `lane`, `with_lane`,
+   add. When floats have real values (ADR 0038), each lane of `plus`,
+   `minus`, `times` and `over` is `rounded`: within `eps t * |e| + tiny t`
+   of the exact result `e` when it and its operands are finite. A lane of
+   `fma` is `fused`, a bound that one rounding (the lowering) and two (the
+   body) both meet. The bounds hold on every target, since IEEE rounds
+   correctly everywhere and Pia keeps subnormals. `sum` adds the lanes in
+   order, lane 0 first. Integer lanes have the lane ops (`splat`, `lane`, `with_lane`,
    `load`, `store`); their arithmetic, with Pia's overflow goals, comes
    later. *)
 @trusted
@@ -33,6 +37,10 @@ interface Vectors = sig
   let meta supports : bool
   let meta Lane : concept
   let meta Float : concept
+  let spec rabs : (x : real) -> real
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let spec rounded : (r : real) -> (e : real) -> (u : real) -> (s : real) -> bool
+  let spec fused : (r : real) -> (p : real) -> (c : real) -> (u : real) -> (s : real) -> bool
   let identical : (a : u8) -> (b : u8) -> bool
     ensures result <==> a = b
   let identical : (a : u16) -> (b : u16) -> bool
@@ -82,13 +90,18 @@ interface Vectors = sig
     ensures forall (j in 0 .. len xs). j < i || i + k <= j ==> identical xs.[j] (old (xs.[j]))
   let plus : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
     ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] + b.lanes.[j])
+    ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] + to_real b.lanes.[j]) (eps t) (tiny t)
   let minus : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
     ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] - b.lanes.[j])
+    ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] - to_real b.lanes.[j]) (eps t) (tiny t)
   let times : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
     ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] * b.lanes.[j])
+    ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (eps t) (tiny t)
   let over : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
     ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] / b.lanes.[j])
+    ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && to_real b.lanes.[j] <> 0.0 && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] / to_real b.lanes.[j]) (eps t) (tiny t)
   let fma : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> (c : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && finite (a.lanes.[j] * b.lanes.[j]) && finite result.lanes.[j] ==> fused (to_real result.lanes.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (to_real c.lanes.[j]) (eps t) (tiny t)
   let min : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
   let max : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
   let sum : (t : type where Float t) -> (v : simd t k) -> t
@@ -121,6 +134,21 @@ let meta Float (t : type) : concept = sig
   let is_nan : (a : t) -> bool
   let sign_bit : (a : t) -> bool
 end
+
+(** `|x|` of a real. *)
+let spec rabs (x : real) : real = if x >= 0.0 then x else 0.0 - x
+
+(** `x` is within `b` of `c`. *)
+let spec near (x : real) (c : real) (b : real) : bool = x - c <= b && c - x <= b
+
+(** `r` is the exact `e` rounded once to a float whose unit roundoff is `u`
+    and whose subnormal error is `s` (ADR 0038): `eps t` and `tiny t`. *)
+let spec rounded (r : real) (e : real) (u : real) (s : real) : bool = near r e (u * rabs e + s)
+
+(** `r` is `p + c` with the product `p` rounded at most once before the sum
+    is: what `fma` computes, fused (one rounding) or not (two). *)
+let spec fused (r : real) (p : real) (c : real) (u : real) (s : real) : bool =
+  near r (p + c) (u * (rabs (p + c) + 2.0 * rabs p) + 3.0 * s)
 
 let identical (a : u8) (b : u8) : bool = a = b
 let identical (a : u16) (b : u16) : bool @allow(generic_candidate) = a = b
@@ -197,9 +225,11 @@ let store (t : type where Lane t) (xs : inout mutable [t]) (i : usize) (v : simd
 let plus (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
   @lower("$result = arith.addf $a, $b : $result.type")
   ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] + b.lanes.[j])
+  ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] + to_real b.lanes.[j]) (eps t) (tiny t)
 = let l : mutable [t; k] = a.lanes in
   for i in 0 .. k
     invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] + b.lanes.[j])
+    invariant forall (j in 0 .. i). finite a.lanes.[j] && finite b.lanes.[j] && finite l.[j] ==> rounded (to_real l.[j]) (to_real a.lanes.[j] + to_real b.lanes.[j]) (eps t) (tiny t)
   do l.[i] <- a.lanes.[i] + b.lanes.[i] done;
   { lanes = l }
 
@@ -207,9 +237,11 @@ let plus (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
 let minus (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
   @lower("$result = arith.subf $a, $b : $result.type")
   ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] - b.lanes.[j])
+  ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] - to_real b.lanes.[j]) (eps t) (tiny t)
 = let l : mutable [t; k] = a.lanes in
   for i in 0 .. k
     invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] - b.lanes.[j])
+    invariant forall (j in 0 .. i). finite a.lanes.[j] && finite b.lanes.[j] && finite l.[j] ==> rounded (to_real l.[j]) (to_real a.lanes.[j] - to_real b.lanes.[j]) (eps t) (tiny t)
   do l.[i] <- a.lanes.[i] - b.lanes.[i] done;
   { lanes = l }
 
@@ -217,9 +249,11 @@ let minus (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
 let times (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
   @lower("$result = arith.mulf $a, $b : $result.type")
   ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] * b.lanes.[j])
+  ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (eps t) (tiny t)
 = let l : mutable [t; k] = a.lanes in
   for i in 0 .. k
     invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] * b.lanes.[j])
+    invariant forall (j in 0 .. i). finite a.lanes.[j] && finite b.lanes.[j] && finite l.[j] ==> rounded (to_real l.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (eps t) (tiny t)
   do l.[i] <- a.lanes.[i] * b.lanes.[i] done;
   { lanes = l }
 
@@ -227,20 +261,26 @@ let times (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
 let over (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
   @lower("$result = arith.divf $a, $b : $result.type")
   ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] / b.lanes.[j])
+  ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && to_real b.lanes.[j] <> 0.0 && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] / to_real b.lanes.[j]) (eps t) (tiny t)
 = let l : mutable [t; k] = a.lanes in
   for i in 0 .. k
     invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] / b.lanes.[j])
+    invariant forall (j in 0 .. i). finite a.lanes.[j] && finite b.lanes.[j] && to_real b.lanes.[j] <> 0.0 && finite l.[j] ==> rounded (to_real l.[j]) (to_real a.lanes.[j] / to_real b.lanes.[j]) (eps t) (tiny t)
   do l.[i] <- a.lanes.[i] / b.lanes.[i] done;
   { lanes = l }
 
-(** Lane-wise `a * b + c`, rounded once: `math.fma`. The body, which
-    `--lower=off` compiles, multiplies and adds with a rounding each, so it
-    is the same on every target; its lanes are unknown to the prover, which
-    knows only what the lowering does not change. *)
+(** Lane-wise `a * b + c`, rounded once: `math.fma`. The body rounds the
+    product and then the sum, as strict IEEE code does, and the contract
+    is the bound both meet (`fused`): one rounding, as the lowering does,
+    or two, as the body does, so a lane is within it on every target and
+    with `--lower=off`. *)
 let fma (t : type where Float t) (a : simd t k) (b : simd t k) (c : simd t k) : simd t k
   @lower("$result = math.fma $a, $b, $c : $result.type")
+  ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && finite (a.lanes.[j] * b.lanes.[j]) && finite result.lanes.[j] ==> fused (to_real result.lanes.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (to_real c.lanes.[j]) (eps t) (tiny t)
 = let l : mutable [t; k] = c.lanes in
-  for i in 0 .. k do l.[i] <- a.lanes.[i] * b.lanes.[i] + c.lanes.[i] done;
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && finite (a.lanes.[j] * b.lanes.[j]) && finite l.[j] ==> fused (to_real l.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (to_real c.lanes.[j]) (eps t) (tiny t)
+  do l.[i] <- a.lanes.[i] * b.lanes.[i] + c.lanes.[i] done;
   { lanes = l }
 
 (** The lane-wise IEEE 754-2019 minimum: a NaN lane gives NaN, and -0.0 is
