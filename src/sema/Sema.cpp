@@ -1130,8 +1130,8 @@ static bool licenseRecord(const std::string &name, const Node &attr,
   }
   diags.error(attr.loc, "@fp on a type licenses the arithmetic of one float, "
                         "as in 'let fast = let (t : type) => type t "
-                        "@fp(reassoc, contract)'; '" + name +
-                        "' is not a type of one f32 or f64");
+                        "@fp(reassoc, contract)'; '" +
+                            name + "' is not a type of one f32 or f64");
   return false;
 }
 

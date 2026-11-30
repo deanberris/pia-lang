@@ -3697,8 +3697,8 @@ class Gen {
     llvm::StringRef f = rt.getFieldNames()[0].getValue();
     llvm::StringRef name = rt.getName();
     if (!f.consume_front("raw#") ||
-        !(name == f || (name.starts_with(f) && name.drop_front(f.size())
-                                                   .starts_with("<"))))
+        !(name == f ||
+          (name.starts_with(f) && name.drop_front(f.size()).starts_with("<"))))
       return std::nullopt;
     return std::make_pair(rt.getFieldNames()[0], rt.getFieldTypes()[0]);
   }
@@ -3708,8 +3708,8 @@ class Gen {
   // kind of field the conversion unwraps.
   std::optional<TV> unwrapDistinct(Location l, const TV &v, bool wantFloat) {
     auto f = distinctField(v.type);
-    if (!f || (wantFloat ? !isFloat(f->second)
-                         : !mlir::isa<IntType>(f->second)))
+    if (!f ||
+        (wantFloat ? !isFloat(f->second) : !mlir::isa<IntType>(f->second)))
       return std::nullopt;
     return TV{create<FieldOp>(l, f->second, v.value, f->first), f->second};
   }
@@ -3729,9 +3729,9 @@ class Gen {
     if (const sema::Generic *g = types_.generic(base.str())) {
       const Node *body = g->value ? g->value->kids[0].get() : nullptr;
       if (g->params.size() != 1 ||
-          (!g->valueTypes.empty() && g->valueTypes[0]) ||
-          !body || body->kind != NodeKind::RecordType ||
-          body->kids.size() != 1 || body->kids[0]->text != "raw#" + base.str())
+          (!g->valueTypes.empty() && g->valueTypes[0]) || !body ||
+          body->kind != NodeKind::RecordType || body->kids.size() != 1 ||
+          body->kids[0]->text != "raw#" + base.str())
         return std::nullopt;
       Type want;
       if (const sema::Instance *in = types_.instanceOf(expected);
@@ -3749,9 +3749,9 @@ class Gen {
       if (!rec)
         return R(std::nullopt);
       auto rt = mlir::cast<RecordType>(rec);
-      return R(TV{create<RecordOp>(loc(n), rt, mlir::ValueRange{v->value})
-                      .getResult(),
-                  rec});
+      return R(TV{
+          create<RecordOp>(loc(n), rt, mlir::ValueRange{v->value}).getResult(),
+          rec});
     }
     auto f = distinctField(types_.named(base.str()));
     if (!f)
@@ -3763,9 +3763,9 @@ class Gen {
     if (!v)
       return v;
     auto rt = mlir::cast<RecordType>(types_.named(base.str()));
-    return R(TV{create<RecordOp>(loc(n), rt, mlir::ValueRange{v->value})
-                    .getResult(),
-                rt});
+    return R(
+        TV{create<RecordOp>(loc(n), rt, mlir::ValueRange{v->value}).getResult(),
+           rt});
   }
 
   // A type whose arithmetic `@fp` licenses (ADR 0012): its record, its

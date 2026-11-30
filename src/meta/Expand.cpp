@@ -362,8 +362,7 @@ class Expander {
          out.push_back(std::move(item));
          continue;
        }
-       Node &value =
-           generic ? *item->kids[3]->kids.back() : *item->kids[3];
+       Node &value = generic ? *item->kids[3]->kids.back() : *item->kids[3];
        NodeKind body = value.kids[0]->kind;
        // A refinement type, `type { n : u32 | n <= 64 }`, names a subset
        // of its base rather than a new type (ADR 0006).

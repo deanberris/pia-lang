@@ -402,7 +402,7 @@ class TypeResolver {
   std::map<const void *, const syntax::Node *> bareArrows_;
   std::map<std::string, ValueArgs> valueArgs_; // by instance, `vec<u8, 4>`
   std::map<std::string, TypeLowering> lowerings_; // by record name
-  std::map<std::string, unsigned> licences_;       // by record name
+  std::map<std::string, unsigned> licences_;      // by record name
   ValueArgs values_; // the value parameters of the body being built
   std::set<std::string> rangeParams_;
   std::map<std::string, Ctor> ctors_;

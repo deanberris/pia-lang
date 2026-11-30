@@ -13,9 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-void sgemm_4x4(uint64_t m, uint64_t n, uint64_t k, const float *a,
-               uint64_t na, const float *b, uint64_t nb, float *c,
-               uint64_t nc);
+void sgemm_4x4(uint64_t m, uint64_t n, uint64_t k, const float *a, uint64_t na,
+               const float *b, uint64_t nb, float *c, uint64_t nc);
 void imatmul_4x4(uint64_t m, uint64_t n, uint64_t k, const int32_t *a,
                  uint64_t na, const int32_t *b, uint64_t nb, int32_t *c,
                  uint64_t nc);
@@ -103,7 +102,8 @@ done:
 
 int main(void) {
   static const uint64_t shapes[][3] = {
-      {4, 4, 1}, {4, 4, 7}, {8, 12, 33}, {16, 16, 64}, {64, 32, 257}, {4, 64, 0},
+      {4, 4, 1},    {4, 4, 7},     {8, 12, 33},
+      {16, 16, 64}, {64, 32, 257}, {4, 64, 0},
   };
   for (size_t s = 0; s < sizeof shapes / sizeof shapes[0]; ++s) {
     check_sgemm(shapes[s][0], shapes[s][1], shapes[s][2]);
