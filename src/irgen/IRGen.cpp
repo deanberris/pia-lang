@@ -1526,9 +1526,11 @@ class Gen {
     }
 
     const Node &contracts = *item.kids[2];
-    // `with f, g` after the contracts reveals them in the whole body, the
-    // preconditions it assumes included: a `requires` that calls g under
-    // a quantifier is unfolded only if g is revealed when it is met.
+    // `with f, g` after the contracts covers the preconditions too. A call
+    // of g under a quantifier in a `requires` is unfolded only if g is
+    // revealed when it is met, so these reveal under quantifiers only; a
+    // call outside them gets its definition from the reveal below, as an
+    // equation, which costs the solver less than the body in its place.
     for (const syntax::NodePtr &c : contracts.kids) {
       if (c->kind != NodeKind::Reveal)
         continue;
@@ -1536,7 +1538,8 @@ class Gen {
       if (!fs)
         return;
       for (const std::string &f : *fs)
-        create<contract::RevealOp>(loc(*c), f);
+        create<contract::RevealOp>(loc(*c), f)
+            ->setAttr("pia.quantified", b_.getUnitAttr());
     }
     for (const syntax::NodePtr &c : contracts.kids) {
       if (c->kind == NodeKind::Requires) {
@@ -1548,7 +1551,12 @@ class Gen {
         if (!m) return;
         create<contract::DecreasesOp>(loc(*c), m->value);
       } else if (c->kind == NodeKind::Reveal) {
-        continue; // Above.
+        // `with f, g` after the contracts: revealed in the whole body.
+        auto fs = revealed(*c);
+        if (!fs)
+          return;
+        for (const std::string &f : *fs)
+          create<contract::RevealOp>(loc(*c), f);
       } else if (c->kind == NodeKind::Invariant) {
         fail(*c, "'invariant' belongs to a state, which only the REPL "
                  "supports yet (ADR 0031)");
