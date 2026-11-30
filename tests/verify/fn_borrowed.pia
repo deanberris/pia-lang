@@ -5,12 +5,14 @@
    is passed, lambdas that capture included: their captures stay in the
    caller's frame, and the reference holds their address. A lambda that
    writes what it captures may be passed too; after the call the
-   variables it writes are any values of their types.
+   variables it writes are any values of their types. So may a stored
+   reference, checked against the borrowed arrow where it is passed.
 // RUN: not piac --verify %s | FileCheck %s
 *)
 
 let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = x + 1
 let half (x : u8) : u8 ensures result <= x = x / 2
+let add2 (x : u8) : u8 requires x < 200 ensures result = x + 2 = x + 2
 let op = type (x : u8) -> u8 requires x < 200 ensures result > x
 
 let call_op (f : borrowed op) (y : u8) : u8 requires y < 100 ensures result > y =
@@ -44,9 +46,19 @@ let still_zero (y : u8) : u8 ensures result = 0 =
   each (let [inout n] (x : u8) : unit => n <- x) y;
   n
 
-(* CHECK-DAG: fn_borrowed.pia:17:3: proved: the precondition of 'borrowed#op@call' holds [smt]
-   CHECK-DAG: fn_borrowed.pia:32:52: failed: the postcondition holds
-   CHECK-DAG: fn_borrowed.pia:34:12: failed: the postcondition holds
-   CHECK-DAG: fn_borrowed.pia:42:30: failed: the postcondition holds
-   CHECK: 36 proved, 3 failed, 0 skipped
+(* A stored reference: its own arrow's contract must give the borrowed one's. *)
+let stored (y : u8) (pick : bool) : u8 requires y < 100 ensures result > y =
+  let h : mutable op = op succ in
+  (if pick then h <- op add2);
+  call_op h y
+let narrow (y : u8) : u8 requires y < 100 =
+  let h : mutable ((x : u8) -> u8) requires x < 100 ensures result > x = succ in
+  call_op h y
+
+(* CHECK-DAG: fn_borrowed.pia:19:3: proved: the precondition of 'borrowed#op@call' holds [smt]
+   CHECK-DAG: fn_borrowed.pia:34:52: failed: the postcondition holds
+   CHECK-DAG: fn_borrowed.pia:36:12: failed: the postcondition holds
+   CHECK-DAG: fn_borrowed.pia:44:30: failed: the postcondition holds
+   CHECK-DAG: fn_borrowed.pia:56:11: failed: the precondition of 'h@fn_borrowed.pia:55:20' holds
+   CHECK: 50 proved, 4 failed, 0 skipped
 *)

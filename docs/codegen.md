@@ -129,7 +129,7 @@ uint8_t apply(uint8_t (*h)(uint8_t), uint8_t y);
 uint8_t (*get(uint8_t k))(uint8_t);
 ```
 
-C passes `NULL` or an address a Pia function returned; a C function's address is a reference C vouches for, which comes with ADR 0071's step 3. A buffer of them keeps one buffer per field, tags and addresses.
+C passes `NULL` or an address a Pia function returned, or one of its own functions' addresses, which C vouches for (ADR 0071, step 3). An `extern` takes and returns one the same way ([foreign functions](#foreign-functions)). A buffer of them keeps one buffer per field, tags and addresses.
 
 A buffer of slices is passed the same way, as the buffer of its elements' addresses and the buffer of their lengths, which shares the first's count (tests/codegen/slice_buffers_run.pia, run by slice_buffers_run_test.c):
 
@@ -172,6 +172,20 @@ let run_twice (x : u8) : u8 = if x < 50 then twice_c (step half) x else x
 ```
 
 Pia proves `half` against `step` where `step half` makes the reference, as everywhere. What C does with a reference is trusted: that C calls one Pia passes only as its arrow requires, and that one C passes in or returns meets its arrow. `--trust-report` lists each of these beside the foreign function's own contract. A foreign function cannot take a bare arrow, `(f : (x : i32) -> i32)`, since that parameter would make each call a specialisation and C holds the function itself; the error says to name the arrow as a type.
+
+A foreign function may also take or return an `option` of one, C's nullable function pointer: IRGen turns the tag and the reference into one address with `pia.to_one_address`, `NULL` for `None`, and the address C returns back into a tag with `pia.from_one_address` (tests/codegen/fn_c_refs.pia, run by fn_c_refs_test.c):
+
+```ocaml
+let option = let (t : type) => type | None | Some of t
+let step = type (x : u8) -> u8 requires x < 100 ensures result < 200
+
+let find_c (k : u8) : option step ensures true = extern "find_c"
+
+let run_found (k : u8) (x : u8) : u8 =
+  match find_c k with
+  | Some f -> if x < 100 then f x else x
+  | None -> 255
+```
 
 So that C can call any reference and Pia can call C's, a reference's integers narrower than 32 bits, and its bools, are 32 bits in its function type, extended as C extends them on both targets. A function whose own signature has narrower types is referenced through a thunk, `f$ref`, which narrows the arguments, calls `f`, and widens the result, and a call through a reference widens its arguments and narrows its result. LLVM inlines the thunk wherever the call is direct. tests/codegen/fn_c_refs.pia runs both directions against fn_c_refs_test.c.
 

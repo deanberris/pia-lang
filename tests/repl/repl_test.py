@@ -448,6 +448,87 @@ RUN = ("let run (n : u64) : unit\n"
        "= for i in 0 .. n do hit () done")
 
 
+BOXES = ("let oom = type | OutOfMemory\n"
+         "let heap = type | Heap\n"
+         "let box = let (@unsized t : type) (r : region) => "
+         "type { slot : borrowed(r) mutable [t]; state : int }\n"
+         "let meta Shape (t : type) : concept = sig\n"
+         "  let area : (s : t) -> u32 ensures result <= 10000\n"
+         "end\n"
+         "let square = type { side : u8 }\n"
+         "let area (s : square) : u32 ensures result <= 10000 =\n"
+         "  if s.side <= 100 then s.side * s.side else 10000\n"
+         "let perimeter (s : square) : u32 = 4 * s.side\n"
+         # A box of a square on each turn, and a call through its table.
+         "let spin (n : u64) : u64\n"
+         "  requires n <= 1000000000\n"
+         "= let s : mutable u64 = 0 in\n"
+         "  for i in 0 .. n\n"
+         "    invariant s <= 10000 * i\n"
+         "  do (let v : square = { side = 3 } in\n"
+         "      match make Heap v with\n"
+         "      | Ok b -> (let c : mutable box Shape = b in s <- s + area c)\n"
+         "      | Err _ -> ())\n"
+         "  done;\n"
+         "  s")
+SPINS = 200000000
+REFINED = (":redef let area (s : square) : u32 ensures result <= 10000 =\n"
+           "  if s.side <= 50 then s.side * s.side + 1 else 10000")
+WIDER = (":redef let meta Shape (t : type) : concept = sig\n"
+         "  let area : (s : t) -> u32 ensures result <= 10000\n"
+         "  let perimeter : (s : t) -> u32\n"
+         "end")
+
+
+class BoxTest(unittest.TestCase):
+    """Boxes over a concept, and their tables across redefinitions
+    (ADR 0071, section 6a)."""
+
+    def setUp(self):
+        self.repl = Repl()
+        r = self.repl.run(BOXES)
+        self.assertTrue(r["ok"], r)
+
+    def tearDown(self):
+        self.repl.close()
+
+    def value(self, code):
+        return self.repl.run(code)["events"][-1]["value"]
+
+    def test_a_table_calls_the_implementation_through_its_slot(self):
+        self.assertEqual(self.value("spin 10"), "90")
+        self.assertTrue(self.repl.run(REFINED)["ok"])
+        self.assertEqual(self.value("spin 10"), "100")
+
+    def test_an_implementation_that_breaks_the_concept_is_refused(self):
+        r = self.repl.run(":redef let area (s : square) : u32 = 20000")
+        self.assertFalse(r["ok"], r)
+        failed = [p for p in kinds(r, "proof") if p["status"] == "failed"]
+        self.assertTrue(any("Shape<square>" in p["name"] for p in failed), r)
+        self.assertEqual(self.value("spin 10"), "90")
+
+    def test_tables_while_a_task_holds_boxes(self):
+        r = self.repl.run(f":spawn spin {SPINS}")
+        [t] = kinds(r, "task")
+        # A new body proved against the old contract goes into the slot
+        # the table's entry calls, and the task's boxes carry on.
+        self.assertTrue(self.repl.run(REFINED)["ok"])
+        # A new requirement would change the tables the task indexes.
+        r = self.repl.run(WIDER)
+        self.assertFalse(r["ok"], r)
+        self.assertIn("'Shape' is a concept that running code uses",
+                      kinds(r, "error")[0]["text"])
+        r = self.repl.run(":wait " + t["name"])
+        value = int(kinds(r, "task")[0]["value"])
+        self.assertGreaterEqual(value, 9 * SPINS)
+        self.assertLessEqual(value, 10 * SPINS)
+        # With no task left, the concept changes and its tables are made
+        # again.
+        r = self.repl.run(WIDER)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.value("spin 10"), "100")
+
+
 class StateTest(unittest.TestCase):
     """Top-level state, its invariant, and migration (ADR 0031, "State")."""
 
