@@ -65,11 +65,11 @@
       "wall_ms_n": 1998.1
     },
     "lib/Pia/Core/Algo/BinarySearch.pia": {
-      "cost": 107665070,
-      "goals": 99,
+      "cost": 123361582,
+      "goals": 155,
       "solve_ms_n": 0,
-      "solved": 81,
-      "wall_ms_n": 8110.1
+      "solved": 135,
+      "wall_ms_n": 22400.0
     },
     "lib/Pia/Core/Algo/Heap.pia": {
       "cost": 121754625,

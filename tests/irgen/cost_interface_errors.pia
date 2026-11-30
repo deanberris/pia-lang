@@ -1,0 +1,25 @@
+(* An interface or concept that bounds a cost needs a definition that
+   bounds it too (ADR 0062, step 3): a definition that states its own
+   contract and no `costs` clause leaves the promise unproved.
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+module Unbounded : Find
+
+interface Find = sig
+  let find : (xs : [u32]) -> (v : u32) -> usize
+    ensures result <= len xs
+    costs iterations <= len xs
+end
+
+let find (xs : [u32]) (v : u32) : usize
+  ensures result <= len xs
+= let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> v
+    invariant i <= len xs
+    decreases len xs - i
+  do i <- i + 1 done;
+  i
+
+(*
+// CHECK: cost_interface_errors.pia:9:3: error: 'find' has no bound on iterations, so the bound its interface or concept states on iterations cannot be proved; add 'costs iterations <= ...' to 'find', which has a loop
+*)

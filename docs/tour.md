@@ -849,6 +849,8 @@ let first_big (xs : [u8]) : usize
 = find_first xs big
 ```
 
+An interface can state a bound as it states an `ensures`, and an importer counts the call by it without the definition. A definition that states no contract takes the interface's; one that states its own bound proves it is no larger. A concept's requirement can promise one too, as `costs calls <= 0` on a cheap `less`, and each instance's `less` proves it. `Pia.Math.Log` has the logarithms such bounds are written in, so `Pia.Core.Algo.BinarySearch`'s `lower_bound` promises C++'s "at most log2(n) + 1 comparisons" as `costs less <= Pia.Math.Log.bits (len xs)`.
+
 ## Function values
 
 A nameless `let` is a function literal, a lambda: there is no `fun` keyword. A parameter with a function type, `(p : u8 -> bool)`, takes a lambda or the name of a top-level function. Each call compiles to its own copy of the function with the argument called directly, so a lambda costs what writing its body in the loop would ([ADR 0044](adr/0044-function-values-and-lambdas.md)).

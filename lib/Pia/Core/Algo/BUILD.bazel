@@ -113,6 +113,7 @@ pia_library(
     deps = [
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -172,6 +173,7 @@ pia_library(
         ":binary_search",
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -186,6 +188,7 @@ pia_library(
         ":set",
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -200,5 +203,6 @@ pia_library(
         ":set",
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
+        "//lib/Pia/Math:log",
     ],
 )
