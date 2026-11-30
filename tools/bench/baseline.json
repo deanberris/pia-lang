@@ -240,11 +240,11 @@
       "wall_ms_n": 11717.6
     },
     "lib/Pia/Float/Attention.pia": {
-      "cost": 22576378,
-      "goals": 273,
-      "solve_ms_n": 5105,
-      "solved": 269,
-      "wall_ms_n": 12536.9
+      "cost": 31992377,
+      "goals": 401,
+      "solve_ms_n": 9492,
+      "solved": 390,
+      "wall_ms_n": 34190.0
     },
     "lib/Pia/Float/Error.pia": {
       "cost": 11467021,
@@ -387,11 +387,11 @@
       "wall_ms_n": 5920.7
     },
     "lib/Pia/Llm/Tokenizer.pia": {
-      "cost": 488807561,
-      "goals": 477,
-      "solve_ms_n": 32504,
-      "solved": 451,
-      "wall_ms_n": 41683.6
+      "cost": 572011511,
+      "goals": 504,
+      "solve_ms_n": 35959,
+      "solved": 478,
+      "wall_ms_n": 46378.4
     },
     "lib/Pia/Math.pia": {
       "cost": 166329287,
@@ -527,11 +527,11 @@
       "wall_ms_n": 76458.0
     },
     "lib/Pia/Time.pia": {
-      "cost": 803930194,
+      "cost": 909492041,
       "goals": 232,
-      "solve_ms_n": 46500,
+      "solve_ms_n": 83929,
       "solved": 178,
-      "wall_ms_n": 52100.0
+      "wall_ms_n": 88971.7
     },
     "tests/memory/coherence.pia": {
       "cost": 14995,
@@ -863,18 +863,18 @@
       "wall_ms_n": 80.7
     },
     "tests/verify/fn_borrowed.pia": {
-      "cost": 9144,
-      "goals": 38,
-      "solve_ms_n": 44,
-      "solved": 34,
-      "wall_ms_n": 151.3
+      "cost": 14504,
+      "goals": 54,
+      "solve_ms_n": 82,
+      "solved": 50,
+      "wall_ms_n": 542.8
     },
     "tests/verify/fn_reference_arrays.pia": {
-      "cost": 16562,
-      "goals": 12,
-      "solve_ms_n": 27,
-      "solved": 10,
-      "wall_ms_n": 68.2
+      "cost": 85478,
+      "goals": 19,
+      "solve_ms_n": 58,
+      "solved": 17,
+      "wall_ms_n": 167.7
     },
     "tests/verify/fn_reference_fields.pia": {
       "cost": 18090,
@@ -1614,10 +1614,10 @@
   },
   "host": "github-ubuntu-24.04",
   "total": {
-    "cost": 11569500558,
-    "goals": 19866,
-    "solved": 17981,
+    "cost": 11767756630,
+    "goals": 20044,
+    "solved": 18152,
     "wall_ms_1": 0,
-    "wall_ms_n": 2170569.6
+    "wall_ms_n": 2234280.2
   }
 }
