@@ -10512,7 +10512,18 @@ class Gen {
         ensures |= c->kind == NodeKind::Ensures;
       if (!ensures || sigs_.count(axiom)) continue;
       size_t errors = diags_.count();
-      if (!queueRequirementAxiom(r, axiom, bound)) {
+      // The requirement's types name the concept's own parameters, `t` in
+      // `Ord (t : type)`, which an imported concept's syntax still spells:
+      // bind them to the concept's arguments beside the generic's (#714).
+      std::map<std::string, Type> scope = bound;
+      if (auto pa = promisedArgs_.find(theory); pa != promisedArgs_.end())
+        if (auto c = concepts_.find(pa->second.first); c != concepts_.end()) {
+          size_t i = 0;
+          for (const syntax::NodePtr &p : c->second->kids[0]->kids)
+            if (sema::isTypeParam(*p) && i < pa->second.second.size())
+              scope[p->text] = pa->second.second[i++];
+        }
+      if (!queueRequirementAxiom(r, axiom, scope)) {
         made.push_back(axiom);
         return dropProof(generic, made, errors);
       }
