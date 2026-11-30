@@ -3382,17 +3382,24 @@ class Gen {
       return (v.kind == NodeKind::FloatLit || v.kind == NodeKind::IntLit) &&
              floatSuffix(v.text);
     };
+    // A literal beside a value of a licensed type, `x * 0.5` with `x :
+    // fast f32`, is of its field's type (ADR 0012).
+    auto litType = [&](Type t) {
+      if (auto lic = floatLicence(t))
+        return lic->field;
+      return t;
+    };
     if ((isLiteral(lhs) && !isLiteral(rhs)) ||
         (isLiteral(lhs) && suffixed(rhs) && !suffixed(lhs))) {
       R r = genExpr(rhs, expected);
       if (!r) return std::nullopt;
-      R l = genExpr(lhs, r->type);
+      R l = genExpr(lhs, litType(r->type));
       if (!l) return std::nullopt;
       return std::make_pair(*l, *r);
     }
     R l = genExpr(lhs, expected);
     if (!l) return std::nullopt;
-    Type want = l->type;
+    Type want = isLiteral(rhs) ? litType(l->type) : l->type;
     if (auto rt = mlir::dyn_cast<RecordType>(l->type))
       if (const sema::FuncSig *sig = recordOpSig(op, rt))
         if (sig->params.size() == 2)
@@ -3484,8 +3491,13 @@ class Gen {
             a.value, c.value);
         return TV{v, boolType()};
       }
-      if (isFloat(a.type) || isFloat(c.type))
+      if (isFloat(a.type) || isFloat(c.type)) {
+        if (auto lic = floatLicence(a.type, c.type))
+          return genLicensedArith(n, op, *lic, a, c);
         return genFloatCmp(n, op, a, c);
+      }
+      if (auto lic = floatLicence(a.type, c.type))
+        return genLicensedArith(n, op, *lic, a, c);
       if (archetypes_.count(a.type) || archetypes_.count(c.type)) {
         // A contract may compare values of a type parameter's type: what
         // it means is decided for each instance.
@@ -3562,6 +3574,8 @@ class Gen {
                                  : Type(),
                              op);
       if (!ops) return std::nullopt;
+      if (auto lic = floatLicence(ops->first.type, ops->second.type))
+        return genLicensedArith(n, op, *lic, ops->first, ops->second);
       if (mlir::isa<RecordType>(ops->first.type) ||
           mlir::isa<RecordType>(ops->second.type))
         return genRecordArith(n, op, ops->first, ops->second);
@@ -3679,6 +3693,152 @@ class Gen {
     return TV{c, t};
   }
 
+  // The field of a distinct type (ADR 0064): `raw#length` of `length`,
+  // `raw#fast` of an instance `fast<f32>`. None for any other type.
+  std::optional<std::pair<mlir::StringAttr, Type>> distinctField(Type t) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt || types_.isVariant(rt) || rt.getFieldNames().size() != 1)
+      return std::nullopt;
+    llvm::StringRef f = rt.getFieldNames()[0].getValue();
+    llvm::StringRef name = rt.getName();
+    if (!f.consume_front("raw#") ||
+        !(name == f ||
+          (name.starts_with(f) && name.drop_front(f.size()).starts_with("<"))))
+      return std::nullopt;
+    return std::make_pair(rt.getFieldNames()[0], rt.getFieldTypes()[0]);
+  }
+
+  // `u32 l` or `f32 x` of a distinct type over u32 or f32 reads its field,
+  // with no function of its own (ADR 0064, section 2). `want` says which
+  // kind of field the conversion unwraps.
+  std::optional<TV> unwrapDistinct(Location l, const TV &v, bool wantFloat) {
+    auto f = distinctField(v.type);
+    if (!f ||
+        (wantFloat ? !isFloat(f->second) : !mlir::isa<IntType>(f->second)))
+      return std::nullopt;
+    return TV{create<FieldOp>(l, f->second, v.value, f->first), f->second};
+  }
+
+  // `length 5` or `fast x`, a distinct type applied to a value of its
+  // underlying type (ADR 0064): the value in its record, built in place of
+  // a call of `length#of`, which says no more. So `fast 0.0` is the
+  // constant a licensed reduction starts from, as the verifier's
+  // order-free rule for loops needs (ADR 0038, step 4). None when `name`
+  // is not such a conversion, or has other overloads to choose from.
+  std::optional<R> genDistinctMake(const Node &n, const std::string &name,
+                                   Type expected) {
+    llvm::StringRef base(name);
+    if (!base.consume_back("#of") || overloadSet(name).size() != 1)
+      return std::nullopt;
+    const Node &arg = *n.kids[1];
+    if (const sema::Generic *g = types_.generic(base.str())) {
+      const Node *body = g->value ? g->value->kids[0].get() : nullptr;
+      if (g->params.size() != 1 ||
+          (!g->valueTypes.empty() && g->valueTypes[0]) || !body ||
+          body->kind != NodeKind::RecordType || body->kids.size() != 1 ||
+          body->kids[0]->text != "raw#" + base.str())
+        return std::nullopt;
+      Type want;
+      if (const sema::Instance *in = types_.instanceOf(expected);
+          in && in->generic == base && in->args.size() == 1)
+        want = in->args[0];
+      R v = genExpr(arg, want);
+      if (!v)
+        return v;
+      if (want) {
+        v = coerce(*v, want, arg);
+        if (!v)
+          return v;
+      }
+      Type rec = types_.instantiate(base.str(), {v->type}, n.loc);
+      if (!rec)
+        return R(std::nullopt);
+      auto rt = mlir::cast<RecordType>(rec);
+      return R(TV{
+          create<RecordOp>(loc(n), rt, mlir::ValueRange{v->value}).getResult(),
+          rec});
+    }
+    auto f = distinctField(types_.named(base.str()));
+    if (!f)
+      return std::nullopt;
+    R v = genExpr(arg, f->second);
+    if (!v)
+      return v;
+    v = coerce(*v, f->second, arg);
+    if (!v)
+      return v;
+    auto rt = mlir::cast<RecordType>(types_.named(base.str()));
+    return R(
+        TV{create<RecordOp>(loc(n), rt, mlir::ValueRange{v->value}).getResult(),
+           rt});
+  }
+
+  // A type whose arithmetic `@fp` licenses (ADR 0012): its record, its
+  // float field, and the fast-math flags its operations carry.
+  struct FloatLicence {
+    RecordType record;
+    Type field;
+    mlir::arith::FastMathFlags flags;
+  };
+  std::optional<FloatLicence> floatLicence(Type t) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt || rt.getFieldTypes().size() != 1)
+      return std::nullopt;
+    unsigned bits = types_.floatLicence(rt.getName().str());
+    if (!bits)
+      return std::nullopt;
+    auto flags = mlir::arith::FastMathFlags::none;
+    if (bits & sema::TypeResolver::kReassoc)
+      flags = flags | mlir::arith::FastMathFlags::reassoc;
+    if (bits & sema::TypeResolver::kContract)
+      flags = flags | mlir::arith::FastMathFlags::contract;
+    return FloatLicence{rt, rt.getFieldTypes()[0], flags};
+  }
+  std::optional<FloatLicence> floatLicence(Type a, Type c) {
+    if (auto x = floatLicence(a))
+      return x;
+    return floatLicence(c);
+  }
+
+  // A licensed value's float, or a float of its field's type as it is.
+  std::optional<TV> licensedOperand(const Node &n, const std::string &op,
+                                    const FloatLicence &lic, const TV &v) {
+    if (v.type == lic.field)
+      return v;
+    if (v.type != Type(lic.record)) {
+      fail(n, "'" + op + "' needs operands of one type, found " +
+                  typeName(v.type) + " with " + typeName(lic.record));
+      return std::nullopt;
+    }
+    Location l = loc(n);
+    auto name = lic.record.getFieldNames()[0];
+    return TV{create<FieldOp>(l, lic.field, v.value, name), lic.field};
+  }
+
+  // `a + b` on values of a licensed type, `fast f32`: one float operation
+  // on their fields carrying the type's flags, so the verifier sees the
+  // operation itself, as in an `@fp` function, and LLVM's reordering of
+  // it is within the bounds proved (ADR 0038, step 4). A literal operand
+  // is of the field's type. Comparisons are IEEE's, unlicensed.
+  R genLicensedArith(const Node &n, const std::string &op,
+                     const FloatLicence &lic, TV a, TV c) {
+    auto x = licensedOperand(n, op, lic, a);
+    auto y = licensedOperand(n, op, lic, c);
+    if (!x || !y)
+      return std::nullopt;
+    if (isComparison(op))
+      return genFloatCmp(n, op, *x, *y);
+    auto saved = fpFlags_;
+    fpFlags_ = fpFlags_ | lic.flags;
+    R v = genFloatArith(n, op, *x, *y);
+    fpFlags_ = saved;
+    if (!v)
+      return v;
+    return TV{create<RecordOp>(loc(n), lic.record, mlir::ValueRange{v->value})
+                  .getResult(),
+              lic.record};
+  }
+
   // `+ - * /` on two floats of one type, each one IEEE operation, unless
   // the function's `@fp` licence lets codegen reorder or fuse it. A
   // contract is the specification, so it is always strict.
@@ -3774,9 +3934,11 @@ class Gen {
     R v = genExpr(arg, Type());
     if (!v)
       return v;
+    Location l = loc(n);
+    if (auto raw = unwrapDistinct(l, *v, /*wantFloat=*/true))
+      v = raw;
     if (v->type == target)
       return v;
-    Location l = loc(n);
     if (mlir::isa<IntType>(v->type))
       return TV{create<IntToFloatOp>(l, target, v->value), target};
     if (isFloat(v->type)) {
@@ -3802,6 +3964,10 @@ class Gen {
     R v = genExpr(arg, Type());
     if (!v)
       return v;
+    // `u32 l` of a distinct type over an integer: its field, which widens,
+    // or narrows with its goal, to the type applied (ADR 0064, section 2).
+    if (auto raw = unwrapDistinct(loc(n), *v, /*wantFloat=*/false))
+      return coerce(*raw, types_.builtin(to), arg);
     if (!isFloat(v->type))
       return fail(n, "'" + to +
                          " x' converts a float to an integer, but "
@@ -5016,6 +5182,13 @@ class Gen {
     // IEEE negation flips the sign, so -0.0 and 0.0 differ and it is exact.
     if (isFloat(v->type))
       return TV{create<mlir::arith::NegFOp>(loc(n), v->value), v->type};
+    if (auto lic = floatLicence(v->type)) {
+      auto x = licensedOperand(n, "-", *lic, *v);
+      Value neg = create<mlir::arith::NegFOp>(loc(n), x->value);
+      return TV{create<RecordOp>(loc(n), lic->record, mlir::ValueRange{neg})
+                    .getResult(),
+                lic->record};
+    }
     if (isExact(v->type)) {
       TV zero = exactConst(loc(n), v->type, "0");
       return TV{create<ExactSubOp>(loc(n), v->type, zero.value, v->value),
@@ -5128,6 +5301,8 @@ class Gen {
     R v = genExpr(arg, Type());
     if (!v)
       return v;
+    if (auto raw = unwrapDistinct(loc(n), *v, /*wantFloat=*/true))
+      v = raw;
     if (!isFloat(v->type))
       return fail(arg,
                   "'finite' takes an f32 or f64, found " + typeName(v->type));
@@ -5152,6 +5327,8 @@ class Gen {
     R v = genExpr(arg, Type());
     if (!v)
       return v;
+    if (auto raw = unwrapDistinct(loc(n), *v, /*wantFloat=*/true))
+      v = raw;
     if (!isFloat(v->type))
       return fail(arg, "'to_real' takes an f32 or f64, found " +
                            typeName(v->type) +
@@ -5299,6 +5476,9 @@ class Gen {
           args.push_back(n.kids[i].get());
         return genMixedCall(n, fn.text, h->second, targs, args, expected);
       }
+    if (!local && !targs && fn.flags != "prelude" && argc == 1)
+      if (std::optional<R> d = genDistinctMake(n, fn.text, expected))
+        return *d;
     if (!local && fn.flags != "prelude") {
       auto set = overloadSet(fn.text);
       if (set.empty() && checking_ && !types_.isCtorName(fn.text))
