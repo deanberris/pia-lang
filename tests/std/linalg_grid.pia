@@ -12,7 +12,7 @@ module LinalgGrid @trusted : Exported
 import Pia.Linalg.Linalg
 
 interface Exported @abi(c) = sig
-  let run : (x : borrowed mutable [i32]) -> (y : borrowed mutable [i8]) -> (z : borrowed mutable [i8]) -> u32
+  let run : (x : borrowed mutable [i32]) -> (y : borrowed mutable [i8]) -> (z : borrowed mutable [i8]) -> (w : borrowed mutable [i32]) -> u32
 end
 
 (* An m x n matrix of t, row-major, viewed as a memref of its shape. *)
@@ -21,8 +21,9 @@ let grid = let (t : type) (s : shape) (r : region) => type {
 } where len s = 2 && len data = s.[0] * s.[1]
   @lower("memref<$s x $t>", data)
 
-(* c = a b, as linalg.matmul on c filled with zero. *)
-let matmul (r : region) (c : inout grid i32 [m; n] r) (a : grid i8 [m; k] r) (b : grid i8 [k; n] r) : unit
+(* c = a b, as linalg.matmul on c filled with zero. Each grid has a
+   region of its own, so a caller proves c apart from a and b. *)
+let matmul (rc : region) (ra : region) (rb : region) (c : inout grid i32 [m; n] rc) (a : grid i8 [m; k] ra) (b : grid i8 [k; n] rb) : unit
   @lower("%zero = arith.constant 0 : i32\nlinalg.fill ins(%zero : i32) outs($c : $c.type)\nlinalg.matmul ins($a, $b : $a.type, $b.type) outs($c : $c.type)")
   ensures forall (i in 0 .. m) (j in 0 .. n). c.data.[Pia.Linalg.at2 i j m n] = Pia.Linalg.cell a.data b.data 0i32 i j k m k n
 = Pia.Linalg.size_of m k (len a.data);
@@ -31,7 +32,7 @@ let matmul (r : region) (c : inout grid i32 [m; n] r) (a : grid i8 [m; k] r) (b 
   Pia.Linalg.matmul c.data a.data b.data m k n
 
 (* c = a + b, as a linalg.generic that adds. *)
-let plus (r : region) (c : inout grid i32 [m; n] r) (a : grid i32 [m; n] r) (b : grid i32 [m; n] r) : unit
+let plus (rc : region) (r : region) (c : inout grid i32 [m; n] rc) (a : grid i32 [m; n] r) (b : grid i32 [m; n] r) : unit
   @lower("linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = [\"parallel\", \"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: i32, %y: i32, %o: i32): %s = arith.addi %x, %y : i32  linalg.yield %s : i32 }")
   ensures forall (i in 0 .. len c.data). c.data.[i] = Pia.Linalg.sum a.data.[i] b.data.[i]
 = Pia.Linalg.plus c.data a.data b.data
@@ -42,15 +43,17 @@ let fill (r : region) (c : inout grid i32 [m; n] r) (v : i32) : unit
   ensures forall (i in 0 .. len c.data). c.data.[i] = v
 = Pia.Linalg.fill c.data v
 
-(* A 64 x 128 by 128 x 32 product, then c + c, then zero: 1, or 0 when
-   a buffer has the wrong length. *)
-let run (x : borrowed mutable [i32]) (y : borrowed mutable [i8]) (z : borrowed mutable [i8]) : u32
-= if len x = 2048 && len y = 8192 && len z = 4096 then
+(* A 64 x 128 by 128 x 32 product, then d + d into it, then zero: 1, or
+   0 when a buffer has the wrong length. Each written grid is apart from
+   the grids it reads, which the calls prove. *)
+let run (x : borrowed mutable [i32]) (y : borrowed mutable [i8]) (z : borrowed mutable [i8]) (w : borrowed mutable [i32]) : u32
+= if len x = 2048 && len y = 8192 && len z = 4096 && len w = 2048 then
     (let a : grid i8 [64; 128] = { data = y } in
      let b : grid i8 [128; 32] = { data = z } in
      let c : mutable grid i32 [64; 32] = { data = x } in
+     let d : grid i32 [64; 32] = { data = w } in
      matmul c a b;
-     plus c c c;
+     plus c d d;
      fill c 0i32;
      1)
   else 0

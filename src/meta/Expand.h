@@ -9,6 +9,11 @@
 #ifndef PIA_META_EXPAND_H
 #define PIA_META_EXPAND_H
 
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+
 #include "syntax/Diagnostics.h"
 #include "syntax/Embeds.h"
 #include "syntax/Syntax.h"
@@ -27,6 +32,11 @@ struct Options {
   // Set when re-running expansion on an already-expanded program to build
   // theories synthesized for generic types' `with` clauses (ADR 0088).
   bool reexpand = false;
+  // What `target_value s` gives a metaprogram that runs during expansion:
+  // the value the model of the target being compiled for gives the
+  // `Target` spec `s` (ADR 0087). Unset where no target is known, as in
+  // the language server, and `target_value` is then an error there.
+  std::function<std::optional<int64_t>(const std::string &)> target;
 };
 
 // Expands `program` in place. Reports each failure to `diags` and returns

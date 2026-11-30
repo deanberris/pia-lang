@@ -173,19 +173,13 @@ bool usesTargetTheory(const Node &program) {
   for (const NodePtr &item : program.kids)
     if (targetAttr(*item))
       return true;
-  std::function<bool(const Node &)> uses = [&](const Node &n) {
+  return syntax::containsNode(program, [](const Node &n) {
     if (n.kind == NodeKind::Field && n.kids.size() == 1 &&
         n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty() &&
         n.kids[0]->text == "Target")
       return true;
-    if (n.kind == NodeKind::TypeName && n.text.rfind("Target.", 0) == 0)
-      return true;
-    for (const NodePtr &k : n.kids)
-      if (uses(*k))
-        return true;
-    return false;
-  };
-  return uses(program);
+    return n.kind == NodeKind::TypeName && n.text.rfind("Target.", 0) == 0;
+  });
 }
 
 bool addTargetTheory(Node &program, std::string_view triple,

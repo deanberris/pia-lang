@@ -1185,8 +1185,9 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
                                          "found ") +
                                  kindName(args[0]->kind)};
     if (!host_.target)
-      throw MetaError{site_, "'target_value' is only available in types and "
-                             "constraints"};
+      throw MetaError{site_, "'target_value' needs a target: it is available "
+                             "in a compiled program's metaprograms, types "
+                             "and constraints"};
     if (std::optional<int64_t> v = host_.target(args[0]->s))
       return intValue(*v);
     throw MetaError{site_, "the target's model gives no integer for "

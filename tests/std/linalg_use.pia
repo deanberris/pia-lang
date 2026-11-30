@@ -26,11 +26,11 @@ let short (c : borrowed inout mutable [i32]) (a : [i8]) (b : [i8]) : unit
   Pia.Linalg.size_of 128 32 (len b);
   Pia.Linalg.matmul c a b 64 128 32
 
-(* Then c = c + c, and zero.
+(* Then c = d + d, and zero. c is written, so it is apart from d.
 // CHECK: linalg_use.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds
 *)
-let twice_then_zero (c : borrowed inout mutable [i32]) : unit
-  requires len c = 16
+let twice_then_zero (c : borrowed inout mutable [i32]) (d : [i32]) : unit
+  requires len c = 16 && len d = 16
   ensures c.[3] = 0i32
-= Pia.Linalg.plus c c c;
+= Pia.Linalg.plus c d d;
   Pia.Linalg.fill c 0i32
