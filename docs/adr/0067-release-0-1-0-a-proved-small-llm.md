@@ -132,12 +132,21 @@ The critical path is F1, F2, F3, F4, X2, K2, K3, M4, then E1 and E4 in parallel.
 - [ ] `stories260K` generates a story on Dean's M3 with the `stories` command built from `examples/llm/stories.pia`, matching `run.c`'s greedy tokens for the fixed prompt set, on the scalar, SIMD and GPU paths.
 - [ ] `stories15M` runs on the GPU path, with its tokens per second reported against `run.c`.
 - [ ] Every goal in `lib/Pia/Math`, `lib/Pia/Nn`, `lib/Pia/Llm` and `lib/Pia/Format` is proved, with no `--allow` flags; the report gives goals per file, wall-clock time, the costliest goals, and the split between Z3, intervals and Lean.
-- [ ] `piac --trust-report` for the demo lists exactly: the IEEE `round` encoding, the Apple GPU float model, the Metal shim's `extern` contracts, the GPU lowering and schedule items, and nothing else.
+- [ ] `piac --trust-report` for the demo lists exactly: the IEEE `round` encoding, the Apple GPU float model, the Metal shim's `extern` contracts, and nothing else. (The GPU lowering and schedule items come with ADR 0065's steps 5 and 7, in 0.2.0.)
 - [ ] The proof benchmark (ADR 0032) includes the float kernels, and the gate passes on CI.
-- [ ] M11 ([#12](https://github.com/deanberris/pia-lang/issues/12)) is closed; ADR 0065 is Accepted and its steps 1 to 5 and 7 are merged.
+- [x] M11 ([#12](https://github.com/deanberris/pia-lang/issues/12)) is closed.
+- [ ] ADR 0065 is Accepted and its steps 1 to 3 are merged.
 - [ ] `docs/llm.pia.md` is on the site and doc-tested, and the status page and the skill pack list floats, `Pia.Math`, `Pia.Nn` and `Pia.Llm`.
 - [ ] Licences audited: no GPL in the build, the release or the fetched model; `stories15M`'s vocabulary licence stated where it is fetched.
 - [ ] `piac --version` prints 0.1.0; release notes say what 0.1.0 proves and what it does not (section 3's last rows); macOS arm64 binaries attached to the GitHub release.
+
+### 7. Scope moved to 0.2.0 (Dean, 2026-11-30)
+
+The GPU stage shipped through `@place(gpu)` spreads over `Pia.Float.MatvecGpu` (#625, #628) rather than through ADR 0065's linalg-to-SPIR-V path, and at these model sizes a dispatch costs more than the product, so the CPU is the faster path ([llm.md](../llm.md)). Dean moved the rest to 0.2.0:
+
+- ADR 0065 steps 4 (`Pia.Linalg`), 5 (`@schedule` on the CPU) and 7 (the linalg GPU path), so E3 and the linalg half of E4 are 0.2.0 work; steps 1 to 3 still gate 0.1.0.
+- The rest of the GPU work for the model: keeping a whole token on the device (RMSNorm, softmax and `exp` under the GPU's float model) so dispatches stop dominating.
+- Every issue labelled for 0.1.0 at P2 or P3 is now a 0.2.0 P1.
 
 ## Consequences
 
