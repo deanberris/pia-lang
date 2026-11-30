@@ -1754,9 +1754,31 @@ class Parser {
   NodePtr binary(int minLevel) {
     NodePtr lhs = unary();
     int usedNone = 0;  // level of a non-associative operator already used here
+    // The operands still waiting for their right-associative operator's
+    // right side, innermost last. `a && b && c` would otherwise recurse once
+    // per `&&`, and a chain of thousands overflowed the stack (#642).
+    struct Pending {
+      NodePtr lhs;
+      Token op;
+      int level;
+    };
+    std::vector<Pending> pending;
+    // Joins the waiting operands of operators that bind tighter than
+    // `level` to `lhs`, from the inside out.
+    auto reduce = [&](int level) {
+      while (!pending.empty() && pending.back().level > level) {
+        Pending p = std::move(pending.back());
+        pending.pop_back();
+        auto n = makeNode(N::Binary, p.op.loc, std::string(p.op.text));
+        n->add(std::move(p.lhs));
+        n->add(std::move(lhs));
+        lhs = std::move(n);
+      }
+    };
     while (!clauseEnded_) {
       OpInfo info = binaryInfo();
       if (info.level == 0 || info.level < minLevel) break;
+      reduce(info.level);
       if (info.assoc == Assoc::None && usedNone == info.level) {
         // Inside a contract clause, a second `=` ends the predicate: it is
         // the body's `=` (ADR 0019, rule 1).
@@ -1793,8 +1815,12 @@ class Parser {
         tolerance_ = true;
         rhs = binary(info.level + 1);
         tolerance_ = saved;
+      } else if (info.assoc == Assoc::Right && op.kind != K::DotDot) {
+        pending.push_back({std::move(lhs), op, info.level});
+        lhs = binary(info.level + 1);
+        continue;
       } else {
-        rhs = binary(info.assoc == Assoc::Right ? info.level : info.level + 1);
+        rhs = binary(info.level + 1);
       }
       if (isApprox(op)) {
         lhs = tolerance(op, std::move(lhs), std::move(rhs));
@@ -1809,6 +1835,7 @@ class Parser {
       lhs = std::move(n);
       if (quantified) break;
     }
+    reduce(-1);
     return lhs;
   }
 

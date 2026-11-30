@@ -16,10 +16,25 @@
 #include <utility>
 
 #include "dialect/PiaDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/SMT/IR/SMTDialect.h"
+#include "mlir/Dialect/SMT/IR/SMTOps.h"
+#include "mlir/Dialect/SMT/IR/SMTTypes.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/Iterators.h"
+#include "mlir/Target/SMTLIB/ExportSMTLIB.h"
+#include "sema/Sema.h"
+#include "transforms/ScalarizeRecords.h"
+#include "verify/Strategy.h"
+#include "verify/Triggers.h"
+#include "z3++.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -30,20 +45,6 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/SMT/IR/SMTDialect.h"
-#include "mlir/Dialect/SMT/IR/SMTOps.h"
-#include "mlir/Dialect/SMT/IR/SMTTypes.h"
-#include "mlir/IR/Builders.h"
-#include "mlir/Target/SMTLIB/ExportSMTLIB.h"
-#include "sema/Sema.h"
-#include "transforms/ScalarizeRecords.h"
-#include "mlir/IR/Dominance.h"
-#include "verify/Strategy.h"
-#include "verify/Triggers.h"
-#include "z3++.h"
 
 namespace pia::verify {
 
@@ -368,8 +369,13 @@ llvm::DenseSet<Operation *> specOps(mlir::func::FuncOp fn) {
   bool changed = true;
   while (changed) {
     changed = false;
-    fn.walk([&](Operation *op) {
-      if (spec.contains(op)) return;
+    // Users before what they use, so a chain of n ops, each used only by
+    // the next, settles in one round rather than n (#642). The rounds still
+    // run to the same fixed point, since each rule only adds.
+    fn.walk<mlir::WalkOrder::PostOrder, mlir::ReverseIterator>([&](Operation
+                                                                       *op) {
+      if (spec.contains(op))
+        return;
       bool isSpec = false;
       if (insideQuantifier(op)) {
         isSpec = true;
@@ -385,9 +391,11 @@ llvm::DenseSet<Operation *> specOps(mlir::func::FuncOp fn) {
         for (Value r : op->getResults())
           for (Operation *u : r.getUsers()) {
             anyUser = true;
-            if (!isContractSink(u) && !spec.contains(u)) isSpec = false;
+            if (!isContractSink(u) && !spec.contains(u))
+              isSpec = false;
           }
-        if (!anyUser) isSpec = false;
+        if (!anyUser)
+          isSpec = false;
         if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(op)) {
           // Only a pure `if` is a specification.
           ifOp.walk([&](Operation *inner) {
