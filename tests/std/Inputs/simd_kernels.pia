@@ -1,0 +1,76 @@
+(* M10's two kernels (ADR 0087, step 3) written with Pia.Simd rather than
+   left to LLVM's vectoriser: a dot product that keeps four partial sums
+   in one `simd f32 4` with `fma`, and clamp-and-scale as `max`, `min`
+   and `times` on four lanes. Each handles the last `len xs % 4` elements
+   with scalar code that rounds the same way, so tests/std/simd_kernels_test.c
+   checks both against C bit for bit at every length. The auto-vectorised
+   versions are tests/codegen/vectorise.pia and fp_licence.pia. *)
+module SimdKernels : Kernels
+
+import Pia.Simd.Vectors as V
+
+interface Kernels @abi(c) = sig
+  let simd_dot : (xs : [f32]) -> (ys : [f32]) -> f32
+    requires len xs = len ys
+  let simd_clamp_scale : (xs : [f32]) -> (k : f32) -> (dst : inout mutable [f32]) -> unit
+    requires len xs = len dst
+end
+
+(* Lane j of the accumulator sums xs.[4 m + j] * ys.[4 m + j] over the
+   blocks m, each step one fused multiply-add; then the four lanes are
+   added in order, then the tail. No licence is needed: every rounding is
+   the one the code writes, so the result is the same on every target. *)
+let simd_dot (xs : [f32]) (ys : [f32]) : f32
+= let acc : mutable [f32; 4] = [0.0f32; 0.0f32; 0.0f32; 0.0f32] in
+  let i : mutable usize = 0 in
+  while 4 <= len xs - i
+    invariant i <= len xs
+    decreases len xs - i
+  do
+    let x : V.simd f32 4 = V.load xs i in
+    let y : V.simd f32 4 = V.load ys i in
+    let a : V.simd f32 4 = V.load acc 0 in
+    V.store acc 0 (V.fma x y a);
+    i <- i + 4
+  done;
+  let total : V.simd f32 4 = V.load acc 0 in
+  let s : mutable f32 = V.sum total in
+  while i < len xs
+    invariant i <= len xs
+    decreases len xs - i
+  do
+    s <- s + xs.[i] * ys.[i];
+    i <- i + 1
+  done;
+  s
+
+(* The scalar `min (max x 0) 1` with IEEE maximum and minimum, as the
+   vector ops compute it: a NaN stays itself and -0 becomes +0. *)
+let clamp01 (x : f32) : f32
+= if x > 0.0 then (if x > 1.0 then 1.0 else x)
+  else if x = x then 0.0
+  else x
+
+(* Each x clamped to [0, 1], then scaled by k. *)
+let simd_clamp_scale (xs : [f32]) (k : f32) (dst : inout mutable [f32]) : unit
+= let lo : V.simd f32 4 = V.splat 0.0f32 in
+  let hi : V.simd f32 4 = V.splat 1.0f32 in
+  let kv : V.simd f32 4 = V.splat k in
+  let i : mutable usize = 0 in
+  while 4 <= len xs - i
+    invariant i <= len xs
+    invariant len dst = len xs
+    decreases len xs - i
+  do
+    let x : V.simd f32 4 = V.load xs i in
+    V.store dst i (V.times (V.min (V.max x lo) hi) kv);
+    i <- i + 4
+  done;
+  while i < len xs
+    invariant i <= len xs
+    invariant len dst = len xs
+    decreases len xs - i
+  do
+    dst.[i] <- clamp01 xs.[i] * k;
+    i <- i + 1
+  done
