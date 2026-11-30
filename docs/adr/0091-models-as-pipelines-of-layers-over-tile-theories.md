@@ -2,7 +2,7 @@
 
 Date: 2026-11-30
 
-Status: Proposed
+Status: Accepted (Dean, 2026-11-30)
 
 Builds on:
 - [ADR 0036](0036-library-theories.md) (theories and models) and [ADR 0088](0088-theories-cross-module-boundaries.md) (theories across modules);

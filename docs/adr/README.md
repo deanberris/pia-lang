@@ -94,4 +94,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0088](0088-theories-cross-module-boundaries.md) | Theories cross module boundaries: exported declarations, modelled or trusted status, and generated instances built in the importer | Proposed |
 | [0089](0089-shared-loop-invariants.md) | Loop invariants every iteration of a spread shares at a collective | Proposed |
 | [0090](0090-shape-generic-linalg-through-theories-and-metaprograms.md) | Pia.Linalg is a theory of shape-generic ops, written by metaprograms and proved once for every shape | Proposed |
-| [0091](0091-models-as-pipelines-of-layers-over-tile-theories.md) | Models are pipelines of layers, built on a family of theories from scalars to tiles | Proposed |
+| [0091](0091-models-as-pipelines-of-layers-over-tile-theories.md) | Models are pipelines of layers, built on a family of theories from scalars to tiles | Accepted |
