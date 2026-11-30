@@ -1,0 +1,50 @@
+(* Pia.Float.MatvecGpu against Pia.Float.Matvec (ADR 0068, step 6): the
+   same matrix-vector product on the GPU, one thread per row, and on the
+   CPU. Both need their inputs finite and bounded, which a C caller cannot
+   promise, so each entry checks them first and answers -1 if they are
+   not. matvec_gpu_test.c compares the two. *)
+module MatvecGpuTest : Entries
+
+import Pia.Float.Error.Error
+import Pia.Float.Matvec.Matvec
+import Pia.Float.MatvecGpu.MatvecGpu
+
+interface Entries @abi(c) = sig
+  let mv_cpu : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> i32
+  let mv_gpu : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> i32
+end
+
+(* Every element finite and within 100 of zero. *)
+let bounded (xs : [f32]) : bool
+  ensures result ==> forall (i in 0..len xs). finite xs.[i] && Pia.Float.Error.near (to_real xs.[i]) 0.0 100.0
+= let ok : mutable bool = true in
+  for i in 0..len xs
+    invariant ok ==> forall (j in 0..i). finite xs.[j] && Pia.Float.Error.near (to_real xs.[j]) 0.0 100.0
+  do
+    let v = xs.[i] in
+    if v >= -100.0 && v <= 100.0 then () else ok <- false
+  done;
+  ok
+
+(* y has a row of w for each of its cells, and the sizes are a model's. *)
+let shaped (y : [f32]) (w : [f32]) (x : [f32]) : bool
+  ensures result ==> len x <= 65536 && len y * len x = len w
+= len x <= 65536 && len y <= 65536 && len y * len x = len w
+
+let mv_cpu (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) : i32
+= if shaped y w x && bounded w && bounded x then
+    (Pia.Float.Matvec.matvec y w x 100.0 100.0; 0)
+  else -1
+
+(* 0, or 1 + the Gpu.error in its order. *)
+let mv_gpu (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) : i32
+= if shaped y w x && bounded w && bounded x then
+    (match Pia.Float.MatvecGpu.matvec y w x 100.0 100.0 with
+     | Ok -> 0
+     | Err e ->
+       (match e with
+        | Gpu_unavailable -> 1
+        | Gpu_out_of_memory -> 2
+        | Gpu_fault -> 3
+        | Gpu_timeout -> 4))
+  else -1

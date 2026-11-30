@@ -153,3 +153,40 @@ cc_test(
         "@llvm-project//mlir:mlir_async_runtime",
     ],
 )
+
+# Pia.Float.MatvecGpu on the GPU against Pia.Float.Matvec on the CPU, at
+# the shapes of stories15M's projections (ADR 0068, step 6).
+pia_library(
+    name = "matvec_gpu",
+    src = "matvec_gpu.pia",
+    tags = [
+        "no-sandbox",
+        "requires-metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Float:matvec",
+        "//lib/Pia/Float:matvec_gpu",
+    ],
+)
+
+cc_test(
+    name = "matvec_gpu_test",
+    srcs = [
+        "matvec_gpu_test.c",
+        ":matvec_gpu",
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Float:matvec",
+        "//lib/Pia/Float:matvec_gpu",
+    ],
+    tags = [
+        "requires-gpu",
+        "requires-metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//src/runtime/metal",
+        "@llvm-project//mlir:mlir_async_runtime",
+    ],
+)
