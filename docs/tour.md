@@ -193,6 +193,19 @@ let square (i : int{0..3}) : u16
 
 Constant data cannot be passed to an `out` or `inout` parameter. For now the elements must be integer literals.
 
+In a specification, `[e for i < n]` builds an array from its elements: element `i` is `e`, for each `i` below `n`, which must be the array's length, as its type from the context says ([ADR 0088](adr/0088-theories-cross-module-boundaries.md), section 5). A spec function can return one, and the prover sees each element:
+
+```ocaml
+let spec incremented (a : [u8; 4]) : [u16; 4] = [a.[i] + 1 for i < 4]
+
+let lemma every_incremented (a : [u8; 4]) (j : usize) : unit
+  requires j < 4
+  ensures (incremented a).[j] = a.[j] + 1
+= ()
+```
+
+This is how a theory's model gives a sort of fixed arrays an operation that builds a new one ([theories.md](theories.md#theories-across-modules)). The same form in code is designed but not built yet; there it is an error.
+
 Arrays are values, so a function can return one. The caller makes room for it, and the result is a copy, never storage the callee owned:
 
 <!-- example: reversed.pia -->
