@@ -2,7 +2,8 @@
 // the scalar C loop, bit for bit (ADR 0087, step 2): each lane of a vector
 // op rounds as the scalar op does, `fma` rounds once (C's fmaf; twice for its body), `min` and
 // `max` are IEEE 754-2019's minimum and maximum, and `sum` adds the lanes
-// in order, lane 0 first.
+// in order, lane 0 first. The wrapping integer ops are C's unsigned
+// arithmetic at the lane's width.
 
 #include <math.h>
 #include <stdint.h>
@@ -25,6 +26,8 @@ void simd_fma(const float *a, const float *b, const float *c, float *d);
 void simd_minmax(const float *a, const float *b, float *d);
 float simd_sum(const float *a);
 double simd_arith64(const double *a, const double *b, double *d);
+void simd_wrap32(const int32_t *a, const int32_t *b, int32_t *d);
+void simd_wrap8(const uint8_t *a, const uint8_t *b, uint8_t *d);
 
 static uint32_t bits(float x) {
   uint32_t u;
@@ -121,6 +124,41 @@ int main(void) {
       if (!same64(got, want)) {
         fprintf(stderr, "sum f64: %a, expected %a\n", got, (double)want);
         ++failures;
+      }
+    }
+  const uint32_t ints[] = {0u,          1u,          2u,          0xffffffffu,
+                           0x7fffffffu, 0x80000000u, 0x80000001u, 0x10000u,
+                           0xffffu,     46341u,      0xdeadbeefu, 3u};
+  const int ni = sizeof ints / sizeof ints[0];
+  for (int i = 0; i < ni; ++i)
+    for (int j = 0; j < ni; ++j) {
+      int32_t a[4], b[4], d[12];
+      uint8_t a8[16], b8[16], d8[48];
+      for (int l = 0; l < 4; ++l) {
+        a[l] = (int32_t)ints[(i + l) % ni];
+        b[l] = (int32_t)ints[(j + 5 * l) % ni];
+      }
+      for (int l = 0; l < 16; ++l) {
+        a8[l] = (uint8_t)(ints[(i + l) % ni] >> (l % 4 * 8));
+        b8[l] = (uint8_t)(ints[(j + 7 * l) % ni] >> (l % 3 * 8));
+      }
+      simd_wrap32(a, b, d);
+      for (int l = 0; l < 4; ++l) {
+        uint32_t x = (uint32_t)a[l], y = (uint32_t)b[l];
+        if ((uint32_t)d[l] != x + y || (uint32_t)d[4 + l] != x - y ||
+            (uint32_t)d[8 + l] != x * y) {
+          fprintf(stderr, "wrap i32 lane %d of %08x, %08x\n", l, x, y);
+          ++failures;
+        }
+      }
+      simd_wrap8(a8, b8, d8);
+      for (int l = 0; l < 16; ++l) {
+        unsigned x = a8[l], y = b8[l];
+        if (d8[l] != (uint8_t)(x + y) || d8[16 + l] != (uint8_t)(x - y) ||
+            d8[32 + l] != (uint8_t)(x * y)) {
+          fprintf(stderr, "wrap u8 lane %d of %02x, %02x\n", l, x, y);
+          ++failures;
+        }
       }
     }
   if (failures) fprintf(stderr, "%d failures\n", failures);
