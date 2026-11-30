@@ -39,6 +39,18 @@ For a generic type, the instance is built where the type's instance is formed. A
 
 A library links its run-time type to the theory's sort with an abstraction function proved in the model's scope (ADR 0036, section 5): `Pia.Simd`'s `view : (v : simd t k) -> Lanes.vec` for each instance, with `lane (view v) i = v.lanes.[i]`. It is exported as an opaque spec function (ADR 0063), so importers get its contract and never its body. The ops' contracts are stated through it: `ensures view result = Lanes.plus (view a) (view b)`.
 
+### 5. A specification builds an array from its elements with `[e for i < n]`
+
+A model whose sort is a fixed array, `let sort vec = [t; k]`, needs operations that build a new array, such as `plus`, the lane-by-lane sum of two vectors. A spec function cannot build one today: it has no mutation and no loops, and an array literal lists constants. So a specification gets one new form, a comprehension:
+
+```ocaml
+let spec plus (a : [u8; 4]) (b : [u8; 4]) : [u8; 4] = [a.[i] +| b.[i] for i < 4]
+```
+
+It is the array whose element `i` is the body, for each `i` below `n`. Its type, and so its length, comes from the context, and `n` must be that length: a literal, or a value parameter, which is a literal in each instance. The compiler writes out the `n` elements with `i` a literal in each, so the prover sees each element's value without a quantifier, and the form is limited to 1024 elements. A spec function may return the array, and a call of it is that array, so `(plus a b).[2]` is `a.[2] +| b.[2]`.
+
+The form is spec only for now: in code it is an error that says so. The same form in code, compiled as a loop that fills a new array, is wanted later (Dean, 2026-11-28); it needs an allocation story for arrays built by value, so it is a separate step.
+
 ## Consequences
 
 - A library can describe its domain as a theory and let its users prove against it. That is what ADR 0036 promised and what `Pia.Simd`'s `Vector` theory needs.
@@ -52,8 +64,10 @@ Each step is one PR with tests, docs and skill changes.
 
 1. **Exported theories** (sections 1 and 2): `let theory T` in an interface, the declaration and status in the artifact, qualified items in the importer, `trusting` across modules, and the interface hash. Tested in `tests/modules`, with a modelled theory, a trusted one with and without `trusting`, and an axiom change that changes the hash.
 2. **Generated instances across modules** (section 3): an exported theory-building metaprogram applied by an importer, instance names `gen<args>`, and `with` on a generic type. Tested by two modules that build the same instance, and one that builds it for a generic type's instances.
-3. **`Pia.Simd`'s `Vector` theory** (ADR 0087): `lanes_theory t k`, `view`, and the ops' contracts through it.
+3. **Spec comprehensions** (section 5): `[e for i < n]` in specifications, a spec function returning a fixed array, and a model of a generated theory built on fixed arrays. Tested by `tests/verify/array_for.pia` and `tests/irgen/array_for_errors.pia`.
+4. **`Pia.Simd`'s `Vector` theory** (ADR 0087): `lanes_theory t k`, `view`, and the ops' contracts through it.
+5. **Comprehensions in code**: `[e for i < n]` outside specifications, compiled as a loop.
 
 ## Open questions
 
-None. The status marker in section 2 follows ADR 0036's certificate status, and the `with` clause in section 3 is the smallest syntax that ties an instance to its type.
+None. The status marker in section 2 follows ADR 0036's certificate status, the `with` clause in section 3 is the smallest syntax that ties an instance to its type, and the comprehension in section 5 reuses `for` and `<`, so it adds no keyword.

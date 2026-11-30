@@ -1,0 +1,8 @@
+(* A foreign function takes a function as a reference of a distinct arrow
+   type (ADR 0071, step 3), since C holds a function pointer.
+// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+*)
+
+(* CHECK: fn_c_ref_errors.pia:[[@LINE+2]]:1: error: the foreign function 'apply_c' takes a function, which C holds as a function pointer: name its arrow as a type, as in 'let step = type (x : i32) -> i32', and take a 'step' (ADR 0071)
+*)
+let apply_c (f : (x : i32) -> i32) (x : i32) : i32 ensures true = extern "apply_c"

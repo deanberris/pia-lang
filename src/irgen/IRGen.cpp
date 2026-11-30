@@ -330,6 +330,17 @@ class Gen {
         diags_.error(it->second.item->loc,
                      "'" + it->second.source() + "' takes a function, and "
                      "an adapter's function cannot yet (ADR 0044)");
+      // C keeps the function it is given, so a foreign function takes a
+      // reference, whose arrow is a distinct type (ADR 0071, step 3).
+      std::string symbol;
+      if (it->second.item && it->second.item->kids.size() > 3 &&
+          externSymbol(*it->second.item->kids[3], symbol))
+        diags_.error(it->second.item->loc,
+                     "the foreign function '" + it->second.source() +
+                         "' takes a function, which C holds as a function "
+                         "pointer: name its arrow as a type, as in 'let step "
+                         "= type (x : i32) -> i32', and take a 'step' "
+                         "(ADR 0071)");
       hofs_[it->second.source()].push_back(std::move(it->second));
       it = sigs_.erase(it);
     }
@@ -1653,6 +1664,32 @@ class Gen {
     // importers must link to them (ADR 0057).
     if (isExtern) {
       fn->setAttr("pia.extern", b_.getStringAttr(foreign));
+    }
+    // A function reference C gives Pia is trusted to meet its arrow, and
+    // one Pia gives C is trusted to be called only as its arrow requires
+    // (ADR 0071, step 3); the trust report lists each.
+    {
+      bool fromC = abiC_.count(sig.name) && exports_.count(sig.name);
+      llvm::SmallVector<mlir::Attribute> trusted;
+      auto say = [&](const std::string &what) {
+        trusted.push_back(b_.getStringAttr(what));
+      };
+      for (const sema::Param &p : sig.params) {
+        if (!holdsReference(p.type))
+          continue;
+        if (isExtern)
+          say("that C calls the function reference passed as '" + p.name +
+              "' to '" + sig.name + "' only as " + typeName(p.type) +
+              " requires");
+        else if (fromC)
+          say("that the function reference C passes as '" + p.name + "' to '" +
+              sig.name + "' meets " + typeName(p.type));
+      }
+      if (isExtern && sig.result && holdsReference(sig.result))
+        say("that the function reference '" + sig.name + "' returns meets " +
+            typeName(sig.result));
+      if (!trusted.empty())
+        fn->setAttr("pia.trusted_references", b_.getArrayAttr(trusted));
     }
     // The buffer it lends is `out`, unwritten: a caller finds every
     // element of it empty (ADR 0048, section 6).
@@ -3100,6 +3137,8 @@ class Gen {
                                        mlir::StringAttr());
         return TV{op.getResult(), arr};
       }
+      case NodeKind::ArrayFor:
+        return genArrayFor(n, expected);
       case NodeKind::RecordLit:
         return genRecordLit(n, expected);
       case NodeKind::Field:
@@ -9038,7 +9077,7 @@ class Gen {
                                   (ownRec ? "" : "not ") +
                                   "recursive, so the interface must show it "
                                   "with " + (ownRec ? "'let rec'" : "'let'"));
-        else if (!sameTree(*own->kids[3], *r.kids[0]))
+        else if (!sameDefinition(*own, *r.kids[0]))
           diags_.error(r.loc, unmet + "the type '" + r.text +
                                   "' is defined differently; an interface "
                                   "that shows a type with '=' must show its "
@@ -9285,6 +9324,27 @@ class Gen {
   }
 
   // Whether two trees are the same apart from locations and comments.
+  // Whether the type item `own` has the definition `shown`, as an
+  // interface writes it. A distinct type's definition was rewritten to the
+  // record that holds its value (meta/Expand.cpp, makeDistinct), so its
+  // one field's type is what the interface shows.
+  static bool sameDefinition(const Node &own, const Node &shown) {
+    const Node &value = *own.kids[3];
+    if (own.flags.find("distinct") == std::string::npos || value.kids.empty() ||
+        value.kids[0]->kind != NodeKind::RecordType ||
+        value.kids[0]->kids.size() != 1 ||
+        !llvm::StringRef(value.kids[0]->kids[0]->text).starts_with("raw#") ||
+        shown.kids.size() != value.kids.size())
+      return sameTree(value, shown);
+    const Node &under = *value.kids[0]->kids[0]->kids[0]->kids[1];
+    if (!sameTree(under, *shown.kids[0]))
+      return false;
+    for (size_t i = 1; i < value.kids.size(); ++i)
+      if (!sameTree(*value.kids[i], *shown.kids[i]))
+        return false;
+    return true;
+  }
+
   static bool sameTree(const Node &a, const Node &b) {
     if (a.kind != b.kind || a.text != b.text || a.flags != b.flags)
       return false;
@@ -10735,6 +10795,70 @@ class Gen {
     }
   }
 
+  // `[e for i < n]` (ADR 0088, section 5): in a specification, the array
+  // of the expected type whose element i is e, for each i below n, which
+  // is its length. It is the array literal of its n elements, with each
+  // `i` a literal, so the prover sees each element's value directly.
+  R genArrayFor(const Node &n, Type expected) {
+    if (!contract_ && !ghost_)
+      return fail(n, "'[e for i < n]' builds an array in a specification "
+                     "only: a spec function, a contract or a lemma");
+    auto arr = mlir::dyn_cast_or_null<ArrayType>(expected);
+    if (!arr)
+      return fail(n, "'[e for " + n.text +
+                         " < n]' needs its type from the "
+                         "context, as in 'let spec f (a : [u8; 4]) : [u8; 4] = "
+                         "[a.[i] + 1 for i < 4]'");
+    uint64_t length = arr.getLength();
+    R bound = genExpr(*n.kids[1], types_.usize());
+    if (!bound)
+      return bound;
+    auto c = bound->value.getDefiningOp<ConstantOp>();
+    if (!c || c.getValue() != length)
+      return fail(*n.kids[1], "the length of '[e for " + n.text +
+                                  " < n]' must be the "
+                                  "array's, " +
+                                  std::to_string(length) +
+                                  ", as a literal or a value parameter");
+    if (length > 1024)
+      return fail(n, "'[e for " + n.text +
+                         " < n]' takes at most 1024 "
+                         "elements for now");
+    auto list = syntax::makeNode(NodeKind::ListLit, n.loc);
+    std::function<void(Node &, uint64_t)> index = [&](Node &e, uint64_t i) {
+      // The resolver does not know the index binds, so it may have marked
+      // it a top-level name; no shadowing means it cannot be one.
+      if (e.kind == NodeKind::Name && e.text == n.text &&
+          (e.flags.empty() || e.flags == "toplevel")) {
+        e.kind = NodeKind::IntLit;
+        e.text = std::to_string(i);
+        e.kids.clear();
+        return;
+      }
+      for (syntax::NodePtr &k : e.kids)
+        index(*k, i);
+    };
+    for (uint64_t i = 0; i < length; ++i) {
+      syntax::NodePtr e = syntax::clone(*n.kids[0]);
+      index(*e, i);
+      list->add(std::move(e));
+    }
+    Type elem = arr.getElementType();
+    llvm::SmallVector<Value> elements;
+    for (const syntax::NodePtr &k : list->kids) {
+      R e = genExpr(*k, elem);
+      if (!e)
+        return e;
+      R c = coerce(*e, elem, *k);
+      if (!c)
+        return c;
+      elements.push_back(c->value);
+    }
+    generated_.push_back(std::move(list));
+    auto op = create<ArrayOfOp>(loc(n), arr, elements);
+    return TV{op.getResult(), arr};
+  }
+
   // `{ r = x; g = 0 }`: the record type comes from the context or, failing
   // that, from the one record whose fields are exactly these.
   R genRecordLit(const Node &n, Type expected) {
@@ -11145,6 +11269,10 @@ class Gen {
     std::string what;              // "moved to 'take'"
     bool maybe = false;
     const Node *node = nullptr;    // the use that moved it
+    // Emptied by `take` or `consume` on every path that moved it, so the
+    // box is there, full or empty, and its drop, through its descriptor,
+    // is right in either state.
+    bool emptied = false;
   };
 
   struct Deeper {
@@ -11306,7 +11434,7 @@ class Gen {
                "loop, or bind it inside the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg};
+    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg, true};
     lastEmptied_ = {b, &arg};
     return true;
   }
@@ -11634,6 +11762,10 @@ class Gen {
   bool foreignType(Type t) {
     if (mlir::isa<IntType>(t) || isBool(t) || isFloat(t))
       return true;
+    // A function reference of a distinct arrow type is a C function
+    // pointer (ADR 0071, step 3): C calls back through it, or gives one.
+    if (arrowField(t))
+      return true;
     if (mlir::isa<ArrayType, SliceType>(t))
       return mlir::isa<IntType>(elementType(t)) || isFloat(elementType(t));
     return false;
@@ -11697,33 +11829,52 @@ class Gen {
                                 p.name + "' has type " + typeName(p.type));
         return std::nullopt;
       }
-    if (!sig.result || !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
-                         isBool(sig.result) || isFloat(sig.result)))
+    if (!sig.result ||
+        !(isUnit(sig.result) || mlir::isa<IntType>(sig.result) ||
+          isBool(sig.result) || isFloat(sig.result) || arrowField(sig.result)))
       return fail(body, "a foreign function returns unit, an integer, a "
-                        "float or a bool for now");
+                        "float, a bool or a function reference of a distinct "
+                        "arrow type for now");
     if (variadic_ && !checkVariadic(sig))
       return std::nullopt;
     if (deref_ && !mlir::isa<IntType>(sig.result))
       return fail(*deref_, "@deref reads an integer through the pointer C "
                            "returns, so the result must be an integer");
+    // C sees a distinct arrow type's reference, its one field, as the
+    // function pointer it is.
+    Location l = loc(body);
+    auto raw = [&](Type t) -> Type {
+      if (arrowField(t))
+        return mlir::cast<RecordType>(t).getFieldTypes()[0];
+      return t;
+    };
     llvm::SmallVector<Type> results;
-    if (!isUnit(sig.result)) results.push_back(sig.result);
-    llvm::SmallVector<Value> args(entry->getArguments().begin(),
-                                  entry->getArguments().end());
-    auto op = create<ForeignOp>(loc(body), results,
-                                b_.getStringAttr(symbol), args);
+    if (!isUnit(sig.result))
+      results.push_back(raw(sig.result));
+    llvm::SmallVector<Value> args;
+    for (Value a : entry->getArguments()) {
+      if (std::optional<std::string> f = arrowField(a.getType()))
+        a = create<FieldOp>(l, raw(a.getType()), a, b_.getStringAttr(*f));
+      args.push_back(a);
+    }
+    auto op = create<ForeignOp>(l, results, b_.getStringAttr(symbol), args);
     if (variadic_)
       op->setAttr("pia.variadic", b_.getI64IntegerAttr(*variadic_));
     if (deref_)
       op->setAttr("pia.deref", b_.getUnitAttr());
     if (results.empty()) return unit();
+    if (arrowField(sig.result))
+      return TV{
+          create<RecordOp>(l, sig.result, mlir::ValueRange{op.getResult(0)})
+              .getResult(),
+          sig.result};
     return TV{op.getResult(0), sig.result};
   }
 
   // The body of a box's own op (ADR 0046): one `pia.box_pack`,
-  // `pia.box_call`, `pia.box_holds`, `pia.box_unpack` or `pia.box_empty` of
-  // the parameters,
-  // which codegen lowers through the boxed type's descriptor.
+  // `pia.box_call`, `pia.box_holds`, `pia.box_unpack`, `pia.box_empty` or
+  // `pia.box_drop` of the parameters, which codegen lowers through the
+  // boxed type's descriptor.
   R genBoxOp(const Node &body, const BoxOp &box, const sema::FuncSig &sig,
              Block *entry) {
     llvm::SmallVector<Type> results;
@@ -11736,9 +11887,12 @@ class Gen {
       llvm::SmallVector<mlir::Attribute> thunks;
       for (const std::string &t : box.thunks)
         thunks.push_back(b_.getStringAttr(t));
+      mlir::StringAttr drop;
+      if (!box.drop.empty())
+        drop = b_.getStringAttr(box.drop);
       op = create<BoxPackOp>(loc(body), results,
                              b_.getStringAttr(box.descriptor),
-                             b_.getArrayAttr(thunks), args)
+                             b_.getArrayAttr(thunks), drop, args)
                .getOperation();
     } else if (box.kind == BoxOp::Holds) {
       mlir::IntegerAttr entries;
@@ -11749,6 +11903,8 @@ class Gen {
                .getOperation();
     } else if (box.kind == BoxOp::Unpack) {
       op = create<BoxUnpackOp>(loc(body), results, args).getOperation();
+    } else if (box.kind == BoxOp::Drop) {
+      op = create<BoxDropOp>(loc(body), args).getOperation();
     } else if (box.kind == BoxOp::Empty) {
       op = create<BoxEmptyOp>(loc(body), results,
                               b_.getStringAttr(box.descriptor),
@@ -11924,7 +12080,9 @@ class Gen {
     BindingPtr b = lookup(arg.text);
     if (!b) return unit();
     auto m = moved_.find(b);
-    if (m != moved_.end()) {
+    // A box over a concept that `take` or `consume` may have emptied is
+    // dropped through its descriptor, which does nothing when it is empty.
+    if (m != moved_.end() && !(m->second.maybe && m->second.emptied)) {
       if (!m->second.maybe) return unit();
       return fail(n, "'" + arg.text + "' is consumed on only some paths to "
                      "here, so whether to drop it at the end of its scope "
@@ -11933,7 +12091,13 @@ class Gen {
     auto call = syntax::clone(n);
     call->flags.clear();
     const Node &c = *keep(std::move(call));
-    return genApply(c, Type());
+    if (m == moved_.end())
+      return genApply(c, Type());
+    Move was = m->second;
+    moved_.erase(m);
+    R r = genApply(c, Type());
+    moved_[b] = was;
+    return r;
   }
 
   // --- Borrows (#70) ----------------------------------------------------
@@ -12386,6 +12550,7 @@ class Gen {
       auto e = moved_.find(b);
       Move merged = m;
       merged.maybe = m.maybe || e == moved_.end() || e->second.maybe;
+      merged.emptied = m.emptied && (e == moved_.end() || e->second.emptied);
       out[b] = merged;
     }
     for (auto &[b, m] : moved_)
@@ -14691,6 +14856,17 @@ class Gen {
            at.kids[0]->flags == "prelude" && at.kids[0]->text == "#payload";
   }
 
+  // Whether a value of `t` holds a function reference, in a field at any
+  // depth.
+  bool holdsReference(Type t) {
+    if (mlir::isa<mlir::FunctionType>(t))
+      return true;
+    if (auto r = mlir::dyn_cast<RecordType>(t))
+      return llvm::any_of(r.getFieldTypes(),
+                          [&](Type f) { return holdsReference(f); });
+    return false;
+  }
+
   // The field of a distinct arrow type (ADR 0071, amendment of
   // 2026-11-28), a record whose one field holds a function reference, or
   // none for any other type.
@@ -15132,6 +15308,9 @@ class Gen {
   std::vector<const Node *> triggers_;  // an axiom's @trigger attributes
   const Node *case_ = nullptr; // a generated test case's @case (ADR 0056)
   TheoryInfo theoryInfo_;  // models and their obligations (ADR 0036)
+  // Trees the generator wrote, such as the literal of `[e for i < n]`,
+  // which the ops it makes from them point into.
+  std::vector<syntax::NodePtr> generated_;
   RegionInfo regionInfo_;  // fields that borrow from a region (ADR 0042)
   bool trusted_ = false;   // the file is marked @trusted (ADR 0023)
   std::deque<std::string> pendingInstances_;  // generic instances to generate

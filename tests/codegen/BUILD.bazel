@@ -456,6 +456,26 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# fn_c_refs.pia, function references across the C boundary (ADR 0071,
+# step 3), linked with the C functions it calls and run both ways.
+genrule(
+    name = "fn_c_refs_run_obj",
+    srcs = ["fn_c_refs.pia"],
+    outs = ["fn_c_refs_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_c_refs_run_test",
+    srcs = [
+        "fn_c_refs_test.c",
+        ":fn_c_refs_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # box_concept.pia, a box over a concept compiled to a tagged union and
 # called through by a switch on the tag (ADR 0046, step 5).
 genrule(
@@ -492,6 +512,27 @@ cc_test(
     srcs = [
         "box_error_payload_test.c",
         ":box_error_payload_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# box_drop.pia, a box over a concept that drops its object through its
+# descriptor (ADR 0046, the cache-line amendment); box_drop_test.c counts
+# each object's drops.
+genrule(
+    name = "box_drop_obj",
+    srcs = ["box_drop.pia"],
+    outs = ["box_drop.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "box_drop_run_test",
+    srcs = [
+        "box_drop_test.c",
+        ":box_drop_obj",
     ],
     target_compatible_with = PIA_TARGETS,
 )

@@ -193,6 +193,19 @@ let square (i : int{0..3}) : u16
 
 Constant data cannot be passed to an `out` or `inout` parameter. For now the elements must be integer literals.
 
+In a specification, `[e for i < n]` builds an array from its elements: element `i` is `e`, for each `i` below `n`, which must be the array's length, as its type from the context says ([ADR 0088](adr/0088-theories-cross-module-boundaries.md), section 5). A spec function can return one, and the prover sees each element:
+
+```ocaml
+let spec incremented (a : [u8; 4]) : [u16; 4] = [a.[i] + 1 for i < 4]
+
+let lemma every_incremented (a : [u8; 4]) (j : usize) : unit
+  requires j < 4
+  ensures (incremented a).[j] = a.[j] + 1
+= ()
+```
+
+This is how a theory's model gives a sort of fixed arrays an operation that builds a new one ([theories.md](theories.md#theories-across-modules)). The same form in code is designed but not built yet; there it is an error.
+
 Arrays are values, so a function can return one. The caller makes room for it, and the result is a copy, never storage the callee owned:
 
 <!-- example: reversed.pia -->
@@ -631,7 +644,7 @@ A box's type parameter is `@unsized`, which lets it be a concept as well as a ty
 
 Every contract says what state each box is in: `requires full x` for a box that holds a value, `ensures full ...` for one a function fills, and `requires unknown x` when the caller cannot know. Each element of a slice is a box of its own, so a slice's states are stated per element, under `forall`. A call through a box needs it full, so `maybe`, which may be given an empty box, asks first with `is_full x`, a run-time test; called without that test, `area x` is a failed goal with a counterexample. `is<square> x` asks whether it holds a square. To get the value itself back, name its type: `consume<square> b` returns the square and leaves `b` empty, moved from, in the `Ok` arm, and gives `Err Mismatch` for any other type, leaving the box as it was. `take b d` moves the value into an empty `box square` `d` instead. A generic function constrained by a concept takes a box over that concept too, since `box Shape` meets `Shape` by forwarding each requirement.
 
-There is no vtable and no hidden allocation. In compiled code a `box Shape` is one cache line, 64 bytes on x86-64 and 128 on Apple silicon: the first word is the address of a descriptor for the boxed type, which holds its size, its alignment and one entry per requirement, and the object sits inline in the rest of the line. A call through the box is one load and one indirect call, and where LLVM can see which type a box holds, as right after `widen`, the call is direct ([codegen](codegen.md)). A box over a concept is also how an error set stays closed while one case carries an error of any type, `Cxx of box Exception` ([stdlib](stdlib.md#errors-and-scope-cleanup)). `tests/verify/box_concept.pia` has more examples, among them calls that fail, and `tests/modules/box_across.pia` boxes values across modules.
+There is no vtable and no hidden allocation. In compiled code a `box Shape` is one cache line, 64 bytes on x86-64 and 128 on Apple silicon: the first word is the address of a descriptor for the boxed type, which holds its size, its alignment, its drop and one entry per requirement, and the object sits inline in the rest of the line. A call through the box is one load and one indirect call, and where LLVM can see which type a box holds, as right after `widen`, the call is direct ([codegen](codegen.md)). A box over a concept is also how an error set stays closed while one case carries an error of any type, `Cxx of box Exception` ([stdlib](stdlib.md#errors-and-scope-cleanup)). `tests/verify/box_concept.pia` has more examples, among them calls that fail, and `tests/modules/box_across.pia` boxes values across modules.
 
 
 ## Control flow
@@ -998,7 +1011,7 @@ let run (h : option (u8 -> u8)) (y : u8) : u8 =
 let start () : option (u8 -> u8) = Some half
 ```
 
-A stored reference takes and returns integers, bools and floats for now. At the C boundary, an `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). Copies of a mutable reference into a local, and C functions passed in as references, come later.
+A stored reference takes and returns integers, bools and floats for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). Copies of a mutable reference into a local, and references whose parameters are buffers, such as `qsort`'s comparator, come later.
 
 ## Parallel loops
 

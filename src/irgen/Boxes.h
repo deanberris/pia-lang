@@ -60,12 +60,13 @@ void expandErasedBoxes(
 
 // What a generated function's body is, when it is a box's own op: a
 // `pia.box_pack` (pack), a `pia.box_call` (call), a `pia.box_holds`
-// (holds), a `pia.box_unpack` (unpack) or a `pia.box_empty` (empty),
-// else none.
+// (holds), a `pia.box_unpack` (unpack), a `pia.box_empty` (empty) or a
+// `pia.box_drop` (drop), else none.
 struct BoxOp {
-  enum Kind { None, Pack, Call, Holds, Unpack, Empty } kind = None;
+  enum Kind { None, Pack, Call, Holds, Unpack, Empty, Drop } kind = None;
   std::string descriptor; // Pack, Holds, Empty: the descriptor's symbol
   std::vector<std::string> thunks; // Pack: one per callable requirement
+  std::string drop; // Pack: the thunk that drops the object, if it has one
   int entry = 0; // Call: which requirement; Empty, and Holds of the empty
                  // block: how many
   int words = 0; // Call: the box's words
