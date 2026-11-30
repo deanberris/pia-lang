@@ -87,7 +87,18 @@ Hash containers take the tokenizer's pattern and finish its proof: a lookup is p
 
 Every container holds its allocator and takes it as a value, as `vec` does, and every growth returns `result _ oom`. A container stores more than one element type (keys, values, entry ids), so its allocator must meet `Allocator a t r` at each of them. Step 1 settles how: a record of typed bumps that meets the concept at each type by overloads needs no compiler change, and an untyped arena meeting it at every `t` would need typed views of bytes.
 
-### 4. The builder: words in brackets choose the container
+### 4. Plain names in 0.1.1; in 0.2.0, words in brackets and a literal
+
+In 0.1.1 each container has a plain name in `Pia.Mem.Map`. Each set is named the same way, with `set` for `map`:
+
+| | node | flat | segmented |
+| --- | --- | --- | --- |
+| ordered | `map` (the B-tree) | `flat_map` | `segmented_map` |
+| unordered, dense | `hash_map` | `flat_hash_map` | `segmented_hash_map` |
+| unordered, sparse | `sparse_hash_map` | `flat_sparse_hash_map` | `segmented_sparse_hash_map` |
+
+In 0.2.0 the builder below names the same types, and plain `map k v` stays the B-tree.
+
 
 `map` and `set` are type-level metaprograms over a list of words, and plain `map k v` and `set k` are the B-tree:
 
@@ -102,7 +113,7 @@ let log : mutable map [segmented] u64 entry = empty arena in      (* B-tree, seg
 
 The words are the constructors of a library variant (`| Ordered | Unordered | Dense | Sparse | Node | Flat | Segmented`), each at most once, in any order, each choice defaulting as in section 1. The metaprogram returns the container's type, so every variant is an ordinary type with ordinary functions, and nothing is chosen at run time.
 
-This needs two things the compiler lacks (the prototype's findings): a type-level metaprogram that returns an instance of a generic type, and one that takes a list literal of constructors as an argument in a type. Both are general features of ADR 0035's metaprograms, not container builtins. A map literal, `[1 => 10; 2 => 20]` filling whichever map the context expects, is a separate question (step 8).
+This needs two things the compiler lacks (the prototype's findings): a type-level metaprogram that returns an instance of a generic type, and one that takes a list literal of constructors as an argument in a type. Both are general features of ADR 0035's metaprograms, not container builtins. A map literal, `[1 => 10; 2 => 20]`, fills whichever map the context expects, and `[a; b]` fills a set, each through its allocator and failing with `oom` like any growth (step 8).
 
 ### 5. Speed is measured against C++ and Rust
 
@@ -110,18 +121,18 @@ The containers join the codegen benchmarks of [ADR 0075](0075-codegen-benchmarks
 
 ## Steps
 
-Each step is one issue labelled `release: 0.1.1`, one PR, proved in full, with its `docs/library.md` row, `docs/cpp-std.md` status, a tested example on the site and the skill pack updated.
+Each step is one issue labelled `release: 0.1.1`, except steps 3 and 8, the syntax, which are `release: 0.2.0`. Each is one PR, proved in full, with its `docs/library.md` row, `docs/cpp-std.md` status, a tested example on the site and the skill pack updated.
 
 1. **Concepts and the flat ordered map and set.** ([#660](https://github.com/deanberris/pia-lang/issues/660)) `Map`, `Set` and the model in `Pia.Mem.Map`; the sorted-run kernels, proved once; `flat_map` and `flat_set` over two vectors; how the allocator serves several element types.
 2. **The B-tree map and set** ([#661](https://github.com/deanberris/pia-lang/issues/661)), the default: struct-of-arrays node pool, insert with split, erase with merge or borrow, cursors, ordered and range walks.
-3. **The builder.** ([#662](https://github.com/deanberris/pia-lang/issues/662)) Compiler: type-level metaprograms that return generic type instances and take a list of words in a type; then `map [...]` and `set [...]` in `Pia.Mem.Map`.
+3. **The builder, in 0.2.0.** ([#662](https://github.com/deanberris/pia-lang/issues/662)) Compiler: type-level metaprograms that return generic type instances and take a list of words in a type; then `map [...]` and `set [...]` in `Pia.Mem.Map`.
 4. **Unordered dense map and set, node and flat.** ([#663](https://github.com/deanberris/pia-lang/issues/663)) The tokenizer's probe lifted to a generic kernel over `Hash k`, with "absent" proved, backward-shift erase, and growth.
 5. **Unordered sparse map and set, node and flat.** ([#664](https://github.com/deanberris/pia-lang/issues/664)) Sparse groups ranked by `popcount`, from `Pia.Core.Bit`.
 6. **Segmented storage.** ([#665](https://github.com/deanberris/pia-lang/issues/665)) A segmented pool, and the segmented variant of every container, including linear hashing for the flat tables.
 7. **Benchmarks** ([#666](https://github.com/deanberris/pia-lang/issues/666)) against the libraries in section 5, as a report.
-8. **A map literal**, if Dean wants one: `[k => v; ...]`, built into whichever map the expected type names.
+8. **Map and set literals, in 0.2.0** ([#669](https://github.com/deanberris/pia-lang/issues/669)): `[k => v; ...]` and `[a; b]`, built into whichever container the expected type names.
 
-Steps 2 and 4 to 6 can go in any order after step 1, and step 3 can go in parallel with them.
+Steps 2 and 4 to 6 can go in any order after step 1. Steps 3 and 8 follow in 0.2.0.
 
 ## Consequences
 
@@ -129,9 +140,10 @@ Steps 2 and 4 to 6 can go in any order after step 1, and step 3 can go in parall
 - The kernels are proved once in the library, so an importer's build proves only its own calls.
 - Two general compiler features arrive with the builder, and a bug is fixed on the way: metaprograms over generic types and word lists, and indexing a buffer of records with array fields.
 - Nothing is chosen at run time. A program that wants a container picked at run time puts it behind a `box` over `Map` (ADR 0046), which is what boxes are for.
-- 0.1.1 is a patch release of 0.1.0's line, so this adds library modules and two metaprogram features, and breaks nothing: `no-migration: new modules and new metaprogram forms; no accepted source changes meaning`.
+- 0.1.1 adds library modules only. 0.2.0 adds the builder and the literals, and breaks nothing, because the words name the 0.1.1 types: `no-migration: new modules, new metaprogram forms and a new literal; no accepted source changes meaning`.
 
-## Questions for Dean
+## Dean's answers (2026-11-30)
 
-1. **What does "dense and sparse" mean?** This ADR reads it as section 1 does: dense is a slot per bucket, sparse is sparsehash's bitmap groups. The other reading is `ankerl::unordered_dense`'s: dense is entries packed in insertion order beside a separate index, and sparse is entries at their bucket.
-2. **What does the `[…]` builder build?** This ADR reads it as words in brackets that choose the type (`map [unordered; sparse] k v`), with a map literal as a later, separate step. The other readings are a literal only (`[1 => 10; 2 => 20]` makes the default B-tree) or both in 0.1.1.
+1. **Dense and sparse** mean what section 1 says: a slot per bucket, and sparsehash's bitmap groups.
+2. **The `[…]` builder builds both**: words in brackets choose the type, and a literal, `[1 => 10; 2 => 20]`, fills it.
+3. **The syntax waits for 0.2.0**: "we should make the syntax changes in 0.2.0 instead". The containers ship in 0.1.1 under the plain names of section 4, and the builder (step 3) and the literal (step 8) come in 0.2.0. Then the words name the same types, so nothing written in 0.1.1 changes meaning.
