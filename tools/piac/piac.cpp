@@ -145,7 +145,6 @@
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/Support/thread.h"
 #endif
 
 namespace {
@@ -1232,7 +1231,7 @@ int migrateMain(int argc, char **argv) {
   return failed ? 1 : 0;
 }
 
-static int piacMain(int argc, char **argv) {
+int main(int argc, char **argv) {
   // The command is the first argument that is not a flag.
   for (int i = 1; i < argc; ++i) {
     std::string_view arg = argv[i];
@@ -1800,18 +1799,4 @@ static int piacMain(int argc, char **argv) {
     return 1;
   }
   return 0;
-}
-
-// The front end recurses on the syntax tree, so an expression nested a few
-// hundred deep, which a metaprogram writes easily (a litmus test's long
-// conjunctions), takes more than the main thread's usual 8 MiB of stack.
-// Compile on a thread whose stack is large enough for any of them instead;
-// the memory is only reserved, and touched as deep as the program goes.
-int main(int argc, char **argv) {
-  constexpr unsigned stackBytes = 512u << 20;
-  int status = 0;
-  llvm::thread worker(std::optional<unsigned>(stackBytes),
-                      [&] { status = piacMain(argc, argv); });
-  worker.join();
-  return status;
 }
