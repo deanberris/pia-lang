@@ -2050,17 +2050,24 @@ class Gen {
 
   // Whether `name` is a function of this module that code calls, or a
   // requirement of a concept the function being made constrains its types
-  // by, whose calls a cost clause can count (ADR 0062, section 2).
+  // by, whose calls a cost clause can count (ADR 0062, section 2). In an
+  // instance, the requirement is the function `name` calls resolve to,
+  // which may be another module's, as Pia.Core.Order's `less` at i32.
   bool isCountedFunction(const std::string &name) {
     auto code = [&](const Node *item) {
-      return item && item->text == name && !hasFlag(*item, "spec") &&
-             !hasFlag(*item, "lemma");
+      return item && !hasFlag(*item, "spec") && !hasFlag(*item, "lemma");
     };
     for (const auto &[symbol, sig] : sigs_)
-      if (code(sig.item))
+      if (sig.item && sig.item->text == name && code(sig.item))
         return true;
     for (const sema::FuncSig &r : promisedSigs_)
-      if (code(r.item))
+      if (r.item && r.item->text == name && code(r.item))
+        return true;
+    auto made = sigs_.find(costSymbol_);
+    if (made == sigs_.end() || made->second.typeArgs.empty())
+      return false;
+    for (const sema::FuncSig *f : overloadSet(name))
+      if (code(f->item))
         return true;
     return false;
   }
@@ -2269,7 +2276,10 @@ class Gen {
         c->setAttr("pia.cost_caller", b_.getStringAttr(costSymbol_));
         costSites_[c] = n.loc;
       }
-      if (isEvent(sig, k.name))
+      // The proof that a function honours a requirement's bound calls it
+      // once, and that call is the requirement's, not an event of its own.
+      if (isEvent(sig, k.name) &&
+          !llvm::StringRef(costSymbol_).ends_with(".contract"))
         part = addCost(l, part, counterConst(l, 1));
       k.spent->value = addCost(l, k.spent->value, part);
     }
@@ -2444,11 +2454,16 @@ class Gen {
       }
       if (!reported.insert({caller, g, counter}).second)
         return;
+      // The proof of a requirement's bound names what states it.
+      std::string whose =
+          llvm::StringRef(caller).ends_with(".contract")
+              ? "the bound its interface or concept states on " + counter
+              : "the cost of '" + sourceName(caller) + "' on " + counter;
       diags_.error(costSites_[c.getOperation()],
                    "'" + sourceName(g) + "' has no bound on " + counter +
-                       ", so the cost of '" + sourceName(caller) + "' on " +
-                       counter + " cannot be proved; add 'costs " + counter +
-                       " <= ...' to '" + sourceName(g) + "', which " + why);
+                       ", so " + whose + " cannot be proved; add 'costs " +
+                       counter + " <= ...' to '" + sourceName(g) + "', which " +
+                       why);
     });
     costSites_.clear();
   }
@@ -4728,11 +4743,11 @@ class Gen {
   static syntax::NodePtr renamed(const Node &n, const std::string &from,
                                  const std::string &to) {
     syntax::NodePtr c = syntax::clone(n);
-    std::function<void(Node &)> go = [&](Node &x) {
-      if (x.kind == NodeKind::Name && x.text == from) x.text = to;
-      for (syntax::NodePtr &k : x.kids) go(*k);
-    };
-    go(*c);
+    syntax::preorder(*c, [&](Node &x) {
+      if (x.kind == NodeKind::Name && x.text == from)
+        x.text = to;
+      return true;
+    });
     return c;
   }
 
@@ -5239,10 +5254,13 @@ class Gen {
       lent_.erase(&link);
       writable_.erase(&link);
     };
-    if (!contract_)
+    if (!contract_ && (op == "&&" || op == "||"))
       return genShortCircuit(n, op, lhsNode, rhsNode, operand, enter);
-    // In a contract they are plain `arith` logic, made in the order and to
-    // the tree the recursion made, so the solver sees the same terms.
+    if (!contract_ && op == "==>")
+      return genImplies(n, lhsNode, rhsNode, operand, enter);
+    // In a contract they are plain `arith` logic, as `<==>` is in code,
+    // made in the order and to the tree the recursion made, so the solver
+    // sees the same terms.
     struct Item {
       bool combine;
       const Node *node;
@@ -5271,11 +5289,61 @@ class Gen {
       Value a = vals.back();
       vals.pop_back();
       Location l = loc(*it.node);
-      vals.push_back(op == "&&"
-                         ? create<mlir::arith::AndIOp>(l, a, c).getResult()
-                         : create<mlir::arith::OrIOp>(l, a, c).getResult());
+      if (op == "&&")
+        vals.push_back(create<mlir::arith::AndIOp>(l, a, c));
+      else if (op == "||")
+        vals.push_back(create<mlir::arith::OrIOp>(l, a, c));
+      else if (op == "==>")
+        vals.push_back(implies(l, a, c));
+      else
+        vals.push_back(create<mlir::arith::CmpIOp>(
+            l, mlir::arith::CmpIPredicate::eq, a, c));
     }
     return TV{vals.back(), boolType()};
+  }
+
+  // `a ==> b ==> c` in code, which the parser nests on the right: `c` is
+  // evaluated only when `a` and `b` hold, so it is `(a && b) ==> c`, a flat
+  // sequence of `scf.if` like genShortCircuit's and one more for the last
+  // operand. A chain nested on the left, `(a ==> b) ==> c`, as a
+  // metaprogram's fold makes it, takes the value so far as each link's
+  // left operand.
+  template <typename Operand, typename Enter>
+  R genImplies(const Node &n, const Node &lhsNode, const Node &rhsNode,
+               Operand &operand, Enter &enter) {
+    // The left spine under `n`'s left operand, innermost last, each link
+    // with its right operand.
+    std::vector<std::pair<const Node *, const Node *>> left;
+    const Node *first = &lhsNode;
+    while (auto inner = logicOperands(*first, "==>")) {
+      enter(*first);
+      left.push_back({first, inner->second});
+      first = inner->first;
+    }
+    // The right spine: n = l0 ==> (l1 ==> (... ==> last)), each link with
+    // its left operand; `n`'s own is the value of `first` and `left`.
+    std::vector<std::pair<const Node *, const Node *>> right;
+    const Node *last = &rhsNode;
+    while (auto inner = logicOperands(*last, "==>")) {
+      enter(*last);
+      right.push_back({last, inner->first});
+      last = inner->second;
+    }
+    R a = operand(*first);
+    if (!a)
+      return a;
+    for (auto it = left.rbegin(); it != left.rend(); ++it) {
+      a = genGuarded(*it->first, "==>", *a, *it->second, /*whenFalse=*/true,
+                     operand);
+      if (!a)
+        return a;
+    }
+    for (auto &[link, lhs] : right) {
+      a = genGuarded(*link, "==>", *a, *lhs, /*whenFalse=*/false, operand);
+      if (!a)
+        return a;
+    }
+    return genGuarded(n, "==>", *a, *last, /*whenFalse=*/true, operand);
   }
 
   // `a && b && c` in code: each operand after the first is evaluated only
@@ -5306,158 +5374,30 @@ class Gen {
     if (!a)
       return a;
     for (size_t i = 1; i < leaves.size(); ++i) {
-      const Node &rhs = *leaves[i].first;
-      Location l = loc(*leaves[i].second);
-      std::set<std::string> assigned;
-      collectAssigned(rhs, assigned);
-      if (!assigned.empty())
-        return fail(rhs, "an assignment on the right of '" + op +
-                             "' is not supported");
       // && : if a then rhs else false;  || : if a then true else rhs.
-      bool rhsInThen = op == "&&";
-      auto rhsBlock = std::make_unique<Block>();
-      auto constBlock = std::make_unique<Block>();
-      // What a function with a cost clause spends in the right operand
-      // comes out of the `scf.if` with its value (ADR 0062).
-      std::vector<BindingPtr> spent;
-      for (const Counter &k : costs_)
-        spent.push_back(k.spent);
-      llvm::SmallVector<Value> before = values(spent);
-      {
-        OpBuilder::InsertionGuard guard(b_);
-        b_.setInsertionPointToEnd(rhsBlock.get());
-        R c = operand(rhs);
-        if (!c)
-          return c;
-        llvm::SmallVector<Value> yields{c->value};
-        yields.append(values(spent));
-        create<mlir::scf::YieldOp>(l, yields);
-        setValues(spent, before);
-        b_.setInsertionPointToEnd(constBlock.get());
-        Value k = boolConst(l, op != "&&");
-        yields = {k};
-        yields.append(before.begin(), before.end());
-        create<mlir::scf::YieldOp>(l, yields);
-      }
-      llvm::SmallVector<Type> types{boolType()};
-      for (const BindingPtr &b : spent)
-        types.push_back(b->type);
-      auto ifOp =
-          makeIf(l, types, a->value,
-                 rhsInThen ? std::move(rhsBlock) : std::move(constBlock),
-                 rhsInThen ? std::move(constBlock) : std::move(rhsBlock));
-      setValues(spent, ifOp.getResults().drop_front(1));
-      a = TV{ifOp.getResult(0), boolType()};
+      if (op == "&&")
+        a = genGuarded(*leaves[i].second, op, *a, *leaves[i].first,
+                       /*whenFalse=*/false, operand);
+      else
+        a = genGuarded(*leaves[i].second, op, *a, *leaves[i].first,
+                       /*whenFalse=*/true, operand, /*rhsWhen=*/false);
+      if (!a)
+        return a;
     }
     return a;
   }
 
-  // `&&`, `||` and `==>` short-circuit in code, so they lower to `scf.if`.
-  // In contracts, which have no effects, they are plain `arith` logic.
-  // Whether `e` is another link of a chain of the core builtin `name`
-  // (`and` or `or`), resolved as genApply would resolve it.
-  bool isLogicLink(const Node &e, const char *name) {
-    if (e.kind != NodeKind::Apply || e.kids.size() != 3)
-      return false;
-    const Node &f = *e.kids[0];
-    if (f.kind != NodeKind::Name || f.text != name)
-      return false;
-    if (f.flags == "prelude")
-      return true;
-    return f.flags.empty() && !lookup(f.text) && overloadSet(f.text).empty();
-  }
-
-  // A chain of `&&` or of `||` in a contract, generated without recursing
-  // once per link, which overflowed the stack on the conjunctions a litmus
-  // test expands to (tests/memory/sb.pia). The operands are generated left
-  // to right and combined in the tree's own shape, so the goals are the
-  // terms the recursive version made.
-  R genLogicChain(Location l, const std::string &op, const Node &lhsNode,
-                  const Node &rhsNode) {
-    const char *name = op == "&&" ? "and" : "or";
-    // The chain in postfix order: an operand, or nullptr to combine the
-    // top two values.
-    llvm::SmallVector<const Node *> postfix;
-    struct Frame {
-      const Node *e;
-      bool expanded;
-    };
-    llvm::SmallVector<Frame> work{
-        {nullptr, true}, {&rhsNode, false}, {&lhsNode, false}};
-    while (!work.empty()) {
-      Frame f = work.pop_back_val();
-      if (f.expanded) {
-        postfix.push_back(nullptr);
-        continue;
-      }
-      if (!isLogicLink(*f.e, name)) {
-        postfix.push_back(f.e);
-        continue;
-      }
-      work.push_back({nullptr, true});
-      work.push_back({f.e->kids[2].get(), false});
-      work.push_back({f.e->kids[1].get(), false});
-    }
-    llvm::SmallVector<Value> values;
-    for (const Node *e : postfix) {
-      if (!e) {
-        Value c = values.pop_back_val(), a = values.pop_back_val();
-        values.push_back(op == "&&"
-                             ? create<mlir::arith::AndIOp>(l, a, c).getResult()
-                             : create<mlir::arith::OrIOp>(l, a, c).getResult());
-        continue;
-      }
-      R c = genExpr(*e, boolType());
-      if (!c)
-        return c;
-      if (!isBool(c->type))
-        return fail(*e, "'" + op + "' needs bool operands, found " +
-                            typeName(c->type));
-      values.push_back(c->value);
-    }
-    return TV{values.back(), boolType()};
-  }
-
-  R genLogic(const Node &n, const std::string &op, const Node &lhsNode,
-             const Node &rhsNode) {
-    if (op == "&&" || op == "||")
-      return genLogicChain(n, op, lhsNode, rhsNode);
-    Location l = loc(n);
-    if (contract_ && (op == "&&" || op == "||"))
-      return genLogicChain(l, op, lhsNode, rhsNode);
-    R a = genExpr(lhsNode, boolType());
-    if (!a) return a;
-    if (!isBool(a->type))
-      return fail(lhsNode, "'" + op + "' needs bool operands, found " +
-                               typeName(a->type));
-    auto genRhs = [&]() -> R {
-      R c = genExpr(rhsNode, boolType());
-      if (!c) return c;
-      if (!isBool(c->type))
-        return fail(rhsNode, "'" + op + "' needs bool operands, found " +
-                                    typeName(c->type));
-      return c;
-    };
-    if (contract_ || op == "<==>") {
-      R c = genRhs();
-      if (!c) return c;
-      Value v;
-      if (op == "&&") v = create<mlir::arith::AndIOp>(l, a->value, c->value);
-      else if (op == "||") v = create<mlir::arith::OrIOp>(l, a->value, c->value);
-      else if (op == "==>") v = implies(l, a->value, c->value);
-      else
-        v = create<mlir::arith::CmpIOp>(l, mlir::arith::CmpIPredicate::eq,
-                                           a->value, c->value);
-      return TV{v, boolType()};
-    }
+  // `if a then rhs else whenFalse` at `link`, or with `rhsWhen` false, `if
+  // a then true else rhs`: one short-circuit step of `op`.
+  template <typename Operand>
+  R genGuarded(const Node &link, const std::string &op, TV a, const Node &rhs,
+               bool whenFalse, Operand &operand, bool rhsWhen = true) {
+    Location l = loc(link);
     std::set<std::string> assigned;
-    collectAssigned(rhsNode, assigned);
+    collectAssigned(rhs, assigned);
     if (!assigned.empty())
-      return fail(rhsNode, "an assignment on the right of '" + op +
-                                  "' is not supported");
-    // && : if a then rhs else false;  || : if a then true else rhs;
-    // ==> : if a then rhs else true.
-    bool rhsInThen = op != "||";
+      return fail(rhs, "an assignment on the right of '" + op +
+                           "' is not supported");
     auto rhsBlock = std::make_unique<Block>();
     auto constBlock = std::make_unique<Block>();
     // What a function with a cost clause spends in the right operand
@@ -5469,14 +5409,14 @@ class Gen {
     {
       OpBuilder::InsertionGuard guard(b_);
       b_.setInsertionPointToEnd(rhsBlock.get());
-      R c = genRhs();
+      R c = operand(rhs);
       if (!c) return c;
       llvm::SmallVector<Value> yields{c->value};
       yields.append(values(spent));
       create<mlir::scf::YieldOp>(l, yields);
       setValues(spent, before);
       b_.setInsertionPointToEnd(constBlock.get());
-      Value k = boolConst(l, op != "&&");
+      Value k = boolConst(l, rhsWhen ? whenFalse : true);
       yields = {k};
       yields.append(before.begin(), before.end());
       create<mlir::scf::YieldOp>(l, yields);
@@ -5484,11 +5424,19 @@ class Gen {
     llvm::SmallVector<Type> types{boolType()};
     for (const BindingPtr &b : spent)
       types.push_back(b->type);
-    auto ifOp = makeIf(l, types, a->value,
-                       rhsInThen ? std::move(rhsBlock) : std::move(constBlock),
-                       rhsInThen ? std::move(constBlock) : std::move(rhsBlock));
+    auto ifOp = makeIf(l, types, a.value,
+                       rhsWhen ? std::move(rhsBlock) : std::move(constBlock),
+                       rhsWhen ? std::move(constBlock) : std::move(rhsBlock));
     setValues(spent, ifOp.getResults().drop_front(1));
     return TV{ifOp.getResult(0), boolType()};
+  }
+
+  // `&&`, `||` and `==>` short-circuit in code, so they lower to `scf.if`.
+  // In contracts, which have no effects, they are plain `arith` logic, as
+  // `<==>` always is.
+  R genLogic(const Node &n, const std::string &op, const Node &lhsNode,
+             const Node &rhsNode) {
+    return genLogicChain(n, op, lhsNode, rhsNode);
   }
 
   // Creates `scf.if` and moves the prepared blocks into its regions.
@@ -6620,9 +6568,11 @@ class Gen {
     return ret;
   }
 
-  static void relocateTree(Node &n, syntax::SourceLoc at) {
-    n.loc = at;
-    for (NodePtr &k : n.kids) relocateTree(*k, at);
+  static void relocateTree(Node &root, syntax::SourceLoc at) {
+    syntax::preorder(root, [&](Node &n) {
+      n.loc = at;
+      return true;
+    });
   }
 
   // Adds the contracts of `arrow` of kind `kind` to `to`, with the
@@ -7292,24 +7242,28 @@ class Gen {
 
   // Makes each application `p x` in `n` call `via p x`.
   // `spent p` in a specialisation reads the counter of what `p` is given.
-  static void renameSpent(Node &n,
+  static void renameSpent(Node &root,
                           const std::map<std::string, std::string> &to) {
-    for (NodePtr &k : n.kids)
-      renameSpent(*k, to);
-    if (n.kind == NodeKind::Apply && n.kids.size() == 2 &&
-        n.kids[0]->kind == NodeKind::Name && n.kids[0]->text == "spent" &&
-        n.kids[1]->kind == NodeKind::Name)
-      if (auto it = to.find(n.kids[1]->text); it != to.end())
-        n.kids[1]->text = it->second;
+    syntax::preorder(root, [&](Node &n) {
+      if (n.kind == NodeKind::Apply && n.kids.size() == 2 &&
+          n.kids[0]->kind == NodeKind::Name && n.kids[0]->text == "spent" &&
+          n.kids[1]->kind == NodeKind::Name)
+        if (auto it = to.find(n.kids[1]->text); it != to.end())
+          n.kids[1]->text = it->second;
+      return true;
+    });
   }
 
-  static void applyThrough(Node &n, const std::string &p, const std::string &via) {
-    for (NodePtr &k : n.kids) applyThrough(*k, p, via);
-    if (n.kind == NodeKind::Apply && !n.kids.empty() &&
-        n.kids[0]->kind == NodeKind::Name && n.kids[0]->text == p &&
-        n.kids[0]->flags.empty())
-      n.kids.insert(n.kids.begin(),
-                    syntax::makeNode(NodeKind::Name, n.kids[0]->loc, via));
+  static void applyThrough(Node &root, const std::string &p,
+                           const std::string &via) {
+    syntax::preorder(root, [&](Node &n) {
+      if (n.kind == NodeKind::Apply && !n.kids.empty() &&
+          n.kids[0]->kind == NodeKind::Name && n.kids[0]->text == p &&
+          n.kids[0]->flags.empty())
+        n.kids.insert(n.kids.begin(),
+                      syntax::makeNode(NodeKind::Name, n.kids[0]->loc, via));
+      return true;
+    });
   }
 
   // The higher-order functions, each after those its body names, and
@@ -7332,14 +7286,14 @@ class Gen {
     std::function<void(sema::FuncSig *)> visit = [&](sema::FuncSig *h) {
       if (done.count(h) || active.count(h)) return;
       active.insert(h);
-      std::function<void(const Node &)> walk = [&](const Node &n) {
+      syntax::preorder(*h->item, [&](const Node &n) {
         if (n.kind == NodeKind::Name)
           if (auto c = byLast.find(last(n.text).str()); c != byLast.end())
             for (sema::FuncSig *callee : c->second)
-              if (callee != h) visit(callee);
-        for (const NodePtr &k : n.kids) walk(*k);
-      };
-      walk(*h->item);
+              if (callee != h)
+                visit(callee);
+        return true;
+      });
       active.erase(h);
       done.insert(h);
       out.push_back(h);
@@ -7816,6 +7770,11 @@ class Gen {
         if (!via) return std::nullopt;
         objects[p.text] = {g->type, *via};
         counted[p.text] = "apply";
+        // A stand-in's `apply` is the parameter of the function proved
+        // over any argument: the body here cannot name it, and what it
+        // calls is that function's cost, not this one's.
+        if (standIns_.contains(g->type))
+          lambdaGiven.insert(p.text);
         symbols.push_back(tname);
         rest.push_back(args[i]);
         continue;
@@ -7834,6 +7793,7 @@ class Gen {
           if (!via) return std::nullopt;
           objects[p.text] = {c->type, *via};
           counted[p.text] = "apply";
+          lambdaGiven.insert(p.text);
           symbols.push_back("lambda@" + placeOf(a));
           if (effectful(*caps)) {
             if (!effectfulArrow(arrow))
@@ -7865,6 +7825,10 @@ class Gen {
       } else if (a.kind == NodeKind::Name && a.flags.empty() &&
                  !overloadSet(a.text).empty()) {
         symbol = functionArgument(a, arrow, what);
+        // A lambda passed on by the specialisation it was given to: only
+        // the parameter reaches it, as when it was given.
+        if (symbol && llvm::StringRef(*symbol).starts_with("lambda@"))
+          lambdaGiven.insert(p.text);
       } else if (a.kind == NodeKind::Name && a.flags.empty() &&
                  hofs_.count(a.text)) {
         return fail(a, "'" + a.text + "' is a higher-order function, and "
@@ -7929,6 +7893,10 @@ class Gen {
       // writes through it, which the proof does not cover, or a cost
       // clause counts a function the body may call besides through the
       // parameter, or that calls itself: the proof counts applications.
+      // A lambda, a closure or a stand-in is reached only through the
+      // parameter, since the body cannot name it, and it cannot call
+      // itself; a named function or another object's `apply` may do
+      // either.
       bool countsMore = false;
       if (hof.item->kids.size() > 2 &&
           hof.item->kids[2]->kind == NodeKind::Contracts)
@@ -8065,6 +8033,19 @@ class Gen {
                       const std::vector<sema::FuncSig *> &set,
                       const Node *targs, const std::vector<const Node *> &args,
                       Type expected) {
+    // A lemma's arguments are spec, `spent c` included, when every
+    // candidate is a lemma, as they are once one is chosen.
+    bool lemmas = llvm::all_of(set, [](const sema::FuncSig *s) {
+      return s->item && hasFlag(*s->item, "lemma");
+    });
+    struct Restore {
+      bool &flag, value;
+      ~Restore() { flag = value; }
+    } restoreGhost{ghost_, ghost_}, restoreSpent{spentOk_, spentOk_};
+    if (lemmas) {
+      ghost_ = true;
+      spentOk_ = true;
+    }
     std::vector<std::optional<TV>> early(args.size());
     // A function's name or a lambda where some candidate takes a borrowed
     // reference is matched by its parameter and result types, and made
@@ -8083,6 +8064,10 @@ class Gen {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
+    }
+    if (lemmas) {
+      ghost_ = restoreGhost.value;
+      spentOk_ = restoreSpent.value;
     }
     // A borrowed parameter's argument is made by genBorrowedArgument.
     auto unmade = [&](const sema::FuncSig &callee) {
@@ -8690,11 +8675,13 @@ class Gen {
   }
 
   // The type-level metaprograms that `n` names.
-  void metaNamesIn(const Node &n, std::vector<const Node *> &out) const {
-    if (n.kind == NodeKind::Name &&
-        (typeFns_.count(n.text) || typePredicates_.count(n.text)))
-      out.push_back(&n);
-    for (const syntax::NodePtr &k : n.kids) metaNamesIn(*k, out);
+  void metaNamesIn(const Node &root, std::vector<const Node *> &out) const {
+    syntax::preorder(root, [&](const Node &n) {
+      if (n.kind == NodeKind::Name &&
+          (typeFns_.count(n.text) || typePredicates_.count(n.text)))
+        out.push_back(&n);
+      return true;
+    });
   }
 
   // A metaprogram error, unless it ran out of steps, which no
@@ -9206,11 +9193,26 @@ class Gen {
   }
 
   // A name of a concept inside `n`, or null.
-  const Node *conceptIn(const Node &n) const {
-    if (n.kind == NodeKind::Name && concepts_.count(n.text)) return &n;
-    for (const syntax::NodePtr &k : n.kids)
-      if (const Node *c = conceptIn(*k)) return c;
-    return nullptr;
+  const Node *conceptIn(const Node &root) const {
+    return firstNode(root, [&](const Node &n) {
+      return n.kind == NodeKind::Name && concepts_.count(n.text);
+    });
+  }
+
+  // The first node of `root`, in source order, for which `pred` holds, or
+  // null; found with syntax::preorder, so a long chain cannot overflow the
+  // stack (#642).
+  template <typename Pred>
+  static const Node *firstNode(const Node &root, Pred &&pred) {
+    const Node *found = nullptr;
+    syntax::preorder(root, [&](const Node &n) {
+      if (found)
+        return false;
+      if (pred(n))
+        found = &n;
+      return !found;
+    });
+    return found;
   }
 
   // Whether a conjunct of a `where` is a predicate over types rather than
@@ -9620,7 +9622,16 @@ class Gen {
                           const sema::FuncSig &found,
                           const std::map<std::string, Type> &scope,
                           const AdapterInfo *via) {
-    if (writesParam(*req.kids[0]->kids[1])) {
+    // A cost bound is honoured when a call of the function, under the
+    // requirement's precondition, spends within it: the call adds the
+    // function's own bound, so this is ADR 0062's refinement goal. Only
+    // code has a cost, so the proof is a function, not a lemma.
+    bool costs = req.kids.size() > 2 &&
+                 req.kids[2]->kind == NodeKind::Contracts &&
+                 llvm::any_of(req.kids[2]->kids, [](const NodePtr &c) {
+                   return c->kind == NodeKind::Costs;
+                 });
+    if (writesParam(*req.kids[0]->kids[1]) || costs) {
       queueContractCall(req, key, names, found, scope, via);
       return;
     }
@@ -9750,18 +9761,27 @@ class Gen {
   }
 
   // Renames free names in a contract; `result` becomes `call` when given.
-  static void renameNames(Node &n, const std::map<std::string, std::string> &to,
+  static void renameNames(Node &root,
+                          const std::map<std::string, std::string> &to,
                           const Node *call) {
-    for (syntax::NodePtr &k : n.kids) {
-      if (k->kind == NodeKind::Name && call && k->text == "result") {
-        k = syntax::clone(*call);
-        continue;
+    // The copies of `call`, which the walk leaves as they are.
+    std::set<const Node *> copies;
+    syntax::preorder(root, [&](Node &n) {
+      if (copies.count(&n))
+        return false;
+      for (syntax::NodePtr &k : n.kids) {
+        if (k->kind == NodeKind::Name && call && k->text == "result") {
+          k = syntax::clone(*call);
+          copies.insert(k.get());
+          continue;
+        }
+        // A capture list names locals too, `[f, g]` (ADR 0044).
+        if (k->kind == NodeKind::Name || k->kind == NodeKind::Capture)
+          if (auto it = to.find(k->text); it != to.end())
+            k->text = it->second;
       }
-      // A capture list names locals too, `[f, g]` (ADR 0044).
-      if (k->kind == NodeKind::Name || k->kind == NodeKind::Capture)
-        if (auto it = to.find(k->text); it != to.end()) k->text = it->second;
-      renameNames(*k, to, call);
-    }
+      return true;
+    });
   }
 
   // Makes a lemma for a concept's arguments and queues it to be generated
@@ -10220,19 +10240,26 @@ class Gen {
     return true;
   }
 
-  static bool sameTree(const Node &a, const Node &b) {
-    if (a.kind != b.kind || a.text != b.text || a.flags != b.flags)
-      return false;
+  static bool sameTree(const Node &a0, const Node &b0) {
     auto code = [](const Node &n) {
       std::vector<const Node *> out;
       for (const syntax::NodePtr &k : n.kids)
         if (k->kind != NodeKind::Comment) out.push_back(k.get());
       return out;
     };
-    std::vector<const Node *> x = code(a), y = code(b);
-    if (x.size() != y.size()) return false;
-    for (size_t i = 0; i < x.size(); ++i)
-      if (!sameTree(*x[i], *y[i])) return false;
+    // Its own stack of pairs to compare (#642).
+    std::vector<std::pair<const Node *, const Node *>> todo{{&a0, &b0}};
+    while (!todo.empty()) {
+      auto [a, b] = todo.back();
+      todo.pop_back();
+      if (a->kind != b->kind || a->text != b->text || a->flags != b->flags)
+        return false;
+      std::vector<const Node *> x = code(*a), y = code(*b);
+      if (x.size() != y.size())
+        return false;
+      for (size_t i = x.size(); i-- > 0;)
+        todo.push_back({x[i], y[i]});
+    }
     return true;
   }
 
@@ -10604,13 +10631,16 @@ class Gen {
     // and `less b c`, is triggered by all of them together: one pattern of
     // the calls its `requires` makes (ADR 0036, "Triggers").
     std::vector<const Node *> calls;
-    std::function<void(const Node &)> collect = [&](const Node &n) {
-      if (n.kind == NodeKind::Apply && !n.kids.empty() &&
-          n.kids[0]->kind == NodeKind::Name && promisedFns_.count(n.kids[0]->text)) {
-        calls.push_back(&n);
-        return;
-      }
-      for (const syntax::NodePtr &k : n.kids) collect(*k);
+    auto collect = [&](const Node &root) {
+      syntax::preorder(root, [&](const Node &n) {
+        if (n.kind == NodeKind::Apply && !n.kids.empty() &&
+            n.kids[0]->kind == NodeKind::Name &&
+            promisedFns_.count(n.kids[0]->text)) {
+          calls.push_back(&n);
+          return false;
+        }
+        return true;
+      });
     };
     for (const syntax::NodePtr &c : r.kids[1]->kids)
       if (c->kind == NodeKind::Requires) collect(*c);
@@ -11706,18 +11736,19 @@ class Gen {
                          " < n]' takes at most 1024 "
                          "elements for now");
     auto list = syntax::makeNode(NodeKind::ListLit, n.loc);
-    std::function<void(Node &, uint64_t)> index = [&](Node &e, uint64_t i) {
-      // The resolver does not know the index binds, so it may have marked
-      // it a top-level name; no shadowing means it cannot be one.
-      if (e.kind == NodeKind::Name && e.text == n.text &&
-          (e.flags.empty() || e.flags == "toplevel")) {
-        e.kind = NodeKind::IntLit;
-        e.text = std::to_string(i);
-        e.kids.clear();
-        return;
-      }
-      for (syntax::NodePtr &k : e.kids)
-        index(*k, i);
+    auto index = [&](Node &root, uint64_t i) {
+      syntax::preorder(root, [&](Node &e) {
+        // The resolver does not know the index binds, so it may have marked
+        // it a top-level name; no shadowing means it cannot be one.
+        if (e.kind == NodeKind::Name && e.text == n.text &&
+            (e.flags.empty() || e.flags == "toplevel")) {
+          e.kind = NodeKind::IntLit;
+          e.text = std::to_string(i);
+          e.kids.clear();
+          return false;
+        }
+        return true;
+      });
     };
     for (uint64_t i = 0; i < length; ++i) {
       syntax::NodePtr e = syntax::clone(*n.kids[0]);
@@ -13391,26 +13422,22 @@ class Gen {
   const Node *usedAfter(const BindingPtr &x, const Node &at) {
     if (!x->scope || x->loopDepth < loopDepth_) return &at;
     std::set<const Node *> inside;
-    std::function<void(const Node &)> mark = [&](const Node &k) {
+    syntax::preorder(at, [&](const Node &k) {
       inside.insert(&k);
-      for (const NodePtr &c : k.kids) mark(*c);
-    };
-    mark(at);
+      return true;
+    });
     // A cleanup, such as a `defer` or a drop, runs after the exit it is
     // attached to, wherever its source is, so a use in one is later unless
     // `at` is in that cleanup itself.
-    std::function<bool(const Node &)> holdsAt = [&](const Node &k) {
-      if (&k == &at) return true;
-      for (const NodePtr &c : k.kids)
-        if (holdsAt(*c)) return true;
-      return false;
+    auto holdsAt = [&](const Node &root) {
+      return syntax::containsNode(root,
+                                  [&](const Node &k) { return &k == &at; });
     };
-    std::function<bool(const Node &)> holdsCopyOfAt = [&](const Node &k) {
-      if (&k == &at || (k.kind == at.kind && k.loc.offset == at.loc.offset))
-        return true;
-      for (const NodePtr &c : k.kids)
-        if (holdsCopyOfAt(*c)) return true;
-      return false;
+    auto holdsCopyOfAt = [&](const Node &root) {
+      return syntax::containsNode(root, [&](const Node &k) {
+        return &k == &at ||
+               (k.kind == at.kind && k.loc.offset == at.loc.offset);
+      });
     };
     const Node *use = nullptr;
     std::function<void(const Node &, bool)> find = [&](const Node &k,
@@ -15307,21 +15334,17 @@ class Gen {
     n = std::move(let);
   }
 
-  static bool mentions(const Node &n, llvm::StringRef name) {
-    if (n.kind == NodeKind::Name && n.text == name) return true;
-    for (const syntax::NodePtr &k : n.kids)
-      if (mentions(*k, name)) return true;
-    return false;
+  static bool mentions(const Node &root, llvm::StringRef name) {
+    return syntax::containsNode(root, [&](const Node &n) {
+      return n.kind == NodeKind::Name && n.text == name;
+    });
   }
 
   // Whether a type named `name` is written somewhere in `n`.
-  static bool namesType(const Node &n, llvm::StringRef name) {
-    if (n.kind == NodeKind::TypeName && n.text == name)
-      return true;
-    for (const syntax::NodePtr &k : n.kids)
-      if (k && namesType(*k, name))
-        return true;
-    return false;
+  static bool namesType(const Node &root, llvm::StringRef name) {
+    return syntax::containsNode(root, [&](const Node &n) {
+      return n.kind == NodeKind::TypeName && n.text == name;
+    });
   }
 
   static bool definesItem(const Node &program, llvm::StringRef name) {
@@ -15331,32 +15354,21 @@ class Gen {
   }
 
   // Whether some spread in the program has `@place(gpu)`.
-  static bool placesOnGpu(const Node &n) {
-    if (n.kind == NodeKind::Attribute && n.text == "place")
-      return true;
-    for (const syntax::NodePtr &k : n.kids)
-      if (k && placesOnGpu(*k))
-        return true;
-    return false;
+  static bool placesOnGpu(const Node &root) {
+    return firstNode(root, [](const Node &n) {
+      return n.kind == NodeKind::Attribute && n.text == "place";
+    });
   }
   // The nodes of gpuPrelude_'s one function: its parameter's type, its
   // result's type and its body.
-  static const Node *findKind(const Node &n, NodeKind kind) {
-    if (n.kind == kind)
-      return &n;
-    for (const syntax::NodePtr &k : n.kids)
-      if (k)
-        if (const Node *f = findKind(*k, kind))
-          return f;
-    return nullptr;
+  static const Node *findKind(const Node &root, NodeKind kind) {
+    return firstNode(root, [&](const Node &n) { return n.kind == kind; });
   }
-  static bool definesResult(const Node &n) {
-    if ((n.kind == NodeKind::LetItem && n.text == "result") ||
-        (n.kind == NodeKind::Ctor && (n.text == "Ok" || n.text == "Err")))
-      return true;
-    for (const syntax::NodePtr &k : n.kids)
-      if (definesResult(*k)) return true;
-    return false;
+  static bool definesResult(const Node &root) {
+    return syntax::containsNode(root, [](const Node &n) {
+      return (n.kind == NodeKind::LetItem && n.text == "result") ||
+             (n.kind == NodeKind::Ctor && (n.text == "Ok" || n.text == "Err"));
+    });
   }
   //
   // A `?` ends its scope early, so it must sit where the rest of the scope
@@ -15382,69 +15394,93 @@ class Gen {
 
   // Marks `n` and the nodes whose value is its value as tails of the
   // innermost scope.
-  void addTails(const Node &n) {
-    frames_.back().tails.insert(&n);
-    switch (n.kind) {
+  void addTails(const Node &root) {
+    // Its own stack: a body can be thousands of `let`s long (#642).
+    std::vector<const Node *> todo{&root};
+    while (!todo.empty()) {
+      const Node &n = *todo.back();
+      todo.pop_back();
+      frames_.back().tails.insert(&n);
+      switch (n.kind) {
       case NodeKind::LetIn:
-        addTails(*n.kids[4]);
+        todo.push_back(n.kids[4].get());
         break;
       case NodeKind::Sequence:
-        addTails(*n.kids[1]);
+        todo.push_back(n.kids[1].get());
         break;
       case NodeKind::If:
-        addTails(*n.kids[1]);
+        todo.push_back(n.kids[1].get());
         if (n.kids.size() > 2 && n.kids[2]->kind != NodeKind::None)
-          addTails(*n.kids[2]);
+          todo.push_back(n.kids[2].get());
         break;
       case NodeKind::Match:
-        for (size_t i = 1; i < n.kids.size(); ++i) addTails(*n.kids[i]->kids[1]);
+        for (size_t i = 1; i < n.kids.size(); ++i)
+          todo.push_back(n.kids[i]->kids[1].get());
         break;
       default:
         break;
+      }
     }
   }
 
   // The first `?` that `n` always evaluates before its tails, in
   // evaluation order, or null.
-  static const Node *hoistable(const Node &n) {
-    switch (n.kind) {
-      case NodeKind::Try:
-        if (const Node *inner = hoistable(*n.kids[0])) return inner;
+  static const Node *hoistable(const Node &root) {
+    // A search in evaluation order with its own stack (#642). A `Try` entry
+    // marked done is one whose operand held nothing to hoist, so it is the
+    // answer itself.
+    std::vector<std::pair<const Node *, bool>> todo{{&root, false}};
+    while (!todo.empty()) {
+      auto [np, tryDone] = todo.back();
+      todo.pop_back();
+      const Node &n = *np;
+      if (tryDone)
         return &n;
+      auto push = [&](const Node &k) { todo.push_back({&k, false}); };
+      switch (n.kind) {
+      case NodeKind::Try:
+        todo.push_back({&n, true});
+        push(*n.kids[0]);
+        continue;
       case NodeKind::LetIn:
-        return n.kids[0]->kids.empty() ? hoistable(*n.kids[3]) : nullptr;
+        if (n.kids[0]->kids.empty())
+          push(*n.kids[3]);
+        continue;
       case NodeKind::Sequence:
       case NodeKind::If:
       case NodeKind::Match:
-        return hoistable(*n.kids[0]);
+        push(*n.kids[0]);
+        continue;
       case NodeKind::For:
-        if (const Node *t = hoistable(*n.kids[1])) return t;
-        return hoistable(*n.kids[2]);
+        push(*n.kids[2]);
+        push(*n.kids[1]);
+        continue;
       case NodeKind::Binary:
-        if (n.text == "&&" || n.text == "||" || n.text == "==>")
-          return hoistable(*n.kids[0]);
+        if (n.text == "&&" || n.text == "||" || n.text == "==>") {
+          push(*n.kids[0]);
+          continue;
+        }
         break;
       case NodeKind::While:
       case NodeKind::Handle:
-      case NodeKind::Defer:  // cleanup runs later, and cannot fail
+      case NodeKind::Defer: // cleanup runs later, and cannot fail
       case NodeKind::Lambda:
       case NodeKind::Quantifier:
       case NodeKind::Assert:
       case NodeKind::Assume:
-        return nullptr;
+        continue;
       default:
         break;
+      }
+      for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+        push(**k);
     }
-    for (const syntax::NodePtr &k : n.kids)
-      if (const Node *t = hoistable(*k)) return t;
     return nullptr;
   }
 
-  static bool hasTry(const Node &n) {
-    if (n.kind == NodeKind::Try) return true;
-    for (const syntax::NodePtr &k : n.kids)
-      if (hasTry(*k)) return true;
-    return false;
+  static bool hasTry(const Node &root) {
+    return syntax::containsNode(
+        root, [](const Node &n) { return n.kind == NodeKind::Try; });
   }
 
   // A copy of `n` with `target` replaced by `replacement`.
@@ -15496,24 +15532,24 @@ class Gen {
 
   // The names that `n` binds: what a handler's arms may not use unless it
   // is bound where the error is raised.
-  void collectBinds(const Node &n, std::set<std::string> &out) const {
-    if ((n.kind == NodeKind::LetIn || n.kind == NodeKind::PAs ||
-         (n.kind == NodeKind::PVar && !types_.isCtorName(n.text))) &&
-        n.text != "_")
-      out.insert(n.text);
-    for (const syntax::NodePtr &k : n.kids) collectBinds(*k, out);
+  void collectBinds(const Node &root, std::set<std::string> &out) const {
+    syntax::preorder(root, [&](const Node &n) {
+      if ((n.kind == NodeKind::LetIn || n.kind == NodeKind::PAs ||
+           (n.kind == NodeKind::PVar && !types_.isCtorName(n.text))) &&
+          n.text != "_")
+        out.insert(n.text);
+      return true;
+    });
   }
 
   // A name in `n` that the handled scope binds but that is not bound here,
   // where the error is raised. `own` holds the names the arm binds itself.
-  const Node *unboundHere(const Node &n, const Frame &f,
+  const Node *unboundHere(const Node &root, const Frame &f,
                           const std::set<std::string> &own) {
-    if (n.kind == NodeKind::Name && f.binds.count(n.text) &&
-        !own.count(n.text) && !lookup(n.text))
-      return &n;
-    for (const syntax::NodePtr &k : n.kids)
-      if (const Node *u = unboundHere(*k, f, own)) return u;
-    return nullptr;
+    return firstNode(root, [&](const Node &n) {
+      return n.kind == NodeKind::Name && f.binds.count(n.text) &&
+             !own.count(n.text) && !lookup(n.text);
+    });
   }
 
   // The arms of `f`'s handler that take the errors of the `?` at `t`, in
@@ -15686,11 +15722,9 @@ class Gen {
     return out;
   }
 
-  static const Node *firstTry(const Node &n) {
-    if (n.kind == NodeKind::Try) return &n;
-    for (const syntax::NodePtr &k : n.kids)
-      if (const Node *t = firstTry(*k)) return t;
-    return nullptr;
+  static const Node *firstTry(const Node &root) {
+    return firstNode(root,
+                     [](const Node &n) { return n.kind == NodeKind::Try; });
   }
 
   // A copy of `n` with `d` run after each node whose value is `n`'s value.
@@ -17140,7 +17174,7 @@ void seedStaticTypeTheories(
     if (sema::isTypeItem(*item))
       knownTypes.insert(item->text);
 
-  std::function<void(const Node &)> walk = [&](const Node &n) {
+  syntax::preorder(program, [&](const Node &n) {
     if ((n.kind == NodeKind::TypeApp && n.kids.size() > 1 &&
          n.kids[0]->kind == NodeKind::TypeName) ||
         n.kind == NodeKind::TypeInst) {
@@ -17178,10 +17212,8 @@ void seedStaticTypeTheories(
         }
       }
     }
-    for (const syntax::NodePtr &k : n.kids)
-      walk(*k);
-  };
-  walk(program);
+    return true;
+  });
 }
 
 mlir::OwningOpRef<mlir::ModuleOp>

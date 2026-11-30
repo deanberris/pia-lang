@@ -90,7 +90,7 @@ There, types are values. A type's name, such as `u8` or `pixel`, denotes the typ
 | `type_args t` | a generic instance's type arguments, as a list (empty for any other type) |
 | `type_named s` | the type named `s`, as `Pia.Text.Json.Derive`'s `json_errors` names the error type a derive defined |
 | `eq ne lt gt le ge add sub mul div rem and or implies iff` | the core builtins that a `where` predicate's operators expand to |
-| `target_value s` | what the model of the target being compiled for gives the `Target` spec named `s`, such as `target_value "vector_bits"`: 128 on arm64, 256 on x86-64-v3 ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md), [ADR 0049](adr/0049-targets-are-theories.md)); only in types and constraints |
+| `target_value s` | what the model of the target being compiled for gives the `Target` spec named `s`, such as `target_value "vector_bits"`: 128 on arm64, 256 on x86-64-v3 ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md), [ADR 0049](adr/0049-targets-are-theories.md)); in a metaprogram, a type or a constraint of a program piac compiles or the REPL runs (there the target is the host), and an error in the language server, which has no target |
 
 `match` takes a type too, which reads better than a cascade of `if`s:
 
@@ -115,7 +115,7 @@ let meta small (t : type) : bool =
 - An arm's `requires` is not a guard: if a type reaches the arm and it does not hold, that is an error (or, during overload resolution, the candidate's reason). An arm's `ensures` is checked of the arm's value, `result`, when the arm is taken.
 - The same arm contracts work on a value `match` in ordinary code, where they are proof goals ([irgen.md](irgen.md#variants)).
 
-A type-level metaprogram that returns a `usize` gives a type its value argument, and one that returns a `bool` may constrain a generic type's arguments in its `where`. That constraint is checked where an instance of the type is formed, for the target being compiled for, and the prover never sees it. So the width of a block of native vector lanes depends on the target, and a block wider than the target's vectors is a type error where it is used:
+A type-level metaprogram that returns a `usize` gives a type its value argument, and one that returns a `bool` may constrain a generic type's arguments in its `where`. That constraint is checked where an instance of the type is formed, for the target being compiled for, and the prover never sees it. So the width of a block of native vector lanes depends on the target, and a block wider than the target's vectors is a type error where it is used. A metaprogram that writes code may read the target the same way while it expands, as `tiled_matmul_simd` sizes its tile by `target_value "vector_bits" / 32` ([tests/codegen/target_meta.pia](../tests/codegen/target_meta.pia)); what it writes is then code for that target only.
 
 <!-- untested: its result depends on the target; tests/verify/target_queries.pia proves it on arm64 and x86, and tests/irgen/target_query_errors.pia has the errors -->
 ```ocaml
@@ -405,7 +405,27 @@ let lemma dec_case_5 (d : int{-2..2}) : unit @case(oracle, dec, 5)
 
 `@case(spec, f, k)` and `@case(oracle, f, k)` name what a lemma checks, so the report says `case 5: some result can meet the ensures of 'dec'` and `case 5: 'dec' meets its ensures` rather than "the postcondition holds".
 
-**A specification failure** is a contract that no result can meet. `ensures result = a + b` on a `u8` result cannot hold at `a = b = 255`, whatever the body does. For a function with a body, the body's own goals fail too, but for an `extern` nothing else would notice: every proof that assumes its `ensures` there follows from a contradiction, and so does its oracle. So the specification check comes first, and when it fails its goal carries the hint `specification failure: no value of 'f''s result type satisfies its ensures at these inputs`, with the inputs as the counterexample (`tests/std/Inputs/test_gen_spec.pia`). The fix is in the contract: correct the `ensures`, widen the result type, or add a `requires`. An `extern` gets only the specification check, since its oracle can be decided only by running it, which test mode adds (step 3). `tests/std/test_gen.pia` proves the cases of a function with a precondition, a range-typed result, a `bool` parameter, an `extern` and a pairwise array.
+**A specification failure** is a contract that no result can meet. `ensures result = a + b` on a `u8` result cannot hold at `a = b = 255`, whatever the body does. For a function with a body, the body's own goals fail too, but for an `extern` nothing else would notice: every proof that assumes its `ensures` there follows from a contradiction, and so does its oracle. So the specification check comes first, and when it fails its goal carries the hint `specification failure: no value of 'f''s result type satisfies its ensures at these inputs`, with the inputs as the counterexample (`tests/std/Inputs/test_gen_spec.pia`). The fix is in the contract: correct the `ensures`, widen the result type, or add a `requires`. An `extern`'s oracle can be decided only by running it, so it gets a run case instead (below). `tests/std/test_gen.pia` proves the cases of a function with a precondition, a range-typed result, a `bool` parameter, an `extern` and a pairwise array.
+
+### Running an extern's cases
+
+Nothing proves an `extern`, so its `ensures` is checked by running it ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md), section 1). For each row whose `requires` the row's constants decide to be true, `cases` writes a **run case**, `f_run_k`, marked `@case(run, f, k)`: a lemma that takes `f`'s parameters, pinned to the row, and `f`'s result as its last parameter, with `f`'s `ensures` of that result. A run case is never proved, and `piac --verify` drops it.
+
+`piac --test` proves the file as `--verify` does, then writes a C harness that, for each run case, calls the extern at the row's inputs and checks the `ensures` on what it returned. The check is evaluated over 128-bit integers, with each `+`, `-` and `*` checked for overflow, so it means what the contract means over unbounded integers: `ensures result + 1 = d` on an `int{-3..1}` result passes at `d = 2`. piac builds the harness with `$CC` and the files given by `--test-link=` (C sources or objects that define the externs), runs it, and reports each case:
+
+```console
+$ piac --test --test-link=Inputs/test_gen_run.c --iface-path=. test_gen_run.pia
+...
+test_gen_run.pia:28:1: passed: case 15: 'max_c' meets its ensures at run time [returned 255 at a = 255, b = 254]
+test_gen_run.pia:29:1: passed: case 5: 'dec_c' meets its ensures at run time [returned 1 at d = 2]
+test_gen_run.pia:30:7: failed: case 3: 'bad_max' returned 0 at a = 0, b = 254, which breaks its ensures
+...
+37 run cases: 31 passed, 6 failed, 0 not run
+```
+
+A contract the harness cannot evaluate, such as a quantifier, a `real` or a call of another function, leaves its case not run, and the report says why. `--harness=h.c` writes the harness and stops, for a build system to compile, link and run: each line it prints is `f k pass|fail|overflow result` (`tests/std/test_gen_run.pia`, run by `test_gen_run_cases_test`). `--dump-cases` lists every run case with its inputs.
+
+`@test` before an item, such as `@test G.cases bad_max`, keeps it only in `piac --test`: every other build drops it before metaprograms run, so its cases add nothing to an ordinary build's proofs.
 
 ## Top-level calls
 

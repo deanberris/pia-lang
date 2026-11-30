@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
 load("//tools/piac:pia.bzl", "pia_binary", "pia_library")
@@ -74,6 +74,8 @@ filegroup(
         "//lib/Pia:linalg",
         "//lib/Pia:math",
         "//lib/Pia:par",
+        "//lib/Pia:scalar",
+        "//lib/Pia:wrap",
         "//lib/Pia/Math:log",
     ],
     output_group = "report",
@@ -134,6 +136,8 @@ lit_tests(
         "//lib/Pia/Core/Algo:SetUnion.pia",
         "//lib/Pia:Fn.pia",
         "//lib/Pia:Linalg.pia",
+        "//lib/Pia:Scalar.pia",
+        "//lib/Pia:Wrap.pia",
         "//lib/Pia:Math.pia",
         "//lib/Pia:Simd.pia",
         "//lib/Pia/Math:Log.pia",
@@ -500,6 +504,7 @@ pia_binary(
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
         "//lib/Pia/Core/Algo:binary_search",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -585,6 +590,7 @@ pia_binary(
         "//lib/Pia/Core/Algo:set",
         "//lib/Pia/Core/Algo:set_symmetric",
         "//lib/Pia/Core/Algo:set_union",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -692,6 +698,40 @@ cc_test(
         target_compatible_with = PIA_TARGETS,
     )
     for name, test in [("ops", "simd"), ("kernels", "simd_kernels")]
+    for suffix in ["", "_body"]
+]
+
+# Pia.Linalg's ops lowered to linalg and vectorised in MLIR at the target's
+# width (src/codegen/Vectorize.h), and as their Pia bodies (--lower=off),
+# against C loops.
+[
+    genrule(
+        name = "linalg_vec" + suffix + "_obj",
+        srcs = [
+            "Inputs/linalg_vec.pia",
+            "//lib/Pia:Linalg.pia",
+        ],
+        outs = ["linalg_vec" + suffix + ".o"],
+        cmd = ("d=$(@D)/linalg_vec" + suffix + "_iface && mkdir -p $$d && " +
+               "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Linalg.pia) && " +
+               "$(location //tools/piac) --emit=obj " + flag + " --iface-path=$$d " + PIAC_TARGET_FLAGS +
+               " -o $@ $(location Inputs/linalg_vec.pia)"),
+        target_compatible_with = PIA_TARGETS,
+        tools = ["//tools/piac"],
+    )
+    for suffix, flag in [("", ""), ("_body", "--lower=off")]
+]
+
+[
+    cc_test(
+        name = "linalg_vec" + suffix + "_run_test",
+        srcs = [
+            "linalg_vec_test.c",
+            ":linalg_vec" + suffix + "_obj",
+            "//lib/Pia:linalg",
+        ],
+        target_compatible_with = PIA_TARGETS,
+    )
     for suffix in ["", "_body"]
 ]
 
@@ -1219,4 +1259,37 @@ cc_test(
     ],
     linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,
+)
+
+# Run cases (ADR 0093): piac --test writes the C harness for
+# test_gen_run.pia's externs, which is linked with their C definitions and
+# run. The pia_test rule (#689) will make this one target.
+genrule(
+    name = "test_gen_run_harness",
+    srcs = [
+        "test_gen_run.pia",
+        "//lib/Pia/Test:Gen.pia",
+    ],
+    outs = ["test_gen_run_harness.c"],
+    cmd = "mkdir -p $(@D)/test_gen_run_iface && " +
+          "$(location //tools/piac) --emit=interface -o $(@D)/test_gen_run_iface " +
+          "$(location //lib/Pia/Test:Gen.pia) && " +
+          "$(location //tools/piac) --test --harness=$@ " +
+          "--iface-path=$(@D)/test_gen_run_iface $(location test_gen_run.pia)",
+    tools = ["//tools/piac"],
+)
+
+cc_binary(
+    name = "test_gen_run_cases",
+    srcs = [
+        "Inputs/test_gen_run.c",
+        ":test_gen_run_harness",
+    ],
+)
+
+sh_test(
+    name = "test_gen_run_cases_test",
+    srcs = ["test_gen_run_cases_test.sh"],
+    args = ["$(rootpath :test_gen_run_cases)"],
+    data = [":test_gen_run_cases"],
 )

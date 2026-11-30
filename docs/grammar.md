@@ -353,7 +353,7 @@ theory_member = "let" "sort" IDENT [ "=" type ]
               | let_item ;
 model     = "let" "model" IDENT ":" IDENT "=" "struct" { model_member } "end" ;
 model_member = "let" "sort" IDENT "=" type | let_item ;
-file_attr = ATTR ;                                             (* `@trusted`, on its own line *)
+file_attr = ATTR [ item ] ;                                    (* `@trusted`, on its own line; `@test item` *)
 ```
 
 A file is one module. Its first item may be a module header, `module Pixels : PixelOps, PixelCodec`, which names the module and the interfaces it claims; the rest of the file is the module's body. A `let` is private unless one of those interfaces lists it, and each item an interface lists is checked against the module, with contracts proved ([ADR 0039](adr/0039-module-and-interface-syntax.md)). A header anywhere but first is an error. `module M : I = struct ... end` is a module nested in a file.

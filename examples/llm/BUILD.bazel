@@ -1,5 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
-load("//tools/piac:pia.bzl", "pia_library")
+load("//tools/piac:pia.bzl", "pia_library", "pia_link")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
 # The proved Llama 2 inference demo (ADR 0067, M4).
@@ -35,12 +35,22 @@ pia_library(
     ],
 )
 
+# Both modules and everything they import, optimised as one unit, so the
+# kernels inline into the model's loops (ADR 0076, step 6).
+pia_link(
+    name = "stories_linked",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":stories_lib",
+        ":stories_tok_lib",
+    ],
+)
+
 cc_library(
     name = "stories_pia",
     srcs = [
         "stories_run.c",
-        ":stories_lib",
-        ":stories_tok_lib",
+        ":stories_linked",
     ],
     hdrs = ["pia_stories.h"],
     target_compatible_with = PIA_TARGETS,

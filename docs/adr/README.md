@@ -96,6 +96,8 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0090](0090-shape-generic-linalg-through-theories-and-metaprograms.md) | Pia.Linalg is a theory of shape-generic ops, written by metaprograms and proved once for every shape | Proposed |
 | [0091](0091-models-as-pipelines-of-layers-over-tile-theories.md) | Models are pipelines of layers, built on a family of theories from scalars to tiles | Accepted |
 | [0092](0092-maps-and-sets.md) | Maps and sets are one family over shared concepts, chosen by words in brackets, with a B-tree as the default | Proposed |
+| [0093](0093-theory-case-spaces-covering-arrays-and-sampling.md) | Generated tests: run cases check their contracts at run time; theories give case spaces; rows are covered n-wise and sampled from a seed | Proposed |
 | [0094](0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md) | A tutorial site that proves and runs every example in the browser, over a wasm32 target | Proposed |
 | [0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) | UI components whose layout is solved from their contracts, by the Pia solver running in wasm | Proposed |
 | [0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md) | A terminal UI library in 0.3.0 and a GPU-drawn GUI in 0.5.x, both on Pia.Ui | Proposed |
+| [0097](0097-metaprograms-call-proved-library-code.md) | Metaprograms call proved, compiled library code, run through ORC in a per-expansion arena | Proposed |

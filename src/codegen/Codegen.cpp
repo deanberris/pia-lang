@@ -5,6 +5,7 @@
 #include "codegen/Lowerings.h"
 #include "codegen/Phases.h"
 #include "codegen/SliceBuffers.h"
+#include "codegen/Vectorize.h"
 #include "gpu/Place.h"
 
 #include "cert/Certificate.h"
@@ -43,6 +44,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
+#include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/ExecutionEngine/OptUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -60,17 +62,25 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IRReader/IRReader.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/OptimizationLevel.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/SHA256.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
+#include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
@@ -2996,15 +3006,20 @@ void eraseContracts(mlir::ModuleOp module) {
   // last first, until nothing changes.
   for (bool changed = true; changed;) {
     changed = false;
-    llvm::SmallVector<mlir::Operation *> dead, deadRegions;
+    // A set: an unused spec call may be dead both ways below, and must
+    // be erased once.
+    llvm::SetVector<mlir::Operation *> dead;
+    llvm::SmallVector<mlir::Operation *> deadRegions;
     module.walk<mlir::WalkOrder::PostOrder>([&](mlir::Operation *op) {
-      if (isDead(op)) dead.push_back(op);
+      if (isDead(op))
+        dead.insert(op);
       // A spec function is pure, so an unused call to one, such as one
       // that only a contract read, is dead too.
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
         if (call->use_empty() && call.getNumResults() > 0)
           if (auto f = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
-            if (f->hasAttr(PiaDialect::getSpecAttrName())) dead.push_back(op);
+            if (f->hasAttr(PiaDialect::getSpecAttrName()))
+              dead.insert(op);
       // An unused region op, such as the `scf.if` of a `match` in a
       // contract, is dead when all it holds is: its nested spec calls
       // still have uses, inside it, so the loop above never reaches them.
@@ -3027,7 +3042,8 @@ void eraseContracts(mlir::ModuleOp module) {
           pure = false;
           return mlir::WalkResult::interrupt();
         });
-        if (pure) deadRegions.push_back(op);
+        if (pure)
+          deadRegions.push_back(op);
       }
     });
     for (mlir::Operation *op : llvm::reverse(dead)) {
@@ -3046,6 +3062,34 @@ void eraseContracts(mlir::ModuleOp module) {
       op->erase();
       changed = true;
     }
+  }
+  // A cost counter adds each callee's bound (ADR 0062), which may call a
+  // spec function, as `Pia.Math.Log.bits (len xs)` does. The counter is
+  // carried through loops, so it is not contract-only and outlives the
+  // erasure above. Nothing in code reads it, and code calls a spec
+  // function nowhere else, so what is left of such a call is 0, and LLVM
+  // removes the counter.
+  llvm::SmallVector<mlir::func::CallOp> counted;
+  module.walk([&](mlir::func::CallOp call) {
+    auto in = call->getParentOfType<mlir::func::FuncOp>();
+    if (in && (in->hasAttr(PiaDialect::getLemmaAttrName()) ||
+               in->hasAttr(PiaDialect::getSpecAttrName()) ||
+               in->hasAttr(PiaDialect::getAxiomAttrName())))
+      return;
+    auto f = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+    if (f && f->hasAttr(PiaDialect::getSpecAttrName()) &&
+        call->getNumResults() > 0 &&
+        llvm::all_of(call->getResultTypes(),
+                     [](Type t) { return mlir::isa<IntType>(t); }))
+      counted.push_back(call);
+  });
+  for (mlir::func::CallOp call : counted) {
+    OpBuilder b(call);
+    for (Value r : call->getResults())
+      r.replaceAllUsesWith(make<ConstantOp>(
+          b, call.getLoc(), r.getType(),
+          b.getIntegerAttr(b.getIntegerType(128), llvm::APInt(128, 0))));
+    call.erase();
   }
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>()))
     if (f->hasAttr(PiaDialect::getLemmaAttrName()) ||
@@ -3825,6 +3869,50 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
 
 }  // namespace
 
+// The largest loop, in operations times iterations, that MLIR unrolls in
+// full. Past it, LLVM's unroller, which knows the target, decides.
+static constexpr int64_t kFullUnrollBudget = 64;
+
+// Folds, propagates and hoists while the loops are still `scf.for`, before
+// LLVM sees the module (Dean, 2026-11-30). LLVM's -O3 does much of this
+// again, but here a loop's trip count and its bounds are still one op, so a
+// constant trip count is known exactly and a short loop is unrolled whole;
+// what folds then reaches LLVM already folded. Every pass here keeps IEEE
+// semantics: a folded float operation is computed in APFloat with the
+// operation's own rounding, so it gives the bits the machine would.
+static LogicalResult optimiseBeforeLLVM(mlir::ModuleOp module) {
+  mlir::MLIRContext *ctx = module.getContext();
+  mlir::PassManager first(ctx);
+  first.addPass(mlir::createCanonicalizerPass());
+  first.addPass(mlir::createSCCPPass());
+  first.addPass(mlir::createCSEPass());
+  first.addPass(mlir::createLoopInvariantCodeMotionPass());
+  first.addPass(mlir::createControlFlowSinkPass());
+  if (mlir::failed(first.run(module)))
+    return mlir::failure();
+
+  // Innermost loops first, so an outer loop's size counts its unrolled body.
+  llvm::SmallVector<mlir::scf::ForOp> loops;
+  module.walk<mlir::WalkOrder::PostOrder>(
+      [&](mlir::scf::ForOp loop) { loops.push_back(loop); });
+  for (mlir::scf::ForOp loop : loops) {
+    std::optional<llvm::APInt> trips = loop.getStaticTripCount();
+    if (!trips || trips->getActiveBits() > 32)
+      continue;
+    int64_t ops = 0;
+    loop.getBody()->walk([&](mlir::Operation *) { ++ops; });
+    if (trips->getZExtValue() * ops > kFullUnrollBudget)
+      continue;
+    // A loop that cannot be unrolled is left for LLVM, not an error.
+    (void)mlir::loopUnrollFull(loop);
+  }
+
+  mlir::PassManager second(ctx);
+  second.addPass(mlir::createCanonicalizerPass());
+  second.addPass(mlir::createCSEPass());
+  return second.run(module);
+}
+
 void markUnprovedAccepted(mlir::ModuleOp module) {
   module->setAttr(kUnprovedAccepted, mlir::UnitAttr::get(module.getContext()));
 }
@@ -3861,7 +3949,15 @@ static void markNoAlias(mlir::ModuleOp module,
   }
 }
 
-LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
+std::string hostCpu() {
+  llvm::StringRef name = llvm::sys::getHostCPUName();
+  if (name.empty() || name == "generic")
+    return Options().cpu;
+  return name.str();
+}
+
+LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
+                          unsigned optLevel, unsigned vectorBits) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
   // A caller that did not apply the lowerings, such as the REPL's JIT,
@@ -3984,6 +4080,11 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
     entries.push_back(std::move(e));
   }
 
+  // -O0 keeps the program as written, for debugging and for tests that
+  // read the IR.
+  if (optLevel > 0 && mlir::failed(optimiseBeforeLLVM(module)))
+    return mlir::failure();
+
   mlir::PassManager pm(ctx);
   // A spread runs on MLIR's async runtime, a trusted v0 (ADR 0060): the
   // range is split into blocks, at least one iteration each, on as many
@@ -4003,8 +4104,10 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   }
   // What a lowering's MLIR uses beyond the core dialects goes down to them
   // first (ADR 0065).
-  if (lowered)
+  if (lowered) {
+    vectorizeLinalg(module, vectorBits);
     addLoweringPasses(pm);
+  }
   pm.addPass(mlir::createSCFToControlFlowPass());
   pm.addPass(mlir::createConvertControlFlowToLLVMPass());
   // `math.sqrt` and the rest of `math` that library rules use (ADR 0078)
@@ -4076,9 +4179,13 @@ std::unique_ptr<llvm::TargetMachine> targetMachine(const Options &options,
   llvm::Triple triple(options.triple);
   const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, error);
   if (!target) return nullptr;
-  llvm::CodeGenOptLevel level = options.optLevel == 0
-                                    ? llvm::CodeGenOptLevel::None
-                                    : llvm::CodeGenOptLevel::Default;
+  // -O3, the default, is the backend's aggressive level too: more
+  // scheduling and register allocation effort for faster code (Dean,
+  // 2026-11-30).
+  llvm::CodeGenOptLevel level =
+      options.optLevel == 0   ? llvm::CodeGenOptLevel::None
+      : options.optLevel >= 3 ? llvm::CodeGenOptLevel::Aggressive
+                              : llvm::CodeGenOptLevel::Default;
   // Floats are strict IEEE 754 by default (ADR 0004, ADR 0012). LLVM fuses
   // a multiply and an add into an FMA only when both carry the `contract`
   // fast-math flag, which IRGen never sets, and it never flushes
@@ -4216,10 +4323,46 @@ void addEmbeds(llvm::Module &m, const Options &options) {
 
 } // namespace
 
+// LLVM's per-module pipeline at `optLevel`, with every loop and SLP
+// transform on. `inlineThreshold`, when positive, replaces the level's
+// inlining threshold.
+static void runPipeline(llvm::Module &m, llvm::TargetMachine *tm,
+                        unsigned optLevel, int inlineThreshold) {
+  llvm::OptimizationLevel level = optLevel == 0   ? llvm::OptimizationLevel::O0
+                                  : optLevel == 1 ? llvm::OptimizationLevel::O1
+                                  : optLevel == 2 ? llvm::OptimizationLevel::O2
+                                                  : llvm::OptimizationLevel::O3;
+  llvm::PipelineTuningOptions tuning;
+  tuning.LoopUnrolling = true;
+  tuning.LoopInterleaving = true;
+  tuning.LoopVectorization = true;
+  tuning.SLPVectorization = true;
+  if (inlineThreshold > 0)
+    tuning.InlinerThreshold = inlineThreshold;
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+  llvm::PassBuilder pb(m.getContext(), tm, tuning);
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(level);
+  mpm.run(m, mam);
+}
+
+// The inlining threshold for a program optimised as one unit: four times
+// -O3's 250. Kernels such as exp are small enough to inline into the loop
+// that calls them, where they vectorise, and a program is linked once, so
+// the larger code is paid once.
+static constexpr int kUnitInlineThreshold = 1000;
+
 std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
                                         llvm::LLVMContext &llvmCtx,
                                         const Options &options,
-                                        std::string &error) {
+                                        std::string &error, bool optimise) {
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm) return nullptr;
   std::unique_ptr<llvm::Module> m = mlir::translateModuleToLLVMIR(module, llvmCtx);
@@ -4236,15 +4379,61 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   }
   m->setTargetTriple(tm->getTargetTriple());
   m->setDataLayout(tm->createDataLayout());
-  auto optimise =
-      mlir::makeOptimizingTransformer(options.optLevel, 0, tm.get());
-  if (llvm::Error e = optimise(m.get())) {
-    error = llvm::toString(std::move(e));
-    return nullptr;
-  }
+  if (optimise)
+    runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
   addWitnesses(*m, options);
   addEmbeds(*m, options);
   return m;
+}
+
+bool writeBitcode(const llvm::Module &module, const std::string &path,
+                  std::string &error) {
+  std::error_code ec;
+  llvm::raw_fd_ostream out(path, ec, llvm::sys::fs::OF_None);
+  if (ec) {
+    error = "cannot write " + path + ": " + ec.message();
+    return false;
+  }
+  llvm::WriteBitcodeToFile(module, out);
+  return true;
+}
+
+std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
+                                          llvm::LLVMContext &llvmCtx,
+                                          const Options &options,
+                                          std::string &error) {
+  std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
+  if (!tm)
+    return nullptr;
+  auto unit = std::make_unique<llvm::Module>("pia-link", llvmCtx);
+  unit->setTargetTriple(tm->getTargetTriple());
+  unit->setDataLayout(tm->createDataLayout());
+  llvm::Linker linker(*unit);
+  for (const std::string &path : paths) {
+    llvm::SMDiagnostic diag;
+    std::unique_ptr<llvm::Module> m = llvm::parseIRFile(path, diag, llvmCtx);
+    if (!m) {
+      error = path + ": " + diag.getMessage().str();
+      return nullptr;
+    }
+    // Each module was written for the same target by the same piac.
+    if (m->getTargetTriple() != unit->getTargetTriple()) {
+      error = path + " was compiled for " + m->getTargetTriple().str() +
+              ", not " + unit->getTargetTriple().str();
+      return nullptr;
+    }
+    if (linker.linkInModule(std::move(m))) {
+      error = "cannot link " + path;
+      return nullptr;
+    }
+  }
+  // Every caller of a Pia link symbol is in the unit, so LLVM may inline
+  // it, specialise it or drop it once inlined everywhere.
+  for (llvm::GlobalValue &g : unit->global_values())
+    if (!g.isDeclaration() && g.getName().starts_with("__pia$"))
+      g.setLinkage(llvm::GlobalValue::InternalLinkage);
+  runPipeline(*unit, tm.get(), options.optLevel, kUnitInlineThreshold);
+  return unit;
 }
 
 bool emitObject(llvm::Module &module, const Options &options,

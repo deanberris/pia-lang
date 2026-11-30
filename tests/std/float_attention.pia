@@ -11,6 +11,8 @@
 // IFACE: let rope_freq : (head_dim : usize) -> (head_size : usize) -> f32
 // IFACE: let rope_vec :
 // IFACE: let rope :
+// IFACE: let rope_t :
 // IFACE: let kv_store :
+// IFACE: let kv_store_t :
 // IFACE: let gqa_attention :
 *)

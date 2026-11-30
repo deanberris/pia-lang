@@ -255,6 +255,54 @@ private:
     return it->second;
   }
 
+  // The width of a machine integer type, and whether it is signed.
+  static std::optional<std::pair<int, bool>>
+  machineWidth(const std::string &name) {
+    static const std::map<std::string, std::pair<int, bool>> widths = {
+        {"u8", {8, false}},    {"u16", {16, false}},   {"u32", {32, false}},
+        {"u64", {64, false}},  {"usize", {64, false}}, {"i8", {8, true}},
+        {"i16", {16, true}},   {"i32", {32, true}},    {"i64", {64, true}},
+        {"isize", {64, true}},
+    };
+    auto it = widths.find(name);
+    if (it == widths.end())
+      return std::nullopt;
+    return it->second;
+  }
+
+  // The @overflow mode on a function's result, "proof" when none is given.
+  static std::string overflowMode(const Node &ret) {
+    if (ret.kind != N::RetAnnot || ret.kids.size() < 2)
+      return "proof";
+    for (const NodePtr &a : ret.kids[1]->kids)
+      if (a->text == "overflow" && a->kids.size() == 1)
+        return a->kids[0]->text;
+    return "proof";
+  }
+
+  // Whether `n` is built of names, integer literals, negation and + - *
+  // alone, so that wrapping each operation is wrapping the whole once.
+  static bool ringOnly(const Node &n) {
+    switch (n.kind) {
+    case N::Name:
+    case N::IntLit:
+      return true;
+    case N::Neg:
+      return n.kids.size() == 1 && ringOnly(*n.kids[0]);
+    case N::Apply: {
+      const Node &head = *n.kids[0];
+      if (head.kind != N::Name || !hasWord(head.flags, "prelude") ||
+          n.kids.size() != 3)
+        return false;
+      if (head.text != "add" && head.text != "sub" && head.text != "mul")
+        return false;
+      return ringOnly(*n.kids[1]) && ringOnly(*n.kids[2]);
+    }
+    default:
+      return false;
+    }
+  }
+
   static std::string intLit(const std::string &digits) {
     return "(" + digits + " : Int)";
   }
@@ -503,6 +551,29 @@ private:
     // Ensures and reads clauses are proved facts about the function, not
     // its definition.
     std::string body = expr(*item.kids[3], Mode::Value);
+    // Under @overflow(wrap), each operation wraps. For a body of + - *
+    // alone, that is the exact value reduced once, since reducing modulo
+    // 2^n is a ring homomorphism: `Int.bmod` for a signed result, which
+    // lands in [-2^(n-1), 2^(n-1)) as Pia's does, and `%` for an unsigned
+    // one. Any other body, or another mode, would be translated as if it
+    // never wrapped, so it is refused.
+    if (std::string mode = overflowMode(ret); mode != "proof") {
+      const Node *rt = ret.kids[0].get();
+      while (rt->kind == N::Annot && rt->kids.size() > 1)
+        rt = rt->kids[1].get();
+      auto width =
+          rt->kind == N::TypeName ? machineWidth(rt->text) : std::nullopt;
+      if (mode != "wrap" || !width || !ringOnly(*item.kids[3])) {
+        fail(item.loc, "'" + item.text + "' is @overflow(" + mode +
+                           "); only a body of + - * on a machine integer "
+                           "under @overflow(wrap) has a Lean translation "
+                           "yet (ADR 0061, step 3)");
+        return "";
+      }
+      std::string pow = "(2 ^ " + std::to_string(width->first);
+      body = width->second ? "Int.bmod " + body + " " + pow + ")"
+                           : "(" + body + " % " + pow + " : Int))";
+    }
     std::string out;
     if (!pre.empty()) {
       // No name a program writes has a `'`, so this one is free.

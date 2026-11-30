@@ -1,6 +1,6 @@
 """Pia: a formally verified language for SIMD data pipelines."""
 
-module(name = "pia", version = "0.0.0")
+module(name = "pia", version = "0.1.0")
 
 # --------------------------------------------------------------- tools
 
@@ -86,6 +86,21 @@ single_version_override(
     patch_strip = 1,
     patches = ["//third_party/rules_foreign_cc:absolute_linker_path.patch"],
     version = "0.16.0",
+)
+
+# rules_foreign_cc's default toolchains for make, m4 and pkg-config fetch
+# GNU make and GNU m4, both GPL, and build them from source. Nothing Pia
+# builds or ships may depend on GPL code (ADR 0080, section 1), and Z3's
+# CMake build does not run them, so the root module registers the
+# preinstalled toolchains instead, which take precedence and fetch
+# nothing; the licence audit checks that none of those repositories is
+# reached.
+bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
+
+register_toolchains(
+    "@rules_foreign_cc//toolchains:preinstalled_make_toolchain",
+    "@rules_foreign_cc//toolchains:preinstalled_m4_toolchain",
+    "@rules_foreign_cc//toolchains:preinstalled_pkgconfig_toolchain",
 )
 
 # --------------------------------------------------------------- SPIR-V (ADR 0068)

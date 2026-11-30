@@ -35,7 +35,7 @@ def pia_object(
     is. The default is about 20 times the costliest goal in the repository,
     as measured by `piac --solver-cost` (docs/verifier.md, "Timeouts").
 
-    `opt_level`, when set, is piac's `-O<n>`; piac's own default is `-O2`.
+    `opt_level`, when set, is piac's `-O<n>`; piac's own default is `-O3`.
 
     `solver_timeout_ms` is only a last-resort safety net against a query
     that runs for a long time without spending its rlimit; it should never
@@ -83,6 +83,7 @@ PiaInfo = provider(
     fields = {
         "interfaces": "The directory of the module's `.piai` interface artifacts.",
         "objects": "A depset of the object files of the module and of every module it imports.",
+        "bitcode": "A depset of the unoptimised LLVM bitcode of the module and of every module it imports, which pia_link optimises as one unit.",
     },
 )
 
@@ -122,12 +123,13 @@ def _pia_library_impl(ctx):
     # declares, never those they import in turn, nor any object file.
     imported = [dep[PiaInfo].interfaces for dep in ctx.attr.deps]
     obj = ctx.actions.declare_file(ctx.label.name + ".o")
+    bc = ctx.actions.declare_file(ctx.label.name + ".bc")
 
     # The goal report, as `piac --verify` prints it. A test of the module's
     # goals reads it (the `report` output group) instead of proving the
     # module a second time.
     goals = ctx.actions.declare_file(ctx.label.name + ".goals")
-    args = ["--emit=obj", "-o", obj.path, "--report=" + goals.path] + _target_args(ctx)
+    args = ["--emit=obj", "-o", obj.path, "--bitcode=" + bc.path, "--report=" + goals.path] + _target_args(ctx)
     args += ["--iface-path=" + d.path for d in imported]
     args += embed_args
     args += ["--allow-unproved=" + spec for spec in ctx.attr.allow_unproved]
@@ -142,12 +144,13 @@ def _pia_library_impl(ctx):
         executable = piac,
         arguments = args,
         inputs = [src] + imported + embed_files + ctx.files.lean_receipts,
-        outputs = [obj, goals],
+        outputs = [obj, bc, goals],
         mnemonic = "PiaCompile",
         resource_set = _piac_resources,
         progress_message = "Proving and compiling %s" % src.short_path,
     )
     objects = depset([obj], transitive = [dep[PiaInfo].objects for dep in ctx.attr.deps])
+    bitcode = depset([bc], transitive = [dep[PiaInfo].bitcode for dep in ctx.attr.deps])
 
     # The link check (docs/abi.md): every interface an object of this
     # module's closure was proved against is provided by another, with the
@@ -164,7 +167,7 @@ def _pia_library_impl(ctx):
     )
     return [
         DefaultInfo(files = objects),
-        PiaInfo(interfaces = interfaces, objects = objects),
+        PiaInfo(interfaces = interfaces, objects = objects, bitcode = bitcode),
         OutputGroupInfo(
             interfaces = depset([interfaces]),
             report = depset([goals]),
@@ -219,11 +222,55 @@ prove the module's lemmas and models given `by lean` (ADR 0061).
     },
 )
 
+def _pia_link_impl(ctx):
+    bitcode = depset(transitive = [dep[PiaInfo].bitcode for dep in ctx.attr.deps])
+    obj = ctx.actions.declare_file(ctx.label.name + ".o")
+    args = ctx.actions.args()
+    args.add("--link")
+    args.add("-o", obj)
+    args.add_all(_target_args(ctx))
+    args.add_all(bitcode)
+    ctx.actions.run(
+        executable = ctx.executable._piac,
+        arguments = [args],
+        inputs = bitcode,
+        outputs = [obj],
+        mnemonic = "PiaLink",
+        progress_message = "Optimising %s as one unit" % ctx.label,
+    )
+    return [DefaultInfo(files = depset([obj]))]
+
+pia_link = rule(
+    implementation = _pia_link_impl,
+    doc = """One object file for a program's Pia modules, optimised as one unit
+(ADR 0076, step 6).
+
+It links the unoptimised bitcode of every module in the closure of `deps`
+(pia_library targets) and runs LLVM's -O3 pipeline over the whole, so a
+call into another module inlines, and a loop around it vectorises, as
+within one module. Each module was proved when pia_library compiled it,
+and its certificate and witness symbols come along unchanged. Put it in a
+cc_library's or cc_binary's `srcs` in place of the pia_library targets,
+never beside them, since it defines the same symbols.
+""",
+    attrs = {
+        "deps": attr.label_list(providers = [PiaInfo], mandatory = True),
+        "_linux": attr.label(default = "@platforms//os:linux"),
+        "_x86_64": attr.label(default = "@platforms//cpu:x86_64"),
+        "_piac": attr.label(
+            default = "//tools/piac",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+)
+
 def pia_binary(name, src, deps = [], embeds = [], **kwargs):
     """A program whose `main` is in the Pia file `src`, which may import `deps`.
 
-    It is the module `<name>_main`, built by pia_library, linked as a
-    cc_binary. Other keyword arguments go to the cc_binary.
+    It is the module `<name>_main`, built by pia_library, with its whole
+    closure optimised as one unit by pia_link, linked as a cc_binary.
+    Other keyword arguments go to the cc_binary.
     """
     pia_library(
         name = name + "_main",
@@ -233,8 +280,14 @@ def pia_binary(name, src, deps = [], embeds = [], **kwargs):
         tags = kwargs.get("tags", []),
         target_compatible_with = kwargs.get("target_compatible_with", []),
     )
+    pia_link(
+        name = name + "_linked",
+        deps = [":" + name + "_main"],
+        tags = kwargs.get("tags", []),
+        target_compatible_with = kwargs.get("target_compatible_with", []),
+    )
     cc_binary(
         name = name,
-        srcs = [":" + name + "_main"],
+        srcs = [":" + name + "_linked"],
         **kwargs
     )

@@ -44,7 +44,7 @@ namespace pia::syntax {
   X(Theory)        /* text=name; SortItem|LetItem* (ADR 0036) */            \
   X(SortItem)      /* text=name; abbreviated type? */                        \
   X(Model)         /* text=name; TypeName theory, SortItem|LetItem*|ByLean */\
-  X(FileAttr)      /* text=name: `@trusted` on its own line, for the file */ \
+  X(FileAttr)      /* text=name: `@trusted` for the file; `@test` holds an item */ \
   X(Paths)         /* Path* */                                               \
   X(Path)          /* text=A.B.C */                                          \
   /* bindings */                                                             \
@@ -194,8 +194,21 @@ void preorder(NodeT &root, Visit &&visit) {
     if (!visit(n))
       continue;
     for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
-      todo.push_back(k->get());
+      if (*k)
+        todo.push_back(k->get());
   }
+}
+
+// Whether `pred` holds for `root` or a node under it, found with preorder.
+template <typename Pred> bool containsNode(const Node &root, Pred &&pred) {
+  bool found = false;
+  preorder(root, [&](const Node &n) {
+    if (found)
+      return false;
+    found = pred(n);
+    return !found;
+  });
+  return found;
 }
 
 NodePtr makeNode(NodeKind kind, SourceLoc loc, std::string text = "");

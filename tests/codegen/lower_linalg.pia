@@ -8,6 +8,12 @@
 // RUN: piac --emit=core %s | FileCheck %s
 // RUN: piac --emit=core --lower=off %s | FileCheck %s --check-prefix=BODY
 // RUN: piac --emit=llvm %s | FileCheck %s --check-prefix=LLVM
+
+   Optimised, the linalg ops are vectorised in MLIR at the target's width,
+   4 lanes of i32 on arm64: each row of c is a vector, a multiply and add
+   a row of b (src/codegen/Vectorize.h). At -O0 they stay scalar loops.
+// RUN: piac --emit=llvm %s | FileCheck %s --check-prefix=VEC
+// RUN: piac -O0 --emit=llvm %s | FileCheck %s --check-prefix=SCALAR
 // RUN: piac --verify --trust-report --lower=off %s | FileCheck %s --check-prefix=OFF
 
    The trust report and the certificate record the same hash.
@@ -54,7 +60,17 @@ let matmul (a : [i8; 16]) (b : [i8; 16]) (c : out mutable [i32; 16]) : unit
 // LLVM-LABEL: define void @matmul(
 // LLVM-NOT: linalg
 
-// TRUST: lower_linalg.pia:[[@LINE-27]]:3: trusted: the lowering of 'matmul' to MLIR (arith.constant, linalg.fill, linalg.matmul, memref.expand_shape; sha256 [[HASH:[0-9a-f]{64}]])
+// VEC-LABEL: define void @matmul(
+// VEC: load <4 x i8>
+// VEC: sext <4 x i8> %{{.*}} to <4 x i32>
+// VEC: mul nsw <4 x i32>
+// VEC: add nsw <4 x i32>
+
+// SCALAR-LABEL: define void @matmul(
+// SCALAR-NOT: x i32>
+// SCALAR: ret void
+
+// TRUST: lower_linalg.pia:[[@LINE-37]]:3: trusted: the lowering of 'matmul' to MLIR (arith.constant, linalg.fill, linalg.matmul, memref.expand_shape; sha256 [[HASH:[0-9a-f]{64}]])
 // TRUST-NEXT: 1 trusted item
 // TRUST: module Matmul
 // TRUST: trusted lowering matmul [[HASH]] (arith.constant, linalg.fill, linalg.matmul, memref.expand_shape)

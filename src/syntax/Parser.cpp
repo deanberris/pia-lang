@@ -241,6 +241,11 @@ class Parser {
         auto n = makeNode(N::FileAttr, loc(),
                           std::string(tok().text.substr(1)));
         take();
+        // `@test item` holds the item, which only test mode keeps (ADR
+        // 0093); piac's applyTestItems removes the marker before anything
+        // else sees it.
+        if (n->text == "test" && !at(K::Eof))
+          n->add(item());
         return n;
       }
       case K::Import: {
