@@ -1097,13 +1097,19 @@ bool lowerRecord(const std::string &name, const Node &attr,
 }
 
 // The function type a function reference field holds at run time
-// (ADR 0071): integers, bools and floats in, one of them or unit out, as
-// a mutable local reference takes.
+// (ADR 0071): integers, bools, floats and fixed arrays of them in, a
+// scalar or unit out, as a mutable local reference takes.
 mlir::Type functionReferenceType(const Node &arrow, TypeResolver &types,
                                  syntax::Diagnostics &diags) {
   auto scalar = [](mlir::Type t) {
     return t && (mlir::isa<IntType>(t) || t.isInteger(1) ||
                  mlir::isa<mlir::FloatType>(t));
+  };
+  // A fixed array travels as the address of its first element, which is
+  // what C passes for `const T *`, so qsort can call a comparator.
+  auto scalarArray = [&](mlir::Type t) {
+    auto a = mlir::dyn_cast_or_null<ArrayType>(t);
+    return a && scalar(a.getElementType());
   };
   llvm::SmallVector<mlir::Type> inputs, results;
   const Node *cur = &arrow;
@@ -1117,9 +1123,9 @@ mlir::Type functionReferenceType(const Node &arrow, TypeResolver &types,
     mlir::Type t = types.resolve(*d.kids[1]);
     if (!t)
       return {};
-    if (!scalar(t)) {
-      diags.error(d.loc, "a stored function reference takes integers, bools "
-                         "and floats for now (ADR 0071)");
+    if (!scalar(t) && !scalarArray(t)) {
+      diags.error(d.loc, "a stored function reference takes integers, bools, "
+                         "floats and fixed arrays of them for now (ADR 0071)");
       return {};
     }
     inputs.push_back(t);

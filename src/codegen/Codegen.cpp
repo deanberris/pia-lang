@@ -441,8 +441,12 @@ class CoreTypes : public mlir::TypeConverter {
 
  private:
    // A function reference's integer narrower than 32 bits, or bool, is 32
-   // bits (ADR 0071), as C extends it.
+   // bits (ADR 0071), as C extends it, and a fixed array is an address.
    static Type referenceWidth(Type t) {
+     // A fixed array is its first element's address, as C passes `const
+     // T *`: a 64-bit integer, as a buffer of references holds them.
+     if (mlir::isa<mlir::MemRefType>(t))
+       return mlir::IntegerType::get(t.getContext(), 64);
      auto i = mlir::dyn_cast<mlir::IntegerType>(t);
      if (!i || i.getWidth() >= 32)
        return t;
@@ -496,6 +500,45 @@ Value narrowValue(OpBuilder &b, Location loc, Value v, Type to) {
   return make<mlir::arith::TruncIOp>(b, loc, to, v);
 }
 
+// The address of a buffer's first element, in bytes: its storage's
+// aligned pointer plus its offset.
+Value firstAddress(OpBuilder &b, Location loc, Value src) {
+  auto type = mlir::cast<mlir::MemRefType>(src.getType());
+  // An element's size in bytes, as LLVM stores it: a power of two.
+  unsigned bits = type.getElementType().isIndex()
+                      ? 64
+                      : type.getElementType().getIntOrFloatBitWidth();
+  int64_t bytes = llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
+  auto meta = make<mlir::memref::ExtractStridedMetadataOp>(b, loc, src);
+  Value base = make<mlir::memref::ExtractAlignedPointerAsIndexOp>(b, loc, src);
+  Value size = make<mlir::arith::ConstantIndexOp>(b, loc, bytes);
+  Value skip = make<mlir::arith::MulIOp>(b, loc, meta.getOffset(), size);
+  return make<mlir::arith::AddIOp>(b, loc, base, skip);
+}
+
+Value sliceAt(mlir::ConversionPatternRewriter &rw, Location loc,
+              mlir::MemRefType type, Value addr, Value length);
+
+// An argument as a reference passes it: a fixed array as its address.
+Value referenceArg(mlir::ConversionPatternRewriter &rw, Location loc, Value v,
+                   Type to, bool isSigned) {
+  if (mlir::isa<mlir::MemRefType>(v.getType()))
+    return make<mlir::arith::IndexCastOp>(rw, loc, to,
+                                          firstAddress(rw, loc, v));
+  return widenValue(rw, loc, v, to, isSigned);
+}
+
+// An argument a reference received, as its function takes it: the fixed
+// array at an address, or a narrower integer.
+Value ownArg(mlir::ConversionPatternRewriter &rw, Location loc, Value v,
+             Type to) {
+  if (auto m = mlir::dyn_cast<mlir::MemRefType>(to)) {
+    Value n = make<mlir::arith::ConstantIndexOp>(rw, loc, m.getDimSize(0));
+    return sliceAt(rw, loc, m, v, n);
+  }
+  return narrowValue(rw, loc, v, to);
+}
+
 struct FunctionConstantLowering
     : mlir::OpConversionPattern<mlir::func::ConstantOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -531,7 +574,7 @@ struct FunctionConstantLowering
       rw.setInsertionPointToStart(body);
       llvm::SmallVector<Value> args;
       for (auto [a, t] : llvm::zip_equal(body->getArguments(), inputs))
-        args.push_back(narrowValue(rw, loc, a, t));
+        args.push_back(ownArg(rw, loc, a, t));
       auto call =
           make<mlir::func::CallOp>(rw, loc, op.getValue(), results, args);
       llvm::SmallVector<Value> rets;
@@ -557,8 +600,8 @@ struct CallIndirectLowering
     Location loc = op.getLoc();
     llvm::SmallVector<Value> args;
     for (auto [i, a] : llvm::enumerate(adaptor.getCalleeOperands()))
-      args.push_back(widenValue(rw, loc, a, wide.getInput(i),
-                                isSignedValue(pia.getInput(i))));
+      args.push_back(referenceArg(rw, loc, a, wide.getInput(i),
+                                  isSignedValue(pia.getInput(i))));
     auto call =
         make<mlir::func::CallIndirectOp>(rw, loc, adaptor.getCallee(), args);
     llvm::SmallVector<Value> results;
@@ -1178,6 +1221,12 @@ mlir::LLVM::GlobalOp boxDescriptor(OpBuilder &b, mlir::ModuleOp module,
                                     mlir::Attribute());
 }
 
+// A box's words (ADR 0046, the cache-line amendment): the descriptor's
+// address, then the lease, the allocator's address and its table's (0 for
+// a box made without one), then the inline storage, from this word.
+constexpr int64_t kBoxObjectWord = 3;
+constexpr int64_t kBoxObject = kBoxObjectWord * 8;
+
 // The drop entry of a descriptor whose type has no drop, and of the empty
 // box's control block: it does nothing. addBoxEntries defines it.
 constexpr llvm::StringLiteral kBoxNoDrop = "pia$box$nodrop";
@@ -1251,7 +1300,7 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
                 "records of them for now";
     llvm::ArrayRef<int64_t> offsets = layout.offsets;
     int64_t size = layout.size, align = layout.align;
-    int64_t room = (words - 1) * 8;
+    int64_t room = (words - kBoxObjectWord) * 8;
     if (size > room)
       return op.emitError()
              << "this object takes " << size << " bytes, more than the " << room
@@ -1283,7 +1332,8 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
     Value desc = make<mlir::LLVM::AddressOfOp>(rw, loc, ptr, sym);
     make<mlir::LLVM::StoreOp>(rw, loc, desc, slot);
     for (auto [v, off] : llvm::zip_equal(adaptor.getObject(), offsets))
-      make<mlir::LLVM::StoreOp>(rw, loc, v, bytesAfter(rw, loc, slot, 8 + off));
+      make<mlir::LLVM::StoreOp>(rw, loc, v,
+                                bytesAfter(rw, loc, slot, kBoxObject + off));
     llvm::SmallVector<Value> out;
     for (int64_t w = 0; w < words; ++w)
       out.push_back(make<mlir::LLVM::LoadOp>(rw, loc, i64,
@@ -1320,6 +1370,18 @@ struct BoxCallLowering : mlir::OpConversionPattern<BoxCallOp> {
     for (int64_t w = 0; w < words; ++w)
       make<mlir::LLVM::StoreOp>(rw, loc, args[w],
                                 bytesAfter(rw, loc, slot, w * 8));
+    // A call whose type the verifier proved (`holds_t`, ADR 0046's
+    // 2026-11-30 amendment) is to that type's entry by name: the box's
+    // descriptor is not read.
+    if (auto direct = op->getAttrOfType<mlir::StringAttr>("pia.direct")) {
+      llvm::SmallVector<Value> operands{bytesAfter(rw, loc, slot, kBoxObject)};
+      for (Value a : args.drop_front(words))
+        operands.push_back(a);
+      auto call = make<mlir::func::CallOp>(rw, loc, direct.getValue(), results,
+                                           operands);
+      rw.replaceOp(op, call.getResults());
+      return mlir::success();
+    }
     Value desc = make<mlir::LLVM::LoadOp>(rw, loc, ptr, slot);
     // The size, the alignment and the drop come first.
     Value fn = make<mlir::LLVM::LoadOp>(
@@ -1327,7 +1389,8 @@ struct BoxCallLowering : mlir::OpConversionPattern<BoxCallOp> {
         bytesAfter(rw, loc, desc,
                    8 * (3 + static_cast<int64_t>(op.getEntry()))));
     llvm::SmallVector<Type> params{ptr};
-    llvm::SmallVector<Value> operands{fn, bytesAfter(rw, loc, slot, 8)};
+    llvm::SmallVector<Value> operands{fn,
+                                      bytesAfter(rw, loc, slot, kBoxObject)};
     for (Value a : args.drop_front(words)) {
       if (!boxFieldBytes(a.getType()))
         return op.emitError() << "a call through a box passes integers, "
@@ -1373,7 +1436,8 @@ struct BoxDropLowering : mlir::OpConversionPattern<BoxDropOp> {
     auto fnType = mlir::LLVM::LLVMFunctionType::get(
         mlir::LLVM::LLVMVoidType::get(rw.getContext()), {ptr});
     make<mlir::LLVM::CallOp>(
-        rw, loc, fnType, mlir::ValueRange{fn, bytesAfter(rw, loc, slot, 8)});
+        rw, loc, fnType,
+        mlir::ValueRange{fn, bytesAfter(rw, loc, slot, kBoxObject)});
     rw.eraseOp(op);
     return mlir::success();
   }
@@ -1426,7 +1490,7 @@ struct BoxUnpackLowering : mlir::OpConversionPattern<BoxUnpackOp> {
              << "a box over a concept holds integers, floats, bools and "
                 "records of them for now";
     int64_t words = static_cast<int64_t>(box.size());
-    if (layout.size > (words - 1) * 8)
+    if (layout.size > (words - kBoxObjectWord) * 8)
       return op.emitError() << "this object does not fit a box's inline "
                                "storage, so no box holds it inline";
     Value slot = boxSlot(rw, loc, words);
@@ -1436,7 +1500,7 @@ struct BoxUnpackLowering : mlir::OpConversionPattern<BoxUnpackOp> {
     llvm::SmallVector<Value> out;
     for (auto [t, off] : llvm::zip_equal(leaves, layout.offsets))
       out.push_back(make<mlir::LLVM::LoadOp>(
-          rw, loc, t, bytesAfter(rw, loc, slot, 8 + off)));
+          rw, loc, t, bytesAfter(rw, loc, slot, kBoxObject + off)));
     rw.replaceOp(op, out);
     return mlir::success();
   }
@@ -1510,20 +1574,9 @@ struct AddressLowering : mlir::OpConversionPattern<AddressOp> {
                   mlir::ConversionPatternRewriter &rw) const override {
     Location loc = op.getLoc();
     Value src = adaptor.getSlice();
-    auto type = mlir::dyn_cast<mlir::MemRefType>(src.getType());
-    if (!type)
+    if (!mlir::isa<mlir::MemRefType>(src.getType()))
       return mlir::failure();
-    // An element's size in bytes, as LLVM stores it: a power of two.
-    unsigned bits = type.getElementType().isIndex()
-                        ? 64
-                        : type.getElementType().getIntOrFloatBitWidth();
-    int64_t bytes = llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
-    auto meta = make<mlir::memref::ExtractStridedMetadataOp>(rw, loc, src);
-    Value base =
-        make<mlir::memref::ExtractAlignedPointerAsIndexOp>(rw, loc, src);
-    Value size = make<mlir::arith::ConstantIndexOp>(rw, loc, bytes);
-    Value skip = make<mlir::arith::MulIOp>(rw, loc, meta.getOffset(), size);
-    rw.replaceOpWithNewOp<mlir::arith::AddIOp>(op, base, skip);
+    rw.replaceOp(op, firstAddress(rw, loc, src));
     return mlir::success();
   }
 };
