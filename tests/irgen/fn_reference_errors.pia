@@ -18,7 +18,7 @@ let as_value (y : u8) : u8 =
   let z = h in
   z y
 
-(* CHECK-DAG: fn_reference_errors.pia:[[@LINE+3]]:20: error: a stored function reference takes integers, bools and floats for now (ADR 0071)
+(* CHECK-DAG: fn_reference_errors.pia:[[@LINE+3]]:20: error: a stored function reference takes integers, bools, floats and fixed arrays of them for now (ADR 0071)
 *)
 let buffers (xs : [u8]) : u8 =
   let h : mutable ([u8] -> u8) = succ in
