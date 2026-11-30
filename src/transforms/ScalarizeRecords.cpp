@@ -748,6 +748,7 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
           mlir::NamedAttrList list(d);
           list.erase("pia.lower_view");
           list.erase("pia.lower_name");
+          list.erase("pia.lower_dest");
           d = list.getDictionary(ctx);
         }
         // An `option` of a reference is one address at the C boundary:

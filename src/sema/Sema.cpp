@@ -1013,13 +1013,6 @@ bool lowerRecord(const std::string &name, const Node &attr,
   }
 
   llvm::StringRef rest(spliced);
-  if (rest.starts_with("tensor<")) {
-    diags.error(attr.loc,
-                "a type lowers to a memref for now; tensors come with "
-                "value-returning lowerings and bufferisation (ADR 0074, "
-                "step 3b)");
-    return false;
-  }
   // A `vector` is a value (ADR 0087): its lanes are part of it, so they
   // are an array, never a loan.
   bool vector = rest.consume_front("vector<");
@@ -1031,15 +1024,20 @@ bool lowerRecord(const std::string &name, const Node &attr,
                                        typeName(buffer));
     return false;
   }
-  if ((!vector && !rest.consume_front("memref<")) || !rest.consume_back(">")) {
+  // A tensor is a value, which a lowering reads as a tensor of its
+  // buffer's view, and writes only as a destination (ADR 0074, step 3b).
+  bool tensor = !vector && rest.consume_front("tensor<");
+  if ((!vector && !tensor && !rest.consume_front("memref<")) ||
+      !rest.consume_back(">")) {
     diags.error(attr.loc, "@lower on '" + name + "' names '" + shown +
-                              "'; a type lowers to a ranked memref, as "
-                              "in 'memref<4x4xi8>', or to a vector, as in "
-                              "'vector<4xf32>'");
+                              "'; a type lowers to a ranked memref or "
+                              "tensor, as in 'memref<4x4xi8>', or to a "
+                              "vector, as in 'vector<4xf32>'");
     return false;
   }
   TypeResolver::TypeLowering l;
   l.vector = vector;
+  l.tensor = tensor;
   l.field = field;
   l.fieldIndex = index;
   l.text = shown;
@@ -1073,8 +1071,9 @@ bool lowerRecord(const std::string &name, const Node &attr,
   if (l.extents.empty() || rest.empty() || rest.contains(',')) {
     diags.error(attr.loc,
                 "@lower on '" + name + "' names '" + shown +
-                    "'; a type lowers to a ranked memref of static extents "
-                    "with the identity layout, as in 'memref<4x4xi8>'");
+                    "'; a type lowers to a ranked memref or tensor of static "
+                    "extents with the identity layout, as in "
+                    "'memref<4x4xi8>'");
     return false;
   }
   if (vector && l.extents.size() != 1) {
