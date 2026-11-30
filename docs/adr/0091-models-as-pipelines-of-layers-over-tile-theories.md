@@ -164,6 +164,12 @@ A model cannot prove `fold_split` itself, since a model's axiom check is a lemma
 
 The module proves 48 goals in 2.4 s. `tests/std/scalar_use.pia` imports it and splits a k of 64 into four tiles of 16 from the theory alone, in 0.2 s. Importing it needed one compiler fix: an interface entry whose type names an exported theory's sort, `Fold.acc`, now names it through the module, `Pia.Scalar.Fold.acc`, as contracts already did (ADR 0088).
 
+**The ring laws, in Lean (Dean, 2026-11-30: "Why didn't we use Lean to prove the ring on wrapping arithmetic?").** The laws are still true and useful for a proof that reorders a sum, such as a tree reduction, split-k partial sums or a fused kernel. Lean fixes only the first of the ring's two problems: it proves distributivity, but as quantified axioms the laws would still slow every goal. So `lib/Pia/Wrap.pia` is a separate module, `Pia.Wrap`:
+- `wadd`, `wmul` and `wneg` are `i32` under `@overflow(wrap)`, and opaque;
+- its eight laws are lemmas, proved by Lean theorems in `WrapProofs.lean` with Mathlib, so a goal sees a law only where a proof calls it.
+
+Linking Pia's `i32` `*` to a Lean-modelled theory through Z3 was tried first and failed for the same reason the ring did: relating a 32-bit product to an integer one timed out. So the laws are stated on Pia's own functions, and `--emit=lean` now translates an `@overflow(wrap)` function whose body is `+ - *` alone as its exact value reduced by `Int.bmod`. Before this, it translated such a function as if it never wrapped, so a false lemma about one could be proved in Lean; any other wrapping, saturating or trapping function is now refused. `Pia.Wrap` is apart from `Pia.Scalar` because the definition of a 32-bit multiply in a module slowed Z3 on that module's unrelated goals: `fold_one` went from 0.3 s to 4 minutes. `Pia.Wrap` proves 16 goals in 0.1 s, 8 of them Lean's.
+
 ## Steps
 
 1. **The scalar theories and their models**: `i32` with wrapping, `i8` products into `i32`, and `f32` with ADR 0038's rounding.
