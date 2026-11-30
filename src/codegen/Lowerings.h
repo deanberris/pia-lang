@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "codegen/Meanings.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
@@ -32,6 +33,12 @@ struct Lowering {
   std::string text;             // the MLIR after splicing
   std::string hash;             // SHA-256 of `text`, lowercase hex
   std::vector<std::string> ops; // the ops `text` uses, sorted, no duplicates
+  // What the MLIR does, in Pia, for the refinement goal (ADR 0065,
+  // section 3); `${f}` in it stands for the function's Pia name.
+  Meaning meaning;
+  // Outside a @trusted file the lowering must be proved: it cannot be a
+  // trusted item (ADR 0065, section 3).
+  bool mustProve = false;
 };
 
 // `pia-lib-lower` (ADR 0078): replaces each `pia_lib.call` with its rule's

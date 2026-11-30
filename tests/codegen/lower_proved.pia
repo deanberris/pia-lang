@@ -1,0 +1,88 @@
+(* Proved lowerings (ADR 0065, step 3): piac gives each linalg op of a
+   lowering a meaning in Pia, generalised to linalg.generic, and proves
+   that the ops, run in order, meet the function's contract. A proved
+   lowering is not a trusted item, so this file needs no @trusted. The
+   matmul's reduction is a fold that piac proves equal to the contract's
+   own `cell` by induction; the add is elementwise, so its scalar body
+   is compared with `plus` directly.
+// RUN: piac --verify --trust-report %s | FileCheck %s
+// RUN: piac --emit=obj -o %t.o %s
+// RUN: pia-cert dump %t.o | FileCheck %s --check-prefix=CERT
+*)
+
+(* A term of a cell, widened, the sum wrapping as i32 arithmetic does,
+   which is what linalg.matmul's scalar body does. *)
+let spec term (x : i8) (y : i8) (acc : i32) : i32 @overflow(wrap)
+= let xe : i32 = x in
+  let ye : i32 = y in
+  acc + xe * ye
+
+(* A cell of the product of two row-major 4 x 4 matrices, over the
+   first k terms. Opaque, so the loops below see it only through the
+   two lemmas. *)
+let spec cell (a : [i8; 16]) (b : [i8; 16]) (init : i32) (i : usize) (j : usize) (k : usize) : i32
+  @opaque
+  requires i < 4 && j < 4 && k <= 4
+  decreases k
+= if k = 0 then init
+  else term a.[i * 4 + (k - 1)] b.[(k - 1) * 4 + j] (cell a b init i j (k - 1))
+
+let lemma cell_zero (a : [i8; 16]) (b : [i8; 16]) (init : i32) (i : usize) (j : usize) : unit
+  requires i < 4 && j < 4
+  ensures cell a b init i j 0 = init
+  with cell
+= ()
+
+let lemma cell_step (a : [i8; 16]) (b : [i8; 16]) (init : i32) (i : usize) (j : usize) (k : usize) : unit
+  requires i < 4 && j < 4 && k < 4
+  ensures cell a b init i j (k + 1) = term a.[i * 4 + k] b.[k * 4 + j] (cell a b init i j k)
+  with cell
+= ()
+
+(* A term as the loop computes it. *)
+let step (p : i8) (q : i8) (acc : i32) : i32 @overflow(wrap)
+  ensures result = term p q acc
+= let x : i32 = p in
+  let y : i32 = q in
+  acc + x * y
+
+(* C = A B. *)
+let matmul (a : [i8; 16]) (b : [i8; 16]) (c : out mutable [i32; 16]) : unit
+  @lower("%a = memref.expand_shape $a [[0, 1]] output_shape [4, 4] : $a.type into memref<4x4xi8>  %b = memref.expand_shape $b [[0, 1]] output_shape [4, 4] : $b.type into memref<4x4xi8>  %c = memref.expand_shape $c [[0, 1]] output_shape [4, 4] : $c.type into memref<4x4xi32>  %zero = arith.constant 0 : i32  linalg.fill ins(%zero : i32) outs(%c : memref<4x4xi32>)  linalg.matmul ins(%a, %b : memref<4x4xi8>, memref<4x4xi8>) outs(%c : memref<4x4xi32>)")
+  ensures forall (i in 0 .. 4) (j in 0 .. 4). c.[i * 4 + j] = cell a b 0i32 i j 4
+= for i in 0 .. 4
+    invariant forall (p in 0 .. i) (q in 0 .. 4). c.[p * 4 + q] = cell a b 0i32 p q 4
+  do
+    for j in 0 .. 4
+      invariant (forall (p in 0 .. i) (q in 0 .. 4). c.[p * 4 + q] = cell a b 0i32 p q 4)
+        && forall (q in 0 .. j). c.[i * 4 + q] = cell a b 0i32 i q 4
+    do
+      let acc : mutable i32 = 0 in
+      cell_zero a b 0i32 i j;
+      for k in 0 .. 4 invariant acc = cell a b 0i32 i j k do
+        cell_step a b 0i32 i j k;
+        acc <- step a.[i * 4 + k] b.[k * 4 + j] acc
+      done;
+      c.[i * 4 + j] <- acc
+    done
+  done
+
+(* c = a + b, elementwise and wrapping. *)
+let spec plus (x : i32) (y : i32) : i32 @overflow(wrap) = x + y
+let addv (a : [i32; 16]) (b : [i32; 16]) (c : inout mutable [i32; 16]) : unit @overflow(wrap)
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = [\"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: i32, %y: i32, %o: i32): %s = arith.addi %x, %y : i32  linalg.yield %s : i32 }")
+  ensures forall (k in 0 .. 16). c.[k] = plus a.[k] b.[k]
+= for k in 0 .. 16 invariant forall (p in 0 .. k). c.[p] = plus a.[p] b.[p] do
+    c.[k] <- a.[k] + b.[k]
+  done
+
+(*
+// CHECK: lower_proved.pia:[[@LINE-29]]:3: proved: the lowering of 'matmul' to MLIR meets its contract (sha256 {{[0-9a-f]+}})
+// CHECK-NEXT: lower_proved.pia:[[@LINE-8]]:3: proved: the lowering of 'addv' to MLIR meets its contract (sha256 {{[0-9a-f]+}})
+// CHECK-NEXT: 0 trusted items
+// CHECK: lower_proved.pia:[[@LINE-32]]:3: proved: the lowering of 'matmul' meets its contract: the postcondition holds
+// CHECK: lower_proved.pia:[[@LINE-11]]:3: proved: the lowering of 'addv' meets its contract: the postcondition holds
+// CHECK: 50 proved, 0 failed, 0 skipped
+
+// CERT-NOT: trusted
+*)

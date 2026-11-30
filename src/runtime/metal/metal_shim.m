@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #import <Foundation/Foundation.h>
@@ -122,6 +123,23 @@ uint64_t pia_gpu_kernel_get(uint64_t library, const uint8_t *name, uint64_t n) {
   }
 }
 
+// Where a dispatch's time goes, in nanoseconds since the program started:
+// binding the buffers, encoding, the commit and the wait for the GPU, and
+// copying results back. A small product's time is nearly all fixed cost,
+// and these say which part to cut.
+static _Atomic uint64_t time_runs, time_bind, time_encode, time_wait, time_back;
+
+static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+void pia_gpu_run_times(uint64_t *runs, uint64_t *bind_ns, uint64_t *encode_ns,
+                       uint64_t *wait_ns, uint64_t *back_ns) {
+  *runs = time_runs;
+  *bind_ns = time_bind;
+  *encode_ns = time_encode;
+  *wait_ns = time_wait;
+  *back_ns = time_back;
+}
+
 // One synchronous dispatch, each buffer bound at its offset (all zero
 // when `offsets` is null).
 static int32_t dispatch_at(uint64_t device, uint64_t kernel,
@@ -134,6 +152,7 @@ static int32_t dispatch_at(uint64_t device, uint64_t kernel,
     if (!d || !pipeline || group == 0) return PIA_GPU_FAULT;
     if (group > pipeline.maxTotalThreadsPerThreadgroup)
       group = pipeline.maxTotalThreadsPerThreadgroup;
+    uint64_t t0 = now_ns();
     id<MTLCommandBuffer> cb = [d.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pipeline];
@@ -152,11 +171,14 @@ static int32_t dispatch_at(uint64_t device, uint64_t kernel,
     [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> finished) {
       dispatch_semaphore_signal(done);
     }];
+    uint64_t t1 = now_ns();
+    time_encode += t1 - t0;
     [cb commit];
     dispatch_time_t limit =
         timeout_ms ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC)
                    : DISPATCH_TIME_FOREVER;
     if (dispatch_semaphore_wait(done, limit) != 0) return PIA_GPU_TIMEOUT;
+    time_wait += now_ns() - t1;
     return cb.status == MTLCommandBufferStatusCompleted ? PIA_GPU_OK : PIA_GPU_FAULT;
   }
 }
@@ -263,6 +285,7 @@ int32_t pia_gpu_run(uint64_t lib, uint64_t lib_len, uint64_t name,
     if (nargs > 64) return PIA_GPU_FAULT;
     bool copied[64];
     const uint64_t page = (uint64_t)getpagesize();
+    uint64_t began = now_ns();
     for (uint64_t i = 0; i < nargs; ++i) {
       uint64_t addr = a[3 * i], bytes = a[3 * i + 1];
       id<MTLBuffer> b = nil;
@@ -306,12 +329,16 @@ int32_t pia_gpu_run(uint64_t lib, uint64_t lib_len, uint64_t name,
     }
     id<MTLComputePipelineState> pipeline = borrow(kernel);
     uint64_t group = pipeline.threadExecutionWidth;
+    time_bind += now_ns() - began;
     int32_t r = dispatch_at(run_device, kernel, handles, offsets, nargs,
                             threads, group ? group : 64, 0);
     if (r != PIA_GPU_OK) return r;
+    uint64_t ran = now_ns();
     for (uint64_t i = 0; i < nargs; ++i)
       if (copied[i] && a[3 * i + 2])
         memcpy((void *)(uintptr_t)a[3 * i], buffers[i].contents, a[3 * i + 1]);
+    time_back += now_ns() - ran;
+    ++time_runs;
     return PIA_GPU_OK;
   }
 }

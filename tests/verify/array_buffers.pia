@@ -1,0 +1,47 @@
+(* Buffers of fixed arrays, `[[u32; 4]]`, and records with an array field
+   in a slice, whose fields are such a buffer once records are scalarized.
+   An element is an array, a value: reading one copies the row, so facts
+   about its elements carry from a test to a use, and writing one replaces
+   the row and nothing else. tests/codegen/array_buffers.pia runs them.
+// RUN: not piac --verify --no-lint %s | FileCheck %s
+*)
+let line = type { tag : u8; w : [u64; 4] }
+
+(* The guard's facts are about the same row the sum reads. *)
+let ends (s : borrowed [[u64; 4]]) : u64
+  requires len s = 2
+= let l = s.[1] in
+  if l.[0] <= 1000 && l.[3] <= 1000 then l.[0] + l.[3] else 0
+
+let ends_of_line (s : borrowed [line]) : u64
+  requires len s = 1
+= let l = s.[0] in
+  if l.w.[0] <= 1000 && l.w.[3] <= 1000 then l.w.[0] + l.w.[3] else 0
+
+(* Writing a row changes that row only. *)
+let put (s : inout mutable [[u32; 4]]) (v : u32) : unit
+  requires len s = 2
+  ensures s.[1].[2] = 7 && s.[1].[0] = v && s.[0].[0] = old (s.[0].[0])
+= let r : [u32; 4] = [v; v; 7; v] in
+  s.[1] <- r
+
+(* A swap reads both rows before it writes either. *)
+let swap (s : inout mutable [[u32; 4]]) : unit
+  requires len s = 2
+  ensures s.[0].[1] = old (s.[1].[1]) && s.[1].[1] = old (s.[0].[1])
+= let a = s.[0] in
+  let b = s.[1] in
+  s.[0] <- b;
+  s.[1] <- a
+
+(* The row written is the row read back, so its old value is gone.
+// CHECK: array_buffers.pia:[[@LINE+4]]:3: failed: the postcondition holds
+*)
+let forgets (s : inout mutable [[u32; 4]]) (v : u32) : unit
+  requires len s = 2
+  ensures s.[1].[2] = old (s.[1].[2])
+= let r : [u32; 4] = [v; v; 7; v] in
+  s.[1] <- r
+
+(* CHECK: proved, 1 failed, 0 skipped
+*)
