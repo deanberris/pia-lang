@@ -1273,6 +1273,100 @@ Value boxSlot(OpBuilder &b, Location loc, int64_t words) {
                                     static_cast<unsigned>(words * 8));
 }
 
+// A closure a borrowed reference points to (ADR 0071, section 4), in a
+// slot of its maker's frame: one 8-byte word per field, and for a buffer
+// its first element's address and, for a slice, its length after it.
+// `pia.closure_unpack` reads the words back in the same order.
+struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ClosureEnvOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    auto fn = op->getParentOfType<mlir::func::FuncOp>();
+    auto i64 = rw.getI64Type();
+    if (!fn)
+      return mlir::failure();
+    llvm::SmallVector<std::pair<Value, bool>> words; // value, is an index
+    for (Value v : adaptor.getClosure()) {
+      if (auto m = mlir::dyn_cast<mlir::MemRefType>(v.getType())) {
+        words.push_back({firstAddress(rw, loc, v), true});
+        if (m.isDynamicDim(0))
+          words.push_back({make<mlir::memref::DimOp>(rw, loc, v, 0), true});
+        continue;
+      }
+      if (!mlir::isa<mlir::IntegerType, mlir::FloatType, mlir::IndexType>(
+              v.getType()))
+        return op.emitError() << "a borrowed reference to a lambda that "
+                                 "captures a "
+                              << v.getType() << " is not built yet";
+      words.push_back({v, false});
+    }
+    Value slot;
+    {
+      // At the function's entry, so that a loop makes one slot.
+      mlir::OpBuilder::InsertionGuard guard(rw);
+      rw.setInsertionPointToStart(&fn.getBody().front());
+      auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+      Value one =
+          make<mlir::LLVM::ConstantOp>(rw, loc, i64, rw.getI64IntegerAttr(1));
+      auto line = mlir::LLVM::LLVMArrayType::get(
+          i64, std::max<int64_t>(1, words.size()));
+      slot = make<mlir::LLVM::AllocaOp>(rw, loc, ptr, line, one, 8);
+    }
+    for (auto [k, w] : llvm::enumerate(words)) {
+      Value v =
+          w.second
+              ? Value(make<mlir::arith::IndexCastOp>(rw, loc, i64, w.first))
+              : w.first;
+      make<mlir::LLVM::StoreOp>(rw, loc, v,
+                                bytesAfter(rw, loc, slot, 8 * int64_t(k)));
+    }
+    rw.replaceOp(op, make<mlir::LLVM::PtrToIntOp>(rw, loc, i64, slot));
+    return mlir::success();
+  }
+};
+
+struct ClosureUnpackLowering : mlir::OpConversionPattern<ClosureUnpackOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ClosureUnpackOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    auto i64 = rw.getI64Type();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    llvm::SmallVector<Type> types;
+    if (mlir::failed(
+            getTypeConverter()->convertTypes(op.getResultTypes(), types)))
+      return mlir::failure();
+    Value env = adaptor.getEnv();
+    if (env.getType() != i64)
+      return mlir::failure();
+    Value base = make<mlir::LLVM::IntToPtrOp>(rw, loc, ptr, env);
+    int64_t k = 0;
+    auto word = [&](Type t) {
+      return make<mlir::LLVM::LoadOp>(rw, loc, t,
+                                      bytesAfter(rw, loc, base, 8 * k++));
+    };
+    llvm::SmallVector<Value> out;
+    for (Type t : types) {
+      if (auto m = mlir::dyn_cast<mlir::MemRefType>(t)) {
+        Value addr = word(i64);
+        Value n = m.isDynamicDim(0)
+                      ? Value(make<mlir::arith::IndexCastOp>(
+                            rw, loc, rw.getIndexType(), word(i64)))
+                      : Value(make<mlir::arith::ConstantIndexOp>(
+                            rw, loc, m.getDimSize(0)));
+        out.push_back(sliceAt(rw, loc, m, addr, n));
+        continue;
+      }
+      out.push_back(word(t));
+    }
+    rw.replaceOp(op, out);
+    return mlir::success();
+  }
+};
+
 // `pia.box_pack`: the descriptor's address and the object's fields stored
 // in a cache line, read back as its words. The descriptor is declared
 // here, with what addBoxEntries and defineBoxDescriptors need to define it.
@@ -2951,9 +3045,9 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       CopyLowering, ViewLowering, AtAddressLowering, AddressLowering,
       AbortLowering, ConstArrayLowering, EmbedLowering, ForeignLowering,
       RecMakeLowering, RecTagLowering, RecPayloadLowering,
-      FunctionConstantLowering, CallIndirectLowering, BoxPackLowering,
-      BoxCallLowering, BoxDropLowering, BoxHoldsLowering, BoxUnpackLowering,
-      BoxEmptyLowering>(types, ctx);
+      FunctionConstantLowering, CallIndirectLowering, ClosureEnvLowering,
+      ClosureUnpackLowering, BoxPackLowering, BoxCallLowering, BoxDropLowering,
+      BoxHoldsLowering, BoxUnpackLowering, BoxEmptyLowering>(types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,

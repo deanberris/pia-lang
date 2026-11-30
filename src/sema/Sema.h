@@ -163,6 +163,18 @@ class TypeResolver {
     auto it = bareArrows_.find(t.getAsOpaquePointer());
     return it == bareArrows_.end() ? nullptr : it->second;
   }
+  // `(f : borrowed op)` or `(f : borrowed (u8 -> u8))`, a reference that
+  // may hold a closure (ADR 0071, section 4): a record of two words,
+  // `code`, which takes the closure's address before the arrow's
+  // arguments, and `env`, that address, or 0 for a function that captures
+  // nothing. Null when `ref` is not a function reference type. `arrow` is
+  // the arrow type written for a bare `ref`.
+  mlir::Type borrowedReference(mlir::Type ref, const syntax::Node *arrow);
+  // The arrow a borrowed reference type was made for, or null.
+  const syntax::Node *borrowedArrow(mlir::Type t) const {
+    auto it = borrowedArrows_.find(t.getAsOpaquePointer());
+    return it == borrowedArrows_.end() ? nullptr : it->second;
+  }
   const syntax::Node *fieldArrow(const std::string &record,
                                  const std::string &field) const {
     auto it = fieldArrows_.find({record, field});
@@ -386,6 +398,7 @@ class TypeResolver {
   std::map<std::pair<std::string, std::string>, const syntax::Node *>
       fieldArrows_;
   std::map<const void *, const syntax::Node *> bareArrows_;
+  std::map<const void *, const syntax::Node *> borrowedArrows_;
   std::map<std::string, ValueArgs> valueArgs_; // by instance, `vec<u8, 4>`
   std::map<std::string, TypeLowering> lowerings_; // by record name
   ValueArgs values_; // the value parameters of the body being built

@@ -929,6 +929,26 @@ let run (h : option (u8 -> u8)) (y : u8) : u8 =
 let start () : option (u8 -> u8) = Some half
 ```
 
+A parameter of a function type is inlined at each call, a specialisation per argument, because that is fast. Write it `borrowed` to take a reference instead, so the function has one instance whatever it is given, and a call through the parameter knows only the arrow's contract. A **borrowed reference** may hold a lambda that captures: it is two words, the code and the closure's address, as C++'s `function_ref` is, and the closure stays in the caller's frame for the call. Whatever is passed is checked against the arrow there:
+
+```ocaml
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+
+let call_op (f : borrowed op) (y : u8) : u8
+  requires y < 100 ensures result > y
+= f y
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+
+let named (y : u8) : u8 requires y < 100 ensures result > y = call_op succ y
+
+let captured (y : u8) (k : u8) : u8 requires y < 100 ensures result > y =
+  call_op (let [k] (x : u8) : u8 requires x < 200 ensures result > x =>
+             if x < k then x + 2 else x + 1) y
+```
+
+A borrowed reference lasts only for the call it is passed to, so it can be called and passed on to another `borrowed` parameter of the same arrow, but not stored. A lambda that writes what it captures, and a stored reference passed for a borrowed one, come later.
+
 A stored reference takes integers, bools, floats and fixed arrays of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator. Copies of a mutable reference into a local, and references whose parameters are slices, come later.
 
 ## Parallel loops

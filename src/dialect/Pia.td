@@ -712,6 +712,37 @@ def Pia_AtAddressOp : Pia_Op<"at_address", [Pure]> {
   }];
 }
 
+def Pia_ClosureEnvOp : Pia_Op<"closure_env"> {
+  let summary = "a closure's address, for a borrowed reference to it";
+  let description = [{
+    A borrowed reference to a lambda that captures is two words, its
+    code and the closure's address (ADR 0071, section 4). The operands
+    are the closure, the result that address: codegen stores the closure
+    in a slot of the function's frame, which lives as long as the call
+    the reference is passed to. The verifier knows nothing of the result.
+  }];
+  let arguments = (ins Variadic<AnyType>:$closure);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    `(` $closure `)` attr-dict `:` functional-type($closure, $result)
+  }];
+}
+
+def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack", [Pure]> {
+  let summary = "the closure at an address `closure_env` gave";
+  let description = [{
+    The body of the function a borrowed reference's code calls to read
+    its closure (ADR 0071, section 4): the operand is the address, the
+    results the closure's fields, loaded as `closure_env` stored them. The
+    verifier never looks inside: the function is a proxy.
+  }];
+  let arguments = (ins AnyType:$env);
+  let results = (outs Variadic<AnyType>:$closure);
+  let assemblyFormat = [{
+    `(` $env `)` attr-dict `:` functional-type($env, $closure)
+  }];
+}
+
 def Pia_BoxPackOp : Pia_Op<"box_pack", [Pure]> {
   let summary = "put an object in a box over a concept's inline storage";
   let description = [{

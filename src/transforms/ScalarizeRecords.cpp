@@ -687,7 +687,9 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
            RecMakeLowering, RecPayloadLowering, RegionLowering, CopyLowering,
            FlattenLowering<BoxPackOp>, FlattenLowering<BoxCallOp>,
            FlattenLowering<BoxHoldsOp>, FlattenLowering<BoxUnpackOp>,
-           FlattenLowering<BoxEmptyOp>, FlattenLowering<BoxDropOp>>(types, ctx);
+           FlattenLowering<BoxEmptyOp>, FlattenLowering<BoxDropOp>,
+           FlattenLowering<ClosureEnvOp>, FlattenLowering<ClosureUnpackOp>>(
+          types, ctx);
   mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(
       patterns, types);
   mlir::populateCallOpTypeConversionPattern(patterns, types);

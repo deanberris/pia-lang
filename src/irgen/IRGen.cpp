@@ -1742,10 +1742,12 @@ class Gen {
     if (!owns_.empty() && !footprintScope(item))
       return;
     BoxOp box = boxOp(item);
-    R body = box.kind != BoxOp::None ? genBoxOp(bodyNode, box, sig, entry)
-             : isExtern              ? genForeign(bodyNode, foreign, sig, entry)
-             : isSpec                ? genContractExpr(bodyNode, sig.result)
-                                     : genExpr(*bodyPtr, sig.result);
+    R body = closureUnpacks_.count(sig.name)
+                 ? genClosureUnpack(bodyNode, sig, entry)
+             : box.kind != BoxOp::None ? genBoxOp(bodyNode, box, sig, entry)
+             : isExtern ? genForeign(bodyNode, foreign, sig, entry)
+             : isSpec   ? genContractExpr(bodyNode, sig.result)
+                        : genExpr(*bodyPtr, sig.result);
     spread_.reset();
     if (!body) return;
     if (!isSpec && !ghost_) {
@@ -5237,6 +5239,11 @@ class Gen {
       if (BindingPtr h = lookup(fn.text);
           mlir::isa<mlir::FunctionType>(h->type))
         return genReferenceCall(n, h, expected);
+    // `f x` through a borrowed reference, which may hold a closure (ADR
+    // 0071, section 4).
+    if (local && !targs)
+      if (BindingPtr h = lookup(fn.text); types_.borrowedArrow(h->type))
+        return genBorrowedCall(n, h);
     // `f x` for `f` of a distinct arrow type calls through its one field.
     if (local && !targs)
       if (BindingPtr f = lookup(fn.text); arrowField(f->type)) {
@@ -5543,7 +5550,9 @@ class Gen {
       if (specArg)
         contract_ = true;
       R a = early && (*early)[i] ? (*early)[i]
-                                 : genExpr(*args[i], sig.params[i].type);
+            : types_.borrowedArrow(sig.params[i].type)
+                ? genBorrowedArgument(*args[i], sig, i)
+                : genExpr(*args[i], sig.params[i].type);
       if (specArg)
         contract_ = false;
       if (!a) return a;
@@ -15059,6 +15068,235 @@ class Gen {
     return genCall(n, sigs_.at(*proxy), all, &early);
   }
 
+  // The parameters and call of a function with `arrow`'s parameters
+  // after `first`, as a reference's proxy and adapter take them: each
+  // parameter keeps its modifiers, and an unnamed one is `pia$a<i>`.
+  static void arrowParams(const Arrow &arrow, Node &params, Node &call,
+                          syntax::SourceLoc at) {
+    for (size_t i = 0; i < arrow.domains.size(); ++i) {
+      const Node &d = *arrow.domains[i];
+      std::string pname = d.text.empty() ? "pia$a" + std::to_string(i) : d.text;
+      Node *p = params.add(syntax::makeNode(NodeKind::Param, at, pname));
+      auto a = syntax::makeNode(NodeKind::Annot, at);
+      for (const NodePtr &k : d.kids)
+        a->add(syntax::clone(*k));
+      p->add(std::move(a));
+      call.add(syntax::makeNode(NodeKind::Name, at, pname));
+    }
+  }
+
+  // A generated function that the verifier and callers see only by its
+  // contract, `arrow`'s, and whose first parameter, `first`, has the type
+  // `firstType`. With `env`, the second parameter is `pia$env : usize`.
+  std::optional<std::string> arrowFunction(const std::string &symbol,
+                                           const Arrow &arrow, NodePtr call,
+                                           const std::string &first,
+                                           Type firstType, bool env,
+                                           syntax::SourceLoc at, bool proxy) {
+    if (sigs_.count(symbol))
+      return symbol;
+    auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
+    Node *params = item->add(syntax::makeNode(NodeKind::Params, at));
+    if (!first.empty()) {
+      Node *p = params->add(syntax::makeNode(NodeKind::Param, at, first));
+      // Typed below: no type written in Pia names a function's address.
+      p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "bool"), at));
+    }
+    if (env) {
+      Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
+      p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
+    }
+    arrowParams(arrow, *params, *call, at);
+    item->add(retAnnotNode(annotOf(*arrow.result, at), at));
+    Node *cs = item->add(syntax::makeNode(NodeKind::Contracts, at));
+    arrowContracts(arrow, NodeKind::Requires, {}, *cs);
+    arrowContracts(arrow, NodeKind::Ensures, {}, *cs, at);
+    item->add(std::move(call));
+    sema::FuncSig sig;
+    sig.name = symbol;
+    sig.item = item.get();
+    synthesized_.push_back(std::move(item));
+    if (!sema::resolveSignature(sig, types_, diags_))
+      return std::nullopt;
+    if (!first.empty())
+      sig.params[0].type = firstType;
+    sigs_.emplace(symbol, std::move(sig));
+    overloads_[symbol].push_back(symbol);
+    pendingInstances_.push_back(symbol);
+    if (proxy)
+      proxies_.insert(symbol);
+    return symbol;
+  }
+
+  // `f x` through a borrowed reference: its proxy, whose contract is the
+  // arrow's, calls its code with its closure's address and the arguments.
+  R genBorrowedCall(const Node &n, const BindingPtr &h) {
+    if (contract_ || ghost_)
+      return fail(n, "a call through a borrowed function reference is code, "
+                     "not part of a contract");
+    auto rt = mlir::cast<RecordType>(h->type);
+    Arrow arrow = arrowOf(*types_.borrowedArrow(rt));
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    Type usize = rt.getFieldTypes()[1];
+    syntax::SourceLoc at = n.loc;
+    auto call = syntax::makeNode(NodeKind::Apply, at);
+    call->add(syntax::makeNode(NodeKind::Name, at, "pia$reference"));
+    call->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+    std::optional<std::string> proxy =
+        arrowFunction(rt.getName().str() + "@call", arrow, std::move(call),
+                      "pia$reference", code, true, at, true);
+    if (!proxy)
+      return std::nullopt;
+    Location l = loc(n);
+    Value c = create<FieldOp>(l, code, h->value, b_.getStringAttr("code"));
+    Value e = create<FieldOp>(l, usize, h->value, b_.getStringAttr("env"));
+    std::vector<const Node *> all{
+        keep(syntax::makeNode(NodeKind::Name, at, "pia$reference")),
+        keep(syntax::makeNode(NodeKind::Name, at, "pia$env"))};
+    referenceSelf_.insert(all[0]);
+    for (size_t i = 1; i < n.kids.size(); ++i)
+      all.push_back(n.kids[i].get());
+    std::vector<std::optional<TV>> early(all.size());
+    early[0] = TV{c, code};
+    early[1] = TV{e, usize};
+    return genCall(n, sigs_.at(*proxy), all, &early);
+  }
+
+  // The argument for a borrowed reference parameter (ADR 0071, section
+  // 4): a function's name, a lambda, or another borrowed reference of the
+  // same arrow. Its code is an adapter with the arrow's contract that
+  // calls the function, after reading the closure at its address when
+  // the lambda captures; for one that captures nothing the address is 0.
+  R genBorrowedArgument(const Node &a, const sema::FuncSig &sig, size_t i) {
+    Type t = sig.params[i].type;
+    auto rt = mlir::cast<RecordType>(t);
+    Arrow arrow = arrowOf(*types_.borrowedArrow(t));
+    std::string what = "'" + sig.params[i].name + "' of '" + sig.source() + "'";
+    if (a.kind == NodeKind::Name && a.flags.empty())
+      if (BindingPtr b = lookup(a.text)) {
+        if (b->type == t)
+          return genExpr(a, t);
+        return fail(a, what + " is a borrowed function reference: pass a "
+                              "function's name, a lambda, or a borrowed "
+                              "reference of the same arrow; passing a stored "
+                              "reference comes later (ADR 0071)");
+      }
+    const Node *fn = &a;
+    // `op succ`, of the distinct arrow type, names the function too; it
+    // was expanded to `{ raw#op = succ }`.
+    if (a.kind == NodeKind::RecordLit && a.kids.size() == 1 &&
+        a.kids[0]->kind == NodeKind::FieldInit &&
+        llvm::StringRef(a.kids[0]->text).starts_with("raw#") &&
+        a.kids[0]->kids.size() == 1)
+      fn = a.kids[0]->kids[0].get();
+    std::optional<std::string> target;
+    Type closureType;
+    const Node *closureValue = nullptr;
+    if (fn->kind == NodeKind::Lambda) {
+      std::optional<Captures> caps = capturesOf(*fn);
+      if (!caps)
+        return std::nullopt;
+      if (caps->empty()) {
+        target = liftLambda(*fn, &arrow, {}, what);
+      } else {
+        if (effectful(*caps))
+          return fail(*fn, "this lambda writes a captured variable, and a "
+                           "borrowed reference to one comes later (ADR "
+                           "0071, step 4); pass it to a parameter written "
+                           "'(" +
+                               sig.params[i].name + " : inout t -> unit)'");
+        std::optional<Closure> c = closureOf(*fn, &arrow, {}, what, *caps);
+        if (!c)
+          return std::nullopt;
+        target = c->apply;
+        closureType = c->type;
+        closureValue = c->value;
+      }
+    } else if (fn->kind == NodeKind::Name && fn->flags.empty() &&
+               !overloadSet(fn->text).empty()) {
+      target = functionArgument(*fn, arrow, what);
+    } else {
+      return fail(a, what + " is a borrowed function reference: pass a "
+                            "function's name or a lambda (ADR 0071)");
+    }
+    if (!target)
+      return std::nullopt;
+    if (!overloads_.count(*target))
+      overloads_[*target].push_back(*target);
+    syntax::SourceLoc at = a.loc;
+    auto call = syntax::makeNode(NodeKind::Apply, at);
+    call->add(syntax::makeNode(NodeKind::Name, at, *target));
+    if (closureType) {
+      std::optional<std::string> unpack = closureUnpack(closureType, at);
+      if (!unpack)
+        return std::nullopt;
+      Node *read = call->add(syntax::makeNode(NodeKind::Apply, at));
+      read->add(syntax::makeNode(NodeKind::Name, at, *unpack));
+      read->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+    }
+    std::optional<std::string> adapter =
+        arrowFunction(*target + "$" + rt.getName().str(), arrow,
+                      std::move(call), "", Type(), true, at, false);
+    if (!adapter)
+      return std::nullopt;
+    Location l = loc(a);
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    Type usize = rt.getFieldTypes()[1];
+    Value c = create<mlir::func::ConstantOp>(
+        l, code, mlir::FlatSymbolRefAttr::get(&ctx_, *adapter));
+    Value env;
+    if (closureValue) {
+      R v = genExpr(*closureValue, closureType);
+      if (!v)
+        return v;
+      env = create<ClosureEnvOp>(l, usize, mlir::ValueRange{v->value});
+    } else {
+      env = create<ConstantOp>(
+          l, usize,
+          b_.getIntegerAttr(b_.getIntegerType(kWidth), llvm::APInt(kWidth, 0)));
+    }
+    return TV{create<RecordOp>(l, t, mlir::ValueRange{c, env}).getResult(), t};
+  }
+
+  // The function that reads a closure of `closureType` at an address,
+  // `pia.closure_unpack`: a proxy, so the verifier takes its result as
+  // any closure of the type.
+  std::optional<std::string> closureUnpack(Type closureType,
+                                           syntax::SourceLoc at) {
+    auto rt = mlir::cast<RecordType>(closureType);
+    std::string symbol = "unpack[" + rt.getName().str() + "]";
+    if (sigs_.count(symbol))
+      return symbol;
+    auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
+    Node *params = item->add(syntax::makeNode(NodeKind::Params, at));
+    Node *p = params->add(syntax::makeNode(NodeKind::Param, at, "pia$env"));
+    p->add(annotOf(*syntax::makeNode(NodeKind::TypeName, at, "usize"), at));
+    item->add(retAnnotNode(
+        annotOf(*syntax::makeNode(NodeKind::TypeName, at, rt.getName().str()),
+                at),
+        at));
+    item->add(syntax::makeNode(NodeKind::Contracts, at));
+    item->add(syntax::makeNode(NodeKind::Name, at, "pia$env"));
+    sema::FuncSig sig;
+    sig.name = symbol;
+    sig.item = item.get();
+    synthesized_.push_back(std::move(item));
+    if (!sema::resolveSignature(sig, types_, diags_))
+      return std::nullopt;
+    sigs_.emplace(symbol, std::move(sig));
+    overloads_[symbol].push_back(symbol);
+    pendingInstances_.push_back(symbol);
+    proxies_.insert(symbol);
+    closureUnpacks_.insert(symbol);
+    return symbol;
+  }
+
+  R genClosureUnpack(const Node &body, const sema::FuncSig &sig, Block *entry) {
+    auto op = create<ClosureUnpackOp>(loc(body), mlir::TypeRange{sig.result},
+                                      entry->getArgument(0));
+    return TV{op->getResult(0), sig.result};
+  }
+
   // `h x` through a mutable function reference: a call of its proxy, or,
   // in the proxy itself, the indirect call.
   R genReferenceCall(const Node &n, const BindingPtr &h, Type expected) {
@@ -15443,6 +15681,9 @@ class Gen {
   std::set<std::string> references_;
   // The functions calls through mutable references go to (ADR 0071).
   std::set<std::string> proxies_;
+  // The functions whose body reads a closure at an address, for borrowed
+  // references (ADR 0071, section 4).
+  std::set<std::string> closureUnpacks_;
   std::map<const void *, std::string> placeholders_; // by function type
   // The reference a call through it passes to its proxy (ADR 0071).
   std::set<const Node *> referenceSelf_;

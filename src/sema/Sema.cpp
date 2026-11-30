@@ -1857,9 +1857,45 @@ bool isTypeParam(const Node &p) {
 }
 
 bool isFunctionParam(const Node &p) {
+  // `(f : borrowed (u8 -> u8))` takes a reference, so the function has
+  // one instance for every argument (ADR 0071, section 2).
   return p.kind == NodeKind::Param && !p.kids.empty() &&
          p.kids[0]->kind == NodeKind::Annot &&
-         p.kids[0]->kids[1]->kind == NodeKind::ArrowType;
+         p.kids[0]->kids[1]->kind == NodeKind::ArrowType &&
+         !hasModifier(p.kids[0]->kids[0]->text, "borrowed");
+}
+
+mlir::Type TypeResolver::borrowedReference(mlir::Type ref, const Node *arrow) {
+  auto ft = mlir::dyn_cast_or_null<mlir::FunctionType>(ref);
+  std::string name;
+  if (auto rt = mlir::dyn_cast_or_null<RecordType>(ref)) {
+    // A distinct arrow type is a record of one `raw#` field.
+    if (rt.getFieldNames().size() != 1 ||
+        !rt.getFieldNames()[0].getValue().starts_with("raw#"))
+      return {};
+    ft = mlir::dyn_cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    arrow = fieldArrow(rt.getName().str(), rt.getFieldNames()[0].str());
+    name = rt.getName().str();
+  }
+  if (!ft || !arrow)
+    return {};
+  // Every bare arrow of one function type says the same, nothing, so they
+  // share one borrowed type.
+  if (name.empty()) {
+    for (mlir::Type in : ft.getInputs())
+      name += typeName(in) + " -> ";
+    name += ft.getNumResults() ? typeName(ft.getResult(0)) : "unit";
+  }
+  llvm::SmallVector<mlir::Type> inputs{usize()};
+  inputs.append(ft.getInputs().begin(), ft.getInputs().end());
+  auto code = mlir::FunctionType::get(&ctx_, inputs, ft.getResults());
+  mlir::MLIRContext *ctx = &ctx_;
+  llvm::SmallVector<mlir::StringAttr> names{mlir::StringAttr::get(ctx, "code"),
+                                            mlir::StringAttr::get(ctx, "env")};
+  llvm::SmallVector<mlir::Type> fieldTypes{code, usize()};
+  mlir::Type t = RecordType::get(ctx, "borrowed#" + name, names, fieldTypes);
+  borrowedArrows_.emplace(t.getAsOpaquePointer(), arrow);
+  return t;
 }
 
 mlir::Type TypeResolver::rangeType() {
@@ -1938,6 +1974,11 @@ bool resolveSignature(FuncSig &sig, TypeResolver &types,
       ok = false;
       continue;
     }
+    // `(f : borrowed op)` may hold a closure (ADR 0071, section 4).
+    if (hasModifier(param.modifiers, "borrowed"))
+      if (mlir::Type b =
+              types.borrowedReference(param.type, annot.kids[1].get()))
+        param.type = b;
     if (types.isUnit(param.type)) {
       diags.error(p->loc, "a parameter cannot have type unit");
       ok = false;
