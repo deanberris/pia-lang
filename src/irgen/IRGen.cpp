@@ -5111,8 +5111,8 @@ class Gen {
       const Node *e;
       bool expanded;
     };
-    llvm::SmallVector<Frame> work{{nullptr, true}, {&rhsNode, false},
-                                  {&lhsNode, false}};
+    llvm::SmallVector<Frame> work{
+        {nullptr, true}, {&rhsNode, false}, {&lhsNode, false}};
     while (!work.empty()) {
       Frame f = work.pop_back_val();
       if (f.expanded) {
