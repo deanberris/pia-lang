@@ -1,0 +1,73 @@
+(* Float code that may run on the GPU is proved against the device's
+   float model (ADR 0068, section 7), which every function a placed loop
+   calls gets: the device may read a subnormal as zero and return zero for
+   one, so a sum is within 4 smallest normals of its rounded value where
+   the CPU's is exact below `tiny`, a product's error grows with its
+   operands, and a comparison follows the real order only where the
+   values are two smallest normals apart. The CPU meets the same facts,
+   so what is proved of placed code holds wherever it runs.
+// RUN: not piac --verify --no-lint %s | FileCheck %s
+*)
+
+(* On the CPU: one rounding. *)
+let sum_cpu (a : f32) (b : f32) : f32
+  requires finite a && finite b
+  requires 0.0 <= to_real a && to_real a <= 1.0 && 0.0 <= to_real b && to_real b <= 1.0
+  ensures finite result
+  ensures to_real result - (to_real a + to_real b) <= 2.0 * eps f32 + tiny f32
+= a + b
+
+(* Wrong on the device: flushing can move the sum further than that. *)
+let sum_tight (a : f32) (b : f32) : f32
+  requires finite a && finite b
+  requires 0.0 <= to_real a && to_real a <= 1.0 && 0.0 <= to_real b && to_real b <= 1.0
+  ensures finite result
+  ensures to_real result - (to_real a + to_real b) <= 2.0 * eps f32 + tiny f32
+= a + b
+
+let sum_device (a : f32) (b : f32) : f32
+  requires finite a && finite b
+  requires 0.0 <= to_real a && to_real a <= 1.0 && 0.0 <= to_real b && to_real b <= 1.0
+  ensures finite result
+  ensures to_real result - (to_real a + to_real b) <= 2.0 * eps f32 + 4.0 * 1.1754944e-38
+= a + b
+
+let product_device (a : f32) (b : f32) : f32
+  requires finite a && finite b
+  requires 0.0 <= to_real a && to_real a <= 1.0 && 0.0 <= to_real b && to_real b <= 1.0
+  ensures finite result
+  ensures to_real result - to_real a * to_real b <= eps f32 + 4.0 * 1.1754944e-38
+= a * b
+
+(* Wrong on the device: two subnormals may both read as zero. *)
+let less_tight (a : f32) (b : f32) : f32
+  requires finite a && finite b
+  ensures to_real result = 1.0 ==> to_real a < to_real b
+= if a < b then 1.0 else 0.0
+
+let less_device (a : f32) (b : f32) : f32
+  requires finite a && finite b
+  ensures to_real result = 1.0 ==> to_real a < to_real b + 2.0 * 1.1754944e-38
+  ensures to_real a + 2.0 * 1.1754944e-38 <= to_real b ==> to_real result = 1.0
+= if a < b then 1.0 else 0.0
+
+let spec unit_range (x : [f32]) : bool
+= forall (i in 0 .. len x). finite x.[i] && 0.0 <= to_real x.[i] && to_real x.[i] <= 1.0
+
+let placed (x : [f32]) (y : [f32]) (z : out mutable [f32]) : result unit gpu_error
+  requires len x = len z && len y = len z && unit_range x && unit_range y
+= spread i in 0 .. len z @place(gpu) do
+    z.[i] <- sum_tight x.[i] y.[i] + sum_device x.[i] y.[i] + product_device x.[i] y.[i] + less_tight x.[i] y.[i] + less_device x.[i] y.[i]
+  done
+
+(*
+// CHECK: gpu_float_model.pia:17:3: proved: the postcondition holds
+// CHECK: gpu_float_model.pia:24:3: proved: the postcondition holds
+// CHECK: gpu_float_model.pia:25:3: failed: the postcondition holds
+// CHECK: gpu_float_model.pia:32:3: proved: the postcondition holds
+// CHECK: gpu_float_model.pia:39:3: proved: the postcondition holds
+// CHECK: gpu_float_model.pia:45:3: failed: the postcondition holds
+// CHECK: gpu_float_model.pia:50:3: proved: the postcondition holds
+// CHECK: gpu_float_model.pia:51:3: proved: the postcondition holds
+// CHECK: 29 proved, 2 failed, 0 skipped
+*)

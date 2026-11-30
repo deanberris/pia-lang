@@ -1,12 +1,18 @@
 // The litmus battery for the Apple GPU's float model (ADR 0068, sections
-// 6 and 7): every kernel of float_litmus.pia on the GPU against the same
-// spread on the CPU, bit for bit. The inputs are random bit patterns, so
-// they cover the whole exponent range, mixed with the cases a device is
-// most likely to treat differently: subnormals, zeros of both signs, the
-// smallest normals, the largest finite values, infinities and NaNs. A
-// difference is counted by what the CPU's result is, so a failure says
-// whether the device flushes subnormals, rounds differently, or fused a
-// product into a sum it was told to keep apart.
+// 6 and 7): every kernel of float_litmus.pia on the GPU, checked twice.
+// The inputs are random bit patterns, so they cover the whole exponent
+// range, mixed with the cases a device is most likely to treat
+// differently: subnormals, zeros of both signs, the smallest normals, the
+// largest finite values, infinities and NaNs.
+//
+// The first check is against the same spread on the CPU, bit for bit, on
+// every cell that involves no subnormal: there the device must round as
+// IEEE 754 does and must not fuse a product into a sum it was told to
+// keep apart. The second is against the facts the verifier assumes of
+// placed float code (Verifier.cpp, deviceOp), on every cell: they hold
+// whether the device keeps subnormals or reads and returns them as zero,
+// which an Apple GPU does. A cell that breaks either fails the test, and
+// the cells where the device and the CPU differ are counted by cause.
 
 #include <math.h>
 #include <stdint.h>
@@ -17,28 +23,29 @@
 #define N 1000003u
 #define ROW 8u
 
-void add_cpu(const float *, uint64_t, const float *, uint64_t, float *,
-             uint64_t);
-int32_t add_gpu(const float *, uint64_t, const float *, uint64_t, float *,
-                uint64_t);
-void sub_cpu(const float *, uint64_t, const float *, uint64_t, float *,
-             uint64_t);
-int32_t sub_gpu(const float *, uint64_t, const float *, uint64_t, float *,
-                uint64_t);
-void mul_cpu(const float *, uint64_t, const float *, uint64_t, float *,
-             uint64_t);
-int32_t mul_gpu(const float *, uint64_t, const float *, uint64_t, float *,
-                uint64_t);
+typedef void cpu2(const float *, uint64_t, const float *, uint64_t, float *,
+                  uint64_t);
+typedef int32_t gpu2(const float *, uint64_t, const float *, uint64_t, float *,
+                     uint64_t);
+cpu2 add_cpu, sub_cpu, mul_cpu, lt_cpu, le_cpu, eq_cpu, rows_cpu;
+gpu2 add_gpu, sub_gpu, mul_gpu, lt_gpu, le_gpu, eq_gpu, rows_gpu, dot_gpu;
 void muladd_cpu(const float *, uint64_t, const float *, uint64_t, const float *,
                 uint64_t, float *, uint64_t);
 int32_t muladd_gpu(const float *, uint64_t, const float *, uint64_t,
                    const float *, uint64_t, float *, uint64_t);
 int32_t fused_gpu(const float *, uint64_t, const float *, uint64_t,
                   const float *, uint64_t, float *, uint64_t);
-void rows_cpu(const float *, uint64_t, const float *, uint64_t, float *,
-              uint64_t);
-int32_t rows_gpu(const float *, uint64_t, const float *, uint64_t, float *,
-                 uint64_t);
+int32_t copy_gpu(const float *, uint64_t, float *, uint64_t);
+void neg_cpu(const float *, uint64_t, float *, uint64_t);
+int32_t neg_gpu(const float *, uint64_t, float *, uint64_t);
+
+// The model's constants for f32: the relative error of one rounding, the
+// smallest normal, and the least magnitude that rounds to an infinity.
+static const double EPS = 0x1p-24, NORMAL = 0x1p-126;
+static const double OVERFLOW_AT = 0x1p128 - 0x1p103;
+// The exact results below are computed in double, which is itself rounded
+// when two addends are far apart: this covers that.
+static const double DOUBLE_EPS = 0x1p-52;
 
 static uint64_t state = 0x9e3779b97f4a7c15ull;
 
@@ -94,47 +101,166 @@ static int subnormal(float f) {
   return f != 0.0f && fabsf(f) < 1.17549435e-38f;
 }
 
-struct counts {
-  uint64_t total, nan, subnormal_out, subnormal_in, other;
+static int same(float x, float y) {
+  return bits(x) == bits(y) || (isnan(x) && isnan(y));
+}
+
+struct tally {
+  const char *name;
+  uint64_t n, differ, nan, subnormal_out, subnormal_in, wrong, unmodelled;
 };
 
-// The cells where the GPU's bits are not the CPU's. Two NaNs agree.
-static struct counts compare(const char *name, const float *cpu,
-                             const float *gpu, uint64_t n, const float *a,
-                             const float *b, uint64_t per) {
-  struct counts c = {0, 0, 0, 0, 0};
-  for (uint64_t i = 0; i < n; ++i) {
-    if (bits(cpu[i]) == bits(gpu[i]) || (isnan(cpu[i]) && isnan(gpu[i])))
-      continue;
-    int in = 0;
-    for (uint64_t j = 0; j < per; ++j)
-      in |= subnormal(a[i * per + j]) || subnormal(b[i * per + j]);
-    if (c.total < 5)
-      fprintf(stderr, "%s[%llu]: GPU %08x (%g), CPU %08x (%g)\n", name,
-              (unsigned long long)i, bits(gpu[i]), gpu[i], bits(cpu[i]),
-              cpu[i]);
-    ++c.total;
-    if (isnan(cpu[i]) || isnan(gpu[i]))
-      ++c.nan;
-    else if (subnormal(cpu[i]))
-      ++c.subnormal_out;
-    else if (in)
-      ++c.subnormal_in;
-    else
-      ++c.other;
+static void report(const char *what, const struct tally *t, uint64_t i,
+                   float gpu, float cpu, const float *in, unsigned count) {
+  if ((what[0] == 'w' ? t->wrong : t->unmodelled) > 5)
+    return;
+  fprintf(stderr, "%s[%llu] %s: GPU %08x (%g), CPU %08x (%g), inputs", t->name,
+          (unsigned long long)i, what, bits(gpu), gpu, bits(cpu), cpu);
+  for (unsigned j = 0; j < count; ++j)
+    fprintf(stderr, " %08x (%g)", bits(in[j]), in[j]);
+  fprintf(stderr, "\n");
+}
+
+// One cell: `flushed` says a subnormal was involved, `modelled` that the
+// GPU's value satisfies the verifier's facts.
+static void cell(struct tally *t, uint64_t i, float gpu, float cpu, int flushed,
+                 int modelled, const float *in, unsigned count) {
+  ++t->n;
+  if (!modelled) {
+    ++t->unmodelled;
+    report("breaks the model", t, i, gpu, cpu, in, count);
   }
-  printf("%-8s %llu of %llu cells differ (NaN %llu, subnormal result %llu, "
-         "subnormal input %llu, other %llu)\n",
-         name, (unsigned long long)c.total, (unsigned long long)n,
-         (unsigned long long)c.nan, (unsigned long long)c.subnormal_out,
-         (unsigned long long)c.subnormal_in, (unsigned long long)c.other);
-  return c;
+  if (same(gpu, cpu))
+    return;
+  ++t->differ;
+  if (!flushed) {
+    ++t->wrong;
+    report("wrong bits", t, i, gpu, cpu, in, count);
+  } else if (isnan(gpu) || isnan(cpu)) {
+    ++t->nan;
+  } else if (subnormal(cpu)) {
+    ++t->subnormal_out;
+  } else {
+    ++t->subnormal_in;
+  }
+}
+
+static int done(const struct tally *t) {
+  printf("%-7s %llu of %llu cells differ from the CPU: subnormal result "
+         "%llu, subnormal input %llu, NaN from a subnormal %llu, wrong %llu; "
+         "%llu break the model\n",
+         t->name, (unsigned long long)t->differ, (unsigned long long)t->n,
+         (unsigned long long)t->subnormal_out,
+         (unsigned long long)t->subnormal_in, (unsigned long long)t->nan,
+         (unsigned long long)t->wrong, (unsigned long long)t->unmodelled);
+  return t->wrong != 0 || t->unmodelled != 0;
 }
 
 static int ran(const char *name, int32_t status) {
   if (status == 0)
     return 1;
   fprintf(stderr, "%s: the GPU run failed with %d\n", name, status);
+  return 0;
+}
+
+// The verifier's facts of a rounded result `r` of the exact value `e`
+// whose operands are finite: finite when `e` is clear of the overflow
+// threshold, and within `eps |e| + slack` of it when finite.
+static int rounded(float r, double e, double slack) {
+  if (fabs(e) + 2 * NORMAL < OVERFLOW_AT && !isfinite(r))
+    return 0;
+  if (!isfinite(r))
+    return 1;
+  return fabs((double)r - e) <= (EPS + DOUBLE_EPS) * fabs(e) + slack;
+}
+
+static double sum_slack(void) { return 4 * NORMAL; }
+
+static double product_slack(float a, float b) {
+  return NORMAL * (fabs((double)a) + fabs((double)b) + 2);
+}
+
+static int sum_ok(float r, float a, float b, int sub) {
+  if (!isfinite(a) || !isfinite(b))
+    return 1;
+  return rounded(r, sub ? (double)a - b : (double)a + b, sum_slack());
+}
+
+static int mul_ok(float r, float a, float b) {
+  if (!isfinite(a) || !isfinite(b))
+    return 1;
+  return rounded(r, (double)a * b, product_slack(a, b));
+}
+
+// `a * b + d`, strict or fused: the product is within its own bound of
+// the exact one, and the sum is rounded from there.
+static int muladd_ok(float r, float a, float b, float d) {
+  if (!isfinite(a) || !isfinite(b) || !isfinite(d))
+    return 1;
+  double p = (double)a * b;
+  double perr = EPS * fabs(p) + product_slack(a, b);
+  if (fabs(p) + perr + fabs((double)d) + 2 * NORMAL < OVERFLOW_AT &&
+      !isfinite(r))
+    return 0;
+  if (!isfinite(r))
+    return 1;
+  double e = fma((double)a, (double)b, (double)d);
+  return fabs((double)r - e) <=
+         perr + (EPS + DOUBLE_EPS) * (fabs(e) + perr) + sum_slack();
+}
+
+// A comparison, 1 or 0 in `r`: `what` is '<', 'l' for <= or '='. It
+// agrees with the order of the values wherever they are at least two
+// smallest normals apart.
+static int order_ok(float r, float a, float b, char what) {
+  if (r != 0.0f && r != 1.0f)
+    return 0;
+  if (!isfinite(a) || !isfinite(b))
+    return 1;
+  double gap = 2 * NORMAL, x = a, y = b;
+  if (what == '=')
+    return r == 0.0f || fabs(x - y) < gap;
+  // As differences: a sum with `gap` would be rounded away in double.
+  if (r == 1.0f)
+    return x - y < gap;
+  return !(y - x >= gap);
+}
+
+// Pia.Float.Matvec's bound for a licensed dot product of ROW terms on the
+// device: gamma ROW of the sum of magnitudes, and for each term the step
+// error that flushing allows.
+static int dot_ok(float r, const float *a, const float *b) {
+  double e = 0, mag = 0, ba = 0, bb = 0;
+  for (unsigned j = 0; j < ROW; ++j) {
+    if (!isfinite(a[j]) || !isfinite(b[j]))
+      return 1;
+    e += (double)a[j] * b[j];
+    mag += fabs((double)a[j] * b[j]);
+    ba = fmax(ba, fabs((double)a[j]));
+    bb = fmax(bb, fabs((double)b[j]));
+  }
+  // The bound's own precondition: the terms cannot overflow in any order.
+  if (ROW * (ba * bb) > 1.0e30)
+    return 1;
+  if (!isfinite(r))
+    return 0;
+  double gamma = 1.01 * (ROW + 1) * EPS;
+  return fabs((double)r - e) <=
+         (gamma + ROW * DOUBLE_EPS) * mag + 1.01 * ROW * NORMAL * (ba + bb + 6);
+}
+
+// Whether the CPU's strict reduction of a row meets a subnormal on the
+// way: in an input, a product or a partial sum.
+static int row_flushes(const float *a, const float *b) {
+  volatile float s = 0.0f;
+  for (unsigned j = 0; j < ROW; ++j) {
+    volatile float p = a[j] * b[j];
+    if (subnormal(a[j]) || subnormal(b[j]) || subnormal(p))
+      return 1;
+    s = s + p;
+    if (subnormal(s))
+      return 1;
+  }
   return 0;
 }
 
@@ -147,53 +273,134 @@ int main(void) {
     a[i] = input();
     b[i] = input();
   }
+  // The later rows have one side of ordinary magnitude, so that the dot
+  // product's bound is exercised and not only its precondition.
+  for (uint64_t i = (uint64_t)N * ROW / 2; i < (uint64_t)N * ROW; ++i) {
+    a[i] = from_bits((next() & 0x80000000u) | 0x3f000000u |
+                     (next() & 0x01ffffffu));
+    if (next() % 64 == 0)
+      a[i] = from_bits(next() & 0x807fffffu);
+  }
   for (uint64_t i = 0; i < N; ++i)
     d[i] = input();
   int bad = 0;
 
-  add_cpu(a, N, b, N, cpu, N);
-  if (!ran("add", add_gpu(a, N, b, N, gpu, N)))
-    return 1;
-  bad |= compare("add", cpu, gpu, N, a, b, 1).total != 0;
+  struct {
+    const char *name;
+    cpu2 *cpu;
+    gpu2 *gpu;
+    char what;
+  } binary[] = {{"add", add_cpu, add_gpu, '+'}, {"sub", sub_cpu, sub_gpu, '-'},
+                {"mul", mul_cpu, mul_gpu, '*'}, {"lt", lt_cpu, lt_gpu, '<'},
+                {"le", le_cpu, le_gpu, 'l'},    {"eq", eq_cpu, eq_gpu, '='}};
+  for (unsigned k = 0; k < sizeof binary / sizeof binary[0]; ++k) {
+    struct tally t = {binary[k].name, 0, 0, 0, 0, 0, 0, 0};
+    char what = binary[k].what;
+    binary[k].cpu(a, N, b, N, cpu, N);
+    if (!ran(t.name, binary[k].gpu(a, N, b, N, gpu, N)))
+      return 1;
+    for (uint64_t i = 0; i < N; ++i) {
+      float in[2] = {a[i], b[i]};
+      int ok = what == '+'   ? sum_ok(gpu[i], a[i], b[i], 0)
+               : what == '-' ? sum_ok(gpu[i], a[i], b[i], 1)
+               : what == '*' ? mul_ok(gpu[i], a[i], b[i])
+                             : order_ok(gpu[i], a[i], b[i], what);
+      int flushed = subnormal(a[i]) || subnormal(b[i]) || subnormal(cpu[i]);
+      cell(&t, i, gpu[i], cpu[i], flushed, ok, in, 2);
+    }
+    bad |= done(&t);
+  }
 
-  sub_cpu(a, N, b, N, cpu, N);
-  if (!ran("sub", sub_gpu(a, N, b, N, gpu, N)))
-    return 1;
-  bad |= compare("sub", cpu, gpu, N, a, b, 1).total != 0;
+  // A load and a store keep the bits, subnormal or not.
+  {
+    struct tally t = {"copy", 0, 0, 0, 0, 0, 0, 0};
+    if (!ran(t.name, copy_gpu(a, N, gpu, N)))
+      return 1;
+    for (uint64_t i = 0; i < N; ++i)
+      cell(&t, i, gpu[i], a[i], 0, 1, &a[i], 1);
+    bad |= done(&t);
+  }
 
-  mul_cpu(a, N, b, N, cpu, N);
-  if (!ran("mul", mul_gpu(a, N, b, N, gpu, N)))
-    return 1;
-  bad |= compare("mul", cpu, gpu, N, a, b, 1).total != 0;
+  // `0.0 - a`, a difference.
+  {
+    struct tally t = {"neg", 0, 0, 0, 0, 0, 0, 0};
+    neg_cpu(a, N, cpu, N);
+    if (!ran(t.name, neg_gpu(a, N, gpu, N)))
+      return 1;
+    for (uint64_t i = 0; i < N; ++i)
+      cell(&t, i, gpu[i], cpu[i], subnormal(a[i]),
+           sum_ok(gpu[i], 0.0f, a[i], 1), &a[i], 1);
+    bad |= done(&t);
+  }
 
+  // Strict: twice rounded, as on the CPU.
   muladd_cpu(a, N, b, N, d, N, cpu, N);
-  if (!ran("muladd", muladd_gpu(a, N, b, N, d, N, gpu, N)))
-    return 1;
-  bad |= compare("muladd", cpu, gpu, N, a, b, 1).total != 0;
+  {
+    struct tally t = {"muladd", 0, 0, 0, 0, 0, 0, 0};
+    if (!ran(t.name, muladd_gpu(a, N, b, N, d, N, gpu, N)))
+      return 1;
+    for (uint64_t i = 0; i < N; ++i) {
+      float in[3] = {a[i], b[i], d[i]};
+      volatile float p = a[i] * b[i];
+      int flushed = subnormal(a[i]) || subnormal(b[i]) || subnormal(d[i]) ||
+                    subnormal(p) || subnormal(cpu[i]);
+      cell(&t, i, gpu[i], cpu[i], flushed, muladd_ok(gpu[i], a[i], b[i], d[i]),
+           in, 3);
+    }
+    bad |= done(&t);
+  }
 
   // Licensed to fuse: each cell is the twice-rounded value or the fused one.
-  if (!ran("fused", fused_gpu(a, N, b, N, d, N, gpu, N)))
-    return 1;
-  uint64_t fused = 0, neither = 0;
-  for (uint64_t i = 0; i < N; ++i) {
-    if (bits(gpu[i]) == bits(cpu[i]) || (isnan(gpu[i]) && isnan(cpu[i])))
-      continue;
-    float f = fmaf(a[i], b[i], d[i]);
-    if (bits(gpu[i]) == bits(f) || (isnan(gpu[i]) && isnan(f)))
-      ++fused;
-    else if (neither++ < 5)
-      fprintf(stderr, "fused[%llu]: GPU %08x, twice rounded %08x, fma %08x\n",
-              (unsigned long long)i, bits(gpu[i]), bits(cpu[i]), bits(f));
+  {
+    struct tally t = {"fused", 0, 0, 0, 0, 0, 0, 0};
+    uint64_t once = 0;
+    if (!ran(t.name, fused_gpu(a, N, b, N, d, N, gpu, N)))
+      return 1;
+    for (uint64_t i = 0; i < N; ++i) {
+      float in[3] = {a[i], b[i], d[i]};
+      float f = fmaf(a[i], b[i], d[i]);
+      volatile float p = a[i] * b[i];
+      int flushed = subnormal(a[i]) || subnormal(b[i]) || subnormal(d[i]) ||
+                    subnormal(p) || subnormal(cpu[i]) || subnormal(f);
+      int fusedHere = !same(gpu[i], cpu[i]) && same(gpu[i], f);
+      once += fusedHere;
+      cell(&t, i, gpu[i], fusedHere ? f : cpu[i], flushed,
+           muladd_ok(gpu[i], a[i], b[i], d[i]), in, 3);
+    }
+    bad |= done(&t);
+    printf("fused   %llu cells were rounded once\n", (unsigned long long)once);
   }
-  printf("fused    %llu cells rounded once, %llu are neither value\n",
-         (unsigned long long)fused, (unsigned long long)neither);
-  bad |= neither != 0;
 
+  // A strict reduction in each thread.
   rows_cpu(a, (uint64_t)N * ROW, b, (uint64_t)N * ROW, cpu, N);
-  if (!ran("rows",
-           rows_gpu(a, (uint64_t)N * ROW, b, (uint64_t)N * ROW, gpu, N)))
-    return 1;
-  bad |= compare("rows", cpu, gpu, N, a, b, ROW).total != 0;
+  {
+    struct tally t = {"rows", 0, 0, 0, 0, 0, 0, 0};
+    if (!ran(t.name,
+             rows_gpu(a, (uint64_t)N * ROW, b, (uint64_t)N * ROW, gpu, N)))
+      return 1;
+    for (uint64_t i = 0; i < N; ++i)
+      cell(&t, i, gpu[i], cpu[i],
+           row_flushes(&a[i * ROW], &b[i * ROW]) || subnormal(cpu[i]),
+           dot_ok(gpu[i], &a[i * ROW], &b[i * ROW]), &a[i * ROW], ROW);
+    bad |= done(&t);
+  }
+
+  // The licensed reduction: any order and any fusing, within the bound.
+  {
+    struct tally t = {"dot", 0, 0, 0, 0, 0, 0, 0};
+    uint64_t bounded = 0;
+    if (!ran(t.name,
+             dot_gpu(a, (uint64_t)N * ROW, b, (uint64_t)N * ROW, gpu, N)))
+      return 1;
+    for (uint64_t i = 0; i < N; ++i) {
+      bounded += isfinite(gpu[i]) && isfinite(cpu[i]);
+      cell(&t, i, gpu[i], gpu[i], 1, dot_ok(gpu[i], &a[i * ROW], &b[i * ROW]),
+           &a[i * ROW], ROW);
+    }
+    bad |= done(&t);
+    printf("dot     %llu rows are finite on both\n",
+           (unsigned long long)bounded);
+  }
 
   free(a);
   free(b);

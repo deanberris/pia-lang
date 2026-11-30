@@ -126,7 +126,7 @@ cc_test(
 )
 
 # The litmus battery for the Apple GPU's float model (ADR 0068, sections 6
-# and 7): f32 kernels on the GPU against the CPU, bit for bit.
+# and 7): f32 kernels on the GPU against the CPU and the verifier's facts.
 pia_library(
     name = "float_litmus",
     src = "float_litmus.pia",

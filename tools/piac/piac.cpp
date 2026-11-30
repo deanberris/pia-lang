@@ -715,6 +715,16 @@ void printTrustReport(
       }
     }
   }
+  // Float code placed on the GPU is proved from the device's float
+  // model, which the litmus battery measures on each GPU family and
+  // nothing proves (ADR 0068, section 7).
+  for (mlir::Location loop : pia::gpu::placedFloatLoops(module)) {
+    os << pia::verify::formatLoc(loop)
+       << ": trusted: the GPU's float model, for the floats of this placed "
+          "loop (f32 +, - and * rounded to nearest, subnormals read or "
+          "returned as zero; ADR 0068, section 7)\n";
+    ++n;
+  }
   for (auto f : module.getOps<mlir::func::FuncOp>()) {
     if (auto sym = f->getAttrOfType<mlir::StringAttr>("pia.extern")) {
       os << pia::verify::formatLoc(f.getLoc())
@@ -1429,6 +1439,9 @@ int main(int argc, char **argv) {
   if (showComments && mode != "--dump-ast" && mode != "--dump-expanded")
     return usage();
   if (literate && contracts) return usage();
+  // Only Apple targets have a GPU backend, Metal; on any other a placed
+  // spread is the error Gpu_unavailable (ADR 0068, section 5).
+  pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
                  mode == "--emit=asm" || mode == "--emit=obj" ||
                  mode == "--emit=msl";

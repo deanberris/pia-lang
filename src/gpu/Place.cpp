@@ -56,6 +56,10 @@ OpTy make(OpBuilder &b, Location loc, Args &&...args) {
 // How an argument is passed, as the shim's PIA_GPU_ARG_* say.
 constexpr int64_t kArgRead = 0, kArgWritten = 1, kArgScalar = 2;
 
+// PIA_GPU_UNAVAILABLE of the shim, which IRGen's `__pia_gpu_result` reads
+// as Gpu_unavailable.
+constexpr int64_t kStatusUnavailable = 1;
+
 const char *const kRule =
     " (a spread placed on the GPU runs integer arithmetic, f32 +, -, * and "
     "comparisons, loads and stores of buffers of them, and if, for and "
@@ -63,6 +67,11 @@ const char *const kRule =
 
 // Where `piac --emit=msl` collects each kernel's MSL; null otherwise.
 std::string *mslSink = nullptr;
+
+// Whether the target runs kernels through Metal. Where it does not, a
+// placed spread is checked and lowered as far as MSL, and then is the
+// error Gpu_unavailable.
+bool targetHasMetal = true;
 
 // Inlines every call in the spread's body: the GPU has no call stack. A
 // callee must have a body of one block; recursion is cut off by depth.
@@ -288,6 +297,8 @@ public:
     std::vector<uint8_t> metallib;
     if (mlir::failed(compileKernel(f, captures, name, metallib)))
       return mlir::failure();
+    if (!targetHasMetal)
+      return unavailable(f);
     return callShim(f, captures, name, metallib);
   }
 
@@ -446,6 +457,8 @@ private:
       metallib.assign(1, 0);
       return mlir::success();
     }
+    if (!targetHasMetal)
+      return mlir::success();
     if (!compileMetal(msl, metallib, error))
       return f.emitError("the kernel did not compile for Metal: ") << error;
     return mlir::success();
@@ -554,6 +567,24 @@ private:
     return nullptr;
   }
 
+  // On a target with no GPU backend, a placed loop runs nothing and is the
+  // error Gpu_unavailable (ADR 0068, section 5): an explicit placement
+  // never runs on the CPU instead, so the caller decides what to do. The
+  // loop has been checked and lowered to MSL by now, so a program that
+  // builds for such a target also builds for one with Metal.
+  static mlir::LogicalResult unavailable(scf::ForOp f) {
+    Operation *status = statusAfter(f);
+    if (!status)
+      return f.emitError("internal error: no status after the placed loop");
+    OpBuilder b(f);
+    Value code = make<arith::ConstantIntOp>(b, f.getLoc(), b.getI32Type(),
+                                            kStatusUnavailable);
+    status->getResult(0).replaceAllUsesWith(code);
+    status->erase();
+    f.erase();
+    return mlir::success();
+  }
+
   // Replaces the loop with `pia_gpu_run(lib, name, args, threads)`, and the
   // status after it with the run's status.
   mlir::LogicalResult callShim(scf::ForOp f,
@@ -615,6 +646,18 @@ public:
           [&](memref::StoreOp s) { written.insert(s.getMemRef()); });
     if (mlir::failed(checkHost(seq, spreads, written)))
       return mlir::failure();
+    if (!targetHasMetal) {
+      for (scf::ForOp f : spreads) {
+        std::vector<Capture> captures;
+        std::vector<uint8_t> metallib;
+        if (mlir::failed(checkBody(f)) || mlir::failed(capturesOf(f, captures)))
+          return mlir::failure();
+        std::string name = "pia_kernel_" + std::to_string(count_++);
+        if (mlir::failed(compileKernel(f, captures, name, metallib)))
+          return mlir::failure();
+      }
+      return unavailable(seq);
+    }
 
     Location loc = seq.getLoc();
     Operation *status = statusAfter(seq);
@@ -795,7 +838,35 @@ bool xcrun(llvm::ArrayRef<llvm::StringRef> args, const llvm::Twine &errFile,
 
 } // namespace
 
+std::vector<mlir::Location> placedFloatLoops(mlir::ModuleOp module) {
+  std::vector<mlir::Location> loops;
+  module.walk([&](scf::ForOp loop) {
+    if (!loop->hasAttr("pia.place"))
+      return;
+    // The loop's body and every function it reaches.
+    llvm::SmallVector<Operation *> work = {loop.getOperation()};
+    llvm::DenseSet<Operation *> seen;
+    bool floats = false;
+    while (!work.empty() && !floats) {
+      work.pop_back_val()->walk([&](Operation *op) {
+        floats |= touchesFloat(op);
+        auto call = mlir::dyn_cast<mlir::func::CallOp>(op);
+        if (!call)
+          return;
+        auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+        if (callee && seen.insert(callee.getOperation()).second)
+          work.push_back(callee.getOperation());
+      });
+    }
+    if (floats)
+      loops.push_back(loop.getLoc());
+  });
+  return loops;
+}
+
 void collectMsl(std::string *sink) { mslSink = sink; }
+
+void setTargetHasMetal(bool has) { targetHasMetal = has; }
 
 bool compileMetal(const std::string &msl, std::vector<uint8_t> &metallib,
                   std::string &error) {

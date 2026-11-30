@@ -75,6 +75,8 @@ On a device with its own memory (later, Vulkan), the same type holds device memo
 
 A `@place(gpu)` function's error set gains `Gpu.error` (`Gpu_unavailable | Gpu_out_of_memory | Gpu_fault | Gpu_timeout`), handled with `?` as any other error ([ADR 0028](0028-error-propagation-and-cleanup.md)). An explicit placement never silently runs on the CPU. `@place(auto, prefer = gpu)` may fall back to the CPU, because both run the same proved body. For integers the result is the same. For floats the fallback is allowed only when the CPU's float model also proves the contract, which the strict IEEE CPU model always does when the GPU's does.
 
+*Targets with no Metal (amendment, 2026-11-30).* Placement is a property of the program, not of the machine that compiles it, so a placed loop compiles for every target. Where the target has no GPU backend, which today is everything but Apple's, piac still checks the device rules and lowers the body to MSL, so the same errors are reported everywhere, and the loop then evaluates to `Err Gpu_unavailable` without running. The caller already handles that error.
+
 ### 6. Testing what is trusted
 
 - **Differential tests.** Every `@place(gpu)` test runs the kernel on the CPU too. Integers must match bit for bit. Floats must lie within the proved tolerance of each other and of a `f64` reference.
@@ -89,6 +91,16 @@ Each placement target has a float model under ADR 0038. `Pia.Device.Apple_gpu` i
 - **Subnormals may be flushed.** The model takes `tiny = 2⁻¹²⁶` (the smallest normal) as the absolute error term of every operation, instead of the CPU's half-subnormal. That is sound whether or not a family flushes. If the battery shows that a family keeps subnormals, its model can use the CPU's value.
 - **Contraction is stated, not assumed away.** SPIR-V marks an operation that must not be contracted with `NoContraction`. Pia marks every float operation `NoContraction` unless ADR 0012 licenses contraction for that expression, so the GPU computes what was proved. Whether SPIRV-Cross carries the decoration into MSL is checked in step 6. If it does not, contraction is turned off for the whole kernel with the Metal compiler's options. If the battery finds a family that contracts anyway, its model says "may contract", which is still sound for ADR 0038's bounds because a contraction only removes a rounding.
 - **Reduction order is free.** Threadgroup reductions reorder sums, so a GPU reduction is proved with ADR 0038's order-free bound, `γₙ` for a sum of length `n`. That bound does not depend on the tree, so the proof holds for any schedule.
+
+*The model as built (amendment, 2026-11-30).* The battery's first run on an M3 showed that the GPU reads a subnormal operand as zero and returns a signed zero for a subnormal result, in `+`, `-` and `*` alike, and that `inf` times a subnormal is therefore NaN. Replacing `tiny` by `2⁻¹²⁶` in the CPU's facts does not cover that: a flushed operand moves a product by the other operand's magnitude times `2⁻¹²⁶`, and a comparison of two subnormals sees two zeros. So the model is stated per operation, with `T = 2⁻¹²⁶`:
+
+- a sum or difference of finite operands with exact value `e` is within `eps |e| + 4 T` of `e` when finite, and finite when `|e| + 2 T` is below the overflow threshold;
+- a product `a * b` is within `eps |a b| + T (|a| + |b| + 2)` of `a b`, and finite on the same condition;
+- `<`, `<=` and `=` are functions of the bits that agree with the order of the real values where those are at least `2 T` apart, and are unknown closer than that;
+- a load, a store and a choice between two floats keep the bits;
+- division, `sqrt` and conversions have no facts and are refused in a placed body.
+
+Flushing only shrinks magnitudes, which is why the relative term keeps `|e|` and `|a b|` of the unflushed values. A device that keeps subnormals meets the same facts, and so does the CPU, so the verifier uses them for every float operation in a placed loop and in every function one calls, whichever device runs it, and a `@place(auto)` fallback needs no second proof. The device's operations are separate uninterpreted functions from the CPU's (`f32.gpu.add`), so nothing proved of one is assumed of the other. The model lives in the verifier (`deviceOp` in `src/verify/Verifier.cpp`), not yet in a `Pia.Device.Apple_gpu` theory with a model per family: one family is measured, and the facts hold for flushing and non-flushing devices alike. The trust report lists it for each placed loop that computes with floats.
 
 `f16` and `bf16` are later. The model is a trusted theory, since Apple documents correct rounding only in prose, and it is listed in the trust report.
 
