@@ -5,6 +5,7 @@
 #include "codegen/Lowerings.h"
 #include "codegen/Phases.h"
 #include "codegen/SliceBuffers.h"
+#include "codegen/Vectorize.h"
 #include "gpu/Place.h"
 
 #include "cert/Certificate.h"
@@ -71,6 +72,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
+#include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
@@ -3861,7 +3863,15 @@ static void markNoAlias(mlir::ModuleOp module,
   }
 }
 
-LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
+std::string hostCpu() {
+  llvm::StringRef name = llvm::sys::getHostCPUName();
+  if (name.empty() || name == "generic")
+    return Options().cpu;
+  return name.str();
+}
+
+LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
+                          unsigned vectorBits) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
   // A caller that did not apply the lowerings, such as the REPL's JIT,
@@ -4003,8 +4013,10 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
   }
   // What a lowering's MLIR uses beyond the core dialects goes down to them
   // first (ADR 0065).
-  if (lowered)
+  if (lowered) {
+    vectorizeLinalg(module, vectorBits);
     addLoweringPasses(pm);
+  }
   pm.addPass(mlir::createSCFToControlFlowPass());
   pm.addPass(mlir::createConvertControlFlowToLLVMPass());
   // `math.sqrt` and the rest of `math` that library rules use (ADR 0078)
