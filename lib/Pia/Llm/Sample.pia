@@ -187,9 +187,9 @@ let lemma entries_empty (probs : [f32]) (buf : [prob_index]) : unit
 = ()
 
 let push_entry (probs : [f32]) (buf : borrowed inout mutable [prob_index]) (n0 : usize) (idx : usize) (p : f32) : unit
+  requires entries_valid probs buf n0
   requires n0 < len buf && idx < len probs
   requires to_real p = to_real probs.[idx] && finite p && 0.0 < to_real p && to_real p <= 1.0
-  requires entries_valid probs buf n0
   ensures entries_valid probs buf (n0 + 1)
   with entries_valid
 = buf.[n0] <- { prob = p; index = idx }
