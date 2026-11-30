@@ -12,6 +12,7 @@ exports_files([
     "Linalg.pia",
     "Math.pia",
     "Par.pia",
+    "Scalar.pia",
     "Simd.pia",
     "Time.pia",
 ])
@@ -30,6 +31,17 @@ pia_library(
 pia_library(
     name = "linalg",
     src = "Linalg.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Scalar (ADR 0091, step 1): the theory Fold, a fold of steps that a
+# dot product, a matmul cell and a reduction share, with models for i32,
+# i8 into i32 and f32, and the k-split proved once over the theory.
+# tests/std/scalar.pia checks its goals and scalar_use.pia tiles a fold
+# through its interface.
+pia_library(
+    name = "scalar",
+    src = "Scalar.pia",
     target_compatible_with = PIA_TARGETS,
 )
 

@@ -1,0 +1,157 @@
+(* Pia.Scalar: the scalar theory that tiles and layers are written over
+   (ADR 0091, step 1), with a model for each element type a kernel
+   accumulates in.
+
+   A matmul cell, a dot product and a reduction are one shape: a fold
+   that starts from an accumulator c and takes one step per index,
+   step c (at a i) (at b i). The theory Fold names that fold and states
+   it by two axioms, one per case, so a goal about a tile sees ground
+   steps, never a product of symbolic extents or a bit-blasted multiply.
+   - fold c a b lo hi: the fold over indices lo .. hi - 1 from c.
+   - fold_nil: no indices leave c.
+   - fold_step: one more index is one more step.
+
+   What follows from those two is proved once here, over the theory, so
+   it holds in every model:
+   - fold_one: one index is one step.
+   - fold_split: a fold over lo .. hi is the fold over mid .. hi from
+     the fold over lo .. mid. This is the k-split of a tiled matmul,
+     and of Triton's `tl.dot` with an accumulator.
+
+   The theory has no ring laws. Distributivity of 32-bit wrapping
+   arithmetic times out in Z3, and quantified associativity and
+   commutativity make every client's goals slow (the step 1 notes in
+   ADR 0091). A tiled kernel sums in a fixed order, so the fold's order
+   is the kernel's, and equality is exact.
+
+   Three models, each proved to meet the axioms:
+   - wrap32: i32 elements and accumulator, with wrapping sums.
+   - widen8: i8 elements, each product widened into an i32 accumulator,
+     as Pia.Linalg.matmul and #616's kernel do.
+   - float32: f32 elements, with each step one f32 multiply and one f32
+     add, unfused. The accumulator is the sum's bits, a u32, so equal
+     means the same float, a NaN included: f32's own = is false for a
+     NaN (docs/design.md).
+   step_error bounds one f32 step against the real c + x y by its two
+   roundings (ADR 0038), so a fold's error composes step by step. *)
+module Pia.Scalar : Scalar
+
+interface Scalar = sig
+  let theory Fold
+  let lemma fold_one : (c : Fold.acc) -> (a : Fold.vec) -> (b : Fold.vec) -> (lo : usize) -> unit
+    requires lo < Fold.size a && lo < Fold.size b
+    ensures Fold.fold c a b lo (lo + 1) = Fold.step c (Fold.at a lo) (Fold.at b lo)
+  let lemma fold_split : (c : Fold.acc) -> (a : Fold.vec) -> (b : Fold.vec) -> (lo : usize) -> (mid : usize) -> (hi : usize) -> unit
+    requires lo <= mid && mid <= hi && hi <= Fold.size a && hi <= Fold.size b
+    ensures Fold.fold c a b lo hi = Fold.fold (Fold.fold c a b lo mid) a b mid hi
+
+  let spec rabs : (x : real) -> real
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let spec float_step : (c : f32) -> (x : f32) -> (y : f32) -> f32
+  let lemma step_error : (c : f32) -> (x : f32) -> (y : f32) -> unit
+    requires finite c && finite x && finite y && finite (x * y) && finite (float_step c x y)
+    ensures near (to_real (float_step c x y)) (to_real c + to_real x * to_real y) (eps f32 * rabs (to_real c + to_real (x * y)) + eps f32 * rabs (to_real x * to_real y) + 2.0 * tiny f32)
+end
+
+(** A fold of steps over two vectors: the shape of a dot product, a
+    matmul cell and a reduction. *)
+let theory Fold = sig
+  let sort acc
+  let sort elem
+  let sort vec
+  let spec size : (v : vec) -> usize
+  let spec at : (v : vec) -> (i : usize) -> elem
+  let spec step : (c : acc) -> (x : elem) -> (y : elem) -> acc
+  let spec fold : (c : acc) -> (a : vec) -> (b : vec) -> (lo : usize) -> (hi : usize) -> acc
+  let axiom fold_nil (c : acc) (a : vec) (b : vec) (lo : usize)
+    ensures fold c a b lo lo = c
+  let axiom fold_step (c : acc) (a : vec) (b : vec) (lo : usize) (hi : usize)
+    requires lo <= hi && hi < size a && hi < size b
+    ensures fold c a b lo (hi + 1) = step (fold c a b lo hi) (at a hi) (at b hi)
+end
+
+(** One index is one step. *)
+let lemma fold_one (c : Fold.acc) (a : Fold.vec) (b : Fold.vec) (lo : usize) : unit
+= ()
+
+(** The k-split, by induction on hi: both sides take the same last step. *)
+let lemma fold_split (c : Fold.acc) (a : Fold.vec) (b : Fold.vec) (lo : usize) (mid : usize) (hi : usize) : unit
+  decreases hi - mid
+= if hi = mid then () else fold_split c a b lo mid (hi - 1)
+
+(* Each model's step is opaque, so its fold's goals carry steps, never a
+   multiply; each fold unfolds one level at a time (@fuel(1)), which is
+   all the axioms ask. *)
+
+(** i32 with wrapping: c + x y modulo 2^32. *)
+let spec wrap_step (c : i32) (x : i32) (y : i32) : i32 @overflow(wrap) @opaque = c + x * y
+let spec wrap_fold (c : i32) (a : [i32]) (b : [i32]) (lo : usize) (hi : usize) : i32 @fuel(1)
+  requires lo <= hi && hi <= len a && hi <= len b
+  decreases hi - lo
+= if hi = lo then c else wrap_step (wrap_fold c a b lo (hi - 1)) a.[hi - 1] b.[hi - 1]
+
+let model wrap32 : Fold = struct
+  let sort acc = i32
+  let sort elem = i32
+  let sort vec = [i32]
+  let spec size (v : [i32]) : usize = len v
+  let spec at (v : [i32]) (i : usize) : i32 = if i < len v then v.[i] else 0
+  let spec step (c : i32) (x : i32) (y : i32) : i32 = wrap_step c x y
+  let spec fold (c : i32) (a : [i32]) (b : [i32]) (lo : usize) (hi : usize) : i32
+  = if lo <= hi && hi <= len a && hi <= len b then wrap_fold c a b lo hi else c
+end
+
+(** i8 products into i32: each factor widened, the sum wrapping. *)
+let spec widen_step (c : i32) (x : i8) (y : i8) : i32 @overflow(wrap) @opaque
+= let xe : i32 = x in
+  let ye : i32 = y in
+  c + xe * ye
+let spec widen_fold (c : i32) (a : [i8]) (b : [i8]) (lo : usize) (hi : usize) : i32 @fuel(1)
+  requires lo <= hi && hi <= len a && hi <= len b
+  decreases hi - lo
+= if hi = lo then c else widen_step (widen_fold c a b lo (hi - 1)) a.[hi - 1] b.[hi - 1]
+
+let model widen8 : Fold = struct
+  let sort acc = i32
+  let sort elem = i8
+  let sort vec = [i8]
+  let spec size (v : [i8]) : usize = len v
+  let spec at (v : [i8]) (i : usize) : i8 = if i < len v then v.[i] else 0
+  let spec step (c : i32) (x : i8) (y : i8) : i32 = widen_step c x y
+  let spec fold (c : i32) (a : [i8]) (b : [i8]) (lo : usize) (hi : usize) : i32
+  = if lo <= hi && hi <= len a && hi <= len b then widen_fold c a b lo hi else c
+end
+
+(** f32: one multiply and one add, each rounded, never fused. *)
+let spec float_step (c : f32) (x : f32) (y : f32) : f32 @opaque = c + x * y
+
+(* The accumulator as its bits, so the axioms' = is the same float. *)
+let spec bits_step (c : u32) (x : f32) (y : f32) : u32 @opaque
+= let f : f32 = from_bits c in
+  to_bits (float_step f x y)
+let spec float_fold (c : u32) (a : [f32]) (b : [f32]) (lo : usize) (hi : usize) : u32 @fuel(1)
+  requires lo <= hi && hi <= len a && hi <= len b
+  decreases hi - lo
+= if hi = lo then c else bits_step (float_fold c a b lo (hi - 1)) a.[hi - 1] b.[hi - 1]
+
+let model float32 : Fold = struct
+  let sort acc = u32
+  let sort elem = f32
+  let sort vec = [f32]
+  let spec size (v : [f32]) : usize = len v
+  let spec at (v : [f32]) (i : usize) : f32 = if i < len v then v.[i] else 0.0
+  let spec step (c : u32) (x : f32) (y : f32) : u32 = bits_step c x y
+  let spec fold (c : u32) (a : [f32]) (b : [f32]) (lo : usize) (hi : usize) : u32
+  = if lo <= hi && hi <= len a && hi <= len b then float_fold c a b lo hi else c
+end
+
+(** |x|, and |x - c| <= b, over reals. *)
+let spec rabs (x : real) : real = if x >= 0.0 then x else 0.0 - x
+let spec near (x : real) (c : real) (b : real) : bool = x - c <= b && c - x <= b
+
+(** One f32 step against the real c + x y: the product's rounding and
+    the sum's, each within eps of its result or tiny below the normals
+    (ADR 0038). *)
+let lemma step_error (c : f32) (x : f32) (y : f32) : unit
+  with float_step
+= ()
