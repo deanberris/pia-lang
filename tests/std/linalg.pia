@@ -1,0 +1,16 @@
+(* Pia.Linalg (ADR 0090, step 2): every goal of the module is proved,
+   over symbolic extents, so the ops hold for every shape. Its interface
+   exports the vocabulary opaque, so an importer's goals see facts, not
+   products.
+// RUN: FileCheck %s < %S/../../lib/Pia/linalg.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Linalg.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Linalg.Linalg.piai
+*)
+
+(* CHECK-NOT: failed
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+// IFACE: module Pia.Linalg
+// IFACE: let matmul : (c : borrowed inout mutable [i32]) -> (a : [i8]) -> (b : [i8]) -> (m : usize) -> (k : usize) -> (n : usize) -> unit
+// IFACE: let plus : (c : borrowed inout mutable [i32]) -> (a : [i32]) -> (b : [i32]) -> unit
+// IFACE: let fill : (c : borrowed inout mutable [i32]) -> (v : i32) -> unit
+*)

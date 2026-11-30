@@ -5974,8 +5974,10 @@ class Gen {
         Value bx = bufferOf(operands[i]), by = bufferOf(operands[j]);
         if (!bx || !by || !sameStorage(bx, by)) {
           const std::vector<BindingPtr> &a = storageAt(i), &b = storageAt(j);
+          // A region in common is an allocator in common, not storage:
+          // two buffers from one arena are apart.
           if (llvm::none_of(a, [&](const BindingPtr &x) {
-                return llvm::is_contained(b, x);
+                return !x->region && llvm::is_contained(b, x);
               }))
             continue;
           fail(*args[j], what + " may share storage, and '" +
