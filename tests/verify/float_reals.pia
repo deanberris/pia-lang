@@ -81,6 +81,16 @@ let of_count (n : int{0..16777216}) : f32
   ensures finite result && to_real result = real n
 = f32 n
 
+(* A float with a zero fraction is the power of two its exponent field
+   says: 2^-m, built from its bits, for every m up to 20.
+// CHECK: float_reals.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+*)
+let pow2 (m : u64) : f64
+  requires m <= 20
+  ensures finite result && to_real result <= 1.0 && to_real result >= 1.0 / 1048576.0
+  ensures m = 1 ==> to_real result = 0.5
+= from_bits ((1023 - m) << 52)
+
 (* `finite` compiles too: it tests the exponent bits.
 // CHECK: float_reals.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
 *)

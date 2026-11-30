@@ -2906,6 +2906,54 @@ class Encoder {
     return r;
   }
 
+  // The value of a float made from bits (`from_bits u`) whose fraction is
+  // zero: a power of two, by its exponent field, so that code which builds
+  // 2^k from its exponent can prove what it built (#650). One fact per
+  // normal exponent, each a constant; other floats from bits keep the
+  // uninterpreted value with floatToReal's range facts.
+  void powerOfTwoFacts(Value x, unsigned w) {
+    if (quantifierDepth_ != 0)
+      return;
+    unsigned p = floatPrecision(w);
+    unsigned eb = w - p;
+    auto bvT = [&](unsigned n) {
+      return mlir::smt::BitVectorType::get(ctx_, n);
+    };
+    auto bvC = [&](unsigned n, uint64_t v) {
+      return create<mlir::smt::BVConstantOp>(APInt(n, v));
+    };
+    Value rv = floatToReal(x, w);
+    Value frac = create<mlir::smt::ExtractOp>(bvT(p - 1), 0u, x);
+    Value expo = create<mlir::smt::ExtractOp>(bvT(eb), p - 1, x);
+    Value sign = create<mlir::smt::ExtractOp>(bvT(1), w - 1, x);
+    Value fracZero = eq(frac, bvC(p - 1, 0));
+    Value negative = eq(sign, bvC(1, 1));
+    Value zero = realConst("0");
+    // 2^(E - bias) for a normal exponent field E: start from 2^-bias and
+    // multiply by 2^(2^i) for each set bit i. Each step is a fresh real,
+    // a constant times the last one, so the facts stay linear, and there
+    // are eb of them rather than one per exponent.
+    Value maxExp = bvC(eb, (uint64_t(1) << eb) - 1);
+    Value normal = andOf(notOf(eq(expo, bvC(eb, 0))), notOf(eq(expo, maxExp)));
+    auto pow2 = [](unsigned k) {
+      return llvm::toString(APInt::getOneBitSet(k + 1, k), 10, false);
+    };
+    Value v = realConst("1/" + pow2(floatBias(w)));
+    for (unsigned i = 0; i < eb; ++i) {
+      Value bit = create<mlir::smt::ExtractOp>(bvT(1), i, expo);
+      std::string q = pow2(1u << i);
+      // Named pia_pow2_*, so canIntBlast can keep the goal off
+      // int-blasting.
+      Value next = create<mlir::smt::DeclareFunOp>(
+          realType(),
+          b_.getStringAttr("pia_pow2_" + std::to_string(nextName_++)));
+      define(eq(next, ite(eq(bit, bvC(1, 1)), realMul(realConst(q), v), v)));
+      v = next;
+    }
+    define(implies(andOf(fracZero, normal),
+                   eq(rv, ite(negative, realSub(zero, v), v))));
+  }
+
   // A correctly rounded result `r` of the exact real `e`, given `pre`,
   // which says the operands are finite: within the error bound when `r`
   // is finite, and finite when `|e|` is below the overflow threshold.
@@ -3021,6 +3069,10 @@ class Encoder {
   void floatFacts(Operation *op, llvm::ArrayRef<Value> in, Value r) {
     if (!floatReals_)
       return;
+    if (mlir::isa<FromBitsOp>(op)) {
+      powerOfTwoFacts(r, op->getResult(0).getType().getIntOrFloatBitWidth());
+      return;
+    }
     if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp,
                   mlir::arith::DivFOp>(op)) {
       unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
@@ -6528,6 +6580,14 @@ bool canIntBlast(const std::string &script) {
   // finish in two minutes under bit-blasting and is immediate int-blasted.
   // Quantified ones stay with the bit-blaster here too: int-blasting
   // tests/verify/spec_locals.pia's made it 14 times slower.
+  //
+  // A goal that uses the value of a power of two built by `from_bits`
+  // (the verifier's pia_pow2_ steps) is left to the bit-blaster: those
+  // facts read the exponent field bit by bit, int-blasting turns each bit
+  // into a division and a remainder, and it spent 33 s of its budget on
+  // Pia.Float.Exp's pow2neg, which the bit-blaster proves in 0.2 s (#650).
+  if (script.find("pia_pow2_") != std::string::npos)
+    return false;
   bool converts = script.find("(bv2int ") != std::string::npos;
   if (converts && (script.find(".to_real") != std::string::npos ||
                    script.find("Real") == std::string::npos))
