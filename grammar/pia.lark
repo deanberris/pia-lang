@@ -289,6 +289,7 @@ qbinder: IDENT (COLON type)?                       -> qbinder_typed
      | LPAREN RPAREN                           -> unit
      | LPAREN operator RPAREN                  -> operator_value
      | LBRACKET (elem (SEMI elem)* SEMI?)? RBRACKET        -> list_lit
+     | LBRACKET elem FOR IDENT OP_CMP elem RBRACKET      -> array_for
      | lbrace field_inits RBRACE               -> record_lit
      | lbrace postfix WITH field_inits RBRACE  -> record_update
      | QUOTE_OPEN quoted RPAREN                -> quote

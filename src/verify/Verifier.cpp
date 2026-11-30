@@ -3104,6 +3104,30 @@ class Encoder {
       out.push_back(bv(0));  // a placeholder: buffers are not terms
       return true;
     }
+    // A specification's computed array (ADR 0088, section 5): its
+    // elements stored into an array of zeros.
+    if (auto a = mlir::dyn_cast<ArrayOfOp>(op)) {
+      auto sort =
+          mlir::dyn_cast_or_null<mlir::smt::ArrayType>(sortOf(a.getType()));
+      if (!sort)
+        return false;
+      Type es = sort.getRangeType();
+      Value zero = mlir::isa<mlir::smt::IntType>(es)    ? intConst(APInt(64, 0))
+                   : mlir::isa<mlir::smt::BoolType>(es) ? boolConst(false)
+                                                        : bv(0);
+      Value arr = create<mlir::smt::ArrayBroadcastOp>(sort, zero);
+      for (size_t i = 0; i < a.getElements().size(); ++i) {
+        if (i >= in.size() || !in[i])
+          return false;
+        arr = create<mlir::smt::ArrayStoreOp>(
+            sort, arr, bv(static_cast<int64_t>(i)), in[i]);
+      }
+      arrays[a.getResult()] = arr;
+      lengths[a.getResult()] =
+          bv(static_cast<int64_t>(a.getType().getLength()));
+      out.push_back(bv(0)); // a placeholder: buffers are not terms
+      return true;
+    }
     // Constant data: an array of its values, all known.
     if (auto k = mlir::dyn_cast<ConstArrayOp>(op)) {
       auto sort = mlir::dyn_cast_or_null<mlir::smt::ArrayType>(
@@ -3985,7 +4009,11 @@ class Encoder {
         Demand args = pre;
         Value app = specCall(callee, k, args);
         Value r = env_.lookup(call.getResult(k));
-        if (app && r) assume(eq(r, app));
+        // A fixed array result is its fresh array (ADR 0088, section 5).
+        if (mlir::isa<ArrayType>(call.getResult(k).getType()))
+          r = arrays_.lookup(call.getResult(k));
+        if (app && r && app.getType() == r.getType())
+          assume(eq(r, app));
       }
     } else if (hasBody && !call->hasAttr("pia.unsafe") &&
                isPureFunction(callee)) {
@@ -4757,7 +4785,12 @@ class Encoder {
     body.inner = args.inner;
     Value def;
     callee.walk([&](mlir::func::ReturnOp ret) {
-      if (k < ret.getNumOperands()) def = demand(ret.getOperand(k), body);
+      if (k >= ret.getNumOperands())
+        return;
+      def = demand(ret.getOperand(k), body);
+      // An array result is the array its body built, not the placeholder.
+      if (def && mlir::isa<ArrayType>(rt))
+        def = body.arrays.lookup(ret.getOperand(k));
     });
     Value pre = argsInRange(entry, args);
     for (auto r : entry.getOps<contract::RequiresOp>()) {
@@ -4916,6 +4949,15 @@ class Encoder {
                 (isPureFunction(calleeOf(call)) &&
                  !steppedOldCall(call, v, d)))) {
       result = demandSpecCall(call, mlir::cast<mlir::OpResult>(v).getResultNumber(), d);
+      // A fixed array returned by a spec function (ADR 0088, section 5):
+      // the call's term is the array, which indexing and later calls find
+      // among the arrays; the value is a placeholder, as for any buffer.
+      if (auto at = mlir::dyn_cast<ArrayType>(v.getType());
+          result && at && mlir::isa<mlir::smt::ArrayType>(result.getType())) {
+        d.arrays[v] = result;
+        d.lengths[v] = bv(static_cast<int64_t>(at.getLength()));
+        result = bv(0);
+      }
     } else {
       llvm::SmallVector<Value> operands;
       for (Value o : op->getOperands()) operands.push_back(demand(o, d));

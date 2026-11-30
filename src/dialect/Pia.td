@@ -593,6 +593,19 @@ def Pia_ConstArrayOp : Pia_Op<"const_array", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Pia_ArrayOfOp : Pia_Op<"array_of", [Pure]> {
+  let summary = "a specification's array of computed elements";
+  let description = [{
+    `[a.[i] + 1 for i < 4]` in a specification (ADR 0088, section 5): the
+    array whose element i is the i-th operand. Only specifications make
+    one, so codegen never sees it; the verifier stores each element into
+    an array of zeros.
+  }];
+  let arguments = (ins Variadic<AnyType>:$elements);
+  let results = (outs Pia_ArrayType:$result);
+  let assemblyFormat = "$elements attr-dict `:` type($elements) `->` type($result)";
+}
+
 def Pia_EmbedOp : Pia_Op<"embed", [Pure]> {
   let summary = "a fixed read-only byte slice backed by an embedded binary blob";
   let description = [{

@@ -1,0 +1,12 @@
+(* `[e for i < n]` is for specifications, and takes its type, and so its
+   length, from the context (ADR 0088, section 5).
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+
+(* CHECK: array_for_errors.pia:[[@LINE+2]]:40: error: '[e for i < n]' builds an array in a specification only: a spec function, a contract or a lemma
+*)
+let doubled (a : [u8; 4]) : [u16; 4] = [a.[i] * 2 for i < 4]
+
+(* CHECK: array_for_errors.pia:[[@LINE+2]]:62: error: the length of '[e for i < n]' must be the array's, 4, as a literal or a value parameter
+*)
+let spec short (a : [u8; 4]) : [u16; 4] = [a.[i] * 2 for i < 3]

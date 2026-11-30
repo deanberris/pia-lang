@@ -3100,6 +3100,8 @@ class Gen {
                                        mlir::StringAttr());
         return TV{op.getResult(), arr};
       }
+      case NodeKind::ArrayFor:
+        return genArrayFor(n, expected);
       case NodeKind::RecordLit:
         return genRecordLit(n, expected);
       case NodeKind::Field:
@@ -10735,6 +10737,70 @@ class Gen {
     }
   }
 
+  // `[e for i < n]` (ADR 0088, section 5): in a specification, the array
+  // of the expected type whose element i is e, for each i below n, which
+  // is its length. It is the array literal of its n elements, with each
+  // `i` a literal, so the prover sees each element's value directly.
+  R genArrayFor(const Node &n, Type expected) {
+    if (!contract_ && !ghost_)
+      return fail(n, "'[e for i < n]' builds an array in a specification "
+                     "only: a spec function, a contract or a lemma");
+    auto arr = mlir::dyn_cast_or_null<ArrayType>(expected);
+    if (!arr)
+      return fail(n, "'[e for " + n.text +
+                         " < n]' needs its type from the "
+                         "context, as in 'let spec f (a : [u8; 4]) : [u8; 4] = "
+                         "[a.[i] + 1 for i < 4]'");
+    uint64_t length = arr.getLength();
+    R bound = genExpr(*n.kids[1], types_.usize());
+    if (!bound)
+      return bound;
+    auto c = bound->value.getDefiningOp<ConstantOp>();
+    if (!c || c.getValue() != length)
+      return fail(*n.kids[1], "the length of '[e for " + n.text +
+                                  " < n]' must be the "
+                                  "array's, " +
+                                  std::to_string(length) +
+                                  ", as a literal or a value parameter");
+    if (length > 1024)
+      return fail(n, "'[e for " + n.text +
+                         " < n]' takes at most 1024 "
+                         "elements for now");
+    auto list = syntax::makeNode(NodeKind::ListLit, n.loc);
+    std::function<void(Node &, uint64_t)> index = [&](Node &e, uint64_t i) {
+      // The resolver does not know the index binds, so it may have marked
+      // it a top-level name; no shadowing means it cannot be one.
+      if (e.kind == NodeKind::Name && e.text == n.text &&
+          (e.flags.empty() || e.flags == "toplevel")) {
+        e.kind = NodeKind::IntLit;
+        e.text = std::to_string(i);
+        e.kids.clear();
+        return;
+      }
+      for (syntax::NodePtr &k : e.kids)
+        index(*k, i);
+    };
+    for (uint64_t i = 0; i < length; ++i) {
+      syntax::NodePtr e = syntax::clone(*n.kids[0]);
+      index(*e, i);
+      list->add(std::move(e));
+    }
+    Type elem = arr.getElementType();
+    llvm::SmallVector<Value> elements;
+    for (const syntax::NodePtr &k : list->kids) {
+      R e = genExpr(*k, elem);
+      if (!e)
+        return e;
+      R c = coerce(*e, elem, *k);
+      if (!c)
+        return c;
+      elements.push_back(c->value);
+    }
+    generated_.push_back(std::move(list));
+    auto op = create<ArrayOfOp>(loc(n), arr, elements);
+    return TV{op.getResult(), arr};
+  }
+
   // `{ r = x; g = 0 }`: the record type comes from the context or, failing
   // that, from the one record whose fields are exactly these.
   R genRecordLit(const Node &n, Type expected) {
@@ -15132,6 +15198,9 @@ class Gen {
   std::vector<const Node *> triggers_;  // an axiom's @trigger attributes
   const Node *case_ = nullptr; // a generated test case's @case (ADR 0056)
   TheoryInfo theoryInfo_;  // models and their obligations (ADR 0036)
+  // Trees the generator wrote, such as the literal of `[e for i < n]`,
+  // which the ops it makes from them point into.
+  std::vector<syntax::NodePtr> generated_;
   RegionInfo regionInfo_;  // fields that borrow from a region (ADR 0042)
   bool trusted_ = false;   // the file is marked @trusted (ADR 0023)
   std::deque<std::string> pendingInstances_;  // generic instances to generate
