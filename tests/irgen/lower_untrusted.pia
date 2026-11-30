@@ -1,13 +1,37 @@
-(* A lowering is trusted in step 1 of ADR 0065, so only a file marked
-   @trusted may have one. This file is not.
-// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+(* Outside a file marked @trusted, a lowering must be proved to meet its
+   function's contract (ADR 0065, section 3): one piac has no meaning
+   for, or one with no contract to meet, would be a trusted item, and a
+   wrong one fails its refinement goal. This file is not @trusted.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
 *)
 
 let copy4 (a : [u8; 4]) (b : out mutable [u8; 4]) : unit
   @lower("memref.copy $a, $b : $a.type to $b.type")
-= for i in 0 .. 4 do b.[i] <- a.[i] done
+  ensures forall (k in 0 .. 4). b.[k] = a.[k]
+= for k in 0 .. 4 invariant forall (p in 0 .. k). b.[p] = a.[p] do
+    b.[k] <- a.[k]
+  done
+
+(* The MLIR copies b where the contract says a. *)
+let copyv (a : [i32; 4]) (b : [i32; 4]) (c : inout mutable [i32; 4]) : unit
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = [\"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: i32, %y: i32, %o: i32): linalg.yield %y : i32 }")
+  ensures forall (k in 0 .. 4). c.[k] = a.[k]
+= for k in 0 .. 4 invariant forall (p in 0 .. k). c.[p] = a.[p] do
+    c.[k] <- a.[k]
+  done
+
+(* Nothing to prove the lowering against. *)
+let addw (a : [i32; 4]) (b : [i32; 4]) (c : inout mutable [i32; 4]) : unit @overflow(wrap)
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = [\"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: i32, %y: i32, %o: i32): %s = arith.addi %x, %y : i32  linalg.yield %s : i32 }")
+= for k in 0 .. 4 do
+    c.[k] <- a.[k] + b.[k]
+  done
 
 (*
-// CHECK: lower_untrusted.pia:7:3: error: @lower is only allowed in a file marked '@trusted' for now: piac does not yet prove that the MLIR does what the body does, so the lowering is a trusted item (ADR 0065, step 1)
-// CHECK-NOT: error
+// CHECK: lower_untrusted.pia:9:3: failed: the lowering of 'copy4' meets its contract: it is proved, since only a file marked '@trusted' may have a trusted lowering [piac has no meaning for 'memref.copy' yet]
+// CHECK-NEXT: hint: lower it to ops piac has a meaning for, or mark the file '@trusted' to keep the lowering as a trusted item (ADR 0065)
+// CHECK: lower_untrusted.pia:17:3: failed: the lowering of 'copyv' meets its contract: the postcondition holds
+// CHECK: lower_untrusted.pia:25:3: failed: the lowering of 'addw' meets its contract: it is proved, since only a file marked '@trusted' may have a trusted lowering ['addw' has no 'ensures' to meet]
+// CHECK-NEXT: hint: give it an 'ensures', or mark the file '@trusted' to keep the lowering as a trusted item (ADR 0065)
+// CHECK: 3 failed
 *)
