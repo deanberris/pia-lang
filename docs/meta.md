@@ -90,7 +90,7 @@ There, types are values. A type's name, such as `u8` or `pixel`, denotes the typ
 | `type_args t` | a generic instance's type arguments, as a list (empty for any other type) |
 | `type_named s` | the type named `s`, as `Pia.Text.Json.Derive`'s `json_errors` names the error type a derive defined |
 | `eq ne lt gt le ge add sub mul div rem and or implies iff` | the core builtins that a `where` predicate's operators expand to |
-| `target_value s` | what the model of the target being compiled for gives the `Target` spec named `s`, such as `target_value "vector_bits"`: 128 on arm64, 256 on x86-64-v3 ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md), [ADR 0049](adr/0049-targets-are-theories.md)); only in types and constraints |
+| `target_value s` | what the model of the target being compiled for gives the `Target` spec named `s`, such as `target_value "vector_bits"`: 128 on arm64, 256 on x86-64-v3 ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md), [ADR 0049](adr/0049-targets-are-theories.md)); in a metaprogram, a type or a constraint of a program piac compiles or the REPL runs (there the target is the host), and an error in the language server, which has no target |
 
 `match` takes a type too, which reads better than a cascade of `if`s:
 
@@ -115,7 +115,7 @@ let meta small (t : type) : bool =
 - An arm's `requires` is not a guard: if a type reaches the arm and it does not hold, that is an error (or, during overload resolution, the candidate's reason). An arm's `ensures` is checked of the arm's value, `result`, when the arm is taken.
 - The same arm contracts work on a value `match` in ordinary code, where they are proof goals ([irgen.md](irgen.md#variants)).
 
-A type-level metaprogram that returns a `usize` gives a type its value argument, and one that returns a `bool` may constrain a generic type's arguments in its `where`. That constraint is checked where an instance of the type is formed, for the target being compiled for, and the prover never sees it. So the width of a block of native vector lanes depends on the target, and a block wider than the target's vectors is a type error where it is used:
+A type-level metaprogram that returns a `usize` gives a type its value argument, and one that returns a `bool` may constrain a generic type's arguments in its `where`. That constraint is checked where an instance of the type is formed, for the target being compiled for, and the prover never sees it. So the width of a block of native vector lanes depends on the target, and a block wider than the target's vectors is a type error where it is used. A metaprogram that writes code may read the target the same way while it expands, as `tiled_matmul_simd` sizes its tile by `target_value "vector_bits" / 32` ([tests/codegen/target_meta.pia](../tests/codegen/target_meta.pia)); what it writes is then code for that target only.
 
 <!-- untested: its result depends on the target; tests/verify/target_queries.pia proves it on arm64 and x86, and tests/irgen/target_query_errors.pia has the errors -->
 ```ocaml
