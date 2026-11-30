@@ -1765,6 +1765,8 @@ class Gen {
     R body = closureUnpacks_.count(sig.name)
                  ? genClosureUnpack(bodyNode, sig, entry)
              : closureStores_.count(sig.name) ? genClosureStore(bodyNode, entry)
+             : envReferences_.count(sig.name)
+                 ? genEnvReferenceCall(bodyNode, sig, entry)
              : box.kind != BoxOp::None ? genBoxOp(bodyNode, box, sig, entry)
              : isExtern ? genForeign(bodyNode, foreign, sig, entry)
              : isSpec   ? genContractExpr(bodyNode, sig.result)
@@ -15661,10 +15663,23 @@ class Gen {
       if (BindingPtr b = lookup(a.text)) {
         if (b->type == t)
           return genExpr(a, t);
+        if (mlir::isa<mlir::FunctionType>(b->type) && b->arrowType)
+          return genStoredAsBorrowed(a, b->value, b->name, *b->arrowType, rt,
+                                     arrow, what);
+        // `let h : mutable op = op succ`: a distinct arrow type's record.
+        if (std::optional<std::string> field = arrowField(b->type)) {
+          auto br = mlir::cast<RecordType>(b->type);
+          Value v =
+              create<FieldOp>(loc(a), br.getFieldTypes()[0], b->value, *field)
+                  .getResult();
+          return genStoredAsBorrowed(
+              a, v, br.getName().str() + "." + *field,
+              *types_.fieldArrow(br.getName().str(), *field), rt, arrow, what);
+        }
         return fail(a, what + " is a borrowed function reference: pass a "
-                              "function's name, a lambda, or a borrowed "
-                              "reference of the same arrow; passing a stored "
-                              "reference comes later (ADR 0071)");
+                              "function's name, a lambda, a function "
+                              "reference, or a borrowed reference of the "
+                              "same arrow (ADR 0071)");
       }
     const Node *fn = &a;
     // `op succ`, of the distinct arrow type, names the function too; it
@@ -15796,6 +15811,78 @@ class Gen {
           b_.getIntegerAttr(b_.getIntegerType(kWidth), llvm::APInt(kWidth, 0)));
     }
     return TV{create<RecordOp>(l, t, mlir::ValueRange{c, env}).getResult(), t};
+  }
+
+  // A stored function reference passed for a borrowed one: its address
+  // is the borrowed reference's second word, and its code an adapter with
+  // the borrowed arrow's contract that calls through the stored reference,
+  // whose own arrow's contract the adapter is checked against.
+  R genStoredAsBorrowed(const Node &a, Value ref, const std::string &name,
+                        const Node &arrowNode, RecordType rt,
+                        const Arrow &arrow, const std::string &what) {
+    if (contract_ || ghost_)
+      return fail(a, "a function reference is code, not part of a contract");
+    auto ft = mlir::cast<mlir::FunctionType>(ref.getType());
+    auto code = mlir::cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    auto spell = [&](llvm::ArrayRef<Type> in, llvm::ArrayRef<Type> out) {
+      std::string s;
+      for (Type t : in)
+        s += typeName(t) + " -> ";
+      return s + (out.empty() ? "unit" : typeName(out[0]));
+    };
+    if (code.getInputs().drop_front() != ft.getInputs() ||
+        code.getResults() != ft.getResults())
+      return fail(
+          a, "'" + a.text + "' is a function reference of type '" +
+                 spell(ft.getInputs(), ft.getResults()) + "', but " + what +
+                 " takes '" +
+                 spell(code.getInputs().drop_front(), code.getResults()) + "'");
+    std::optional<std::string> proxy =
+        referenceProxy(name, arrowOf(arrowNode), ft, arrowNode);
+    if (!proxy)
+      return std::nullopt;
+    syntax::SourceLoc at = a.loc;
+    std::string symbol = *proxy + "$" + rt.getName().str();
+    if (!sigs_.count(symbol)) {
+      // The body is made by genEnvReferenceCall; the arguments' names go
+      // nowhere.
+      auto body = syntax::makeNode(NodeKind::Unit, at);
+      auto names = syntax::makeNode(NodeKind::Apply, at);
+      std::optional<std::string> adapter =
+          arrowFunction(symbol, arrow, std::move(body), "", Type(), true, at,
+                        false, names.get());
+      if (!adapter)
+        return std::nullopt;
+      envReferences_[symbol] = {*proxy, ft};
+    }
+    Location l = loc(a);
+    Value c = create<mlir::func::ConstantOp>(
+        l, code, mlir::FlatSymbolRefAttr::get(&ctx_, symbol));
+    Value env = create<ReferenceEnvOp>(l, rt.getFieldTypes()[1], ref);
+    return TV{create<RecordOp>(l, rt, mlir::ValueRange{c, env}).getResult(),
+              rt};
+  }
+
+  // The body of that adapter: the call through the stored reference.
+  R genEnvReferenceCall(const Node &body, const sema::FuncSig &sig,
+                        Block *entry) {
+    auto &[proxy, ft] = envReferences_.at(sig.name);
+    Location l = loc(body);
+    Value ref = create<EnvReferenceOp>(l, ft, entry->getArgument(0));
+    syntax::SourceLoc at = body.loc;
+    auto call = syntax::makeNode(NodeKind::Apply, at);
+    call->add(syntax::makeNode(NodeKind::Name, at, proxy));
+    Node *self =
+        call->add(syntax::makeNode(NodeKind::Name, at, "pia$reference"));
+    referenceSelf_.insert(self);
+    std::vector<const Node *> all{self};
+    for (size_t i = 1; i < sig.params.size(); ++i)
+      all.push_back(
+          call->add(syntax::makeNode(NodeKind::Name, at, sig.params[i].name)));
+    std::vector<std::optional<TV>> early(all.size());
+    early[0] = TV{ref, ft};
+    const Node &n = *keep(std::move(call));
+    return genCall(n, sigs_.at(proxy), all, &early);
   }
 
   // The function that reads a closure of `closureType` at an address,
@@ -16264,6 +16351,10 @@ class Gen {
   // The functions whose body reads a closure at an address, for borrowed
   // references (ADR 0071, section 4).
   std::set<std::string> closureUnpacks_, closureStores_;
+  // The adapters that call through a stored reference passed for a
+  // borrowed one: the stored reference's proxy and function type.
+  std::map<std::string, std::pair<std::string, mlir::FunctionType>>
+      envReferences_;
   // The lambdas passed for borrowed references in the call being made
   // that write what they capture: the closure's address, its type, the
   // function that reads it, and the variables it writes.

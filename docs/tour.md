@@ -1095,7 +1095,23 @@ let counted (y : u8) : u32 =
   n
 ```
 
-A stored reference passed for a borrowed one comes later.
+A stored reference may be passed for a borrowed one of the same function type. Its address is the second word, and it is checked against the borrowed arrow where it is passed, so its own arrow's contract must give that one's:
+
+```ocaml
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+
+let call_op (f : borrowed op) (y : u8) : u8
+  requires y < 100 ensures result > y
+= f y
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+let add2 (x : u8) : u8 requires x < 200 ensures result = x + 2 = (x + 2)
+
+let chosen (y : u8) (pick : bool) : u8 requires y < 100 ensures result > y =
+  let h : mutable op = op succ in
+  (if pick then h <- op add2);
+  call_op h y
+```
 
 A stored reference takes integers, bools, floats and fixed arrays of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None` ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator. Copies of a mutable reference into a local, and references whose parameters are slices, come later.
 

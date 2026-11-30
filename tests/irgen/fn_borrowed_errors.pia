@@ -1,6 +1,6 @@
 (* Borrowed function references (ADR 0071, section 4) that are not built
-   yet, or not allowed: a stored reference passed for a borrowed one, and
-   a call in a contract.
+   yet, or not allowed: a stored reference of another function type
+   passed for a borrowed one, and a call in a contract.
 // RUN: not piac --verify %s 2>&1 | FileCheck %s
 *)
 
@@ -9,11 +9,13 @@ let op = type (x : u8) -> u8 requires x < 200 ensures result > x
 let call_op (f : borrowed op) (y : u8) : u8 requires y < 100 ensures result > y =
   f y
 
-(* CHECK: fn_borrowed_errors.pia:[[@LINE+4]]:11: error: 'f' of 'call_op' is a borrowed function reference: pass a function's name, a lambda, or a borrowed reference of the same arrow; passing a stored reference comes later (ADR 0071)
+let call_wide (f : borrowed (u16 -> u8)) (y : u16) : u8 = f y
+
+(* CHECK: fn_borrowed_errors.pia:[[@LINE+4]]:13: error: 'h' is a function reference of type 'u8 -> u8', but 'f' of 'call_wide' takes 'u16 -> u8'
 *)
-let stored (y : u8) : u8 requires y < 100 =
-  let h : mutable op = op succ in
-  call_op h y
+let wrong_type (y : u16) : u8 =
+  let h : mutable (u8 -> u8) = succ in
+  call_wide h y
 
 (* CHECK: fn_borrowed_errors.pia:[[@LINE+3]]:20: error: a call through a borrowed function reference is code, not part of a contract
 *)

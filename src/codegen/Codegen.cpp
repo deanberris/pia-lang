@@ -1396,6 +1396,41 @@ struct ClosureEnvLowering : mlir::OpConversionPattern<ClosureEnvOp> {
   }
 };
 
+// A stored function reference as a borrowed reference's second word,
+// and back (ADR 0071, section 4): its address.
+struct ReferenceEnvLowering : mlir::OpConversionPattern<ReferenceEnvOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ReferenceEnvOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value v = make<mlir::UnrealizedConversionCastOp>(rw, op.getLoc(), ptr,
+                                                     adaptor.getReference())
+                  .getResult(0);
+    rw.replaceOp(
+        op, make<mlir::LLVM::PtrToIntOp>(rw, op.getLoc(), rw.getI64Type(), v));
+    return mlir::success();
+  }
+};
+
+struct EnvReferenceLowering : mlir::OpConversionPattern<EnvReferenceOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(EnvReferenceOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Type want = getTypeConverter()->convertType(op.getType());
+    if (!want || !mlir::isa<mlir::FunctionType>(want))
+      return mlir::failure();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    Value v =
+        make<mlir::LLVM::IntToPtrOp>(rw, op.getLoc(), ptr, adaptor.getEnv());
+    rw.replaceOp(
+        op, make<mlir::UnrealizedConversionCastOp>(rw, op.getLoc(), want, v)
+                .getResult(0));
+    return mlir::success();
+  }
+};
+
 // A closure stored back where `pia.closure_env` put it, after a lambda
 // that writes what it captures.
 struct ClosureStoreLowering : mlir::OpConversionPattern<ClosureStoreOp> {
@@ -3357,24 +3392,25 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       [&](mlir::Operation *op) { return types.isLegal(op); });
 
   mlir::RewritePatternSet patterns(ctx);
-  patterns.add<
-      ConstantLowering, ArithLowering<AddOp, Arith::Add>,
-      ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
-      ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
-      ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
-      ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
-      ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>, BitLowering<CtzOp>,
-      BitLowering<PopcountOp>, BitLowering<BSwapOp>, RotateLowering<RotlOp>,
-      RotateLowering<RotrOp>, ConvertLowering, CmpLowering, ToIndexLowering,
-      FromIndexLowering, LenLowering, LoadLowering, StoreLowering,
-      SliceLowering, EmptyLowering, ErasedLowering, RegionLowering,
-      CopyLowering, ViewLowering, AtAddressLowering, AddressLowering,
-      AbortLowering, ConstArrayLowering, EmbedLowering, ForeignLowering,
-      RecMakeLowering, RecTagLowering, RecPayloadLowering,
-      FunctionConstantLowering, CallIndirectLowering, ClosureEnvLowering,
-      ClosureUnpackLowering, ClosureStoreLowering, BoxPackLowering,
-      BoxCallLowering, BoxDropLowering, BoxHoldsLowering, BoxUnpackLowering,
-      BoxEmptyLowering, BoxGiveLowering>(types, ctx);
+  patterns
+      .add<ConstantLowering, ArithLowering<AddOp, Arith::Add>,
+           ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
+           ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
+           ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
+           ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
+           ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>,
+           BitLowering<CtzOp>, BitLowering<PopcountOp>, BitLowering<BSwapOp>,
+           RotateLowering<RotlOp>, RotateLowering<RotrOp>, ConvertLowering,
+           CmpLowering, ToIndexLowering, FromIndexLowering, LenLowering,
+           LoadLowering, StoreLowering, SliceLowering, EmptyLowering,
+           ErasedLowering, RegionLowering, CopyLowering, ViewLowering,
+           AtAddressLowering, AddressLowering, AbortLowering,
+           ConstArrayLowering, EmbedLowering, ForeignLowering, RecMakeLowering,
+           RecTagLowering, RecPayloadLowering, FunctionConstantLowering,
+           CallIndirectLowering, ClosureEnvLowering, ClosureUnpackLowering,
+           ClosureStoreLowering, ReferenceEnvLowering, EnvReferenceLowering,
+           BoxPackLowering, BoxCallLowering, BoxDropLowering, BoxHoldsLowering,
+           BoxUnpackLowering, BoxEmptyLowering, BoxGiveLowering>(types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,

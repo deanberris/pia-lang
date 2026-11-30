@@ -744,6 +744,35 @@ def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack"> {
   }];
 }
 
+def Pia_ReferenceEnvOp : Pia_Op<"reference_env"> {
+  let summary = "a stored function reference as a borrowed one's word";
+  let description = [{
+    A stored function reference passed for a borrowed one (ADR 0071,
+    section 4): the operand is the reference, the result its address as
+    the borrowed reference's second word, which `pia.env_reference` turns
+    back into the reference. The verifier knows nothing of the result.
+  }];
+  let arguments = (ins AnyType:$reference);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    `(` $reference `)` attr-dict `:` functional-type($reference, $result)
+  }];
+}
+
+def Pia_EnvReferenceOp : Pia_Op<"env_reference"> {
+  let summary = "the stored function reference `reference_env` gave";
+  let description = [{
+    In the code of a borrowed reference made from a stored one: the
+    operand is the word `pia.reference_env` made, the result the stored
+    reference, which the code calls through.
+  }];
+  let arguments = (ins AnyType:$env);
+  let results = (outs AnyType:$reference);
+  let assemblyFormat = [{
+    `(` $env `)` attr-dict `:` functional-type($env, $reference)
+  }];
+}
+
 def Pia_ClosureStoreOp : Pia_Op<"closure_store"> {
   let summary = "a closure stored back at an address `closure_env` gave";
   let description = [{
