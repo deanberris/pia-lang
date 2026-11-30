@@ -1,0 +1,59 @@
+(* An array built from its elements in a specification (ADR 0088, section
+   5): `[e for i < n]` is the array whose element i is e, for each i below
+   n, its length. A spec function can return one, so a theory's model can
+   give a sort of fixed arrays an operation that builds a new array, as the
+   generated lane theory below does: its model is proved to meet the axiom
+   for each instance the program builds, with nothing trusted.
+// RUN: piac --verify --no-lint --trust-report %s | FileCheck %s
+*)
+
+let spec incremented (a : [u8; 4]) : [u16; 4] = [a.[i] + 1 for i < 4]
+
+let lemma last_incremented (a : [u8; 4]) : unit
+  ensures (incremented a).[3] = a.[3] + 1
+= ()
+
+(* The elements are what the comprehension says, and no others. *)
+let lemma every_incremented (a : [u8; 4]) (j : usize) : unit
+  requires j < 4
+  ensures (incremented a).[j] = a.[j] + 1
+= ()
+
+(* A theory of lanes whose model is fixed arrays: `plus` builds the
+   saturated sum of two vectors, lane by lane. *)
+let meta lanes (t : expr) (k : int) : list =
+  let a = "a#lanes" in
+  let b = "b#lanes" in
+  let v = "v#lanes" in
+  let i = "i#lanes" in
+  [ `( let theory L = sig
+         let sort vec
+         let spec lane : (v : vec) -> (i : usize) -> $t
+         let spec plus : (a : vec) -> (b : vec) -> vec
+         let axiom lane_plus ($a : vec) ($b : vec) ($i : usize)
+           requires $i < $k
+           ensures lane (plus $a $b) $i =
+             (if lane $a $i <= 255 - lane $b $i then lane $a $i + lane $b $i
+              else 255)
+       end )
+  ; `( let model arrays : L = struct
+         let sort vec = [$t; $k]
+         let spec lane ($v : [$t; $k]) ($i : usize) : $t =
+           if $i < $k then $v.[$i] else 0
+         let spec plus ($a : [$t; $k]) ($b : [$t; $k]) : [$t; $k] =
+           [$a.[j] +| $b.[j] for j < $k]
+       end ) ]
+
+let theory U4 = lanes u8 4
+
+(* Proved from the axiom alone: the model is sealed. *)
+let lemma saturates (a : U4.vec) (b : U4.vec) : unit
+  requires U4.lane a 1 = 200 && U4.lane b 1 = 100
+  ensures U4.lane (U4.plus a b) 1 = 255
+= ()
+
+(*
+// CHECK: 0 trusted items
+// CHECK: proved: the model 'arrays<u8, 4>' meets the axiom 'lanes<u8, 4>.lane_plus'
+// CHECK: 0 failed, 0 skipped
+*)

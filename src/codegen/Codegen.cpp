@@ -1221,6 +1221,10 @@ mlir::LLVM::GlobalOp boxDescriptor(OpBuilder &b, mlir::ModuleOp module,
                                     mlir::Attribute());
 }
 
+// The drop entry of a descriptor whose type has no drop, and of the empty
+// box's control block: it does nothing. addBoxEntries defines it.
+constexpr llvm::StringLiteral kBoxNoDrop = "pia$box$nodrop";
+
 // The concept's empty control block `sym`, defined here once per module
 // and link-once across a program: size 0, alignment 1, no drop and null
 // entries, since nothing calls through an empty box. A `holds` lowered
@@ -1251,6 +1255,11 @@ void emptyBlock(mlir::ConversionPatternRewriter &rw, mlir::ModuleOp module,
       make<mlir::LLVM::ConstantOp>(rw, loc, i64, rw.getI64IntegerAttr(1));
   v = make<mlir::LLVM::InsertValueOp>(rw, loc, v, one,
                                       llvm::ArrayRef<int64_t>{1});
+  // Dropping an empty box does nothing, through the same entry as a full
+  // one's.
+  Value none = make<mlir::LLVM::AddressOfOp>(rw, loc, ptr, kBoxNoDrop);
+  v = make<mlir::LLVM::InsertValueOp>(rw, loc, v, none,
+                                      llvm::ArrayRef<int64_t>{2});
   make<mlir::LLVM::ReturnOp>(rw, loc, v);
 }
 
@@ -1301,6 +1310,8 @@ struct BoxPackLowering : mlir::OpConversionPattern<BoxPackOp> {
         entries.push_back(ptr);
       g.setGlobalType(mlir::LLVM::LLVMStructType::getLiteral(ctx, entries));
       g->setAttr("pia.box_thunks", op.getThunks());
+      if (auto drop = op.getDropAttr())
+        g->setAttr("pia.box_drop", drop);
       g->setAttr("pia.box_leaves", rw.getTypeArrayAttr(leaves));
       g->setAttr("pia.box_offsets", rw.getDenseI64ArrayAttr(offsets));
       g->setAttr("pia.box_size", rw.getI64IntegerAttr(size));
@@ -1377,6 +1388,36 @@ struct BoxCallLowering : mlir::OpConversionPattern<BoxCallOp> {
       rw.eraseOp(op);
     else
       rw.replaceOp(op, call.getResult());
+    return mlir::success();
+  }
+};
+
+// `pia.box_drop`: the descriptor's drop entry, the third word, called
+// with the object's address. It drops the object; for a type with no drop,
+// and for the empty box, it does nothing.
+struct BoxDropLowering : mlir::OpConversionPattern<BoxDropOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(BoxDropOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    Location loc = op.getLoc();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    mlir::ValueRange box = adaptor.getBox();
+    int64_t words = static_cast<int64_t>(box.size());
+    if (words < 2 || box.front().getType() != rw.getI64Type())
+      return mlir::failure();
+    Value slot = boxSlot(rw, loc, words);
+    for (int64_t w = 0; w < words; ++w)
+      make<mlir::LLVM::StoreOp>(rw, loc, box[w],
+                                bytesAfter(rw, loc, slot, w * 8));
+    Value desc = make<mlir::LLVM::LoadOp>(rw, loc, ptr, slot);
+    Value fn =
+        make<mlir::LLVM::LoadOp>(rw, loc, ptr, bytesAfter(rw, loc, desc, 16));
+    auto fnType = mlir::LLVM::LLVMFunctionType::get(
+        mlir::LLVM::LLVMVoidType::get(rw.getContext()), {ptr});
+    make<mlir::LLVM::CallOp>(
+        rw, loc, fnType, mlir::ValueRange{fn, bytesAfter(rw, loc, slot, 8)});
+    rw.eraseOp(op);
     return mlir::success();
   }
 };
@@ -2553,13 +2594,38 @@ static LogicalResult addBoxEntries(mlir::ModuleOp module) {
   for (auto g : module.getOps<mlir::LLVM::GlobalOp>())
     if (g->hasAttr("pia.box_thunks"))
       descriptors.push_back(g);
+  // The drop entry that does nothing, wherever a box is.
+  bool boxes = !descriptors.empty();
+  module.walk([&](mlir::Operation *op) {
+    if (mlir::isa<BoxEmptyOp, BoxHoldsOp, BoxDropOp>(op))
+      boxes = true;
+  });
+  // An LLVM function from the start, so that the empty control blocks,
+  // made during the conversion, can name it; one across a program, like
+  // them.
+  if (boxes && !module.lookupSymbol(kBoxNoDrop)) {
+    b.setInsertionPointToEnd(module.getBody());
+    auto fnType = mlir::LLVM::LLVMFunctionType::get(
+        mlir::LLVM::LLVMVoidType::get(module.getContext()), {ptr});
+    auto none =
+        make<mlir::LLVM::LLVMFuncOp>(b, module.getLoc(), kBoxNoDrop, fnType,
+                                     mlir::LLVM::Linkage::LinkonceODR);
+    b.setInsertionPointToStart(none.addEntryBlock(b));
+    make<mlir::LLVM::ReturnOp>(b, module.getLoc(), mlir::ValueRange{});
+  }
   for (mlir::LLVM::GlobalOp g : descriptors) {
     auto thunks = g->getAttrOfType<mlir::ArrayAttr>("pia.box_thunks");
     auto leaves = g->getAttrOfType<mlir::ArrayAttr>("pia.box_leaves");
     auto offsets = g->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.box_offsets");
     Location loc = g.getLoc();
-    for (auto [k, t] : llvm::enumerate(thunks)) {
-      llvm::StringRef name = mlir::cast<mlir::StringAttr>(t).getValue();
+    // The requirements' entries, numbered from 0, then the drop's.
+    llvm::SmallVector<std::pair<std::string, llvm::StringRef>> entries;
+    for (auto [k, t] : llvm::enumerate(thunks))
+      entries.emplace_back(std::to_string(k),
+                           mlir::cast<mlir::StringAttr>(t).getValue());
+    if (auto drop = g->getAttrOfType<mlir::StringAttr>("pia.box_drop"))
+      entries.emplace_back("drop", drop.getValue());
+    for (auto [k, name] : entries) {
       auto thunk = module.lookupSymbol<mlir::func::FuncOp>(name);
       if (!thunk)
         return g.emitError() << "the box's thunk '" << name << "' is missing";
@@ -2576,9 +2642,9 @@ static LogicalResult addBoxEntries(mlir::ModuleOp module) {
       for (Type a : ft.getInputs().drop_front(n))
         inputs.push_back(a);
       b.setInsertionPointToEnd(module.getBody());
-      auto entry = make<mlir::func::FuncOp>(
-          b, loc, (g.getSymName() + "$" + llvm::Twine(k)).str(),
-          b.getFunctionType(inputs, ft.getResults()));
+      auto entry =
+          make<mlir::func::FuncOp>(b, loc, (g.getSymName() + "$" + k).str(),
+                                   b.getFunctionType(inputs, ft.getResults()));
       entry.setPrivate();
       mlir::Block *body = entry.addEntryBlock();
       b.setInsertionPointToStart(body);
@@ -2597,7 +2663,7 @@ static LogicalResult addBoxEntries(mlir::ModuleOp module) {
 }
 
 // Defines each box descriptor once its entries are LLVM functions: the
-// object's size and alignment, its drop (none yet), and the entries.
+// object's size and alignment, its drop, and the entries.
 static void defineBoxDescriptors(mlir::ModuleOp module) {
   mlir::MLIRContext *ctx = module.getContext();
   OpBuilder b(ctx);
@@ -2621,9 +2687,12 @@ static void defineBoxDescriptors(mlir::ModuleOp module) {
                                         llvm::ArrayRef<int64_t>{0});
     v = make<mlir::LLVM::InsertValueOp>(b, loc, v, word("pia.box_align"),
                                         llvm::ArrayRef<int64_t>{1});
-    v = make<mlir::LLVM::InsertValueOp>(b, loc, v,
-                                        make<mlir::LLVM::ZeroOp>(b, loc, ptr),
-                                        llvm::ArrayRef<int64_t>{2});
+    std::string drop = g->hasAttr("pia.box_drop")
+                           ? (g.getSymName() + "$drop").str()
+                           : kBoxNoDrop.str();
+    v = make<mlir::LLVM::InsertValueOp>(
+        b, loc, v, make<mlir::LLVM::AddressOfOp>(b, loc, ptr, drop),
+        llvm::ArrayRef<int64_t>{2});
     for (size_t k = 0; k < thunks.size(); ++k) {
       Value f = make<mlir::LLVM::AddressOfOp>(
           b, loc, ptr, (g.getSymName() + "$" + llvm::Twine(k)).str());
@@ -2636,7 +2705,7 @@ static void defineBoxDescriptors(mlir::ModuleOp module) {
     g.setLinkage(mlir::LLVM::Linkage::LinkonceODR);
     for (llvm::StringRef a :
          {"pia.box_thunks", "pia.box_leaves", "pia.box_offsets", "pia.box_size",
-          "pia.box_align"})
+          "pia.box_align", "pia.box_drop"})
       g->removeAttr(a);
   }
 }
@@ -2868,23 +2937,23 @@ LogicalResult lowerToCore(mlir::ModuleOp module) {
       [&](mlir::Operation *op) { return types.isLegal(op); });
 
   mlir::RewritePatternSet patterns(ctx);
-  patterns
-      .add<ConstantLowering, ArithLowering<AddOp, Arith::Add>,
-           ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
-           ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
-           ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
-           ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
-           ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>,
-           BitLowering<CtzOp>, BitLowering<PopcountOp>, BitLowering<BSwapOp>,
-           RotateLowering<RotlOp>, RotateLowering<RotrOp>, ConvertLowering,
-           CmpLowering, ToIndexLowering, FromIndexLowering, LenLowering,
-           LoadLowering, StoreLowering, SliceLowering, EmptyLowering,
-           ErasedLowering, RegionLowering, CopyLowering, ViewLowering,
-           AtAddressLowering, AddressLowering, AbortLowering,
-           ConstArrayLowering, EmbedLowering, ForeignLowering, RecMakeLowering,
-           RecTagLowering, RecPayloadLowering, FunctionConstantLowering,
-           CallIndirectLowering, BoxPackLowering, BoxCallLowering,
-           BoxHoldsLowering, BoxUnpackLowering, BoxEmptyLowering>(types, ctx);
+  patterns.add<
+      ConstantLowering, ArithLowering<AddOp, Arith::Add>,
+      ArithLowering<SubOp, Arith::Sub>, ArithLowering<MulOp, Arith::Mul>,
+      ArithLowering<DivOp, Arith::Div>, ArithLowering<RemOp, Arith::Rem>,
+      ArithLowering<BAndOp, Arith::BAnd>, ArithLowering<BOrOp, Arith::BOr>,
+      ArithLowering<BXorOp, Arith::BXor>, ArithLowering<ShlOp, Arith::Shl>,
+      ArithLowering<ShrOp, Arith::Shr>, BitLowering<ClzOp>, BitLowering<CtzOp>,
+      BitLowering<PopcountOp>, BitLowering<BSwapOp>, RotateLowering<RotlOp>,
+      RotateLowering<RotrOp>, ConvertLowering, CmpLowering, ToIndexLowering,
+      FromIndexLowering, LenLowering, LoadLowering, StoreLowering,
+      SliceLowering, EmptyLowering, ErasedLowering, RegionLowering,
+      CopyLowering, ViewLowering, AtAddressLowering, AddressLowering,
+      AbortLowering, ConstArrayLowering, EmbedLowering, ForeignLowering,
+      RecMakeLowering, RecTagLowering, RecPayloadLowering,
+      FunctionConstantLowering, CallIndirectLowering, BoxPackLowering,
+      BoxCallLowering, BoxDropLowering, BoxHoldsLowering, BoxUnpackLowering,
+      BoxEmptyLowering>(types, ctx);
   // Floats and integers (M11).
   patterns.add<IntToFloatLowering, FloatToIntLowering,
                BitcastLowering<ToBitsOp>, BitcastLowering<FromBitsOp>>(types,
