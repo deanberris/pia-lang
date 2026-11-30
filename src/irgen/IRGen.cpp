@@ -11559,7 +11559,16 @@ class Gen {
                  "no body stays '= extern \"symbol\"' (ADR 0065)");
       return false;
     }
-    if (!trusted_) {
+    // A generic function's definition comes into an importer with its
+    // @lower, which its own module, marked @trusted, already declared; its
+    // instances here are trusted items of this program's report too.
+    bool importedDefinition = false;
+    if (sig.item)
+      for (llvm::StringRef w :
+           llvm::split(llvm::StringRef(sig.item->flags), ' '))
+        if (w.starts_with("from:"))
+          importedDefinition = true;
+    if (!trusted_ && !importedDefinition) {
       fail(attr, "@lower is only allowed in a file marked '@trusted' for "
                  "now: piac does not yet prove that the MLIR does what the "
                  "body does, so the lowering is a trusted item (ADR 0065, "
