@@ -293,7 +293,10 @@ class Gen {
     // A spread placed on the GPU (ADR 0068, step 3) evaluates to
     // `result unit gpu_error`, the error set placement adds.
     usesGpu_ = placesOnGpu(program);
-    if (usesGpu_ && !definesItem(program, "gpu_error"))
+    // So does a program that only names the type, as an importer of a
+    // module that places a spread does through that module's interface.
+    if ((usesGpu_ || namesType(program, "gpu_error")) &&
+        !definesItem(program, "gpu_error"))
       prelude += "let gpu_error = type | Gpu_unavailable | Gpu_out_of_memory "
                  "| Gpu_fault | Gpu_timeout\n";
     if (!prelude.empty()) {
@@ -11736,7 +11739,16 @@ class Gen {
                  "no body stays '= extern \"symbol\"' (ADR 0065)");
       return false;
     }
-    if (!trusted_) {
+    // A generic function's definition comes into an importer with its
+    // @lower, which its own module, marked @trusted, already declared; its
+    // instances here are trusted items of this program's report too.
+    bool importedDefinition = false;
+    if (sig.item)
+      for (llvm::StringRef w :
+           llvm::split(llvm::StringRef(sig.item->flags), ' '))
+        if (w.starts_with("from:"))
+          importedDefinition = true;
+    if (!trusted_ && !importedDefinition) {
       fail(attr, "@lower is only allowed in a file marked '@trusted' for "
                  "now: piac does not yet prove that the MLIR does what the "
                  "body does, so the lowering is a trusted item (ADR 0065, "
@@ -14484,6 +14496,16 @@ class Gen {
     if (n.kind == NodeKind::Name && n.text == name) return true;
     for (const syntax::NodePtr &k : n.kids)
       if (mentions(*k, name)) return true;
+    return false;
+  }
+
+  // Whether a type named `name` is written somewhere in `n`.
+  static bool namesType(const Node &n, llvm::StringRef name) {
+    if (n.kind == NodeKind::TypeName && n.text == name)
+      return true;
+    for (const syntax::NodePtr &k : n.kids)
+      if (k && namesType(*k, name))
+        return true;
     return false;
   }
 

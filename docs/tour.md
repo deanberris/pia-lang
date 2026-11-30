@@ -167,6 +167,22 @@ The body may use `+`, `-`, `*`, negation, literals, parameters and `let ... in` 
 
 Strict IEEE keeps a float reduction in order, one addition after another, so it cannot use SIMD lanes, and never fuses `a * b + c` into one instruction. A function that wants either says so with `@fp` ([ADR 0012](adr/0012-floating-point-reassociation.md)): `@fp(reassoc)` lets codegen reorder its sums and products, which lets LLVM vectorise a reduction into several partial sums, and `@fp(contract)` lets it fuse a multiply and an add into one FMA, which rounds once. `@fp(reassoc, contract)` gives both. Nothing else of C's `-ffast-math` comes with it: NaNs, infinities, signed zeros and subnormals keep their IEEE meaning.
 
+Where auto-vectorisation is not enough, `Pia.Simd` fixes the shape: `simd t k` is `k` lanes of `t`, a record of an array whose `@lower` makes it a machine vector ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md)). Which widths exist depends on the target. `supports t k` asks the target's model, so `simd f32 8` is a type on x86-64-v3 and a type error on arm64, and `natural f32` is the lanes of one native vector. Each op has a contract over the lanes, a Pia body that is its specification, and a trusted lowering to MLIR `vector`, so a lane of `plus` rounds as the scalar `+` does and the prover sees it as one. Lanes are compared with `identical`, which is bit equality on floats:
+
+<!-- untested: needs Pia.Simd's interface artifact; tests/std/Inputs/simd_ops.pia proves these ops -->
+```ocaml
+import Pia.Simd.Vectors as V
+
+let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
+  requires len xs >= 4 && len ys >= 4
+= let x : V.simd f32 4 = V.load xs 0 in
+  let y : V.simd f32 4 = V.load ys 0 in
+  let s : V.simd f32 4 = V.splat a in
+  V.store ys 0 (V.fma s x y)
+```
+
+A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. Integer lanes have the lane ops for now, and their arithmetic, with Pia's overflow goals, comes later.
+
 ```ocaml
 let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
   requires len xs = len ys
@@ -600,6 +616,88 @@ let by_branch (x : u8) : u8
 ```
 
 Their `requires` clauses must be ordered, each overload's including every clause of a less specific one, so the most specific is always well defined. Between two generics that both fit, the one whose parameter types are an instance of the other's wins (`pair t t` over `pair a b`), and then the one whose constraints entail the other's: a `rank` for `Ord t` beats a `rank` for `Same t` when the type meets both, because `Ord` includes `Same`. Two concepts that require the same functions and state no laws entail each other, whatever their names, so two overloads that differ only by them are an error at the second.
+
+### Boxes over concepts
+
+A generic function is compiled once per type it is used with, so every call is direct. Sometimes the type is only known at run time: a list of shapes that holds squares and rectangles side by side, a widget tree, or an error that may be of any type. For those, a box can hold a value of any type that meets a concept. `box Shape` holds a square or a rectangle, and code that takes a `box Shape` calls `Shape`'s requirements through it, proved from `Shape`'s contracts alone ([ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)):
+
+```ocaml
+let oom = type | OutOfMemory
+let bump = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; used : usize }
+
+let alloc (t : type) (r : region) (m : inout mutable bump t r) (n : usize) : result (borrowed(r) out mutable [t]) oom
+  requires m.used <= len m.mem
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures (match result with
+           | Ok b -> len b = n
+           | Err _ -> true)
+= if n <= len m.mem - m.used then
+    (let start = m.used in
+     m.used <- start + n;
+     Ok m.mem.[start .. start + n])
+  else Err OutOfMemory
+
+let box = let (@unsized t : type) (r : region) => type { slot : borrowed(r) mutable [t]; state : int }
+
+let make (t : type) (r : region) (m : inout mutable bump t r) (v : t) : result (box t r) oom
+  requires m.used <= len m.mem
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures (match result with
+           | Ok b -> len b.slot = 1 && b.state = 1
+           | Err _ -> true)
+= let s = alloc m 1? in
+  s.[0] <- v;
+  Ok { slot = s; state = 1 }
+
+let meta Shape (t : type) : concept = sig
+  let area : (s : t) -> u32 ensures result <= 10000
+end
+
+let square = type { side : u8 }
+let area (s : square) : u32 @allow(range_ensures) ensures result <= 10000 =
+  if s.side <= 100 then s.side * s.side else 10000
+
+let rect = type { w : u8; h : u8 }
+let area (s : rect) : u32 @allow(range_ensures) ensures result <= 10000 =
+  if s.w <= 100 && s.h <= 100 then s.w * s.h else 10000
+
+let total (xs : [box Shape]) : u32 @allow(range_ensures)
+  requires len xs = 2
+  requires forall (i in 0 .. len xs). full xs.[i]
+  ensures result <= 20000
+= area xs.[0] + area xs.[1]
+
+let two (sq : borrowed mutable [square]) (rc : borrowed mutable [rect]) (xs : borrowed inout mutable [box Shape]) : result u32 oom
+  requires len sq = 1 && len rc = 1 && len xs = 2
+  requires forall (i in 0 .. len xs). unknown xs.[i]
+  ensures (match result with
+           | Ok _ -> forall (i in 0 .. len xs). full xs.[i]
+           | Err _ -> forall (i in 0 .. len xs). unknown xs.[i])
+= let ms : mutable bump square = { mem = sq; used = 0 } in
+  let mr : mutable bump rect = { mem = rc; used = 0 } in
+  let a = make ms { side = 3 }? in
+  let b = make mr { w = 2; h = 5 }? in
+  xs.[0] <- widen a;
+  xs.[1] <- widen b;
+  Ok (total xs)
+
+let maybe (x : box Shape) : u32
+  requires unknown x
+= if is_full x then area x else 0
+
+let side (x : box Shape) : u8
+  requires full x
+= let b : mutable box Shape = x in
+  match consume<square> b with
+  | Ok v -> v.side
+  | Err _ -> 0
+```
+
+A box's type parameter is `@unsized`, which lets it be a concept as well as a type. `make` fills a `box square` and a `box rect` from two bump allocators, so each allocation is visible and may fail, and `widen` turns each into a `box Shape`. `widen` is where the use check runs: the boxed type must meet `Shape`, contracts and laws included, so whatever a `box Shape` holds, `area`'s `ensures result <= 10000` is true of it, and `total`'s bound is proved through the boxes without knowing which types they hold. (Its `@allow(range_ensures)` keeps the bound in a contract, since a requirement whose result is a range type cannot be called through a box yet.)
+
+Every contract says what state each box is in: `requires full x` for a box that holds a value, `ensures full ...` for one a function fills, and `requires unknown x` when the caller cannot know. Each element of a slice is a box of its own, so a slice's states are stated per element, under `forall`. A call through a box needs it full, so `maybe`, which may be given an empty box, asks first with `is_full x`, a run-time test; called without that test, `area x` is a failed goal with a counterexample. `is<square> x` asks whether it holds a square. To get the value itself back, name its type: `consume<square> b` returns the square and leaves `b` empty, moved from, in the `Ok` arm, and gives `Err Mismatch` for any other type, leaving the box as it was. `take b d` moves the value into an empty `box square` `d` instead. A generic function constrained by a concept takes a box over that concept too, since `box Shape` meets `Shape` by forwarding each requirement.
+
+There is no vtable and no hidden allocation. In compiled code a `box Shape` is one cache line, 64 bytes on x86-64 and 128 on Apple silicon: the first word is the address of a descriptor for the boxed type, which holds its size, its alignment, its drop and one entry per requirement, and a small object sits inline in the rest of the line, while one too large for it lives in a block leased from an allocator, such as `Pia.Mem.Alloc`'s heap. A call through the box is one load and one indirect call, and where LLVM can see which type a box holds, as right after `widen`, the call is direct ([codegen](codegen.md)). A box over a concept is also how an error set stays closed while one case carries an error of any type, `Cxx of box Exception` ([stdlib](stdlib.md#errors-and-scope-cleanup)). `tests/verify/box_concept.pia` has more examples, among them calls that fail, and `tests/modules/box_across.pia` boxes values across modules.
 
 
 ## Control flow
@@ -1204,4 +1302,4 @@ let sediment_step (grid : borrowed in mutable tiled<cell, 256, 256, halo = 1>) :
   record_outflow grid (all_reduce add (map outflow_of grid))
 ```
 
-**More floats and SIMD vectors.** `f16`, `@finite` to prove no NaN or infinity appears, the other two ways to allow reassociation (a `fast f32` type and a tolerance in `ensures`, ADR 0012), and float kernels proved against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). `vec<T, k>` fixes a SIMD shape where auto-vectorisation is not enough. **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.
+**More floats and SIMD vectors.** `f16`, `@finite` to prove no NaN or infinity appears, the other two ways to allow reassociation (a `fast f32` type and a tolerance in `ensures`, ADR 0012), and float kernels proved against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.

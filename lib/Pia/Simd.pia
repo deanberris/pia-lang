@@ -1,0 +1,278 @@
+(* Pia.Simd: fixed-width SIMD vectors as a library type (ADR 0087).
+
+   `simd t k` is a record of `k` lanes of `t`, so every contract about it
+   is about `v.lanes.[i]`, and its `@lower` makes its values MLIR
+   `vector<k x t>` where an op's lowering splices them. Which widths
+   exist depends on the target: `supports t k` asks the model of the
+   target being compiled for (`target_value "vector_bits"`, 128 bits on
+   arm64 and 256 on x86-64-v3), so `simd f32 8` is a type on x86 and a
+   type error on arm64. `natural t` is the lanes of one native vector.
+
+   Each op has a contract, a Pia body over the lanes, which is its
+   specification and its code under `--lower=off`, and a trusted `@lower`
+   to `vector` and `arith`, listed by `--trust-report` until ADR 0065's
+   refinement goal knows the meaning of `vector` ops (ADR 0087, section 5).
+   Lanes are compared with `identical`, which is bit equality on floats,
+   so a NaN lane is identical to itself where `=` would say it is not.
+
+   Float lanes are strict IEEE: each lane is rounded once, as the scalar
+   op is, and `fma` is the one op that rounds once for a multiply and an
+   add. Its lanes are unknown to the prover (ADR 0012's licence), as a
+   licensed scalar operation's are. `sum` adds the lanes in order, lane 0
+   first. Integer lanes have the lane ops (`splat`, `lane`, `with_lane`,
+   `load`, `store`); their arithmetic, with Pia's overflow goals, comes
+   later. *)
+@trusted
+
+module Pia.Simd : Vectors
+
+interface Vectors = sig
+  let meta bits : usize
+  let meta vector_bits : usize
+  let meta natural : usize
+  let meta supports : bool
+  let meta Lane : concept
+  let meta Float : concept
+  let identical : (a : u8) -> (b : u8) -> bool
+    ensures result <==> a = b
+  let identical : (a : u16) -> (b : u16) -> bool
+    ensures result <==> a = b
+  let identical : (a : u32) -> (b : u32) -> bool
+    ensures result <==> a = b
+  let identical : (a : u64) -> (b : u64) -> bool
+    ensures result <==> a = b
+  let identical : (a : i8) -> (b : i8) -> bool
+    ensures result <==> a = b
+  let identical : (a : i16) -> (b : i16) -> bool
+    ensures result <==> a = b
+  let identical : (a : i32) -> (b : i32) -> bool
+    ensures result <==> a = b
+  let identical : (a : i64) -> (b : i64) -> bool
+    ensures result <==> a = b
+  let identical : (a : f32) -> (b : f32) -> bool
+    ensures result <==> to_bits a = to_bits b
+  let is_nan : (a : f32) -> bool
+    ensures result <==> (a = a) = false
+  let sign_bit : (a : f32) -> bool
+    ensures result <==> to_bits a >= 0x8000'0000
+  let identical : (a : f64) -> (b : f64) -> bool
+    ensures result <==> to_bits a = to_bits b
+  let is_nan : (a : f64) -> bool
+    ensures result <==> (a = a) = false
+  let sign_bit : (a : f64) -> bool
+    ensures result <==> to_bits a >= 0x8000'0000'0000'0000
+  let simd = let (t : type where Lane t) (k : usize) => type {
+    lanes : [t; k]
+  } where supports t k @lower("vector<$k x $t>", lanes)
+  let splat : (t : type where Lane t) -> (x : t) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] x
+  let lane : (t : type where Lane t) -> (v : simd t k) -> (i : usize) -> t
+    requires i < k
+    ensures identical result v.lanes.[i]
+  let with_lane : (t : type where Lane t) -> (v : simd t k) -> (i : usize) -> (x : t) -> simd t k
+    requires i < k
+    ensures identical result.lanes.[i] x
+    ensures forall (j in 0 .. k). j = i || identical result.lanes.[j] v.lanes.[j]
+  let load : (t : type where Lane t) -> (xs : [t]) -> (i : usize) -> simd t k
+    requires i <= len xs && k <= len xs - i
+    ensures forall (j in 0 .. k). identical result.lanes.[j] xs.[i + j]
+  let store : (t : type where Lane t) -> (xs : inout mutable [t]) -> (i : usize) -> (v : simd t k) -> unit
+    requires i <= len xs && k <= len xs - i
+    ensures forall (j in 0 .. k). identical xs.[i + j] v.lanes.[j]
+    ensures forall (j in 0 .. len xs). j < i || i + k <= j ==> identical xs.[j] (old (xs.[j]))
+  let plus : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] + b.lanes.[j])
+  let minus : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] - b.lanes.[j])
+  let times : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] * b.lanes.[j])
+  let over : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] / b.lanes.[j])
+  let fma : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> (c : simd t k) -> simd t k
+  let min : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+  let max : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
+  let sum : (t : type where Float t) -> (v : simd t k) -> t
+end
+
+(** The bits of one lane of `t`. *)
+let meta bits (t : type) : usize = 8 * size_of t
+
+(** The widest vector the target runs natively, in bits; `t` is only there
+    because a type-level metaprogram takes types. *)
+let meta vector_bits (t : type) : usize = target_value "vector_bits"
+
+(** The lanes of `t` in one native vector: 4 f32 lanes on arm64, 8 on x86. *)
+let meta natural (t : type) : usize = target_value "vector_bits" / bits t
+
+(** `k` lanes of `t` are a vector the target runs: a power of two, at most
+    the target's native width. *)
+let meta supports (t : type) (k : usize) : bool =
+  (k = 1 || k = 2 || k = 4 || k = 8 || k = 16 || k = 32 || k = 64) &&
+  k * bits t <= target_value "vector_bits"
+
+(** A lane type: integers and floats, compared bit for bit. *)
+let meta Lane (t : type) : concept = sig
+  let identical : (a : t) -> (b : t) -> bool
+end
+
+(** A float lane type, `f32` or `f64`. *)
+let meta Float (t : type) : concept = sig
+  include Lane t
+  let is_nan : (a : t) -> bool
+  let sign_bit : (a : t) -> bool
+end
+
+let identical (a : u8) (b : u8) : bool = a = b
+let identical (a : u16) (b : u16) : bool @allow(generic_candidate) = a = b
+let identical (a : u32) (b : u32) : bool @allow(generic_candidate) = a = b
+let identical (a : u64) (b : u64) : bool @allow(generic_candidate) = a = b
+let identical (a : i8) (b : i8) : bool @allow(generic_candidate) = a = b
+let identical (a : i16) (b : i16) : bool @allow(generic_candidate) = a = b
+let identical (a : i32) (b : i32) : bool @allow(generic_candidate) = a = b
+let identical (a : i64) (b : i64) : bool @allow(generic_candidate) = a = b
+let identical (a : f32) (b : f32) : bool @allow(generic_candidate) = to_bits a = to_bits b
+let is_nan (a : f32) : bool = (a = a) = false
+let sign_bit (a : f32) : bool = to_bits a >= 0x8000'0000
+let identical (a : f64) (b : f64) : bool @allow(generic_candidate) = to_bits a = to_bits b
+let is_nan (a : f64) : bool @allow(generic_candidate) = (a = a) = false
+let sign_bit (a : f64) : bool @allow(generic_candidate) = to_bits a >= 0x8000'0000'0000'0000
+
+(** `k` lanes of `t`, a `vector<k x t>` in machine code. *)
+let simd = let (t : type where Lane t) (k : usize) => type {
+  lanes : [t; k]
+} where supports t k @lower("vector<$k x $t>", lanes)
+
+(** Every lane is `x`. *)
+let splat (t : type where Lane t) (x : t) : simd t k
+  @lower("$result = vector.broadcast $x : $x.type to $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] x
+= let l : mutable [t; k] = zeros in
+  for i in 0 .. k invariant forall (j in 0 .. i). identical l.[j] x do
+    l.[i] <- x;
+    assert identical l.[i] x
+  done;
+  { lanes = l }
+
+(** Lane `i`. *)
+let lane (t : type where Lane t) (v : simd t k) (i : usize) : t
+  @lower("%i = arith.index_cast $i : $i.type to index\n$result = vector.extract $v[%i] : $result.type from $v.type")
+  requires i < k
+  ensures identical result v.lanes.[i]
+= v.lanes.[i]
+
+(** `v` with lane `i` set to `x`. *)
+let with_lane (t : type where Lane t) (v : simd t k) (i : usize) (x : t) : simd t k
+  @lower("%i = arith.index_cast $i : $i.type to index\n$result = vector.insert $x, $v[%i] : $x.type into $v.type")
+  requires i < k
+  ensures identical result.lanes.[i] x
+  ensures forall (j in 0 .. k). j = i || identical result.lanes.[j] v.lanes.[j]
+= let l : mutable [t; k] = v.lanes in
+  l.[i] <- x;
+  { lanes = l }
+
+(** `xs.[i .. i + k]` as a vector. *)
+let load (t : type where Lane t) (xs : [t]) (i : usize) : simd t k
+  @lower("%i = arith.index_cast $i : $i.type to index\n$result = vector.load $xs[%i] : $xs.type, $result.type")
+  requires i <= len xs && k <= len xs - i
+  ensures forall (j in 0 .. k). identical result.lanes.[j] xs.[i + j]
+= let l : mutable [t; k] = zeros in
+  for j in 0 .. k invariant forall (m in 0 .. j). identical l.[m] xs.[i + m] do
+    l.[j] <- xs.[i + j]
+  done;
+  { lanes = l }
+
+(** Writes `v` to `xs.[i .. i + k]`, and nothing else. *)
+let store (t : type where Lane t) (xs : inout mutable [t]) (i : usize) (v : simd t k) : unit
+  @lower("%i = arith.index_cast $i : $i.type to index\nvector.store $v, $xs[%i] : $xs.type, $v.type")
+  requires i <= len xs && k <= len xs - i
+  ensures forall (j in 0 .. k). identical xs.[i + j] v.lanes.[j]
+  ensures forall (j in 0 .. len xs). j < i || i + k <= j ==> identical xs.[j] (old (xs.[j]))
+= for j in 0 .. k
+    invariant len xs = old (len xs)
+    invariant forall (m in 0 .. j). identical xs.[i + m] v.lanes.[m]
+    invariant forall (m in 0 .. len xs). m < i || i + j <= m ==> identical xs.[m] (old (xs.[m]))
+  do xs.[i + j] <- v.lanes.[j] done
+
+(** Lane-wise `+`, each lane rounded once. *)
+let plus (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.addf $a, $b : $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] + b.lanes.[j])
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] + b.lanes.[j])
+  do l.[i] <- a.lanes.[i] + b.lanes.[i] done;
+  { lanes = l }
+
+(** Lane-wise `-`. *)
+let minus (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.subf $a, $b : $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] - b.lanes.[j])
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] - b.lanes.[j])
+  do l.[i] <- a.lanes.[i] - b.lanes.[i] done;
+  { lanes = l }
+
+(** Lane-wise `*`. *)
+let times (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.mulf $a, $b : $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] * b.lanes.[j])
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] * b.lanes.[j])
+  do l.[i] <- a.lanes.[i] * b.lanes.[i] done;
+  { lanes = l }
+
+(** Lane-wise `/`. *)
+let over (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.divf $a, $b : $result.type")
+  ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] / b.lanes.[j])
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k
+    invariant forall (j in 0 .. i). identical l.[j] (a.lanes.[j] / b.lanes.[j])
+  do l.[i] <- a.lanes.[i] / b.lanes.[i] done;
+  { lanes = l }
+
+(** Lane-wise `a * b + c`, rounded once: `math.fma`. The body is the same
+    multiply and add under ADR 0012's licence to contract them, so a lane
+    is unknown to the prover, as a licensed scalar operation's is. *)
+let fma (t : type where Float t) (a : simd t k) (b : simd t k) (c : simd t k) : simd t k
+  @fp(contract)
+  @lower("$result = math.fma $a, $b, $c : $result.type")
+= let l : mutable [t; k] = c.lanes in
+  for i in 0 .. k do l.[i] <- a.lanes.[i] * b.lanes.[i] + c.lanes.[i] done;
+  { lanes = l }
+
+(** The lane-wise IEEE 754-2019 minimum: a NaN lane gives NaN, and -0.0 is
+    below +0.0 (unlike C's `fmin`). *)
+let min (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.minimumf $a, $b : $result.type")
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k do
+    let x = a.lanes.[i] in
+    let y = b.lanes.[i] in
+    l.[i] <- if is_nan x then x else if is_nan y then y else if x < y then x
+             else if y < x then y else if sign_bit x then x else y
+  done;
+  { lanes = l }
+
+(** The lane-wise IEEE 754-2019 maximum. *)
+let max (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
+  @lower("$result = arith.maximumf $a, $b : $result.type")
+= let l : mutable [t; k] = a.lanes in
+  for i in 0 .. k do
+    let x = a.lanes.[i] in
+    let y = b.lanes.[i] in
+    l.[i] <- if is_nan x then x else if is_nan y then y else if x < y then y
+             else if y < x then x else if sign_bit x then y else x
+  done;
+  { lanes = l }
+
+(** The lanes added in order, lane 0 first: an ordered reduction from
+    -0.0, which is the sum's identity on every lane, signed zeros too. *)
+let sum (t : type where Float t) (v : simd t k) : t
+  @lower("%z = arith.constant -0.0 : $result.type\n$result = vector.reduction <add>, $v, %z : $v.type into $result.type")
+= let s : mutable t = v.lanes.[0] in
+  for i in 1 .. k do s <- s + v.lanes.[i] done;
+  s
+

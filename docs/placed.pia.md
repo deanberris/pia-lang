@@ -31,8 +31,10 @@ $ bazel run //examples/streams:srtm_gpu -- /tmp/srtm/N46E008.hgt
 
 On the iMac the CPU and GPU share memory, so the shim binds each buffer
 where it is, without a copy, when it starts on a page boundary
-(`newBufferWithBytesNoCopy`); only the few scalars, and any buffer that
-does not start on a page, are copied. On the whole tile, 3601 × 3601
+(`newBufferWithBytesNoCopy`). A buffer of a page or more that starts
+inside a page, as a slice of a larger one does, is bound with the pages
+it lies in at its offset. Only the few scalars and short or oddly aligned
+buffers are copied. On the whole tile, 3601 × 3601
 cells, both stages match the CPU on every cell, and over three runs:
 
 | Stage | CPU | GPU, warm | GPU, first run |
