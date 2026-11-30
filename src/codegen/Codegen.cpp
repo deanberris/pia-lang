@@ -70,6 +70,8 @@
 #include "llvm/Linker/Linker.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/OptimizationLevel.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
@@ -3640,7 +3642,8 @@ static LogicalResult optimiseBeforeLLVM(mlir::ModuleOp module) {
   return second.run(module);
 }
 
-LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
+LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
+                          unsigned optLevel) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
   // A caller that did not apply the lowerings, such as the REPL's JIT,
@@ -3736,7 +3739,9 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly) {
     entries.push_back(std::move(e));
   }
 
-  if (mlir::failed(optimiseBeforeLLVM(module)))
+  // -O0 keeps the program as written, for debugging and for tests that
+  // read the IR.
+  if (optLevel > 0 && mlir::failed(optimiseBeforeLLVM(module)))
     return mlir::failure();
 
   mlir::PassManager pm(ctx);
@@ -3968,6 +3973,42 @@ void addEmbeds(llvm::Module &m, const Options &options) {
 
 } // namespace
 
+// LLVM's per-module pipeline at `optLevel`, with every loop and SLP
+// transform on. `inlineThreshold`, when positive, replaces the level's
+// inlining threshold.
+static void runPipeline(llvm::Module &m, llvm::TargetMachine *tm,
+                        unsigned optLevel, int inlineThreshold) {
+  llvm::OptimizationLevel level = optLevel == 0   ? llvm::OptimizationLevel::O0
+                                  : optLevel == 1 ? llvm::OptimizationLevel::O1
+                                  : optLevel == 2 ? llvm::OptimizationLevel::O2
+                                                  : llvm::OptimizationLevel::O3;
+  llvm::PipelineTuningOptions tuning;
+  tuning.LoopUnrolling = true;
+  tuning.LoopInterleaving = true;
+  tuning.LoopVectorization = true;
+  tuning.SLPVectorization = true;
+  if (inlineThreshold > 0)
+    tuning.InlinerThreshold = inlineThreshold;
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+  llvm::PassBuilder pb(m.getContext(), tm, tuning);
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(level);
+  mpm.run(m, mam);
+}
+
+// The inlining threshold for a program optimised as one unit: four times
+// -O3's 250. Kernels such as exp are small enough to inline into the loop
+// that calls them, where they vectorise, and a program is linked once, so
+// the larger code is paid once.
+static constexpr int kUnitInlineThreshold = 1000;
+
 std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
                                         llvm::LLVMContext &llvmCtx,
                                         const Options &options,
@@ -3988,14 +4029,8 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   }
   m->setTargetTriple(tm->getTargetTriple());
   m->setDataLayout(tm->createDataLayout());
-  if (optimise) {
-    auto pipeline =
-        mlir::makeOptimizingTransformer(options.optLevel, 0, tm.get());
-    if (llvm::Error e = pipeline(m.get())) {
-      error = llvm::toString(std::move(e));
-      return nullptr;
-    }
-  }
+  if (optimise)
+    runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
   addWitnesses(*m, options);
   addEmbeds(*m, options);
   return m;
@@ -4047,12 +4082,7 @@ std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
   for (llvm::GlobalValue &g : unit->global_values())
     if (!g.isDeclaration() && g.getName().starts_with("__pia$"))
       g.setLinkage(llvm::GlobalValue::InternalLinkage);
-  auto pipeline =
-      mlir::makeOptimizingTransformer(options.optLevel, 0, tm.get());
-  if (llvm::Error e = pipeline(unit.get())) {
-    error = llvm::toString(std::move(e));
-    return nullptr;
-  }
+  runPipeline(*unit, tm.get(), options.optLevel, kUnitInlineThreshold);
   return unit;
 }
 

@@ -1048,7 +1048,8 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     return 0;
   }
   // Only what a module exports gets a C entry point (ADR 0039).
-  if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true)))
+  if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
+                                             options.optLevel)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;

@@ -84,9 +84,10 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 // "C ABI"). With `exportsOnly`, as when piac compiles a module, only the
 // functions a module exports get entry points (ADR 0039): with their C
 // name from an `@abi(c)` interface, or mangled with the module's path,
-// `pia$Pixels$blend`. Every other function stays internal.
-mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module,
-                                bool exportsOnly = false);
+// `pia$Pixels$blend`. Every other function stays internal. Above
+// `optLevel` 0, the MLIR passes fold, hoist and unroll first.
+mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly = false,
+                                unsigned optLevel = 3);
 
 // Translates to LLVM IR for the target and, with `optimise`, optimises
 // it. Returns null and sets `error` on failure.
