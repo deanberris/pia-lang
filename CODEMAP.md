@@ -104,6 +104,7 @@ Line counts are as of 2026-11-23. For a file over 1,500 lines, run `outline.py` 
 ### src/meta: metaprograms
 
 - `src/meta/Interpreter.{h,cpp}` is the tree-walking evaluator for `let meta`: quotes, splices and builtins (`listing`, `doc`, `concat`, `fold` and others).
+- `src/meta/Stats.{h,cpp}` is `piac --meta-stats` (ADR 0097, section 7): runs, calls, steps and time per metaprogram, counted by the interpreter's `enter` and `leave`.
 - `src/meta/Expand.{h,cpp}` is the expansion loop to a fixed point, with hygiene (ADR 0022) and the `--meta-cycles` limit.
 - `src/meta/Totality.{h,cpp}` proves that type-level metaprograms terminate (ADR 0035).
 
