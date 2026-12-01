@@ -7825,6 +7825,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     if (fn->hasAttr("pia.proved_by")) continue;
     // An imported generic's proof was made by its module (ADR 0043).
     if (fn->hasAttr("pia.generic_imported")) continue;
+    // So is an imported generic made at another proof's stand-ins, when
+    // its module proved it over sorts: the same body with the sorts
+    // renamed (#714). Otherwise it is proved here as part of that proof.
+    if (auto g = fn->getAttrOfType<mlir::StringAttr>("pia.imported_proof"))
+      if (auto d = module.lookupSymbol<mlir::func::FuncOp>(
+              ("definition of " + g.getValue()).str());
+          d && d->hasAttr("pia.generic_imported"))
+        continue;
     // A law or requirement contract of an imported concept, at a type of
     // its module, was proved by that module (ADR 0039, step 6).
     if (fn->hasAttr("pia.certified")) continue;

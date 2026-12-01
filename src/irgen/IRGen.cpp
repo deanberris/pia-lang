@@ -10475,10 +10475,20 @@ class Gen {
           promised_.count(llvm::StringRef(k).split('.').first.str()))
         continue;
       if (module_.lookupSymbol<mlir::func::FuncOp>(k)) continue;
+      bool fromImport =
+          llvm::StringRef(it->second.item->flags).contains("from:");
       size_t errors = diags_.count();
       genFunction(k);
       made.push_back(k);
       if (diags_.count() != errors) return dropProof(generic, made, errors);
+      // An imported generic at the stand-ins is its module's proof over
+      // sorts with the sorts renamed, so the verifier takes it as proved
+      // when that proof is here (ADR 0039: a generic is checked once, in
+      // its module) instead of proving it again in every importer (#714).
+      if (fromImport)
+        if (auto f = module_.lookupSymbol<mlir::func::FuncOp>(k))
+          f->setAttr("pia.imported_proof",
+                     b_.getStringAttr(llvm::StringRef(k).split('<').first));
     }
     // Each requirement: an uninterpreted function of the concept's theory,
     // `Ord<t>.less`, and its contract as that theory's axiom.
