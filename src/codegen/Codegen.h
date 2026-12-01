@@ -52,6 +52,10 @@ struct Options {
   // LLVM's full -O3 pipeline, vectorisers included, by default (Dean,
   // 2026-11-30): Pia is held to C's speed.
   unsigned optLevel = 3;
+  // `piac -g`: DWARF line tables (#658, step 1). Debug info must not change
+  // the code, so it is added after the MLIR passes and LLVM's see the same
+  // instructions either way.
+  bool debugInfo = false;
   // Witness symbols (docs/abi.md, Layer 1): one byte each, defined for
   // every interface the module provides and referenced for every interface
   // it imports, so a link or load against a module whose interface hash
@@ -94,9 +98,12 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 //
 // `vectorBits`, the target's vector width (its `Target` model's
 // `vector_bits`), lets a lowering's linalg ops be vectorised in MLIR
-// (src/codegen/Vectorize.h); 0 leaves them to become loops.
+// (src/codegen/Vectorize.h); 0 leaves them to become loops. With
+// `debugInfo`, every function gets a DWARF subprogram and each op's Pia
+// location becomes its line (src/codegen/DebugInfo.h).
 mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly = false,
-                                unsigned optLevel = 3, unsigned vectorBits = 0);
+                                unsigned optLevel = 3, unsigned vectorBits = 0,
+                                bool debugInfo = false);
 
 // Translates to LLVM IR for the target and, with `optimise`, optimises
 // it. Returns null and sets `error` on failure.

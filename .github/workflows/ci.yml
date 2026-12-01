@@ -200,6 +200,12 @@ jobs:
         timeout-minutes: 60
         run: bazel test --config=ci --keep_going //...
 
+      # `piac -g` (#658): lldb stops at a line of a Pia file and steps.
+      - name: Step through Pia in lldb
+        if: steps.test.outcome == 'success'
+        timeout-minutes: 5
+        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+
       # Build time is a benchmark (ADR 0032). Linux gates every change (the
       # bench job below); once a night the bench-macos job proves the corpus
       # on arm64 too, in three shards, with this job's piac, to check that
@@ -383,6 +389,16 @@ jobs:
         id: test
         timeout-minutes: 30
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel test --config=ci --keep_going //...
+
+      # `piac -g` (#658): gdb stops at a line of a Pia file and steps. The
+      # tests ran on BuildBuddy's executors, which have no gdb, so this runs
+      # on the runner with the piac they built.
+      - name: Step through Pia in gdb
+        if: steps.test.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          command -v gdb > /dev/null || sudo apt-get install -y -qq gdb > /dev/null
+          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
 
       # The library and examples stay migrated (ADR 0073, section 5): a
       # migration rule's pending rewrite fails here, and its suggestions

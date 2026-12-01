@@ -2,6 +2,7 @@
 
 #include "codegen/Codegen.h"
 #include "codegen/ArrayResults.h"
+#include "codegen/DebugInfo.h"
 #include "codegen/Lowerings.h"
 #include "codegen/Phases.h"
 #include "codegen/SliceBuffers.h"
@@ -3987,7 +3988,8 @@ std::string hostCpu() {
 }
 
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
-                          unsigned optLevel, unsigned vectorBits) {
+                          unsigned optLevel, unsigned vectorBits,
+                          bool debugInfo) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
   // A caller that did not apply the lowerings, such as the REPL's JIT,
@@ -4197,6 +4199,9 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   }
   if (proved)
     markEnds(module, mayNotEnd);
+  // Last, once every function exists and has its final linkage.
+  if (debugInfo)
+    addDebugScopes(module, optLevel > 0);
   return mlir::success();
 }
 
@@ -4477,6 +4482,7 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   m->setTargetTriple(tm->getTargetTriple());
   m->setDataLayout(tm->createDataLayout());
   markEffects(*m);
+  finishDebugInfo(*m, tm->getTargetTriple());
   if (optimise)
     runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
   addWitnesses(*m, options);
