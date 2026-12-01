@@ -196,8 +196,7 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
     // lanes, rather than one lane at a time.
     {
       mlir::RewritePatternSet tidy(ctx);
-      mlir::vector::MultiDimReductionOp::getCanonicalizationPatterns(tidy,
-                                                                     ctx);
+      mlir::vector::MultiDimReductionOp::getCanonicalizationPatterns(tidy, ctx);
       mlir::vector::populateDropUnitDimWithShapeCastPatterns(tidy);
       mlir::vector::populateVectorTransferDropUnitDimsPatterns(tidy);
       mlir::vector::ShapeCastOp::getCanonicalizationPatterns(tidy, ctx);
