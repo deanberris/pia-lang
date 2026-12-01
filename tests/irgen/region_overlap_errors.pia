@@ -1,0 +1,50 @@
+(* Buffers that share a region still get the overlap check (#677). A
+   region in common means an allocator in common: two buffers it lent are
+   apart, but one record passed twice, once to be written, is one buffer,
+   and so are two records that borrow one buffer.
+   A goal can't say a record's buffer is apart from itself, so this is an
+   error before anything is proved.
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+
+let cells = let (r : region) => type {
+  data : borrowed(r) mutable [i32]
+}
+
+let copy_into (r : region) (c : inout cells r) (a : cells r) : unit
+  requires len c.data = len a.data
+= for i in 0 .. len a.data
+    invariant len c.data = len a.data
+  do
+    c.data.[i] <- a.data.[i]
+  done
+
+(* Two buffers lent by one region: apart. *)
+let two (x : borrowed mutable [i32]) (y : borrowed mutable [i32]) : unit
+  requires len x = len y
+= let c : mutable cells = { data = x } in
+  let a : cells = { data = y } in
+  copy_into c a
+
+(* Wrong: one buffer, read and written. *)
+let same (x : borrowed mutable [i32]) : unit
+= let c : mutable cells = { data = x } in
+  copy_into c c
+
+(* Wrong: two records that borrow one buffer. *)
+let twice (x : borrowed mutable [i32]) : unit
+= let c : mutable cells = { data = x } in
+  let a : cells = { data = x } in
+  copy_into c a
+
+(* Wrong: the same, with the record built in the call. *)
+let built (x : borrowed mutable [i32]) : unit
+= let c : mutable cells = { data = x } in
+  copy_into c { data = x }
+
+(*
+// CHECK-NOT: region_overlap_errors.pia:27:
+// CHECK: region_overlap_errors.pia:32:15: error: the arguments for 'c' and 'a' of 'copy_into' may share storage, and 'c' may be written
+// CHECK: region_overlap_errors.pia:38:15: error: the arguments for 'c' and 'a' of 'copy_into' may share storage, and 'c' may be written
+// CHECK: region_overlap_errors.pia:43:15: error: the arguments for 'c' and 'a' of 'copy_into' may share storage, and 'c' may be written
+*)
