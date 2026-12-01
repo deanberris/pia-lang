@@ -167,6 +167,18 @@ class Interpreter {
   // An item made during the pass, such as a lifted payload record, that
   // the pass's later metaprograms can see.
   void addToListing(const syntax::Node *item) { listing_.push_back(item); }
+  // The functions in the listing named `name`, more than one when it is
+  // overloaded.
+  std::vector<const syntax::Node *>
+  functionsNamed(const std::string &name) const;
+  // While set, `name` in a top-level call stands for `item`, one of its
+  // overloads, which Expand runs the call once for each of (ADR 0093).
+  void pin(const std::string &name, const syntax::Node *item) {
+    if (item)
+      pins_[name] = item;
+    else
+      pins_.erase(name);
+  }
   // An attribute a derive has read, taken off the member of the type
   // `owner` (Expand's settleAttrs): field_attrs and ctor_attrs still
   // return it, for another type's derive that reads this one's members.
@@ -227,6 +239,7 @@ private:
   std::map<std::string, const syntax::Node *> globals_;
   syntax::SourceLoc site_;
   std::vector<const syntax::Node *> listing_;
+  std::map<std::string, const syntax::Node *> pins_;
   std::map<std::string, std::vector<syntax::NodePtr>> settled_;
   const syntax::Node *program_ = nullptr;
   bool live_ = false;

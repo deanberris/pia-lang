@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iterator>
 #include <set>
+#include <sstream>
 
 #include "syntax/Comments.h"
 
@@ -112,6 +113,7 @@ const std::map<std::string, size_t> &metaBuiltins() {
   static const std::map<std::string, size_t> table = {
       {"map", 2},   {"fold", 3},   {"fields", 1},
       {"name", 1},  {"concat", 2}, {"length", 1}, {"len", 1},
+      {"symbol", 1},
       // Lists, for generators (ADR 0056).
       {"nth", 2},     {"zip", 2},    {"range", 1},
       {"reverse", 1}, {"filter", 2}, {"product", 1},
@@ -359,6 +361,17 @@ static std::vector<std::string> paramNames(const Node &params) {
   return out;
 }
 
+std::vector<const Node *>
+Interpreter::functionsNamed(const std::string &name) const {
+  std::vector<const Node *> out;
+  for (const Node *item : listing_)
+    if (item->kind == NodeKind::LetItem && item->text == name &&
+        item->flags.find("meta") == std::string::npos && !item->kids.empty() &&
+        item->kids[0]->kind == NodeKind::Params && !item->kids[0]->kids.empty())
+      out.push_back(item);
+  return out;
+}
+
 ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
   for (const Env *e = env.get(); e; e = e->parent.get())
     if (e->name == n.text) return e->value;
@@ -379,6 +392,9 @@ ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
   if (host_.named)
     if (std::optional<std::string> t = host_.named(n.text))
       return typeValue(*t);
+  // A name Expand pinned to one of its overloads (ADR 0093).
+  if (auto p = pins_.find(n.text); p != pins_.end())
+    return syntaxValue(clone(*p->second));
   // In a top-level call, the name of one of the program's items is that
   // item, and a variant's constructor is its name, so a call can take a
   // type and its constructors as arguments: `machine conn_state Closed`
@@ -1389,6 +1405,38 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     for (const NodePtr &p : needGoal(args[0]).kids[0]->kids)
       if (p->kind == NodeKind::Param) out.push_back(strValue(p->text));
     return listValue(std::move(out));
+  }
+  // `symbol f`: f's name, with its parameters' types when the name is
+  // overloaded (`bit_floor_u16`), so what a generator names after f is
+  // distinct for each overload (ADR 0093).
+  if (name == "symbol") {
+    const Node &f = needGoal(args[0]);
+    std::vector<const Node *> all = functionsNamed(f.text);
+    if (all.size() < 2)
+      return strValue(f.text);
+    std::string s = f.text;
+    for (const NodePtr &p : f.kids[0]->kids) {
+      const Node *annot = p->kids.empty() ? nullptr : p->kids[0].get();
+      const Node *t =
+          annot && annot->kind == NodeKind::Annot && annot->kids.size() >= 2
+              ? annot->kids[1].get()
+              : nullptr;
+      if (!t || t->kind != NodeKind::TypeName ||
+          t->text.find('.') != std::string::npos) {
+        // A type with no short spelling: the overload's place instead.
+        auto params = [](const Node &g) {
+          std::ostringstream os;
+          syntax::dump(os, *g.kids[0], false);
+          return os.str();
+        };
+        for (size_t i = 0; i < all.size(); ++i)
+          if (params(*all[i]) == params(f))
+            return strValue(f.text + "_" + std::to_string(i + 1));
+        return strValue(f.text);
+      }
+      s += "_" + t->text;
+    }
+    return strValue(s);
   }
   // A function's signature (ADR 0056): the type of each parameter, and
   // the return type, as written.

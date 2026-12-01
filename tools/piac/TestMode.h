@@ -1,19 +1,33 @@
 // Test mode (ADR 0056, section 4; ADR 0093, section 1): `@test` items, and
-// the run cases that `Pia.Test.Gen` writes for an extern.
+// the run cases that `Pia.Test.Gen` writes.
 //
-// A run case is a lemma marked `@case(run, f, k)`, written by
-// `Pia.Test.Gen` for an extern f: its requires pins f's parameters to the
-// case's inputs, it takes f's result as its last parameter, and its ensures
-// is f's ensures of that result. piac --test writes a C harness that calls
-// f at each case's inputs and checks the ensures at run time, over 128-bit
+// A run case is a lemma marked `@case(kind, f, k)`: its requires pins f's
+// parameters to the case's inputs, it takes f's result as its last
+// parameter, and its ensures is what that result must meet. The kinds:
+//
+//   run       a row of an extern's cases, whose oracle only a run decides
+//   compiled  a row of a proved function's cases, run under --run-proved
+//             to check its compiled code
+//   example   a row of `G.examples`, the result expected at its inputs
+//
+// piac --test adds a caller for each case to the program, a function that
+// calls f at the case's parameters under its requires, compiled with a C
+// entry point, so overloads, imported functions and externs are all
+// called the way Pia calls them. It writes a C harness that calls each
+// caller at its inputs and checks the ensures at run time, over 128-bit
 // integers with every operation checked for overflow, and prints one line
 // per case:
 //
-//   f k pass|fail|overflow value
+//   i pass|fail|overflow|pass-overflow value f case|example k
 //
-// A contract with no meaning in code (a quantifier, a real, a call of
-// another function) leaves its case unrunnable, and the report says why.
-// Everything here is syntax: it runs before IRGen, and builds without MLIR.
+// A clause whose check overflows 128 bits decides nothing: the case fails
+// when a clause that did not overflow is false, and is not decided when
+// every clause overflowed.
+//
+// A clause with no meaning in code (a quantifier, a real, a call of
+// another function) is left out of the check, and the report says so; a
+// case with no clause left is not run. Everything here is syntax: it runs
+// before IRGen, and builds without MLIR.
 
 #ifndef PIA_TOOLS_PIAC_TESTMODE_H
 #define PIA_TOOLS_PIAC_TESTMODE_H
@@ -35,34 +49,53 @@ struct CType {
   std::string name; // "uint8_t", "int64_t", "bool"
   bool isSigned = false;
   bool isBool = false;
+  std::string pia; // the type as written, "u8", for the report
 };
 
 struct RunCase {
+  std::string kind;     // "run", "compiled" or "example"
   std::string function; // f
-  std::string symbol;   // the extern's C symbol
+  std::string caller;   // the C entry point that calls f
+  std::string overload; // f's parameter types, when f is overloaded
   int number = 0;       // k
   std::vector<std::string> params;
   std::vector<std::string> inputs; // C literals, in parameter order
   std::vector<CType> paramTypes;
   CType result;
-  std::string check;      // the ensures as a C expression, over v_<param>
+  std::vector<std::string> checks; // each clause of the ensures, in C
   std::string unrunnable; // why the ensures has no C form, if it has none
+  std::string partial;    // why some clause of the ensures is not checked
+  std::string expected;   // an example's expected result
+  const syntax::Node *lemma = nullptr;
   syntax::SourceLoc loc;
-  // What the run printed: "pass", "fail" or "overflow", and the result.
+  // What the run printed: "pass", "fail", "overflow" or "pass-overflow",
+  // and the result.
   std::string verdict, observed;
+
+  std::string label() const { return kind == "example" ? "example" : "case"; }
 };
 
-// The run cases of the expanded program. A case whose function's types have
-// no C scalar, or whose inputs are not all pinned, is reported as an error.
+// The run cases of the expanded program, without the `compiled` ones
+// unless `runProved`. A case whose types have no C scalar, or whose inputs
+// are not all pinned, is reported as an error.
 std::vector<RunCase> runCases(const syntax::Node &program,
-                              syntax::Diagnostics &diags);
+                              syntax::Diagnostics &diags, bool runProved);
+
+// Adds each runnable case's caller to the program: `let pia_test_case_i
+// (params) : result requires (the case's pins) = f params`. Call it before
+// dropRunCases, since the cases point at their lemmas.
+void addCallers(syntax::Node &program, const std::vector<RunCase> &cases);
+
+// The callers' names, which IRGen gives C entry points.
+std::vector<std::string> callers(const std::vector<RunCase> &cases);
 
 // Removes the run cases, which are checked by running and never proved.
 // Returns how many it removed.
 size_t dropRunCases(syntax::Node &program);
 
-// The C program that calls each runnable case's function, checks its
-// ensures and prints `f k verdict value`.
+// The C program that calls each runnable case's caller, checks its ensures
+// and prints `i verdict value f case|example k`, i counting the cases
+// from 1. It exits 1 when a case failed.
 std::string harness(const std::vector<RunCase> &cases);
 
 // Reads the harness's output into the cases. Returns how many runnable

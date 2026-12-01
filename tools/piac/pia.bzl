@@ -1,6 +1,6 @@
 """Bazel rules for compiling Pia programs with piac."""
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
 load(":targets.bzl", "PIAC_TARGET_FLAGS")
 
 # Solver threads for each piac action. By default piac uses one per core, so
@@ -289,5 +289,80 @@ def pia_binary(name, src, deps = [], embeds = [], **kwargs):
     cc_binary(
         name = name,
         srcs = [":" + name + "_linked"],
+        **kwargs
+    )
+
+def _pia_test_harness_impl(ctx):
+    src = ctx.file.src
+    harness = ctx.actions.declare_file(ctx.label.name + ".c")
+    obj = ctx.actions.declare_file(ctx.label.name + ".o")
+    imported = [dep[PiaInfo].interfaces for dep in ctx.attr.deps]
+    args = ["--test", "--harness=" + harness.path, "--test-object=" + obj.path]
+    if ctx.attr.run_proved:
+        args.append("--run-proved")
+    args += _target_args(ctx)
+    args += ["--iface-path=" + d.path for d in imported]
+    args += ["--jobs=%d" % PIAC_JOBS, src.path]
+    ctx.actions.run(
+        executable = ctx.executable._piac,
+        arguments = args,
+        inputs = [src] + imported,
+        outputs = [harness, obj],
+        mnemonic = "PiaTest",
+        resource_set = _piac_resources,
+        progress_message = "Proving %s and writing its run cases" % src.short_path,
+    )
+    objects = depset([harness, obj], transitive = [dep[PiaInfo].objects for dep in ctx.attr.deps])
+    return [DefaultInfo(files = objects)]
+
+pia_test_harness = rule(
+    implementation = _pia_test_harness_impl,
+    doc = """The run cases of a Pia test file (ADR 0093): `piac --test` proves
+the file with its `@test` items, then writes `<name>.c`, the C harness, and
+`<name>.o`, the file compiled with a caller for each run case. Its outputs are those
+two and the object files of `deps` and the modules they import, which the
+callers call through the Pia calling convention, so a cc_binary or cc_test
+lists it in `srcs` with the C that defines the file's externs. pia_test
+does that and runs it; use this rule directly for a harness whose cases
+are meant to fail.
+""",
+    attrs = {
+        "src": attr.label(allow_single_file = [".pia", ".pia.md"], mandatory = True),
+        "deps": attr.label_list(providers = [PiaInfo]),
+        "run_proved": attr.bool(default = False),
+        "_linux": attr.label(default = "@platforms//os:linux"),
+        "_x86_64": attr.label(default = "@platforms//cpu:x86_64"),
+        "_piac": attr.label(
+            default = "//tools/piac",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+)
+
+def pia_test(name, src, deps = [], srcs = [], run_proved = False, **kwargs):
+    """Runs the generated cases of the Pia test file `src` (ADR 0093).
+
+    `src` imports `deps` (pia_library targets, Pia.Test.Gen's among them)
+    and calls `G.cases`, `G.examples` and the other generators in `@test`
+    items. piac proves it, and the test runs each run case: an extern's
+    rows, each example, and with `run_proved` each row of a proved
+    function, checking the ensures at run time on what the compiled code
+    returned. `srcs` are C sources or objects that define the file's
+    externs. Other keyword arguments go to the cc_test.
+    """
+    tags = kwargs.get("tags", [])
+    compatible = kwargs.get("target_compatible_with", [])
+    pia_test_harness(
+        name = name + "_harness",
+        src = src,
+        deps = deps,
+        run_proved = run_proved,
+        tags = tags,
+        target_compatible_with = compatible,
+    )
+    cc_test(
+        name = name,
+        srcs = [":" + name + "_harness"] + srcs,
         **kwargs
     )

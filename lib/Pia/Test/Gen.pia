@@ -18,7 +18,12 @@
      An `extern`'s oracle can only be decided by running it, so it gets
      f_run_k instead, a run case (ADR 0093): `piac --test` calls the
      extern at the case's inputs and checks its ensures on the result at
-     run time. An ordinary `piac --verify` leaves run cases out.
+     run time. A proved function's row gets one too, which `piac --test
+     --run-proved` runs to check its compiled code. An imported function
+     gets only its run cases, which `piac --test` runs: it was proved in
+     its module, so its body witnesses its specification check, and its
+     oracle would restate its contract. An ordinary `piac --verify` leaves
+     run cases out.
 
    Each lemma takes f's parameters with their own types, and its
    `requires` pins them to the case's values, so a failed case prints
@@ -32,13 +37,23 @@
      some row) when the product holds more than `budget` rows.
    - cases f: edges, then combine within 64 rows, then the lemmas. A row
      that f's `requires` rules out is dropped when its constants decide
-     it, and otherwise kept with the `requires` as a hypothesis. *)
+     it, and otherwise kept with the `requires` as a hypothesis.
+   - examples f rows: a run case for each row of inputs and the result
+     expected there, for values the contract allows but need not imply.
+     Of an overloaded f, each overload takes the rows its types hold;
+     examples_at [u32] f rows gives them to the overload taking a u32.
+
+   A call's argument that names an overloaded function, such as an
+   imported `Pia.Core.Bit.bit_floor`, runs the call for each overload, and
+   the lemmas are named after `symbol f`, `bit_floor_u16`. *)
 module Pia.Test.Gen : Gen
 
 interface Gen = sig
   let meta edges : list
   let meta combine : list
   let meta cases : list
+  let meta examples : list
+  let meta examples_at : list
   (* The helpers they call, which an exported definition must list. *)
   let meta has : bool
   let meta dedupe : list
@@ -58,7 +73,11 @@ interface Gen = sig
   let meta vertical : list
   let meta pairwise : list
   let meta is_extern : bool
+  let meta is_imported : bool
   let meta one_case : list
+  let meta pow2 : int
+  let meta one_example : list
+  let meta holds : bool
 end
 
 (* Lists. *)
@@ -74,12 +93,15 @@ let meta place (row : list) (i : int) (a : int) : list =
    it, [] when they do not. *)
 let meta lookup (env : list) (n : string) : list =
   fold (let (acc) (kv) => if nth kv 0 = n then [nth kv 1] else acc) [] env
+let meta pow2 (n : int) : int = fold (let (acc) (i) => acc * 2) 1 (range n)
 let meta apply2 (o : string) (a : syntax) (b : syntax) : list =
   if o = "eq" then [a = b] else if o = "ne" then [a <> b]
   else if o = "lt" then [a < b] else if o = "le" then [a <= b]
   else if o = "gt" then [a > b] else if o = "ge" then [a >= b]
   else if o = "add" then [a + b] else if o = "sub" then [a - b]
   else if o = "mul" then [a * b]
+  else if o = "shl" && b >= 0 && b < 120 then [a * pow2 b]
+  else if o = "shr" && a >= 0 && b >= 0 && b < 120 then [a / pow2 b]
   else if o = "and" then [a && b] else if o = "or" then [a || b]
   else if o = "implies" then [(a = false) || b]
   else []
@@ -186,8 +208,17 @@ let meta combine (doms : list) (budget : int) : list =
 let meta is_extern (f : syntax) : bool =
   let body = nth (children f) (length (children f) - 1) in
   kind body = "Apply" && op body = "extern"
+(* An imported function shows its contract and no body: it was proved in
+   its own module, whose proof of the body is the witness its
+   specification check would look for, and its oracle would only restate
+   its contract. Its cases are run. *)
+let meta is_imported (f : syntax) : bool =
+  let body = nth (children f) (length (children f) - 1) in
+  let rt = return_type f in
+  kind body = "Unit" && kind rt <> "UnitType" && (kind rt = "TypeName" && name rt = "unit") = false
 let meta one_case (f : syntax) (k : int) (row : list) : list =
   let fname = name f in
+  let sym = symbol f in
   let env = zip (params f) row in
   let hyps = hypotheses f in
   let known = decide env hyps in
@@ -198,8 +229,8 @@ let meta one_case (f : syntax) (k : int) (row : list) : list =
      let ps = map (let (pt) => param (nth pt 0) (nth pt 1)) (zip (params f) (param_types f)) in
      let res = concat fname "_result" in
      let ret = return_type f in
-     let sn = concat (concat fname "_spec_") k in
-     let cn = concat (concat fname "_case_") k in
+     let sn = concat (concat sym "_spec_") k in
+     let cn = concat (concat sym "_case_") k in
      let spec = `( let lemma $sn $ps : unit @case(spec, $fname, $k)
                      requires $pre
                      ensures (exists ($res : $ret). $(subst (conclusion f) "result" res))
@@ -209,20 +240,71 @@ let meta one_case (f : syntax) (k : int) (row : list) : list =
                        requires $pre
                        ensures $(subst (conclusion f) "result" call)
                      = () ) in
-     (* An extern's oracle is decided by running it (ADR 0093): `piac
-        --test` calls it at the row's inputs and checks its ensures, with
-        f_result bound to what it returned, at run time. Only a row whose
-        requires the constants decide is run, since the harness calls f
-        with no proof of its precondition. *)
-     let rn = concat (concat fname "_run_") k in
+     (* A run case (ADR 0093): `piac --test` calls f at the row's inputs
+        and checks its ensures, with f_result bound to what it returned,
+        at run time. An extern's oracle can only be decided that way, so
+        its case is `run`. A proved function's is `compiled`, which checks
+        what codegen made of it, and is run only under `--run-proved`.
+        Only a row whose requires the constants decide is run, since the
+        harness calls f with no proof of its precondition. *)
+     let rn = concat (concat sym "_run_") k in
      let ps2 = concat ps [param res ret] in
      let run = `( let lemma $rn $ps2 : unit @case(run, $fname, $k)
                     requires $pins
                     ensures $(subst (conclusion f) "result" res)
                   = () ) in
-     if is_extern f then
+     let compiled = `( let lemma $rn $ps2 : unit @case(compiled, $fname, $k)
+                         requires $pins
+                         ensures $(subst (conclusion f) "result" res)
+                       = () ) in
+     if is_imported f then
+       (if length known = 1 then [run] else [])
+     else if is_extern f then
        (if length known = 1 then [spec; run] else [spec])
+     else if length known = 1 then [spec; oracle; compiled]
      else [spec; oracle])
 let meta cases (f : syntax) : list =
   let rows = combine (edges f) 64 in
   fold (let (acc) (k) => concat acc (one_case f (k + 1) (nth rows k))) [] (range (length rows))
+
+(* examples: values a contract allows but need not imply, `bit_floor 1000
+   = 512`. Each row is f's inputs and then the result expected, and
+   becomes a run case that f returns it there, which `piac --test` always
+   runs. Its inputs must meet f's requires, decided by their constants. *)
+(* Whether the type t holds the value v. *)
+let meta holds (t : syntax) (v : syntax) : bool =
+  if kind t = "TypeName" && name t = "bool" then true
+  else (let r = range_of t in nth r 0 <= v && v <= nth r 1)
+let meta one_example (f : syntax) (k : int) (row : list) : list =
+  let fname = name f in
+  let n = length (params f) in
+  let types = concat (param_types f) [return_type f] in
+  if length row <> n + 1 then
+    fail (concat (concat "an example of '" fname) "' gives each parameter's value and then the result")
+  (* Of an overloaded f, each overload takes the rows its types hold. *)
+  else if symbol f <> fname && length (filter (let (i) => holds (nth types i) (nth row i) = false) (range (n + 1))) > 0 then []
+  else
+    (let env = zip (params f) (map (let (i) => nth row i) (range n)) in
+     let known = decide env (hypotheses f) in
+     if length known = 1 && nth known 0 = true then
+       (let pins = conj (map (let (kv) => let p = nth kv 0 in let v = nth kv 1 in `( $p = $v )) env) in
+        let ps = map (let (pt) => param (nth pt 0) (nth pt 1)) (zip (params f) (param_types f)) in
+        let res = concat fname "_result" in
+        let ps2 = concat ps [param res (return_type f)] in
+        let rn = concat (concat (symbol f) "_example_") k in
+        let expected = nth row n in
+        [`( let lemma $rn $ps2 : unit @case(example, $fname, $k)
+              requires $pins
+              ensures $res = $expected
+            = () )])
+     else
+       fail (concat (concat "the inputs of an example of '" fname) "' must meet its requires"))
+let meta examples (f : syntax) (rows : list) : list =
+  fold (let (acc) (k) => concat acc (one_example f (k + 1) (nth rows k))) [] (range (length rows))
+let meta examples_at (types : list) (f : syntax) (rows : list) : list =
+  let ps = param_types f in
+  let same = length ps = length types &&
+             length (filter (let (i) => kind (nth ps i) <> "TypeName" || name (nth ps i) <> name (nth types i)) (range (length ps))) = 0 in
+  if same then examples f rows
+  else if symbol f <> name f then []
+  else fail (concat (concat "examples_at: the types given are not those of '" (name f)) "'")

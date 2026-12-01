@@ -9,6 +9,8 @@ cc_binary(
         "Refine.h",
         "TestMode.cpp",
         "TestMode.h",
+        "TestRun.cpp",
+        "TestRun.h",
         "piac.cpp",
     ],
     copts = PIA_MLIR_COPTS,

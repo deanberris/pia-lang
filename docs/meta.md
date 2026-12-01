@@ -353,6 +353,7 @@ A generator is a metaprogram that reads a function's signature and contract and 
 | Builtin | Meaning |
 | --- | --- |
 | `param_types f` | the type of each parameter of the function `f`, as written, as a list of syntax |
+| `symbol f` | `f`'s name, with its parameters' types when the name is overloaded (`bit_floor_u16`), for naming what a generator writes for each overload |
 | `return_type f` | `f`'s return type, as written; a function without one is an error |
 | `range_of t` | the bounds `[lo; hi]` of an integer type: `u8`, `u64`, `i16`, a range `int{-2..2}`, or a type value |
 | `constructors t` | the constructor names of the variant type `t` (an item, or its name), as strings |
@@ -422,23 +423,57 @@ let lemma dec_case_5 (d : int{-2..2}) : unit @case(oracle, dec, 5)
 
 **A specification failure** is a contract that no result can meet. `ensures result = a + b` on a `u8` result cannot hold at `a = b = 255`, whatever the body does. For a function with a body, the body's own goals fail too, but for an `extern` nothing else would notice: every proof that assumes its `ensures` there follows from a contradiction, and so does its oracle. So the specification check comes first, and when it fails its goal carries the hint `specification failure: no value of 'f''s result type satisfies its ensures at these inputs`, with the inputs as the counterexample (`tests/std/Inputs/test_gen_spec.pia`). The fix is in the contract: correct the `ensures`, widen the result type, or add a `requires`. An `extern`'s oracle can be decided only by running it, so it gets a run case instead (below). `tests/std/test_gen.pia` proves the cases of a function with a precondition, a range-typed result, a `bool` parameter, an `extern` and a pairwise array.
 
-### Running an extern's cases
+### Run cases
 
-Nothing proves an `extern`, so its `ensures` is checked by running it ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md), section 1). For each row whose `requires` the row's constants decide to be true, `cases` writes a **run case**, `f_run_k`, marked `@case(run, f, k)`: a lemma that takes `f`'s parameters, pinned to the row, and `f`'s result as its last parameter, with `f`'s `ensures` of that result. A run case is never proved, and `piac --verify` drops it.
+Some cases can only be decided by running code ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md), sections 1 and 5). For each row whose `requires` the row's constants decide to be true, `cases` writes a **run case**, `f_run_k`: a lemma that takes `f`'s parameters, pinned to the row, and `f`'s result as its last parameter, with `f`'s `ensures` of that result. Its `@case` says which kind it is:
 
-`piac --test` proves the file as `--verify` does, then writes a C harness that, for each run case, calls the extern at the row's inputs and checks the `ensures` on what it returned. The check is evaluated over 128-bit integers, with each `+`, `-` and `*` checked for overflow, so it means what the contract means over unbounded integers: `ensures result + 1 = d` on an `int{-3..1}` result passes at `d = 2`. piac builds the harness with `$CC` and the files given by `--test-link=` (C sources or objects that define the externs), runs it, and reports each case:
+| Kind | Written for | Run by |
+| --- | --- | --- |
+| `@case(run, f, k)` | an `extern`, which nothing proves, and an imported function, whose module proved it | `piac --test` |
+| `@case(compiled, f, k)` | a function proved in this file, to check what codegen made of it | `piac --test --run-proved` |
+| `@case(example, f, k)` | a row of `examples f rows` | `piac --test` |
+
+An imported function gets only run cases. Its module's proof of its body already witnesses its specification check, and its oracle would only restate its contract. A run case is never proved, and `piac --verify` drops it.
+
+`examples f [[inputs...; expected]; ...]` checks values a contract allows but need not imply, as `bit_floor 1000 = 512`: each row is `f`'s inputs and then the result expected there. A call whose argument names an overloaded function, as `Pia.Core.Bit.bit_floor` names one for each width, runs once for each overload. The lemmas are named after `symbol f` (`bit_floor_u16`), and each overload takes the example rows its types hold. `examples_at [u32] f rows` gives the rows to the overload whose parameters are those types, for a value whose answer depends on the width.
+
+`piac --test` proves the file as `--verify` does. It then compiles the file with a caller for each run case, `pia_test_case_i`, which calls `f` at the case's parameters under the case's `requires`. Calling through Pia this way picks the overload, the module's symbol and the calling convention, so an extern, an imported function and a local one are called alike. A C harness calls each caller at the row's inputs and checks the `ensures`, one clause at a time, on what it returned. The check is evaluated over 128-bit integers, with each `+`, `-`, `*` and `<<` checked for overflow, so it means what the contract means over unbounded integers: `ensures result + 1 = d` on an `int{-3..1}` result passes at `d = 2`. piac builds the harness with `$CC`, the file's object and the files given by `--test-link=` (objects of the modules the file imports, and C sources or objects that define its externs), runs it, and reports each case:
 
 ```console
-$ piac --test --test-link=Inputs/test_gen_run.c --iface-path=. test_gen_run.pia
+$ piac --test --test-link=Inputs/test_gen_run.c --test-link=gen.o --iface-path=. test_gen_run.pia
 ...
-test_gen_run.pia:28:1: passed: case 15: 'max_c' meets its ensures at run time [returned 255 at a = 255, b = 254]
-test_gen_run.pia:29:1: passed: case 5: 'dec_c' meets its ensures at run time [returned 1 at d = 2]
-test_gen_run.pia:30:7: failed: case 3: 'bad_max' returned 0 at a = 0, b = 254, which breaks its ensures
+test_gen_run.pia:29:1: passed: case 15: 'max_c' meets its ensures at run time [returned 255 at a = 255, b = 254]
+test_gen_run.pia:30:1: passed: case 5: 'dec_c' meets its ensures at run time [returned 1 at d = 2]
+test_gen_run.pia:31:7: failed: case 3: 'bad_max' returned 0 at a = 0, b = 254, which breaks its ensures
 ...
-37 run cases: 31 passed, 6 failed, 0 not run
+37 run cases: 31 passed, 6 failed, 0 not decided
 ```
 
-A contract the harness cannot evaluate, such as a quantifier, a `real` or a call of another function, leaves its case not run, and the report says why. `--harness=h.c` writes the harness and stops, for a build system to compile, link and run: each line it prints is `f k pass|fail|overflow result` (`tests/std/test_gen_run.pia`, run by `test_gen_run_cases_test`). `--dump-cases` lists every run case with its inputs.
+On an imported module, with an example:
+
+```ocaml
+import Pia.Core.Bit.Bits
+import Pia.Test.Gen.Gen as G
+
+@test G.cases Pia.Core.Bit.bit_floor
+@test G.examples Pia.Core.Bit.bit_floor [[1000; 512]]
+@test G.examples_at [u32] Pia.Core.Bit.countl_one [[4294967295; 32]]
+```
+
+```console
+$ piac --test --test-link=bit.o --test-link=gen.o --iface-path=. bit_cases.pia
+...
+bit_cases.pia:4:7: passed: case 3: 'Pia.Core.Bit.bit_floor' (u16) meets its ensures at run time [returned 32768 at x = 65534]
+...
+bit_cases.pia:5:7: passed: example 1: 'Pia.Core.Bit.bit_floor' (u16) returns what it expects at run time [returned 512 at x = 1000]
+...
+bit_cases.pia:6:7: passed: example 1: 'Pia.Core.Bit.countl_one' returns what it expects at run time [returned 32 at x = 4294967295]
+20 run cases: 20 passed, 0 failed, 0 not decided
+```
+
+A clause the harness cannot evaluate, such as a quantifier, a `real` or a call of another function (`gcd`'s `result = euclid a b`), is left out of the check, and the report says so; a case with no clause left is not run. A clause whose check leaves 128 bits, as `a * b` does for two `u64`s near the top, decides nothing, and a case whose every clause overflowed is reported as not decided rather than as a pass or a fail. Run cases pass and return only integers and `bool`s so far: a case of a function that takes or returns a record is not run.
+
+`--harness=h.c --test-object=t.o` writes the harness and the file's object and stops, for a build system to link and run: each line the harness prints is `i pass|fail|overflow|pass-overflow result f case|example k`, and it exits 1 when a case failed. The `pia_test` Bazel rule (`tools/piac/pia.bzl`) does this for a test file and its `deps`, linking their objects and any C `srcs`, with `run_proved = True` for `--run-proved`. `tests/std:bit_cases` and `tests/std:int_cases` run every case and example of `Pia.Core.Bit` and `Pia.Core.Int` this way, on both targets. `--dump-cases` lists every run case with its inputs.
 
 `@test` before an item, such as `@test G.cases bad_max`, keeps it only in `piac --test`: every other build drops it before metaprograms run, so its cases add nothing to an ordinary build's proofs.
 

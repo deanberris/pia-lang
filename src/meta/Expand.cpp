@@ -722,16 +722,47 @@ class Expander {
   bool runCall(const Node &item, const Node &callee,
                std::vector<NodePtr> &out) {
     std::string who = "the metaprogram '" + callee.text + "'";
+    // An argument naming an overloaded function, as `G.cases
+    // Pia.Core.Bit.bit_floor` names one for each width, runs the call once
+    // for each overload, with the name standing for that one (ADR 0093).
+    const Node &e = *item.kids[0];
+    std::string overloaded;
+    std::vector<const Node *> overloads;
+    if (e.kind == NodeKind::Apply)
+      for (size_t i = 1; i < e.kids.size() && overloaded.empty(); ++i)
+        if (e.kids[i]->kind == NodeKind::Name) {
+          overloads = interp_.functionsNamed(e.kids[i]->text);
+          if (overloads.size() > 1)
+            overloaded = e.kids[i]->text;
+        }
+    if (overloaded.empty())
+      overloads = {nullptr};
     try {
       interp_.setSite(item.loc);
-      ValuePtr v = interp_.eval(*item.kids[0]);
+      // Every overload's values first, so a call that waits for a type
+      // runs again whole.
+      std::vector<ValuePtr> values;
+      for (const Node *o : overloads) {
+        if (o)
+          interp_.pin(overloaded, o);
+        values.push_back(interp_.eval(e));
+      }
+      if (!overloaded.empty())
+        interp_.pin(overloaded, nullptr);
       produced(callee.text, item.loc);
-      return takeItems(v, item.loc, who, out);
+      bool ok = true;
+      for (const ValuePtr &v : values)
+        ok &= takeItems(v, item.loc, who, out);
+      return ok;
     } catch (const Deferred &d) {
+      if (!overloaded.empty())
+        interp_.pin(overloaded, nullptr);
       waiting_.push_back({"the call of '" + callee.text + "'", d.type,
                           item.loc});
-    } catch (const MetaError &e) {
-      diags_.error(e.loc, who + " failed: " + e.message);
+    } catch (const MetaError &err) {
+      if (!overloaded.empty())
+        interp_.pin(overloaded, nullptr);
+      diags_.error(err.loc, who + " failed: " + err.message);
     }
     return false;
   }

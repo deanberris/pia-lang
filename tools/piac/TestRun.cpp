@@ -1,0 +1,239 @@
+// The run stage of `piac --test` (ADR 0093). See TestRun.h.
+
+#include "TestRun.h"
+
+#include <optional>
+
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
+#include "llvm/Support/Program.h"
+
+namespace pia::testmode {
+namespace {
+
+// A flag's effect on the options, given the text after its `=` if any.
+using Setter = void (*)(RunOptions &, llvm::StringRef);
+
+// The test flags: a bare flag by its name, and a flag with a value by its
+// prefix up to the `=`.
+const llvm::StringMap<Setter> &flags() {
+  static const llvm::StringMap<Setter> table = {
+      {"--test", [](RunOptions &o, llvm::StringRef) { o.enabled = true; }},
+      {"--run-proved",
+       [](RunOptions &o, llvm::StringRef) { o.runProved = true; }},
+      {"--dump-cases",
+       [](RunOptions &o, llvm::StringRef) { o.dumpCases = true; }},
+      {"--harness=",
+       [](RunOptions &o, llvm::StringRef v) { o.harnessPath = v.str(); }},
+      {"--test-object=",
+       [](RunOptions &o, llvm::StringRef v) { o.objectPath = v.str(); }},
+      {"--test-link=",
+       [](RunOptions &o, llvm::StringRef v) { o.links.push_back(v.str()); }},
+  };
+  return table;
+}
+
+// Removes the directory it holds when it goes out of scope.
+class ScratchDir {
+public:
+  ~ScratchDir() {
+    if (!path.empty())
+      llvm::sys::fs::remove_directories(path);
+  }
+  llvm::SmallString<128> path;
+};
+
+bool writeFile(llvm::StringRef path, llvm::StringRef text,
+               llvm::raw_ostream &err) {
+  std::error_code ec;
+  llvm::raw_fd_ostream os(path, ec, llvm::sys::fs::OF_None);
+  if (!ec)
+    os << text;
+  if (ec || os.has_error()) {
+    err << "piac: cannot write " << path << "\n";
+    return false;
+  }
+  return true;
+}
+
+std::string where(llvm::StringRef file, const RunCase &c) {
+  return llvm::formatv("{0}:{1}:{2}: ", file, c.loc.line, c.loc.column);
+}
+
+// `case 3: 'f' (u16)`: the case, and its overload when f has several.
+std::string named(const RunCase &c) {
+  std::string s =
+      llvm::formatv("{0} {1}: '{2}'", c.label(), c.number, c.function);
+  if (!c.overload.empty())
+    s += llvm::formatv(" ({0})", c.overload).str();
+  return s;
+}
+
+// Builds the harness from `source`, the test object and the links with
+// $CC, runs it and returns what it printed, or nothing when it did not
+// build.
+std::optional<std::string> buildAndRun(llvm::StringRef dir,
+                                       llvm::StringRef source,
+                                       const RunOptions &options,
+                                       llvm::StringRef object,
+                                       llvm::raw_ostream &err) {
+  llvm::SmallString<128> src(dir), exe(dir), log(dir);
+  llvm::sys::path::append(src, "harness.c");
+  llvm::sys::path::append(exe, "harness");
+  llvm::sys::path::append(log, "harness.out");
+  if (!writeFile(src, source, err))
+    return std::nullopt;
+  std::string ccName = "cc";
+  if (std::optional<std::string> env = llvm::sys::Process::GetEnv("CC"))
+    if (!env->empty())
+      ccName = *env;
+  llvm::ErrorOr<std::string> cc = llvm::sys::findProgramByName(ccName);
+  if (!cc) {
+    err << "piac: error: cannot find the C compiler '" << ccName
+        << "' to build the test harness; set $CC\n";
+    return std::nullopt;
+  }
+  std::vector<llvm::StringRef> args = {*cc, "-o", exe, src, object};
+  for (const std::string &l : options.links)
+    args.push_back(l);
+  if (llvm::sys::ExecuteAndWait(*cc, args) != 0) {
+    err << "piac: error: the test harness did not build:";
+    for (llvm::StringRef a : args)
+      err << " " << a;
+    err << "\n";
+    return std::nullopt;
+  }
+  // Its exit status says whether a case failed, which the report says
+  // case by case, so only its output matters here.
+  std::optional<llvm::StringRef> redirects[] = {std::nullopt, log.str(),
+                                                std::nullopt};
+  llvm::sys::ExecuteAndWait(exe.str(), {exe.str()}, std::nullopt, redirects);
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> printed =
+      llvm::MemoryBuffer::getFile(log);
+  return printed ? (*printed)->getBuffer().str() : std::string();
+}
+
+// Prints one line per case and the summary. Returns whether a case failed.
+bool report(const std::vector<RunCase> &cases, llvm::StringRef file,
+            llvm::raw_ostream &out) {
+  size_t passed = 0, failed = 0, undecided = 0;
+  for (const RunCase &c : cases) {
+    std::string at = describe(c);
+    std::string here = where(file, c);
+    if (!c.unrunnable.empty()) {
+      ++undecided;
+      out << here << "skipped: " << named(c)
+          << " cannot be checked at run time: " << c.unrunnable << "\n";
+      continue;
+    }
+    if (c.verdict.empty()) {
+      ++failed;
+      out << here << "failed: " << named(c) << " did not return at " << at
+          << ": the run stopped before it\n";
+      continue;
+    }
+    if (c.verdict == "pass" || c.verdict == "pass-overflow") {
+      ++passed;
+      out << here << "passed: " << named(c)
+          << (c.kind == "example" ? " returns what it expects"
+                                  : " meets its ensures")
+          << " at run time [returned " << c.observed << " at " << at;
+      if (!c.partial.empty())
+        out << "; a clause of its ensures is not checked: " << c.partial;
+      if (c.verdict == "pass-overflow")
+        out << "; a clause of its ensures overflowed 128 bits, so it is not "
+               "checked";
+      out << "]\n";
+      continue;
+    }
+    if (c.verdict == "overflow") {
+      ++undecided;
+      out << here << "skipped: " << named(c) << " returned " << c.observed
+          << " at " << at
+          << ", and checking its ensures overflowed 128 bits or divided by "
+             "zero, so it decides nothing\n";
+      continue;
+    }
+    ++failed;
+    out << here << "failed: " << named(c) << " returned " << c.observed
+        << " at " << at;
+    if (c.kind == "example")
+      out << ", where it expects " << c.expected << "\n";
+    else
+      out << ", which breaks its ensures\n";
+  }
+  out << llvm::formatv("{0} run cases: {1} passed, {2} failed, {3} not "
+                       "decided\n",
+                       cases.size(), passed, failed, undecided);
+  return failed > 0;
+}
+
+} // namespace
+
+bool parseFlag(llvm::StringRef arg, RunOptions &options) {
+  auto [name, value] = arg.split('=');
+  bool hasValue = name.size() < arg.size();
+  auto setter = flags().find(hasValue ? arg.take_front(name.size() + 1) : arg);
+  if (setter == flags().end())
+    return false;
+  setter->second(options, value);
+  return true;
+}
+
+int run(std::vector<RunCase> &cases, const RunOptions &options,
+        llvm::StringRef file, const CompileObject &compile,
+        llvm::raw_ostream &out, llvm::raw_ostream &err) {
+  if (options.dumpCases)
+    for (const RunCase &c : cases) {
+      out << where(file, c) << c.label() << " " << c.number << " of '"
+          << c.function << "'";
+      if (!c.overload.empty())
+        out << " (" << c.overload << ")";
+      out << ": run at " << describe(c) << "\n";
+    }
+  bool runnable = false;
+  for (const RunCase &c : cases)
+    runnable |= c.unrunnable.empty();
+  std::string source = harness(cases);
+
+  // With --harness, the harness and the object are only written, for a
+  // build system to link and run (the pia_test rule).
+  if (!options.harnessPath.empty()) {
+    if (runnable && options.objectPath.empty()) {
+      err << "piac: error: --harness needs --test-object=<out.o>, the "
+             "file's object that the harness calls\n";
+      return 2;
+    }
+    if (!options.objectPath.empty())
+      if (int rc = compile(options.objectPath))
+        return rc;
+    return writeFile(options.harnessPath, source, err) ? 0 : 2;
+  }
+
+  std::string printed;
+  if (runnable) {
+    ScratchDir dir;
+    if (llvm::sys::fs::createUniqueDirectory("piac-test", dir.path)) {
+      err << "piac: cannot make a directory for the test harness\n";
+      return 2;
+    }
+    llvm::SmallString<128> object(dir.path);
+    llvm::sys::path::append(object, "test.o");
+    if (int rc = compile(object.str().str()))
+      return rc;
+    std::optional<std::string> output =
+        buildAndRun(dir.path, source, options, object, err);
+    if (!output)
+      return 1;
+    printed = std::move(*output);
+  }
+  readVerdicts(cases, printed);
+  return report(cases, file, out) ? 1 : 0;
+}
+
+} // namespace pia::testmode
