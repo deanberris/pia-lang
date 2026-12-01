@@ -53,7 +53,7 @@ Values are integers (128-bit, so every bound of every Pia integer type fits, `u6
 | `fold f init xs` | `f (... (f init x0) ...) xn` |
 | `length xs` | the number of elements |
 | `fields t` | the field names of the record type item `t`, or of the record type it names, as strings |
-| `name t` | the name of an item or a name, as a string |
+| `name t` | the name of an item or a name, as a string; also of a theory, a model, a concept, a sort, a parameter, an arrow type's named domain, an axiom and a concept's member |
 | `concat a b` | two strings joined (an integer counts as its digits), or two lists |
 | `param name type` | a parameter `(name : type)`, for a quote's parameter list; `type` is a type's name or its syntax |
 | `nth xs i` | the element at index `i`, counting from 0; outside the list is an error |
@@ -476,6 +476,44 @@ A clause the harness cannot evaluate, such as a quantifier, a `real` or a call o
 `--harness=h.c --test-object=t.o` writes the harness and the file's object and stops, for a build system to link and run: each line the harness prints is `i pass|fail|overflow|pass-overflow result f case|example k`, and it exits 1 when a case failed. The `pia_test` Bazel rule (`tools/piac/pia.bzl`) does this for a test file and its `deps`, linking their objects and any C `srcs`, with `run_proved = True` for `--run-proved`. `tests/std:bit_cases` and `tests/std:int_cases` run every case and example of `Pia.Core.Bit` and `Pia.Core.Int` this way, on both targets. `--dump-cases` lists every run case with its inputs.
 
 `@test` before an item, such as `@test G.cases bad_max`, keeps it only in `piac --test`: every other build drops it before metaprograms run, so its cases add nothing to an ordinary build's proofs.
+
+### Theories and concepts
+
+A generator over a theory ([theories.md](theories.md)) or a concept reads it through four more builtins ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md), step 4). A theory's or a concept's name, as a top-level call's argument, stands for it, as a function's name does.
+
+| Builtin | Meaning |
+| --- | --- |
+| `members T` | the sorts, spec functions, axioms and lemmas of the theory `T`, or the requirements and laws of a concept with those of the concepts it includes, as items, in order |
+| `member_kind m` | `"sort"`, `"spec"`, `"axiom"`, `"lemma"` (a theory's) or `"law"` (a concept's) |
+| `signature s` | `[[types]; result]`: the parameter types and result type of a spec function, a concept's requirement or an arrow type, through its curried arrows; an axiom's, a lemma's or a law's result is `unit` |
+| `models T` | `[model; [[sort; carrier]; ...]; status]` for each model of `T` in scope, with each sort's carrier type and a status of `"proved"` (in Pia, or `by lean`), `"foreign"` (its spec functions are `extern`) or `"trusted"` (in a `@trusted` file). An imported theory's model is sealed, so it is one entry with no name and no carriers and the status its interface records; a theory with no model is `"trusted"` |
+
+```ocaml
+let theory Gauge = sig
+  let sort reading
+  let spec value : (r : reading) -> u8
+  let axiom value_small (r : reading) ensures value r <= 100
+end
+
+let level = type { v : u8 where v <= 100 }
+
+let model levels : Gauge = struct
+  let sort reading = level
+  let spec value (r : level) : u8 = r.v
+end
+
+(* One item per member, named after what it is: Gauge_sort_reading,
+   Gauge_spec_value and Gauge_axiom_value_small. *)
+let meta reflect (t : syntax) : list =
+  map (let (m) => let n = concat (concat (name t) "_")
+                                 (concat (concat (member_kind m) "_") (name m)) in
+                  `( let $n () : bool = true ))
+      (members t)
+
+reflect Gauge
+```
+
+`tests/meta/generators.pia` reads `Gauge`'s signatures and its model `levels` (`reading` is `level`, proved), and the concept `Ord`, whose members include `Same`'s.
 
 ## Top-level calls
 

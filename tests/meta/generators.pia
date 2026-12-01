@@ -63,6 +63,66 @@ let meta per_error (t : syntax) : list =
 
 per_error parse_error
 
+(* Theory reflection (ADR 0093, step 4): a generator reads a theory's
+   sorts, spec functions and axioms, their signatures, and its models,
+   and a concept's requirements and laws. Each member becomes an item
+   whose name says what reflection found. *)
+let theory Gauge = sig
+  let sort reading
+  let spec value : (r : reading) -> u8
+  let spec cap (r : reading) : u8 = value r
+  let axiom value_small (r : reading) ensures value r <= 100
+end
+
+let level = type { v : u8 where v <= 100 }
+
+let model levels : Gauge = struct
+  let sort reading = level
+  let spec value (r : level) : u8 = r.v
+end
+
+let meta Same (t : type) : concept = sig
+  let same : (a : t) -> (b : t) -> bool
+  let lemma reflexive (a : t) ensures same a a
+end
+
+let meta Ord (t : type) : concept = sig
+  include Same t
+  let less : (a : t) -> (b : t) -> bool
+end
+
+(* `<theory>_<kind>_<member>`, and for a function or a law its
+   signature's type names after `of`. *)
+let meta spelled (ts : list) : string =
+  fold (let (acc) (x) => concat (concat acc "_") (name x)) "" ts
+
+let meta typed (m : syntax) : string =
+  let s = signature m in
+  concat (concat (concat (member_kind m) "_") (name m))
+         (concat (concat "_of" (spelled (nth s 0))) (concat "_to_" (name (nth s 1))))
+
+let meta describe (m : syntax) : string =
+  if member_kind m = "sort" then concat "sort_" (name m) else typed m
+
+let meta reflect (t : syntax) : list =
+  map (let (m) => let n = concat (concat (name t) "_") (describe m) in
+                  `( let $n () : bool = true ))
+      (members t)
+
+let meta model_of (t : syntax) : list =
+  map (let (md) =>
+         let carriers = fold (let (acc) (c) => concat (concat (concat acc "_") (nth c 0))
+                                                       (concat "_is_" (name (nth c 1))))
+                             "" (nth md 1) in
+         let n = concat (concat (concat (concat (name t) "_model_") (nth md 0))
+                                (concat carriers "_")) (nth md 2) in
+         `( let $n () : bool = true ))
+      (models t)
+
+reflect Gauge
+model_of Gauge
+reflect Ord
+
 (* AST:  (LetItem "clamp_case_1"
    AST:    (LetIn "v"
    AST:          (TypeName "u8")
@@ -86,7 +146,15 @@ per_error parse_error
    AST:  (LetItem "seen_Empty"
    AST:  (LetItem "seen_TooLong"
    AST:  (LetItem "seen_NotDigit"
+   AST:  (LetItem "Gauge_sort_reading"
+   AST:  (LetItem "Gauge_spec_value_of_reading_to_u8"
+   AST:  (LetItem "Gauge_spec_cap_of_reading_to_u8"
+   AST:  (LetItem "Gauge_axiom_value_small_of_reading_to_unit"
+   AST:  (LetItem "Gauge_model_levels_reading_is_level_proved"
+   AST:  (LetItem "Ord_spec_same_of_t_t_to_bool"
+   AST:  (LetItem "Ord_law_reflexive_of_t_to_unit"
+   AST:  (LetItem "Ord_spec_less_of_t_t_to_bool"
    Every goal is proved.
 // CHECK-NOT: failed
-// CHECK: 15 proved, 0 failed, 0 skipped
+// CHECK: 17 proved, 0 failed, 0 skipped
 *)

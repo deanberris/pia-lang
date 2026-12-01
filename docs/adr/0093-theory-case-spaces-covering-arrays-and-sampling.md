@@ -158,6 +158,8 @@ The reflection builtins the generators need (`cover`, `sample` and `hash` are or
 | `signature s` | a spec function's or arrow type's parameter types and result type, as `[[types]; result]` |
 | `models T` | the models of `T` in scope, each with its sorts' carrier types and whether it is proved, trusted or foreign |
 
+*As built (step 4):* the reflection builtins are in `src/meta/Reflect.cpp`. A theory's or a model's name, as a top-level call's argument, is its item, and a concept's is its metaprogram, which `members` and `name` accept. `member_kind` also gives `"lemma"` for a theory's lemma, and `signature` gives `unit` as the result of an axiom, a lemma or a law. A model in scope is `proved` unless its spec functions are `extern` (`foreign`) or the file is `@trusted` (`trusted`); an imported theory's model is sealed, so `models` gives one entry with no name or carriers and the status its interface records.
+
 ## Implementation steps
 
 Each is one issue, labelled `release: 0.1.1` and P1, and one PR with its tests, its docs on pia-lang.dev and its skills. The first two finish ADR 0056's step 3.
