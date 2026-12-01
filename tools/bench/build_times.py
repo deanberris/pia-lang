@@ -252,8 +252,10 @@ def link_demo(args, demo, rows, work):
             "{out}", os.path.join(work, "compare")) for c in other["compile"]]
         out.setdefault("compare", {})[other["name"]] = {
             "cold_s": median_of(args.runs, lambda: timed(cmd)),
-            "flags": " ".join(os.path.basename(c) if c == args.cc else c
-                              for c in cmd if not c.startswith(work)),
+            "flags": " ".join(os.path.basename(args.cc) if c == "{cc}" else
+                              c.replace("{out}", "a.out").replace(
+                                  "{src}", os.path.basename(other["url"]))
+                              for c in other["compile"]),
         }
     return out
 
