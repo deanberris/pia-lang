@@ -28,15 +28,15 @@ void MetaStats::print(std::ostream &os) const {
     compiledNs += e.compiledNs;
     compileNs += e.compileNs;
   }
-  // Compiled calls happen inside runs, so what is left of a run's time is
-  // the interpreter's.
-  uint64_t outside = compiledNs + compileNs;
-  uint64_t interpNs = runNs > outside ? runNs - outside : 0;
+  // What is left of the runs' time once their compile-time calls are taken
+  // out is the interpreter's.
+  uint64_t interpNs = runNs > compiledInRunsNs ? runNs - compiledInRunsNs : 0;
   os << "meta-stats: metaprograms=" << entries.size() << " runs=" << runs
      << " steps=" << steps << " max_run_steps=" << maxRun
      << " interp_ms=" << ms(interpNs) << " compiled_calls=" << compiledCalls
      << " compiled_ms=" << ms(compiledNs) << " compile_ms=" << ms(compileNs)
-     << "\n";
+     << " compiled_functions=" << builtFunctions
+     << " cached=" << cachedFunctions << "\n";
   std::vector<const std::pair<const std::string, Entry> *> order;
   for (const auto &kv : entries)
     order.push_back(&kv);

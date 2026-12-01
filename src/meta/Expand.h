@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 
+#include "meta/Interpreter.h"
 #include "meta/Stats.h"
 #include "syntax/Diagnostics.h"
 #include "syntax/Embeds.h"
@@ -41,6 +42,9 @@ struct Options {
   // Where `piac --meta-stats` counts each metaprogram's runs, steps and
   // time (ADR 0097, section 7); null counts nothing.
   MetaStats *stats = nullptr;
+  // Runs the ordinary functions metaprograms call, compiled (ADR 0097).
+  // piac sets it when built with MLIR; unset, such a call is an error.
+  ComptimeHost comptime;
 };
 
 // Expands `program` in place. Reports each failure to `diags` and returns
