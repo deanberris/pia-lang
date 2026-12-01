@@ -1809,6 +1809,14 @@ class Encoder {
 
   Value term(Value v) { return env_.lookup(v); }
 
+  // Whether `with name` reveals the function `sym`: the function itself,
+  // or an instance of it, `name<k>` in a generic proof or `name<u32>` at a
+  // type, since `with` names the generic and a body calls its instances.
+  static bool reveals(llvm::StringRef name, llvm::StringRef sym) {
+    return sym == name || (sym.starts_with(name) && sym.size() > name.size() &&
+                           sym[name.size()] == '<');
+  }
+
   // Encodes the ops of `block` in order. Returns false once the target
   // goal has been reached. `yields` receives an scf.yield's operands.
   bool walkBlock(mlir::Block &block, llvm::SmallVectorImpl<Value> *yields) {
@@ -1860,14 +1868,32 @@ class Encoder {
         }
         return true;
       }
-      revealed_.push_back(name);
+      // `with f, g` reveals both before either unfolds, so that a call
+      // of g inside f's body, under a quantifier there, is unfolded too:
+      // only calls outside every quantifier wait for a later reveal.
+      if (skipReveals_.erase(op))
+        return true;
+      llvm::SmallVector<llvm::StringRef> names{name};
+      for (Operation *next = op->getNextNode(); next;
+           next = next->getNextNode()) {
+        auto more = mlir::dyn_cast<contract::RevealOp>(next);
+        if (!more || more->hasAttr("pia.end"))
+          break;
+        names.push_back(more.getCallee());
+        skipReveals_.insert(next);
+      }
       if (blockReveals_.empty())
         blockReveals_.push_back(0);
-      ++blockReveals_.back();
+      for (llvm::StringRef n : names) {
+        revealed_.push_back(n);
+        ++blockReveals_.back();
+      }
       std::vector<Hidden> hidden = std::move(hiddenCalls_);
       hiddenCalls_.clear();
       for (Hidden &h : hidden) {
-        if (h.callee.getSymName() != name) {
+        if (!llvm::any_of(names, [&](llvm::StringRef n) {
+              return reveals(n, h.callee.getSymName());
+            })) {
           hiddenCalls_.push_back(std::move(h));
           continue;
         }
@@ -5436,7 +5462,9 @@ class Encoder {
     // An @opaque function's definition is a fact only where a `reveal`
     // asks for it (ADR 0063). A call met before the reveal gets it then.
     if (callee->hasAttr("pia.opaque") &&
-        !llvm::is_contained(revealed_, callee.getSymName())) {
+        !llvm::any_of(revealed_, [&](llvm::StringRef r) {
+          return reveals(r, callee.getSymName());
+        })) {
       opaqueHidden_.insert(callee.getSymName().str());
       if (quantifierDepth_ == 0)
         hiddenCalls_.push_back({callee, k, args, app});
@@ -5972,6 +6000,8 @@ class Encoder {
   // function kept out (for a later reveal), and the opaque functions a
   // query used without their definition, for the hint.
   llvm::SmallVector<llvm::StringRef> revealed_;
+  // The reveals of a `with f, g` met with its first one, and so done.
+  llvm::SmallPtrSet<Operation *, 4> skipReveals_;
   llvm::SmallVector<unsigned> blockReveals_;
   struct Hidden {
     mlir::func::FuncOp callee;
@@ -7066,6 +7096,8 @@ void solve(const Job &job, const Options &options, Outcome &out,
   if (!answer->opaque.empty()) {
     // The source name: a symbol may carry its module or overload.
     std::string f = *answer->opaque.begin();
+    // `with` names the generic, not the instance a goal called.
+    f = f.substr(0, f.find('<'));
     out.hint =
         "'" + f + "' is opaque here; 'with " + f + "' may prove it (ADR 0063)";
   } else if (answer->truncated)

@@ -32,6 +32,7 @@ In a checkout of this repository, Claude Code finds the skills by itself through
 Keep each skill short and about one job. A Pia example in a ` ```ocaml ` block must verify unless it is marked, and a ` ```console ` block that starts with `$ piac` or `$ pia` must show the command's real output; the markers are described in `tests/docs/doc_examples_test.py`. Run the checks with:
 
 ```sh
+tools/precheck.sh                      # all of the below but Bazel, with a prebuilt piac, in about a minute
 python3 tools/skills/check.py          # the pack is complete: wiring, manifests, keywords, piac flags
 python3 tools/docs/check.py            # the public docs keep up: keywords, flags, attributes, feature tests, modules
 bazel test //tests/docs:skills_test    # every example proves and every command prints what it shows

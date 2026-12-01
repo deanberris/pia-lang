@@ -13,6 +13,8 @@ Every change reaches `main` through a pull request. A pull request is ready to m
 - A change to the language, the tools or the library updates the [public documentation](https://pia-lang.dev) in the same pull request: the page that teaches the feature, a line in the [feature index](docs/features.md) for its test in `tests/verify`, a row in [the standard library](docs/library.md) for a new module, and [Status](docs/status.md) when what works changes. `python3 tools/docs/check.py` fails when a new keyword, flag, attribute, lint, feature test or module is on no public page.
 - Changed C++ lines are formatted with `clang-format` (CI checks them), and the code follows the [style guide](docs/style.md): early returns rather than nested `if`s, comments that say why, and the LLVM Coding Standards.
 
+`tools/precheck.sh` runs every one of these checks that needs no Bazel, in about a minute, so run it before you push: the map, skills, docs and migration checks, `clang-format` on your changed lines, and the examples of the pages you changed, proved with a prebuilt `piac`.
+
 A change to how the language works starts as a design note or an [Architecture Decision Record](docs/adr/README.md), so the reasoning is written down before the code.
 
 ## AI-assisted contributions

@@ -1370,4 +1370,4 @@ let sediment_step (grid : borrowed in mutable tiled<cell, 256, 256, halo = 1>) :
   record_outflow grid (all_reduce add (map outflow_of grid))
 ```
 
-**More floats and SIMD vectors.** `f16`, `@finite` to prove no NaN or infinity appears, the other two ways to allow reassociation (a `fast f32` type and a tolerance in `ensures`, ADR 0012), and float kernels proved against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.
+**More floats.** `f16`, and `@finite` to prove no NaN or infinity appears. (The licensed `fast f32` type, the tolerance `a ~= e within b` and float kernels proved against real arithmetic, [ADR 0038](adr/0038-float-kernels-against-real-theories.md), are built: see [Floats](#floats).) **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.
