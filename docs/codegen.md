@@ -179,6 +179,20 @@ let find (xs : [i32]) (x : i32) : usize =
 
 What keeps `willreturn` off a function is anything the proof does not cover: a call of a foreign function or through a function reference, an `abort`, inline assembly, a compare-and-swap (whose retry loop ends only when no other thread wins the race), a lowering's MLIR unless it ends by its shape (no `scf.while`, branch or call), and a function with a goal that was not proved, such as one accepted with `--allow-unproved`, since that goal may be the one that shows a loop ends. That is the function's `ends` fact, which rests on every goal in it, so a goal whose proof used a trusted item, such as an extern's contract, makes it a trusted fact, used only with `--optimise-from=trusted` ([ADR 0098](adr/0098-optimising-from-proved-facts.md)) and is listed in `pia.resolved_facts` with the others; a goal accepted in one function leaves the others' facts alone. A function's own mark, `pia-ends` in the object's IR, is kept in the bitcode `piac --link` reads, so in a program linked as one unit a call into another Pia module returns when its callee does. LLVM works out `memory`, `nofree` and the rest from each body itself (`tests/codegen/effects.pia`, `tests/codegen/effects_unproved.pia`).
 
+## What LLVM may assume inside a function
+
+A contract also says things about a function's values that LLVM cannot find again from the code, such as that a length is a multiple of the vector width, or that a loop runs at least once. Codegen hands LLVM those conjuncts of a `requires` or a loop invariant as `llvm.assume`, where the contract stands (#682). Only the ones that help are given: a conjunct that names a parameter or the length of a buffer the function was given, and that code can compute as written, from parameters, lengths, constants, comparisons, and division or remainder by a nonzero constant. A conjunct that loads, calls or is spec-only is not, and neither is one about a loop's own variable, which LLVM reads from the loop itself; an invariant that repeats a `requires` is assumed once. Here the length is a multiple of 64, so at `-O3` the vectorised loop needs no scalar remainder after it, and `halve` is less than a third of the code it was:
+
+```ocaml
+let halve (xs : [u32]) (dst : out mutable [u32]) : unit
+  requires len xs % 64 = 0 && len dst = len xs
+= for i in 0 .. len xs
+    invariant len dst = len xs
+  do dst.[i] <- xs.[i] / 2 done
+```
+
+Each assume is a fact ([ADR 0098](adr/0098-optimising-from-proved-facts.md)), listed in `pia.resolved_facts`. An invariant's rests on its own goal. A `requires` rests on the goals that prove it at each call in the module, so one proved from a trusted item, such as an extern's contract, is a trusted fact, used only with `--optimise-from=trusted`. A C caller makes the same promise a Pia caller proves, as it does for [buffers that overlap](#c-abi): calling a Pia function, or a reference to one, outside its `requires` is undefined. An assume never reaches GPU code, and MLIR's loop fusion looks past it (`tests/codegen/assumes.pia`).
+
 ## Foreign functions
 
 `let f (x : i32) : i32 ensures ... = extern "sym"` declares a C function (#55). IRGen makes `f` a private function whose whole body is `pia.foreign "sym"(...)`, marked `pia.extern`, so callers see its contract like any other function's: preconditions are proved at each call and postconditions are assumed. The verifier never proves the stub itself; the contract is trusted, and `piac --verify --trust-report` lists it.

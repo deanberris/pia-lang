@@ -10,6 +10,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVAttributes.h"
@@ -178,6 +179,12 @@ bool touchesFloat(Operation *op) {
 
 // The device rules (ADR 0068, section 1), on the inlined body.
 mlir::LogicalResult checkBody(scf::ForOp f) {
+  // An `llvm.assume` from a contract (#682) is only a hint to LLVM's
+  // optimiser on the CPU; the device's code goes without it.
+  llvm::SmallVector<mlir::LLVM::AssumeOp> assumes;
+  f.getBody()->walk([&](mlir::LLVM::AssumeOp a) { assumes.push_back(a); });
+  for (mlir::LLVM::AssumeOp a : assumes)
+    a.erase();
   mlir::LogicalResult result = mlir::success();
   f.getBody()->walk([&](Operation *op) {
     if (mlir::failed(result))

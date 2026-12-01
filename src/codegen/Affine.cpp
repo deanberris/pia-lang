@@ -574,10 +574,11 @@ void lowerNests(mlir::func::FuncOp f, mlir::RewriterBase &rewriter) {
 // Whether every op at the top of `entry` that reads or writes memory is
 // an affine nest. Fusion sees only what the nests read and write, through
 // the buffers flatten made, so a loop it does not see that touched the
-// same parameter could be reordered past them.
+// same parameter could be reordered past them. An `llvm.assume` from a
+// contract (#682) touches no memory a nest does.
 bool onlyNests(mlir::Block &entry) {
   for (mlir::Operation &op : entry) {
-    if (mlir::isa<affine::AffineForOp>(op) ||
+    if (mlir::isa<affine::AffineForOp, mlir::LLVM::AssumeOp>(op) ||
         op.hasTrait<mlir::OpTrait::IsTerminator>())
       continue;
     if (!mlir::isMemoryEffectFree(&op))
@@ -742,7 +743,6 @@ unsigned vectorizeAffine(mlir::ModuleOp module, unsigned vectorBits) {
     }
     if (nests.size() > 1 && onlyNests(entry))
       fuse(f, rewriter);
-    llvm::errs() << f << "\n";
     for (auto nest : llvm::to_vector(entry.getOps<affine::AffineForOp>()))
       here += vectorizeNest(nest, vectorBits, rewriter);
     if (flats.empty())
