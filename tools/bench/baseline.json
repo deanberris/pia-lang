@@ -429,10 +429,10 @@
       "wall_ms_n": 801.5
     },
     "lib/Pia/Mem/Vec.pia": {
-      "cost": 2689193,
-      "goals": 37,
+      "cost": 3151970,
+      "goals": 52,
       "solve_ms_n": 342,
-      "solved": 35,
+      "solved": 50,
       "wall_ms_n": 601.6
     },
     "lib/Pia/Par.pia": {
@@ -1649,9 +1649,9 @@
   },
   "host": "vm",
   "total": {
-    "cost": 11884456125,
-    "goals": 20569,
-    "solved": 18567,
+    "cost": 11884918902,
+    "goals": 20584,
+    "solved": 18582,
     "wall_ms_1": 0,
     "wall_ms_n": 2718925.1
   }

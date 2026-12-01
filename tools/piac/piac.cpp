@@ -96,6 +96,8 @@
 //   piac --dump-ast file.pia        print the syntax tree
 //   piac --dump-expanded file.pia   print it after metaprograms run (M7)
 //   piac --meta-cycles=N ...        cap metaprogram expansion at N passes
+//   piac --meta-stats ...           print each metaprogram's runs, steps
+//                                   and time to stderr (ADR 0097)
 //   piac --dump-tokens file.pia     print the token stream
 //   piac --check file.pia           parse and report errors only
 //   piac --fragment=contracts ...   parse a file of contract clauses
@@ -173,7 +175,7 @@ int usage() {
   std::cerr
       << "usage: piac (--verify | --emit=mlir | --dump-ast | "
          "--dump-expanded | --dump-tokens | --check) "
-         "[--fragment=contracts] [--meta-cycles=N]\n"
+         "[--fragment=contracts] [--meta-cycles=N] [--meta-stats]\n"
          "             [--literate] [--comments] [--solver-timeout=<ms>]\n"
          "             [--solver-rlimit=<n>] [--solver-cost] [--goal-times] "
          "[--jobs=<n>]\n"
@@ -981,6 +983,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
                  const pia::verify::Options &verifyOptions, bool lower,
                  const std::vector<pia::verify::Outcome> &outcomes,
                  const pia::verify::Stats &stats) {
+  // Only facts whose goals were proved reach LLVM (ADR 0098).
+  pia::codegen::resolveFacts(module);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -1064,9 +1068,14 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
     if (std::optional<int64_t> bits =
             pia::irgen::targetModelValue(options.triple, "vector_bits"))
       vectorBits = unsigned(*bits);
+  unsigned maskedBits = 0;
+  if (vectorBits)
+    if (std::optional<int64_t> bits =
+            pia::irgen::targetModelValue(options.triple, "masked_bits"))
+      maskedBits = unsigned(*bits);
   if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
                                              options.optLevel, vectorBits,
-                                             options.debugInfo)))
+                                             maskedBits, options.debugInfo)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;
@@ -1152,7 +1161,6 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     std::cerr << "piac: warning: " << obligations(allowed)
               << " not proved, accepted by --allow-unproved; see "
                  "piac --verify\n";
-    pia::codegen::markUnprovedAccepted(module);
   }
 
   return generateCode(module, mode, output, std::move(options), verifyOptions,
@@ -1408,6 +1416,8 @@ int main(int argc, char **argv) {
   bool contracts = false, verify = false, dumpSmt = false;
   bool literate = false, showComments = false;
   pia::meta::Options meta;
+  bool metaStats = false;
+  pia::meta::MetaStats metaStatsSink;
   // Whether a goal is proved must not depend on load: since goals are
   // solved on every core, a wall-clock limit would turn proofs into
   // timeouts on a busy machine. So the deterministic rlimit decides, as in
@@ -1593,6 +1603,8 @@ int main(int argc, char **argv) {
       literate = true;
     else if (arg == "--comments")
       showComments = true;
+    else if (arg == "--meta-stats")
+      metaStats = true;
     else if (arg.rfind("--meta-cycles=", 0) == 0) {
       char *end = nullptr;
       long n = std::strtol(arg.c_str() + 14, &end, 10);
@@ -1815,7 +1827,14 @@ int main(int argc, char **argv) {
       };
 #endif
       pia::testmode::applyTestItems(*tree, test.enabled);
+      if (metaStats)
+        meta.stats = &metaStatsSink;
       pia::meta::expand(*tree, diags, meta);
+      // Printed even when expansion failed: a run out of steps is when the
+      // numbers matter most.
+      if (metaStats)
+        metaStatsSink.print(std::cerr);
+      meta.stats = nullptr;
       // A definition that states no contract takes its interface's (ADR
       // 0077) before the Lean statements are made from it. IRGen does the
       // same for the REPL and the language server; doing it twice changes
@@ -1869,6 +1888,7 @@ int main(int argc, char **argv) {
       irgenOptions.triple = cg.triple;
       irgenOptions.embeds = embedOptions;
       irgenOptions.resolvedEmbeds = &cg.embeds;
+      irgenOptions.debugNames = cg.debugInfo;
       if (test.enabled)
         irgenOptions.entryPoints = pia::testmode::callers(runCases);
       std::vector<pia::syntax::Diagnostic> explanations;

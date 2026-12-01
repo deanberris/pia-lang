@@ -1694,6 +1694,7 @@ struct Session::Impl {
   std::shared_ptr<mlir::ExecutionEngine>
   compile(mlir::ModuleOp module, const std::set<std::string> &defs,
           CellResult &r, std::vector<Event> &mlirErrors, bool gated) {
+    codegen::resolveFacts(module);
     codegen::eraseContracts(module);
     if (mlir::failed(codegen::lowerToCore(module)) ||
         mlir::failed(codegen::lowerToLLVM(module)) ||
