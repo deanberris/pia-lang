@@ -110,5 +110,10 @@
       "control": "bench/codegen/base64/control.c",
       "c": "third_party/benchmarks/kostya/base64_test-nolib.c"
     }
+  },
+  "lean_receipts": {
+    "lib/Pia/Float/Exp.pia": "exp_proof",
+    "lib/Pia/Float/Trig.pia": "trig_proof",
+    "lib/Pia/Wrap.pia": "wrap_proof"
   }
 }

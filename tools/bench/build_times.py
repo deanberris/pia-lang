@@ -127,17 +127,21 @@ def closure(entries, config):
     return order, deps
 
 
-def lean_lemmas(path):
-    """The `by lean` lemmas of a module. Their proofs are checked from a Lean
-    receipt that only Bazel builds (pia_lean_proof), so here they are
-    accepted, and the Lean build's time is not counted."""
-    with open(os.path.join(ROOT, path), encoding="utf-8") as f:
-        text = f.read()
-    return re.findall(r"let\s+(?:lemma\s+|model\s+)?([A-Za-z_][A-Za-z0-9_']*)[^=]*=\s*by\s+lean",
-                      text)
+def lean_receipts(path, args, config):
+    """The Lean receipts a module's `by lean` lemmas are checked against
+    (pia_lean_proof, ADR 0061). Only Bazel builds them, so they are passed in
+    with --lean-receipts; the Lean build's own time is not counted."""
+    name = config.get("lean_receipts", {}).get(path)
+    if not name:
+        return []
+    receipt = os.path.join(args.lean_receipts or "", name + ".receipt")
+    if not args.lean_receipts or not os.path.exists(receipt):
+        raise RuntimeError("%s needs %s; build it with bazel and pass its directory "
+                           "with --lean-receipts" % (path, name + ".receipt"))
+    return ["--lean-receipt=" + receipt]
 
 
-def build_pia(args, modules, deps, work, tag):
+def build_pia(args, config, modules, deps, work, tag):
     """Builds each module cold and warm; returns per-module timings."""
     rows = {}
     iface = {}
@@ -146,7 +150,7 @@ def build_pia(args, modules, deps, work, tag):
         iface[path] = os.path.join(work, key + ".piai")
         src = os.path.join(ROOT, path)
         iface_args = ["--iface-path=" + iface[d] for d in deps[path]]
-        allow = ["--allow-unproved=" + l for l in lean_lemmas(path)]
+        allow = lean_receipts(path, args, config)
         obj = os.path.join(work, key + ".o")
         bc = os.path.join(work, key + ".bc")
         base = ([args.piac, "--emit=obj", "-o", obj, "--bitcode=" + bc] + PIAC_TARGET +
@@ -184,8 +188,6 @@ def build_pia(args, modules, deps, work, tag):
         row["encode_s"] = int(match.group(1)) / 1000.0 if match else 0.0
         row["prove_s"] = max(0.0, row["cold_s"] - row["warm_s"])
         row["codegen_s"] = max(0.0, row["warm_s"] - row["front_end_s"])
-        if lean_lemmas(path):
-            row["lean_accepted"] = lean_lemmas(path)
         row["object"], row["bitcode"] = obj, bc
         rows[path] = row
         print("%s %s: interface %.2f s, cold %.2f s, warm %.2f s" %
@@ -264,7 +266,7 @@ def patched(path, work):
 def build_codegen(args, name, problem, config, work):
     entry = {"programs": {}}
     modules, deps = closure([problem["pia"]], config)
-    rows = build_pia(args, modules, deps, work, name)
+    rows = build_pia(args, config, modules, deps, work, name)
     t = totals(rows)
     exe = os.path.join(work, name + "_pia")
     driver = os.path.join(ROOT, problem["driver"])
@@ -425,6 +427,9 @@ def main():
                         help="build only this demo or problem (repeatable)")
     parser.add_argument("--no-demos", action="store_true")
     parser.add_argument("--no-codegen", action="store_true")
+    parser.add_argument("--lean-receipts",
+                        help="a directory holding the .receipt files of tools/bench/"
+                        "build_times.json's lean_receipts, from bazel build")
     parser.add_argument("--run-times", type=int, default=0,
                         help="also time each codegen program's run this many times")
     parser.add_argument("--out", help="write the JSON report here")
@@ -456,7 +461,7 @@ def main():
                 os.makedirs(work)
                 try:
                     modules, deps = closure(demo["pia"], config)
-                    rows = build_pia(args, modules, deps, work, name)
+                    rows = build_pia(args, config, modules, deps, work, name)
                     report["demos"][name] = {
                         "page": demo.get("page"),
                         "modules": {p: {k: v for k, v in r.items()
