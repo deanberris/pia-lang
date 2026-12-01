@@ -1,0 +1,264 @@
+#include "comptime/Jit.h"
+
+#include <array>
+#include <mutex>
+
+#include "codegen/Codegen.h"
+#include "version/Version.h"
+#include "llvm/Config/llvm-config.h"
+#include "llvm/ExecutionEngine/Orc/CompileUtils.h"
+#include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/SectionMemoryManager.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Host.h"
+
+namespace pia::comptime {
+
+void initHostTarget() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    llvm::InitializeNativeTarget();
+    llvm::InitializeNativeTargetAsmPrinter();
+  });
+}
+
+std::unique_ptr<mlir::ExecutionEngine>
+hostEngine(mlir::ModuleOp module, std::vector<syntax::EmbeddedBlob> embeds,
+           std::string &error) {
+  initHostTarget();
+  codegen::Options cg;
+  cg.triple = llvm::sys::getProcessTriple();
+  cg.cpu = llvm::sys::getHostCPUName().str();
+  cg.embeds = std::move(embeds);
+  std::string translateError;
+  mlir::ExecutionEngineOptions eo;
+  eo.llvmModuleBuilder = [&](mlir::Operation *op, llvm::LLVMContext &ctx) {
+    return codegen::translate(mlir::cast<mlir::ModuleOp>(op), ctx, cg,
+                              translateError);
+  };
+  // translate has optimised the module already.
+  eo.transformer = [](llvm::Module *) { return llvm::Error::success(); };
+  eo.enableGDBNotificationListener = false;
+  eo.enablePerfNotificationListener = false;
+  llvm::Expected<std::unique_ptr<mlir::ExecutionEngine>> created =
+      mlir::ExecutionEngine::create(module, eo);
+  if (!created) {
+    std::string why = llvm::toString(created.takeError());
+    error = "JIT: " + (translateError.empty() ? why : translateError);
+    return nullptr;
+  }
+  return std::move(*created);
+}
+
+namespace {
+
+// What decides the object code: the module, its embeds, the compiler that
+// translates it and the host it is for. A `dev` piac is not stamped with
+// its commit, so its own file's size and time stand in for one.
+std::string codeKey(mlir::ModuleOp module,
+                    const std::vector<syntax::EmbeddedBlob> &embeds) {
+  llvm::SHA256 h;
+  h.update("pia-compiled-cache v1\n");
+  h.update(version::prover());
+  if (version::prover() == "dev") {
+    std::string exe = llvm::sys::fs::getMainExecutable(
+        nullptr, reinterpret_cast<void *>(&initHostTarget));
+    llvm::sys::fs::file_status st;
+    if (!llvm::sys::fs::status(exe, st))
+      h.update(" " + exe + " " + std::to_string(st.getSize()) + " " +
+               std::to_string(
+                   st.getLastModificationTime().time_since_epoch().count()));
+  }
+  h.update("\nllvm " LLVM_VERSION_STRING "\n");
+  h.update(llvm::sys::getProcessTriple() + "\n");
+  h.update(llvm::sys::getHostCPUName().str() + "\n");
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  module.print(os);
+  h.update(text);
+  for (const syntax::EmbeddedBlob &b : embeds) {
+    h.update("\nembed " + b.name + " " + b.symbol + " " + b.section + " " +
+             std::to_string(b.align) + " " + std::to_string(b.bytes.size()) +
+             "\n");
+    h.update(llvm::ArrayRef<uint8_t>(b.bytes));
+  }
+  std::array<uint8_t, 32> digest = h.final();
+  return llvm::toHex(digest, /*LowerCase=*/true);
+}
+
+// An engine over an object compiled before, linked as MLIR's
+// ExecutionEngine links what it compiles: RuntimeDyld, with symbols the
+// object does not define taken from the process.
+llvm::Expected<std::unique_ptr<llvm::orc::LLJIT>>
+loadObject(std::unique_ptr<llvm::MemoryBuffer> object) {
+  initHostTarget();
+  bool aarch64 = llvm::Triple(llvm::sys::getProcessTriple()).isAArch64();
+  auto jit =
+      llvm::orc::LLJITBuilder()
+          .setObjectLinkingLayerCreator(
+              [aarch64](llvm::orc::ExecutionSession &session,
+                        llvm::jitlink::JITLinkMemoryManager &)
+                  -> llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> {
+                // AArch64 needs GOT and text close together.
+                return std::make_unique<llvm::orc::RTDyldObjectLinkingLayer>(
+                    session, [aarch64](const llvm::MemoryBuffer &) {
+                      return std::make_unique<llvm::SectionMemoryManager>(
+                          nullptr, aarch64);
+                    });
+              })
+          .create();
+  if (!jit)
+    return jit.takeError();
+  auto process = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+      (*jit)->getDataLayout().getGlobalPrefix());
+  if (!process)
+    return process.takeError();
+  (*jit)->getMainJITDylib().addGenerator(std::move(*process));
+  if (llvm::Error e = (*jit)->addObjectFile(std::move(object)))
+    return std::move(e);
+  return std::move(*jit);
+}
+
+// For each function, MLIR's packed entry point `_mlir_f(void **)`: the
+// arguments' addresses, then the result's, as ExecutionEngine makes them
+// (mlir/lib/ExecutionEngine/ExecutionEngine.cpp, packFunctionArguments).
+void packFunctionArguments(llvm::Module &module) {
+  llvm::LLVMContext &ctx = module.getContext();
+  llvm::IRBuilder<> builder(module);
+  std::vector<llvm::Function *> funcs;
+  for (llvm::Function &func : module.functions())
+    if (!func.isDeclaration() && !func.hasLocalLinkage())
+      funcs.push_back(&func);
+  for (llvm::Function *func : funcs) {
+    auto *type =
+        llvm::FunctionType::get(builder.getVoidTy(), builder.getPtrTy(), false);
+    auto *packed = llvm::cast<llvm::Function>(
+        module.getOrInsertFunction("_mlir_" + func->getName().str(), type)
+            .getCallee());
+    builder.SetInsertPoint(llvm::BasicBlock::Create(ctx, "", packed));
+    llvm::Value *list = packed->arg_begin();
+    std::vector<llvm::Value *> args;
+    auto slot = [&](uint64_t i) {
+      llvm::Value *at =
+          builder.CreateGEP(builder.getPtrTy(), list, builder.getInt64(i));
+      return builder.CreateLoad(builder.getPtrTy(), at);
+    };
+    for (llvm::Argument &arg : func->args())
+      args.push_back(builder.CreateLoad(arg.getType(), slot(arg.getArgNo())));
+    llvm::Value *result = builder.CreateCall(func, args);
+    if (!result->getType()->isVoidTy())
+      builder.CreateStore(result, slot(func->arg_size()));
+    builder.CreateRetVoid();
+  }
+}
+
+// `module` compiled to an object for the host, as hostEngine would.
+llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
+compileObject(mlir::ModuleOp module, std::vector<syntax::EmbeddedBlob> embeds) {
+  initHostTarget();
+  codegen::Options cg;
+  cg.triple = llvm::sys::getProcessTriple();
+  cg.cpu = llvm::sys::getHostCPUName().str();
+  cg.embeds = std::move(embeds);
+  llvm::LLVMContext ctx;
+  std::string translateError;
+  std::unique_ptr<llvm::Module> m =
+      codegen::translate(module, ctx, cg, translateError);
+  if (!m)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   translateError.empty()
+                                       ? "cannot translate to LLVM IR"
+                                       : translateError);
+  auto builder = llvm::orc::JITTargetMachineBuilder::detectHost();
+  if (!builder)
+    return builder.takeError();
+  auto tm = builder->createTargetMachine();
+  if (!tm)
+    return tm.takeError();
+  m->setDataLayout((*tm)->createDataLayout());
+  m->setTargetTriple((*tm)->getTargetTriple());
+  packFunctionArguments(*m);
+  llvm::orc::SimpleCompiler compile(**tm);
+  return compile(*m);
+}
+
+} // namespace
+
+HostCode::~HostCode() = default;
+
+llvm::Expected<void (*)(void **)> HostCode::lookupPacked(llvm::StringRef name) {
+  // MLIR's name for a function's packed entry point.
+  auto sym = jit_->lookup(("_mlir_" + name).str());
+  if (!sym)
+    return sym.takeError();
+  return sym->toPtr<void (*)(void **)>();
+}
+
+std::unique_ptr<HostCode>
+cachedHostCode(mlir::ModuleOp module, std::vector<syntax::EmbeddedBlob> embeds,
+               const std::string &cacheDir, std::string &error, bool &hit) {
+  hit = false;
+  auto code = std::make_unique<HostCode>();
+  auto load = [&](std::unique_ptr<llvm::MemoryBuffer> object) -> bool {
+    llvm::Expected<std::unique_ptr<llvm::orc::LLJIT>> jit =
+        loadObject(std::move(object));
+    if (!jit) {
+      error = "JIT: " + llvm::toString(jit.takeError());
+      return false;
+    }
+    code->jit_ = std::move(*jit);
+    return true;
+  };
+  llvm::SmallString<256> path;
+  if (!cacheDir.empty()) {
+    std::string key = codeKey(module, embeds);
+    path = cacheDir;
+    llvm::sys::path::append(path, "compiled", key.substr(0, 2), key + ".o");
+    // A missing entry is a miss; one that does not load is compiled again
+    // and replaced.
+    if (auto object = llvm::MemoryBuffer::getFile(path))
+      if (load(std::move(*object))) {
+        hit = true;
+        return code;
+      }
+  }
+  llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> object =
+      compileObject(module, std::move(embeds));
+  if (!object) {
+    error = "JIT: " + llvm::toString(object.takeError());
+    return nullptr;
+  }
+  if (!path.empty()) {
+    // Written whole, then renamed, so a reader never sees half an object.
+    // Failing to store it only costs the next run a compile.
+    llvm::SmallString<256> dir = path;
+    llvm::sys::path::remove_filename(dir);
+    llvm::SmallString<256> tmp = path;
+    tmp += ".tmp" + std::to_string(llvm::sys::Process::getProcessId());
+    std::error_code ec = llvm::sys::fs::create_directories(dir);
+    if (!ec) {
+      llvm::raw_fd_ostream os(tmp, ec);
+      if (!ec)
+        os << (*object)->getBuffer();
+    }
+    if (ec || llvm::sys::fs::rename(tmp, path))
+      llvm::sys::fs::remove(tmp);
+  }
+  if (!load(std::move(*object)))
+    return nullptr;
+  return code;
+}
+
+} // namespace pia::comptime

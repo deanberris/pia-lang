@@ -12,6 +12,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "Alloc.pia",
     "Box.pia",
+    "HashMap.pia",
     "Map.pia",
     "Vec.pia",
 ])
@@ -50,6 +51,23 @@ pia_library(
     target_compatible_with = PIA_TARGETS,
     deps = [
         ":alloc",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
+)
+
+# The unordered maps and sets, flat_hash_map and flat_hash_set, and the
+# linear-probing kernels under them: tests/std/hash_map.pia checks its
+# goals; tests/std/hash_map_edges.pia and :hash_map_run test it through
+# its interface.
+pia_library(
+    name = "hash_map",
+    src = "HashMap.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":map",
+        "//lib/Pia/Core:hash",
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",
     ],

@@ -2905,15 +2905,28 @@ void eraseContracts(mlir::ModuleOp module) {
   // slice) or is inside a loop or branch being erased with it, unless it
   // calls a spec function. A loop whose results only a contract reads,
   // such as an insertion sort's inner loop, still moves elements.
+  // A quantifier, `forall` or `exists`, never runs, so nothing in it can
+  // write: a call of a concept's function, such as `same x z` under a
+  // postcondition's `forall`, goes with it.
+  auto contractOp = [](mlir::Operation *op) {
+    return op->getDialect() &&
+           op->getDialect()->getNamespace() ==
+               contract::ContractDialect::getDialectNamespace();
+  };
   auto writes = [&](mlir::Operation *op) {
+    if (contractOp(op))
+      return false;
     bool w = false;
-    op->walk([&](mlir::Operation *in) {
+    op->walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation *in) {
+      if (in != op && contractOp(in))
+        return mlir::WalkResult::skip();
       if (auto e = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(in))
         if (e.hasEffect<mlir::MemoryEffects::Write>() ||
             e.hasEffect<mlir::MemoryEffects::Allocate>() ||
             e.hasEffect<mlir::MemoryEffects::Free>())
           w = true;
-      if (mlir::isa<StoreOp>(in)) w = true;
+      if (mlir::isa<StoreOp>(in))
+        w = true;
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(in)) {
         auto f = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
         bool spec = f && (f->hasAttr(PiaDialect::getSpecAttrName()) ||
@@ -2921,8 +2934,10 @@ void eraseContracts(mlir::ModuleOp module) {
         bool buffers = llvm::any_of(call.getOperandTypes(), [](Type t) {
           return mlir::isa<ArrayType, SliceType>(t);
         });
-        if (!spec && (in != op || buffers)) w = true;
+        if (!spec && (in != op || buffers))
+          w = true;
       }
+      return mlir::WalkResult::advance();
     });
     return w;
   };
@@ -3925,13 +3940,40 @@ struct Goals {
                  std::to_string(i.getInt()));
   }
 
-  // Whether the goals `op` raised were proved. An op that raised none
-  // (the verifier's own instance of a generic proof, or one made by a
-  // lowering) rests on no goal of its own.
-  static bool proved(mlir::Operation *op) {
-    return !op->hasAttr("pia.goal") || op->hasAttr("pia.proved");
+  // What the goals `op` raised rest on (ADR 0098, section 2). An op that
+  // raised none (one made by a lowering, or in an instance discharged by
+  // a generic's proof) rests on its function's proof as a whole.
+  enum class Class { Proved, Trusted, Unproved };
+  static Class classOf(mlir::Operation *op,
+                       llvm::SmallVectorImpl<mlir::Attribute> &items) {
+    auto take = [&](mlir::Operation *on) {
+      if (auto t = on->getAttrOfType<mlir::ArrayAttr>("pia.trusted")) {
+        items.append(t.begin(), t.end());
+        return true;
+      }
+      return false;
+    };
+    if (op->hasAttr("pia.goal")) {
+      if (!op->hasAttr("pia.proved"))
+        return Class::Unproved;
+      return take(op) ? Class::Trusted : Class::Proved;
+    }
+    auto fn = op->getParentOfType<mlir::func::FuncOp>();
+    return fn && take(fn) ? Class::Trusted : Class::Proved;
   }
 };
+
+const char *className(Goals::Class c) {
+  switch (c) {
+  case Goals::Class::Proved:
+    return "proved";
+  case Goals::Class::Trusted:
+    return "trusted";
+  case Goals::Class::Unproved:
+    return "unproved";
+  }
+  return "unproved";
+}
 
 // The name a function's argument has in the source, from its location.
 std::string argName(mlir::func::FuncOp f, unsigned i) {
@@ -3942,20 +3984,28 @@ std::string argName(mlir::func::FuncOp f, unsigned i) {
 
 } // namespace
 
-void resolveFacts(mlir::ModuleOp module) {
+void resolveFacts(mlir::ModuleOp module, bool trusted) {
   mlir::MLIRContext *ctx = module.getContext();
   Goals goals{ctx};
   mlir::Builder b(ctx);
   llvm::SmallVector<mlir::Attribute> resolved;
-  auto record = [&](llvm::StringRef kind, bool kept,
+  using Class = Goals::Class;
+  auto keeps = [&](Class c) {
+    return c == Class::Proved || (c == Class::Trusted && trusted);
+  };
+  auto record = [&](llvm::StringRef kind, Class c,
+                    llvm::ArrayRef<mlir::Attribute> items,
                     llvm::ArrayRef<mlir::Attribute> ids, Location loc,
                     mlir::func::FuncOp fn, std::optional<unsigned> arg) {
     llvm::SmallVector<mlir::NamedAttribute> e{
         b.getNamedAttr("kind", b.getStringAttr(kind)),
-        b.getNamedAttr("class", b.getStringAttr(kept ? "proved" : "unproved")),
+        b.getNamedAttr("class", b.getStringAttr(className(c))),
+        b.getNamedAttr("kept", b.getBoolAttr(keeps(c))),
         b.getNamedAttr("goals", b.getArrayAttr(ids)),
         b.getNamedAttr("loc", loc),
         b.getNamedAttr("function", b.getStringAttr(fn.getSymName()))};
+    if (!items.empty())
+      e.push_back(b.getNamedAttr("trusted", b.getArrayAttr(items)));
     if (arg) {
       e.push_back(b.getNamedAttr("arg", b.getI64IntegerAttr(*arg)));
       e.push_back(b.getNamedAttr("name", b.getStringAttr(argName(fn, *arg))));
@@ -3989,35 +4039,37 @@ void resolveFacts(mlir::ModuleOp module) {
         return;
       if (mode != OverflowMode::proof)
         return;
-      llvm::SmallVector<mlir::Attribute> ids;
+      llvm::SmallVector<mlir::Attribute> ids, items;
       if (op->hasAttr("pia.goal"))
         ids.push_back(goals.id(op));
-      bool kept = Goals::proved(op);
-      if (kept)
+      Class c = Goals::classOf(op, items);
+      if (keeps(c))
         op->setAttr(kFact,
                     b.getDictionaryAttr(
                         {b.getNamedAttr("kind", b.getStringAttr("nowrap")),
                          b.getNamedAttr("goals", b.getArrayAttr(ids))}));
-      record("nowrap", kept, ids, op->getLoc(), fn, std::nullopt);
+      record("nowrap", c, items, ids, op->getLoc(), fn, std::nullopt);
     });
     // `apart`: every call proved the marked buffers apart.
     auto marks = fn->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart");
     auto name = fn->getAttrOfType<mlir::StringAttr>("pia.apart_name");
     if (!marks)
       continue;
-    llvm::SmallVector<mlir::Attribute> ids;
-    bool kept = static_cast<bool>(name);
+    // The weakest class among the goals at its calls.
+    llvm::SmallVector<mlir::Attribute> ids, items;
+    Class c = name ? Class::Proved : Class::Unproved;
     if (name)
       for (mlir::Operation *o : overlaps.lookup(name.getValue())) {
         if (o->hasAttr("pia.goal"))
           ids.push_back(goals.id(o));
-        kept &= Goals::proved(o);
+        c = std::max(c, Goals::classOf(o, items));
       }
     llvm::ArrayRef<int64_t> m = marks.asArrayRef();
     for (int64_t i : m.drop_front())
       if (i >= 0 && i < int64_t(fn.getNumArguments()))
-        record("apart", kept, ids, fn.getArgument(i).getLoc(), fn, unsigned(i));
-    if (!kept)
+        record("apart", c, items, ids, fn.getArgument(i).getLoc(), fn,
+               unsigned(i));
+    if (!keeps(c))
       fn->removeAttr("pia.apart");
     fn->removeAttr("pia.apart_name");
   }

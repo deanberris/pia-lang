@@ -5,5 +5,6 @@ load("//tests/lit:lit.bzl", "lit_tests")
 lit_tests(
     name = "meta_tests",
     srcs = glob(["*.pia", "*.pia.md"]),
+    data = glob(["Inputs/*.pia"]),
     tools = ["//tools/piac"],
 )

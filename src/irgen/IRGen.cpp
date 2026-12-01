@@ -876,9 +876,44 @@ class Gen {
     return out;
   }
 
-  static void setValues(const std::vector<BindingPtr> &bs,
-                        mlir::ValueRange vs) {
-    for (size_t i = 0; i < bs.size(); ++i) bs[i]->value = vs[i];
+  void setValues(const std::vector<BindingPtr> &bs, mlir::ValueRange vs) {
+    for (size_t i = 0; i < bs.size(); ++i) {
+      bs[i]->value = vs[i];
+      debugName(vs[i], bs[i]->name, bs[i]->type);
+    }
+  }
+
+  // `piac -g` (#658): marks the value of local `name` for the debugger.
+  // The location of the op that computes it, or of the block argument that
+  // carries it into a loop, becomes `NameLoc(name, FusedLoc<{type, name}>
+  // ([where]))`: the local's name, then its Pia type and the type's text as
+  // the fused location's metadata. Lowering keeps locations, so codegen
+  // finds the name and the type on the LLVM op that computes the value
+  // (src/codegen/DebugInfo.cpp). Contracts and spec values are erased, and
+  // a value that already holds another local's keeps its first name.
+  void debugName(Value v, llvm::StringRef name, Type t) {
+    if (!options_.debugNames || contract_ || ghost_ || !v || !t ||
+        name.empty() || name.starts_with("__") ||
+        name.find_first_of("#$ ") != llvm::StringRef::npos)
+      return;
+    auto named = [&](Location at) -> Location {
+      if (at->findInstanceOf<mlir::NameLoc>())
+        return at;
+      mlir::Attribute meta = b_.getDictionaryAttr(
+          {b_.getNamedAttr("type", mlir::TypeAttr::get(t)),
+           b_.getNamedAttr("name", b_.getStringAttr(sema::typeName(t)))});
+      return mlir::NameLoc::get(b_.getStringAttr(name),
+                                mlir::FusedLoc::get(&ctx_, {at}, meta));
+    };
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      arg.setLoc(named(arg.getLoc()));
+      return;
+    }
+    // A loop's or a branch's result has no one op that computes it once
+    // lowered, so it stays unnamed.
+    mlir::Operation *op = v.getDefiningOp();
+    if (op && op->getNumResults() == 1 && op->getNumRegions() == 0)
+      op->setLoc(named(op->getLoc()));
   }
 
   // --- functions ------------------------------------------------------
@@ -1140,6 +1175,16 @@ class Gen {
     // A generic function from another module's interface sees that
     // module's functions, as its own body did there (ADR 0039).
     AdlScope adl(adlModule_, fromModule(item));
+    // An instance at records of other modules sees their functions too,
+    // which meet the requirements its constraints promise (overloadSet).
+    std::vector<Type> typeArgs;
+    for (const auto &[n, t] : sig.typeArgs)
+      typeArgs.push_back(t);
+    struct ArgModules {
+      std::vector<std::string> &slot, saved;
+      ~ArgModules() { slot = std::move(saved); }
+    } argModules{argModules_,
+                 std::exchange(argModules_, recordModules(typeArgs))};
     // A box's call through its union (ADR 0046) assumes that the object's
     // requirement is the erased one: the use check at widen proved it meets
     // the contract, which is all a caller is told.
@@ -1177,8 +1222,10 @@ class Gen {
     // Pia functions, which name concrete types.
     if (!sig.typeArgs.empty()) fn.setPrivate();
     // An instance at concrete types, which the verifier counts against its
-    // generic's proof (ADR 0043).
-    if (!sig.typeArgs.empty() && !hasFlag(item, "lemma") && !checking_) {
+    // generic's proof (ADR 0043). A lemma's instance is one too, so that a
+    // generic function that calls a generic lemma is still an instance of
+    // its own proof at each instance.
+    if (!sig.typeArgs.empty() && !checking_) {
       bool concrete = true;
       for (auto &[n, t] : sig.typeArgs) concrete &= !standIns_.contains(t);
       if (concrete)
@@ -1273,10 +1320,15 @@ class Gen {
     pushScope();
     for (size_t i = 0; i < sig.params.size(); ++i) {
       const sema::Param &p = sig.params[i];
-      // The verifier names counterexample values after the parameters.
-      entry->getArgument(i).setLoc(mlir::NameLoc::get(
-          b_.getStringAttr(p.name),
-          mlir::FileLineColLoc::get(file_, p.loc.line, p.loc.column)));
+      // The verifier names counterexample values after the parameters, and
+      // with `piac -g` the debugger shows them (`debugName`).
+      entry->getArgument(i).setLoc(
+          mlir::FileLineColLoc::get(file_, p.loc.line, p.loc.column));
+      debugName(entry->getArgument(i), p.name, p.type);
+      if (!mlir::isa<mlir::NameLoc>(entry->getArgument(i).getLoc()))
+        entry->getArgument(i).setLoc(mlir::NameLoc::get(
+            b_.getStringAttr(p.name),
+            mlir::FileLineColLoc::get(file_, p.loc.line, p.loc.column)));
       checkFresh(p.name, p.loc);
       BindingPtr b = bind(p.name, entry->getArgument(i), p.type,
                           sema::hasModifier(p.modifiers, "mutable"));
@@ -2686,6 +2738,9 @@ class Gen {
       at.column = f.getColumn();
     } else if (auto n = mlir::dyn_cast<mlir::NameLoc>(l)) {
       return sourceLoc(n.getChildLoc());
+    } else if (auto f = mlir::dyn_cast<mlir::FusedLoc>(l);
+               f && !f.getLocations().empty()) {
+      return sourceLoc(f.getLocations().front());
     }
     return at;
   }
@@ -6141,6 +6196,76 @@ class Gen {
            sameStorage(fa->getOperand(0), fb->getOperand(0));
   }
 
+  // A field read through records rebuilt from their fields, as `p.r <- v`
+  // rebuilds `p`: the value the field was built from, or the read itself.
+  static Value fieldSource(Value v) {
+    while (auto f = v.getDefiningOp<FieldOp>()) {
+      auto rec = f->getOperand(0).getDefiningOp<RecordOp>();
+      if (!rec)
+        break;
+      auto rt = mlir::cast<RecordType>(rec.getType());
+      std::optional<unsigned> i = rt.fieldIndex(f.getField());
+      if (!i)
+        break;
+      v = rec->getOperand(*i);
+    }
+    return v;
+  }
+
+  // Whether two buffers are different borrowed buffer fields of one
+  // record. Those are apart: a record literal, and an assignment to one of
+  // its fields, prove each borrowed buffer it holds apart from the others
+  // (checkApartFields), so a hash table may pass its keys, values and tags
+  // to one kernel.
+  static bool distinctFields(Value a, Value b) {
+    auto fa = a.getDefiningOp<FieldOp>();
+    auto fb = b.getDefiningOp<FieldOp>();
+    return fa && fb && fa.getField() != fb.getField() &&
+           mlir::isa<SliceType>(fa.getType()) &&
+           mlir::isa<SliceType>(fb.getType()) &&
+           sameStorage(fieldSource(fa->getOperand(0)),
+                       fieldSource(fb->getOperand(0)));
+  }
+
+  // A record's borrowed buffer fields must share no storage, so that a
+  // call may pass two of them, one to be written (distinctFields): each
+  // pair of `fields` (the field's name, the node of its value, and the
+  // value), when one is new. Two lent by one region are apart, as two
+  // arguments are (checkDisjointArguments); two views of one buffer, or a
+  // buffer and a field of the record, are an error.
+  bool checkApartFields(
+      const RecordType &rt,
+      const std::vector<std::tuple<std::string, const Node *, Value>> &fields,
+      size_t firstNew) {
+    for (size_t i = 0; i < fields.size(); ++i)
+      for (size_t j = std::max(i + 1, firstNew); j < fields.size(); ++j) {
+        auto &[ni, ai, vi] = fields[i];
+        auto &[nj, aj, vj] = fields[j];
+        if (!mlir::isa<SliceType>(vi.getType()) ||
+            !mlir::isa<SliceType>(vj.getType()))
+          continue;
+        Value bx = bufferOf(vi), by = bufferOf(vj);
+        bool shared = bx && by &&
+                      sameStorage(fieldSource(bx), fieldSource(by)) &&
+                      !distinctFields(bx, by);
+        if (!shared && ai && aj) {
+          std::vector<BindingPtr> a = storageOf(*ai), b = storageOf(*aj);
+          shared = llvm::any_of(a, [&](const BindingPtr &x) {
+            return !x->region && llvm::is_contained(b, x);
+          });
+        }
+        if (shared) {
+          fail(aj ? *aj : *ai,
+               "the fields '" + ni + "' and '" + nj + "' of " + typeName(rt) +
+                   " may share storage: a record's borrowed buffers must be "
+                   "apart, so that a call may write one while it reads "
+                   "another");
+          return false;
+        }
+      }
+    return true;
+  }
+
   // Whether the callee's signature says one of two parameters is borrowed
   // from the other (`borrowed(m)`), so that its proof already allows for
   // them to share storage.
@@ -6192,6 +6317,8 @@ class Gen {
                            "' and '" + sig.params[j].name + "' of '" +
                            sig.name + "'";
         Value bx = bufferOf(operands[i]), by = bufferOf(operands[j]);
+        if (bx && by && distinctFields(bx, by))
+          continue;
         if (!bx || !by || !sameStorage(bx, by)) {
           const std::vector<BindingPtr> &a = storageAt(i), &b = storageAt(j);
           // A region in common is an allocator in common, not storage:
@@ -8051,6 +8178,18 @@ class Gen {
         for (const std::string &symbol : m->second)
           if (auto s = sigs_.find(symbol); s != sigs_.end())
             if (!llvm::is_contained(out, &s->second)) out.push_back(&s->second);
+    // While a concept is checked at a record of another module, that
+    // module's functions by their own names too: Pia.Mem.HashMap's
+    // flat_hash_map meets Pia.Mem.Map's Map in an importer with
+    // Pia.Mem.HashMap.valid, as argument-dependent lookup finds them in C++.
+    if (name.find('.') == std::string::npos)
+      for (const std::string &module : argModules_)
+        if (auto m = overloads_.find(module + "." + name);
+            m != overloads_.end())
+          for (const std::string &symbol : m->second)
+            if (auto s = sigs_.find(symbol); s != sigs_.end())
+              if (!llvm::is_contained(out, &s->second))
+                out.push_back(&s->second);
     // A concept's function, called by its own name in a generic over an
     // imported concept, is also found in the concept's module: a generic of
     // Pia.Core.Algo.Search calls `same`, which Pia.Core.Order defines for
@@ -8095,6 +8234,20 @@ class Gen {
     for (llvm::StringRef w : words)
       if (w.consume_front("from:")) return w.str();
     return "";
+  }
+
+  // The modules of the records among `types`, by their qualified names:
+  // `Pia.Mem.HashMap` for `Pia.Mem.HashMap.flat_hash_map<u16, ...>`.
+  static std::vector<std::string> recordModules(llvm::ArrayRef<Type> types) {
+    std::vector<std::string> out;
+    for (Type t : types)
+      if (auto rec = mlir::dyn_cast<RecordType>(t)) {
+        llvm::StringRef name = llvm::StringRef(rec.getName()).split('<').first;
+        auto [module, rest] = name.rsplit('.');
+        if (!rest.empty() && !llvm::is_contained(out, module.str()))
+          out.push_back(module.str());
+      }
+    return out;
   }
 
   // Sets the module whose functions code may call by their own names,
@@ -9450,6 +9603,10 @@ class Gen {
     // An imported concept's requirements are met by functions of its
     // module too, as `Pia.Core.Order.less` meets Ord's `less` (ADR 0039).
     AdlScope adl(adlModule_, fromModule(item));
+    // The modules of the records it is checked at, whose functions meet
+    // its requirements by their own names (overloadSet).
+    std::vector<std::string> outerModules =
+        std::exchange(argModules_, recordModules(args));
     std::map<std::string, Type> scope;
     size_t i = 0;
     for (const syntax::NodePtr &p : item.kids[0]->kids)
@@ -9460,6 +9617,7 @@ class Gen {
     std::string outer = std::exchange(requirer_, "the concept '" + cname + "'");
     std::optional<std::string> why = requirementsUnmet(item, key, scope, via);
     requirer_ = std::move(outer);
+    argModules_ = std::move(outerModules);
     types_.replaceTypeScopes(std::move(saved));
     deciding_.erase(key);
     met_[key] = why;
@@ -12033,6 +12191,8 @@ class Gen {
       if (!rt.fieldIndex(f->text))
         return fail(*f, typeName(rt) + " has no field '" + f->text + "'");
     llvm::SmallVector<Value> fields;
+    // Each field's value, for checkApartFields.
+    std::vector<std::tuple<std::string, const Node *, Value>> sources;
     for (auto [name, ft] : llvm::zip(rt.getFieldNames(), rt.getFieldTypes())) {
       const Node *init = nullptr;
       for (const syntax::NodePtr &f : n.kids) {
@@ -12086,7 +12246,10 @@ class Gen {
           c = TV{storage, at};
         }
       fields.push_back(c->value);
+      sources.emplace_back(name.str(), &fv, c->value);
     }
+    if (!contract_ && !ghost_ && !checkApartFields(rt, sources, 0))
+      return std::nullopt;
     return TV{create<RecordOp>(loc(n), rt, fields), rt};
   }
 
@@ -12240,6 +12403,28 @@ class Gen {
                                  : create<FieldOp>(l, rt.getFieldTypes()[j],
                                                    b->value, name)
                                        .getResult());
+      // The new buffer is apart from the record's other buffers. Their
+      // nodes are not at hand, so only their values are compared, and the
+      // new one's storage against the record's own.
+      if (!specValue && !contract_ && !ghost_ &&
+          mlir::isa<SliceType>(c->value.getType())) {
+        std::vector<std::tuple<std::string, const Node *, Value>> sources;
+        for (auto [j, name] : llvm::enumerate(rt.getFieldNames()))
+          if (j != *i)
+            sources.emplace_back(name.str(), nullptr, fields[j]);
+        sources.emplace_back(place.text, &valueNode, c->value);
+        if (!checkApartFields(rt, sources, sources.size() - 1))
+          return std::nullopt;
+        if (Value bv = bufferOf(c->value))
+          if (auto f = fieldSource(bv).getDefiningOp<FieldOp>();
+              f &&
+              sameStorage(fieldSource(f->getOperand(0)), fieldSource(b->value)))
+            return fail(valueNode,
+                        "the field '" + place.text + "' of " + typeName(rt) +
+                            " would share storage with its field '" +
+                            f.getField().str() +
+                            "': a record's borrowed buffers must be apart");
+      }
       b->value = create<RecordOp>(l, rt, fields);
       return unit();
     }
@@ -12282,6 +12467,7 @@ class Gen {
       // assignment's own: an array a call made in a loop lives in storage
       // the next iteration's call reuses, and the local outlives it.
       b->value = contract_ || ghost_ ? c->value : ownArrays(loc(n), c->value);
+      debugName(b->value, b->name, b->type);
       addLenders(b->lenders, lendersOf(valueNode));
       moved_.erase(b);  // a moved local holds a value again
       return unit();
@@ -14093,6 +14279,7 @@ class Gen {
         return std::nullopt;
       }
       bind(pattern.text, i, t, false);
+      debugName(i, pattern.text, t);
       bool ok = genLoopAnnots(annots);
       if (ok)
         countIteration(l);
@@ -14563,6 +14750,7 @@ class Gen {
         return std::nullopt;
       }
       bind(pattern.text, i, t, false);
+      debugName(i, pattern.text, t);
       sc.iv = i;
       // The iteration starts with its own cells as they were before the
       // loop: no other iteration writes them (ADR 0060).
@@ -16999,6 +17187,7 @@ class Gen {
     pushScope();
     BindingPtr b =
         bind(n.text, v->value, v->type, sema::hasModifier(modifiers, "mutable"));
+    debugName(v->value, n.text, v->type);
     // `| Some f -> f y` on an `option (u8 -> u8)`: the payload is a
     // reference of no contract, called through the bare arrow.
     if (auto ft = mlir::dyn_cast<mlir::FunctionType>(v->type);
@@ -17118,6 +17307,9 @@ class Gen {
   // The module whose functions the code being generated may call by their
   // own names: the module of an imported generic function or concept.
   std::string adlModule_;
+  // While a concept is checked, the modules of the records it is checked
+  // at (unmet).
+  std::vector<std::string> argModules_;
   // Each exported function's name for linking and its C entry point.
   std::map<std::string, std::string> linkNames_;
   // The exported functions whose C entry points keep their plain names.

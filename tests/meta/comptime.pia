@@ -1,0 +1,76 @@
+(* Compile-time calls (ADR 0097, step 2): a metaprogram that applies an
+   ordinary function of the program runs it compiled, after proving it.
+   The arguments are checked against the parameters' types and the
+   `requires`, and the call's cost bound is charged to the expansion's
+   step budget before it runs.
+// RUN: piac --meta-stats --dump-expanded %s 2>&1 | FileCheck %s
+// RUN: piac --verify %s | FileCheck %s --check-prefix=PROVED
+*)
+
+(* A loop needs `costs iterations`, proved, and a function that also
+   calls needs `costs calls`. The call below is charged 1 + 36 + 0
+   steps. *)
+let gcd (a : u32) (b : u32) : u32
+  costs iterations <= b
+  costs calls <= 0
+= let x : mutable u32 = a in
+  let y : mutable u32 = b in
+  while y <> 0
+    invariant y <= b
+    invariant spent iterations + y <= b && spent calls = 0
+    decreases y
+  do
+    let t = x % y in
+    x <- y;
+    y <- t
+  done;
+  x
+
+(* No loop and no recursion: the bound is its calls, here none. *)
+let square (x : u16) : u32 = x * x
+
+(* Recursion needs `costs calls`. *)
+let depth (n : u8) : u8
+  ensures result = n
+  decreases n
+  costs calls <= n
+= if n = 0 then 0 else 1 + depth (n - 1)
+
+let negate (x : int{-100..100}) : i16 = 0 - x
+
+(* A precondition is checked at the arguments, and may call a function,
+   which runs compiled too. *)
+let is_small (n : u8) : bool = n < 100
+
+let half (n : u8) : u8
+  requires is_small n
+= n / 2
+
+let meta constant (name : string) (v : int) : item =
+  `( let $name : i64 = $v )
+
+let meta flag (name : string) (v : bool) : item = `( let $name : bool = $v )
+
+constant "g" (gcd 84 36)
+constant "s" (square 300)
+constant "d" (depth 10)
+constant "m" (negate (-7))
+constant "h" (half 41)
+flag "small" (is_small 7)
+
+(* CHECK: meta-stats: metaprograms={{[0-9]+}} runs=6 {{.*}} compiled_calls=6
+   CHECK: (LetItem "g"
+   CHECK: (IntLit "12")
+   CHECK: (LetItem "s"
+   CHECK: (IntLit "90000")
+   CHECK: (LetItem "d"
+   CHECK: (IntLit "10")
+   CHECK: (LetItem "m"
+   CHECK: (IntLit "7")
+   CHECK: (LetItem "h"
+   CHECK: (IntLit "20")
+   CHECK: (LetItem "small"
+   CHECK: (BoolLit "true")
+
+   PROVED: 0 failed, 0 skipped
+*)
