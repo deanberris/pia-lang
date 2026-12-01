@@ -1,6 +1,7 @@
 // Codegen v0 (milestone M6). docs/codegen.md describes the lowering.
 
 #include "codegen/Codegen.h"
+#include "codegen/Affine.h"
 #include "codegen/ArrayResults.h"
 #include "codegen/DebugInfo.h"
 #include "codegen/Lowerings.h"
@@ -4082,6 +4083,9 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   if (optLevel > 0 && vectorBits > 0) {
     loadLoweringDialects(*ctx);
     if (raiseLoops(module) > 0)
+      lowered = true;
+    // Nests of loops that are affine take MLIR's affine path (#675).
+    if (vectorizeAffine(module, vectorBits) > 0)
       lowered = true;
   }
 

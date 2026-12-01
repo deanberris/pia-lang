@@ -10,7 +10,9 @@
 #ifndef PIA_CODEGEN_RAISE_H
 #define PIA_CODEGEN_RAISE_H
 
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 namespace pia::codegen {
 
@@ -25,6 +27,10 @@ namespace pia::codegen {
 // generic does what the loop did, element by element and in the same
 // order for each element, so floats keep their rounding.
 unsigned raiseLoops(mlir::ModuleOp module);
+
+// The parameters of `f` that every call proved apart from its other
+// buffers (#644, the `pia.apart` mark), read before codegen erases it.
+llvm::SmallPtrSet<mlir::Value, 4> apartArguments(mlir::func::FuncOp f);
 
 } // namespace pia::codegen
 
