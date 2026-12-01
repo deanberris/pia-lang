@@ -118,23 +118,21 @@ Dean, approving this ADR (2026-12-01): "I also want the computed facts to show u
 - Whether a fact is kept follows from its goals' classes and the policy recorded beside the table, so it is never stored twice.
 - Reading a module back gives the same facts and the same decisions without solving. The proof table's hash already ties them to the certificate.
 
-**In debug info.** Under `-g` (#658), each function's facts go into a `.debug_pia_facts` section, versioned and documented in `docs/abi.md`. Each record holds:
+**In debug info.** `resolveFacts` keeps a module-level list, `pia.resolved_facts`, that survives `eraseContracts` and the lowering to core. Per-op attributes do not reach `lowerToLLVM`, so the debug-info emitter reads this list instead. Each entry holds:
 
-- the function's linkage name;
-- the fact's source location (file, line, column, as in the line table);
-- its kind and the parameter or op it is about;
+- the fact's kind;
+- its class (proved or trusted), or why it was dropped (unproved, or trusted without the opt-in);
 - its goal ids;
-- the goal's class;
-- whether `resolveFacts` kept it, and if not, why: unproved, or trusted without the opt-in.
+- the `FileLineColLoc` of the op or binding it is about;
+- the enclosing function's symbol;
+- when it is about a parameter or a `let`, that value's source name and argument index.
 
-The name starts with `.debug_`, so `strip -g` removes it with the rest of the debug info, and a build without `-g` carries none of it. It adds nothing to `.text`. This is #658's rule that debug info changes no code.
+Under `-g` (#658), that list becomes debug info in two places:
 
-A section of its own, rather than vendor DWARF tags under each `DW_TAG_subprogram`, for two reasons:
+- **Facts about a function, a parameter or a variable** become `DW_TAG_LLVM_annotation` children of the DIE they describe: the `DISubprogram`, a parameter's or a local's `DILocalVariable`. The annotation's name is `pia.fact` and its value is the entry as text. `DIBuilder` already emits these, as BTF annotations, and debuggers that do not know them skip them.
+- **Facts about an op**, such as `nowrap` on one `add`, have no DIE. They go into a `.debug_pia_facts` section, versioned and documented in `docs/abi.md`. Each record holds the function's linkage name, the source location as in the line table, and the entry's fields. The name starts with `.debug_`, so `strip -g` removes it with the rest of the debug info.
 
-- LLVM's `DIBuilder` has no way to emit a vendor tag, and Pia uses stock LLVM.
-- Debuggers already skip sections they do not know.
-
-`pia-cert facts <binary>` prints the section, joined to the line table, so a reader sees each fact at its source line beside the code it changed. On Mach-O, the step checks that `dsymutil` carries the section into the `.dSYM`. If it does not, the section goes in the `__PIA` segment beside the certificate, still only under `-g`.
+A build without `-g` carries none of this, and nothing is added to `.text`. This is #658's rule that debug info changes no code. `pia-cert facts <binary>` prints both, joined to the line table, so a reader sees each fact at its source line beside the code it changed. On Mach-O, the step checks that `dsymutil` carries the section into the `.dSYM`. If it does not, the section goes in the `__PIA` segment beside the certificate, still only under `-g`.
 
 ## Consequences
 
@@ -150,7 +148,7 @@ A section of its own, rather than vendor DWARF tags under each `DW_TAG_subprogra
    - Goal ids on obligations.
    - The `#pia.fact` attribute.
    - `nowrap` and `apart` move onto it.
-   - `resolveFacts` with the proved/unproved split only, which replaces `pia.unproved_accepted`.
+   - `resolveFacts` with the proved/unproved split only, which replaces `pia.unproved_accepted`, and its `pia.resolved_facts` list (section 6).
    - Tests: a fact from a failed or accepted goal never reaches LLVM IR; an accepted goal elsewhere in the module does not drop it.
 2. **The trusted class.**
    - Unsat cores over trusted premises, cached.
@@ -160,7 +158,7 @@ A section of its own, rather than vendor DWARF tags under each `DW_TAG_subprogra
 3. **Certificates and interfaces** record the policy and each exported contract's class (with #684).
 4. **Facts in Pia IR and debug info** (section 6):
    - the schema entries and the proof table's class column, with ADR 0079's step that writes the IR;
-   - `.debug_pia_facts` and `pia-cert facts`, with #658 (`piac -g`).
+   - `DW_TAG_LLVM_annotation`s, `.debug_pia_facts` and `pia-cert facts`, with #658 (`piac -g`).
    - Tests: a module read back keeps its facts and decisions; a `-g` build lists a dropped fact with its reason; `.text` is the same with and without `-g`.
 5. #679 to #683 each add a kind of fact on this footing, and #684 and #685 cross modules.
 
