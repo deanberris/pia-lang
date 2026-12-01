@@ -27,6 +27,18 @@ ValuePtr make(Value v) { return std::make_shared<const Value>(std::move(v)); }
 
 ValuePtr unitValue() { return make({}); }
 
+// Whether two trees are the same code: kinds, text, flags and children,
+// but not where they were written.
+bool sameCode(const Node &a, const Node &b) {
+  if (a.kind != b.kind || a.text != b.text || a.flags != b.flags ||
+      a.kids.size() != b.kids.size())
+    return false;
+  for (size_t i = 0; i < a.kids.size(); ++i)
+    if (!sameCode(*a.kids[i], *b.kids[i]))
+      return false;
+  return true;
+}
+
 uint64_t nowNs() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -832,6 +844,11 @@ ValuePtr Interpreter::binop(const std::string &op, const ValuePtr &a,
       case K::Bool: eq = a->b == b->b; break;
       case K::Str: case K::Type: eq = a->s == b->s; break;
       case K::Unit: eq = true; break;
+      // Code as written, wherever it is: a generator dedupes the terms it
+      // builds this way (ADR 0093).
+      case K::Syntax:
+        eq = a->syntax && b->syntax && sameCode(*a->syntax, *b->syntax);
+        break;
       default:
         throw MetaError{site_, std::string("'") + op + "' cannot compare " +
                                    kindName(a->kind)};

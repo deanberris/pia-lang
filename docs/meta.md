@@ -45,7 +45,7 @@ Expansion replaces each binary node with the operator's result, innermost first.
 
 ## The interpreter
 
-Values are integers (128-bit, so every bound of every Pia integer type fits, `u64`'s included; arithmetic that leaves that range is an error, not a wrap), bools, strings, syntax, lists, functions and unit. A metaprogram can use literals, names, application (curried, with partial application), `let ... in` (a local function may recurse), lambdas, `if`, `;`, list literals, quotes, and `+ - * / % mod < > <= >= = <> && ||` on its own values. Inside a metaprogram these operators act on its values directly. They are not expanded.
+Values are integers (128-bit, so every bound of every Pia integer type fits, `u64`'s included; arithmetic that leaves that range is an error, not a wrap), bools, strings, syntax, lists, functions and unit. A metaprogram can use literals, names, application (curried, with partial application), `let ... in` (a local function may recurse), lambdas, `if`, `;`, list literals, quotes, and `+ - * / % mod < > <= >= = <> && ||` on its own values. Inside a metaprogram these operators act on its values directly. They are not expanded. `=` and `<>` compare two pieces of syntax as code, so two trees are equal when they have the same kinds, names and literals, wherever they were written.
 
 | Builtin | Meaning |
 | --- | --- |
@@ -513,7 +513,7 @@ let meta reflect (t : syntax) : list =
 reflect Gauge
 ```
 
-`tests/meta/generators.pia` reads `Gauge`'s signatures and its model `levels` (`reading` is `level`, proved), and the concept `Ord`, whose members include `Same`'s.
+`G.terms` and `G.laws` in `Pia.Test.Gen` are built on these: they test a theory's axioms over the terms its constructors build ([theories.md](theories.md#testing-a-theory)). `tests/meta/generators.pia` reads `Gauge`'s signatures and its model `levels` (`reading` is `level`, proved), and the concept `Ord`, whose members include `Same`'s.
 
 ## Top-level calls
 

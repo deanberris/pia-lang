@@ -3008,8 +3008,9 @@ class Gen {
   // inputs: the contract is wrong, whatever the code does, and the hint
   // says so rather than letting the case pass from a contradiction.
   bool genCase(const Node &a, bool isLemma, mlir::func::FuncOp fn) {
-    const char *usage = "@case takes spec or oracle, the function and the "
-                        "case's number, as in @case(spec, clamp, 3)";
+    const char *usage = "@case takes spec, oracle or law, the function (or "
+                        "the axiom) and the case's number, as in "
+                        "@case(spec, clamp, 3)";
     if (!isLemma) {
       fail(a, "@case applies only to a lemma");
       return false;
@@ -3033,6 +3034,13 @@ class Gen {
     } else if (what == "oracle") {
       claim = k + f + " meets its ensures";
       hint = f + " breaks its contract at these inputs";
+    } else if (what == "law") {
+      // An instance of a theory's axiom over terms the theory builds
+      // (ADR 0093): `f` is the axiom.
+      claim = k + "the axiom " + f + " holds of these terms";
+      hint = "the axiom " + f +
+             " is false of these terms, so the model "
+             "that proves the theory, or the axiom, is wrong";
     } else {
       fail(a, usage);
       return false;

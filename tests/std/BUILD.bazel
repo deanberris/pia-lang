@@ -101,6 +101,7 @@ lit_tests(
         "Inputs/simd_ops.pia",
         ":library_goals",
         "Inputs/test_gen_spec.pia",
+        "Inputs/test_gen_laws_trusted.pia",
         "//lib/Pia/Core:Ascii.pia",
         "//lib/Pia/Core:Bit.pia",
         "//lib/Pia/Core:Charconv.pia",
