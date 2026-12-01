@@ -16,7 +16,7 @@ What exists:
 - **Freeing allocators exist only as tests.** `tests/verify/pool.pia`, `pool_alloc.pia` and `size_classes.pia` prove a pool with a free stack, its refinement of the `Alloc` theory with spec-only owners, and two size classes over two pools. They hand out block numbers, not memory: reads and writes go through the pool, and the slots are 16 bytes of one buffer.
 - **The sparse hash tables of ADR 0092 (#664) need one.** A sparse group holds only its occupied slots, between 1 and 64 of them, and grows by one slot at a time. Over a bump allocator, every growth leaks the group's old block. They need blocks of up to 64 slots that are freed and reused.
 - **A slice read out of a record could outlive the record.** `let s = l.slot in give p l; s.[0]` was accepted. Over a bump that is harmless, since the memory lasts as long as the region. Over a freeing allocator it is a use after free.
-- **`Alloc`'s model is finite.** The theory's sorts need a model, and today's models are a `u64` bitmask (64 blocks) or a spec comprehension, which takes at most 1024 elements. A library allocator has millions of blocks.
+- **`Alloc`'s model is finite.** The theory's sorts need a model, and today's models are a `u64` bitmask (64 blocks) or a spec comprehension, which takes at most 1024 elements. A library allocator has millions of blocks. A Lean model (ADR 0061) has no such bound.
 
 Prior art: TCMalloc's size classes and spans, the Linux slab allocator, mimalloc's per-page free lists, sparsehash's groups (which call `realloc` on every insert), and Rust's `slotmap` for handles that cannot be forged into live memory.
 
@@ -56,18 +56,41 @@ A slab serves blocks of 1, 2, 4, 8, 16, 32 or 64 slots: `take p k` rounds `k` up
 
 This is what a sparse group needs: a group of `k` entries holds a block of class `ceil(log2 k)`, grows in place until the block is full, and then takes the next class's block, copies, and gives the old one back.
 
-### 5. Each allocator states the allocator laws with its own `live`
+### 5. The protocol is a theory, `Blocks`, modelled in Lean, and each allocator refines it
 
-ADR 0041 put the laws in the `Alloc` theory. A library allocator cannot use the theory's sort yet, since no model of it is unbounded (Context). So each allocator exports a spec `live p i`, and states the same laws as postconditions:
+Dean asked for the protocol to be modelled explicitly as a theory (2026-12-01). `Pia.Mem.Blocks` is that theory:
 
-| Law | `take` | `give` |
-| --- | --- | --- |
-| The block was not live, and is now | `live (old p) b.i = false && live p b.i` | requires `live p b.i`; ensures `live p b.i = false` |
-| Nothing else changes | `forall (x : u32). x <> b.i ==> live p x = live (old p) x` | the same |
-| A failed take changes nothing | `Err _ -> forall (x : u32). live p x = live (old p) x` | |
-| Owners | `b.owner = p.id` | requires `b.owner = p.id` |
+```ocaml
+let theory Blocks = sig
+  let sort heap
+  let spec none : heap
+  let spec live : (h : heap) -> (b : u32) -> bool
+  let spec take : (h : heap) -> (b : u32) -> heap
+  let spec give : (h : heap) -> (b : u32) -> heap
+  let axiom none_live (b : u32) ensures live none b = false
+  let axiom take_live (h : heap) (b : u32) (c : u32)
+    ensures live (take h b) c = (c = b || live h c)
+  let axiom give_live (h : heap) (b : u32) (c : u32)
+    ensures live (give h b) c = (c <> b && live h c)
+end
+let model sets : Blocks = by lean BlocksProofs.sets
+```
 
-The coupling between `live` and the arrays is the allocator's `ok`, kept as a precondition and postcondition of every function, so users reason with `live` alone. When a theory's model can be unbounded, `live` becomes `Alloc.live` over a spec-only heap, and nothing changes for users.
+A block is free in `none`, live after `take`, and free again after `give`; nothing else changes at either step. The model is a set of block numbers, `Int → Bool`, proved in Lean (`lib/Pia/Mem/BlocksProofs.lean`). So the theory has no bound on the number of blocks, which is what kept ADR 0041's `Alloc` sort out of a library allocator (Context). Blocks are `u32`, as leases name them: the Lean translation takes a machine integer argument as an `Int` whose range the axioms carry, and so Z3 never converts a quantified `u32` to `int`, which it handles badly.
+
+Each allocator holds the theory's state as a spec-only field, `heap : Blocks.heap`, at no run-time cost, and states its operations as the theory's:
+
+| Step | Contract |
+| --- | --- |
+| `reset` | `ensures p.heap = Blocks.none` |
+| `take` | `Ok b -> Blocks.live (old p.heap) b.i = false && p.heap = Blocks.take (old p.heap) b.i`; `Err _ -> p.heap = old p.heap` |
+| `give` | `requires Blocks.live p.heap b.i && b.owner = p.id`; `ensures p.heap = Blocks.give (old p.heap) b.i` |
+
+The axioms then give every law of ADR 0041 to users: the block was not live and is now, no other block changes, a failed take changes nothing, a give frees exactly its block, and owners keep a block to its allocator. Users reason with `Blocks.live p.heap` alone.
+
+Inside each allocator, `ok` says the heap agrees with its arrays: `agree p`, `forall (x : u32). Blocks.live p.heap x = taken p x`, where `taken` reads the free stack (pool) or the masks (slab). `agree` and `taken` are opaque, and four small lemmas (`fresh`, `took`, `gave`, and for the slab `kept`) are the only places that reveal them, one per kind of step, so the proofs stay as cheap as before: the pool proves 69 goals in about 5 seconds and the slab 280 in about 17.
+
+A later `Freeing` concept (step 2) names the theory in its laws, so containers proved against it hold for every allocator that refines `Blocks`.
 
 ### 6. Memory comes from the caller
 
@@ -75,8 +98,8 @@ Both allocators work over buffers that their caller passes in: `mem`, and the me
 
 ## Steps
 
-1. **`Pia.Mem.Pool`** (`lease` and `pool`) and **`Pia.Mem.Slab`** (`slab`), and the borrow rule of section 2. Tests in `tests/std/pool.pia` and `slab.pia` (goals), `pool_edges.pia` (an importer) and `pool_errors.pia` (the use after free refused). The slab is what #664 needs, in 0.1.1.
-2. **A `Freeing a t r` concept**, with `take`, `give` and `live` and the laws of section 5, so generic containers are proved once against it (ADR 0043).
+1. **`Pia.Mem.Blocks`** (the protocol as a theory, modelled in Lean), **`Pia.Mem.Pool`** (`lease` and `pool`) and **`Pia.Mem.Slab`** (`slab`), both refining it, and the borrow rule of section 2. Tests in `tests/std/pool.pia` and `slab.pia` (goals), `pool_edges.pia` (an importer) and `pool_errors.pia` (the use after free refused). The slab is what #664 needs, in 0.1.1.
+2. **A `Freeing a t r` concept**, with `take`, `give` and a `heap` of the `Blocks` theory of section 5, so generic containers are proved once against it (ADR 0043).
 3. **`vec` and `box` over a freeing allocator**: a growth gives the old buffer back, and a box's `drop` gives its slot back (ADR 0046). 0.1.1 if the concept lands in time, else 0.2.0.
 4. **Spans from pages**: a slab that grows by mapping pages, and returns empty spans, which is ADR 0026's `general`. 0.2.0, with the per-task caches and `shared`.
 

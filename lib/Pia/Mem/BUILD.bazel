@@ -1,3 +1,4 @@
+load("//tools/lean:lean.bzl", "pia_lean_proof")
 load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
@@ -11,6 +12,7 @@ package(default_visibility = ["//visibility:public"])
 # Its tests read the source, to prove it and to write its interfaces.
 exports_files([
     "Alloc.pia",
+    "Blocks.pia",
     "Box.pia",
     "Map.pia",
     "Pool.pia",
@@ -64,7 +66,10 @@ pia_library(
     name = "pool",
     src = "Pool.pia",
     target_compatible_with = PIA_TARGETS,
-    deps = [":alloc"],
+    deps = [
+        ":alloc",
+        ":blocks",
+    ],
 )
 
 # Blocks of 1 to 64 slots by size class, for sparse hash groups (ADR 0100):
@@ -75,6 +80,23 @@ pia_library(
     target_compatible_with = PIA_TARGETS,
     deps = [
         ":alloc",
+        ":blocks",
         ":pool",
     ],
+)
+
+# The protocol of every freeing allocator, free -> live -> free, as the
+# theory Blocks (ADR 0100), modelled in Lean: blocks_proof checks
+# BlocksProofs.lean against `piac --emit=lean` of Blocks.pia.
+pia_lean_proof(
+    name = "blocks_proof",
+    src = "Blocks.pia",
+    proofs = "BlocksProofs.lean",
+)
+
+pia_library(
+    name = "blocks",
+    src = "Blocks.pia",
+    lean_receipts = [":blocks_proof"],
+    target_compatible_with = PIA_TARGETS,
 )

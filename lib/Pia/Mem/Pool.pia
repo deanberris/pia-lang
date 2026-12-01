@@ -21,12 +21,13 @@
 module Pia.Mem.Pool : Pools
 
 import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Blocks.Protocol
 
 interface Pools = sig
   (** A block lent by a freeing allocator: its memory, its number, and (spec-only) the allocator it came from. *)
   let lease = let (t : type) (r : region) => type { slot : borrowed(r) mutable [t]; i : u32; owner : int } @linear
   (** Blocks of `size` elements over `mem`; `free.[0 .. top]` are the free ones, and `pos` is where each block sits in `free`. *)
-  let pool = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; free : borrowed(r) mutable [u32]; pos : borrowed(r) mutable [u32]; size : usize; cap : usize; top : usize; id : int }
+  let pool = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; free : borrowed(r) mutable [u32]; pos : borrowed(r) mutable [u32]; size : usize; cap : usize; top : usize; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
   (** `c` blocks of `z` elements fit in `m` elements. *)
   let spec room : (c : usize) -> (z : usize) -> (m : usize) -> bool
   (** Block `s` of `c` blocks of `z` elements fits in `m` elements. *)
@@ -35,33 +36,48 @@ interface Pools = sig
     ensures s * z + z <= m
   (** The pool is well formed: its free list and `pos` agree. *)
   let spec ok : (t : type) -> (r : region) -> (p : pool t r) -> bool
-  (** Block `s` is lent out. *)
-  let spec live : (t : type) -> (r : region) -> (p : pool t r) -> (s : u32) -> bool
+  (** Block `s` is lent out, by the pool's own arrays: `ok` says it agrees with `Blocks.live p.heap`. *)
+  let spec taken : (t : type) -> (r : region) -> (p : pool t r) -> (s : u32) -> bool
+  (** The protocol's heap says what the arrays say. *)
+  let spec agree : (t : type) -> (r : region) -> (p : pool t r) -> bool
+  let lemma agreeing : (t : type) -> (r : region) -> (p : pool t r) -> (s : u32) -> unit
+    requires agree p
+    ensures Pia.Mem.Blocks.Blocks.live p.heap s = taken p s
+  let lemma fresh : (t : type) -> (r : region) -> (p : pool t r) -> unit
+    requires p.heap = Pia.Mem.Blocks.Blocks.none && (forall (x : u32). taken p x = false)
+    ensures agree p
+  let lemma took : (t : type) -> (r : region) -> (p : pool t r) -> (q : pool t r) -> (b : u32) -> unit
+    requires agree q && p.heap = Pia.Mem.Blocks.Blocks.take q.heap b
+    requires forall (x : u32). taken p x = (x = b || taken q x)
+    ensures agree p
+  let lemma gave : (t : type) -> (r : region) -> (p : pool t r) -> (q : pool t r) -> (b : u32) -> unit
+    requires agree q && p.heap = Pia.Mem.Blocks.Blocks.give q.heap b
+    requires forall (x : u32). taken p x = (x <> b && taken q x)
+    ensures agree p
   (** Every block free, from buffers of the right lengths. *)
   let reset : (t : type) -> (r : region) -> (p : inout mutable pool t r) -> unit
     requires p.cap <= 1048576 && p.size >= 1 && p.size <= 4096 && len p.free = p.cap && len p.pos = p.cap
     requires room p.cap p.size (len p.mem)
     ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
-    ensures forall (s : u32). live p s = false
+    ensures p.heap = Pia.Mem.Blocks.Blocks.none
   (** A block that was not live, or OutOfMemory with nothing changed. *)
   let take : (t : type) -> (r : region) -> (p : inout mutable pool t r) -> result (lease t r) Pia.Mem.Alloc.oom
     requires ok p
     ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
     ensures (match result with
-             | Ok b -> b.owner = p.id && len b.slot = p.size && b.i < p.cap && live p b.i && live (old p) b.i = false
-                       && (forall (s : u32). s <> b.i ==> live p s = live (old p) s)
-             | Err _ -> forall (s : u32). live p s = live (old p) s)
+             | Ok b -> b.owner = p.id && len b.slot = p.size && b.i < p.cap
+                       && Pia.Mem.Blocks.Blocks.live (old p.heap) b.i = false && p.heap = Pia.Mem.Blocks.Blocks.take (old p.heap) b.i
+             | Err _ -> p.heap = old p.heap)
   (** Takes back a live block of this pool; no other block changes. *)
   let give : (t : type) -> (r : region) -> (p : inout mutable pool t r) -> (b : moved lease t r) -> unit
-    requires ok p && b.owner = p.id && live p b.i
+    requires ok p && b.owner = p.id && Pia.Mem.Blocks.Blocks.live p.heap b.i
     ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
-    ensures live p b.i = false
-    ensures forall (s : u32). s <> b.i ==> live p s = live (old p) s
+    ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) b.i
 end
 
 let lease = let (t : type) (r : region) => type { slot : borrowed(r) mutable [t]; i : u32; owner : int } @linear
 
-let pool = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; free : borrowed(r) mutable [u32]; pos : borrowed(r) mutable [u32]; size : usize; cap : usize; top : usize; id : int }
+let pool = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; free : borrowed(r) mutable [u32]; pos : borrowed(r) mutable [u32]; size : usize; cap : usize; top : usize; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
 
 (* Whether cap blocks of size elements fit in m elements. *)
 let spec room (c : usize) (z : usize) (m : usize) : bool =
@@ -76,44 +92,87 @@ let spec ok (t : type) (r : region) (p : pool t r) : bool =
   && len p.free = p.cap && len p.pos = p.cap && p.top <= p.cap
   && (forall (j in 0 .. p.cap). p.free.[j] < p.cap && p.pos.[p.free.[j]] = j)
   && (forall (s in 0 .. p.cap). p.pos.[s] < p.cap && p.free.[p.pos.[s]] = s)
+  && agree p
 
-let spec live (t : type) (r : region) (p : pool t r) (s : u32) : bool =
+(* The heap of the protocol says what the arrays say. Opaque, so that
+   only the two lemmas below reason about the quantifier. *)
+let spec agree (t : type) (r : region) (p : pool t r) : bool @opaque =
+  forall (s : u32). Pia.Mem.Blocks.Blocks.live p.heap s = taken p s
+
+(* What agreement says of one block. *)
+let lemma agreeing (t : type) (r : region) (p : pool t r) (s : u32) : unit
+  requires agree p
+  ensures Pia.Mem.Blocks.Blocks.live p.heap s = taken p s
+  with agree
+= ()
+
+(* An empty heap agrees with arrays that lend nothing. *)
+let lemma fresh (t : type) (r : region) (p : pool t r) : unit
+  requires p.heap = Pia.Mem.Blocks.Blocks.none && (forall (x : u32). taken p x = false)
+  ensures agree p
+  with agree
+= ()
+
+(* Agreement survives a take or a give that the arrays took too. *)
+let lemma took (t : type) (r : region) (p : pool t r) (q : pool t r) (b : u32) : unit
+  requires agree q && p.heap = Pia.Mem.Blocks.Blocks.take q.heap b
+  requires forall (x : u32). taken p x = (x = b || taken q x)
+  ensures agree p
+  with agree
+= ()
+
+let lemma gave (t : type) (r : region) (p : pool t r) (q : pool t r) (b : u32) : unit
+  requires agree q && p.heap = Pia.Mem.Blocks.Blocks.give q.heap b
+  requires forall (x : u32). taken p x = (x <> b && taken q x)
+  ensures agree p
+  with agree
+= ()
+
+let spec taken (t : type) (r : region) (p : pool t r) (s : u32) : bool @opaque =
   if s < p.cap && p.cap = len p.pos then p.pos.[s] >= p.top else false
 
 let reset (t : type) (r : region) (p : inout mutable pool t r) : unit
   requires p.cap <= 1048576 && p.size >= 1 && p.size <= 4096 && len p.free = p.cap && len p.pos = p.cap
   requires room p.cap p.size (len p.mem)
   ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
-  ensures forall (s : u32). live p s = false
+  ensures p.heap = Pia.Mem.Blocks.Blocks.none
 = let n = p.cap in
   for j in 0 .. n
     invariant p.cap = n && len p.free = n && len p.pos = n
     invariant forall (k in 0 .. j). p.free.[k] = k && p.pos.[k] = k
   do p.free.[j] <- j; p.pos.[j] <- j done;
-  p.top <- n
+  p.top <- n;
+  p.heap <- Pia.Mem.Blocks.Blocks.none;
+  (with taken in assert (forall (x : u32). taken p x = false));
+  fresh p
 
 let take (t : type) (r : region) (p : inout mutable pool t r) : result (lease t r) Pia.Mem.Alloc.oom
   requires ok p
   ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
   ensures (match result with
-           | Ok b -> b.owner = p.id && len b.slot = p.size && b.i < p.cap && live p b.i && live (old p) b.i = false
-                     && (forall (s : u32). s <> b.i ==> live p s = live (old p) s)
-           | Err _ -> forall (s : u32). live p s = live (old p) s)
+           | Ok b -> b.owner = p.id && len b.slot = p.size && b.i < p.cap
+                     && Pia.Mem.Blocks.Blocks.live (old p.heap) b.i = false && p.heap = Pia.Mem.Blocks.Blocks.take (old p.heap) b.i
+           | Err _ -> p.heap = old p.heap)
 = if p.top = 0 then Err OutOfMemory
   else
     (let j = p.top - 1 in
      let s = p.free.[j] in
+     agreeing p s;
      p.top <- j;
+     p.heap <- Pia.Mem.Blocks.Blocks.take p.heap s;
+     (with taken in assert (forall (x : u32). taken p x = (x = s || taken (old p) x)));
+     took p (old p) s;
      fits s p.cap p.size (len p.mem);
      Ok { slot = p.mem.[s * p.size .. s * p.size + p.size]; i = s; owner = p.id })
 
 let give (t : type) (r : region) (p : inout mutable pool t r) (b : moved lease t r) : unit
-  requires ok p && b.owner = p.id && live p b.i
+  requires ok p && b.owner = p.id && Pia.Mem.Blocks.Blocks.live p.heap b.i
   ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
-  ensures live p b.i = false
-  ensures forall (s : u32). s <> b.i ==> live p s = live (old p) s
+  ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) b.i
 = match b with
   | { slot; i } ->
+    agreeing p i;
+    (with taken in assert (i < p.cap && p.pos.[i] >= p.top));
     let t0 = p.top in
     let k = p.pos.[i] in
     let u = p.free.[t0] in
@@ -121,7 +180,12 @@ let give (t : type) (r : region) (p : inout mutable pool t r) (b : moved lease t
     p.free.[k] <- u;
     p.pos.[u] <- k;
     p.pos.[i] <- t0;
-    p.top <- t0 + 1
+    assert (forall (j in 0 .. p.cap). p.free.[j] < p.cap && p.pos.[p.free.[j]] = j);
+    assert (forall (x in 0 .. p.cap). p.pos.[x] < p.cap && p.free.[p.pos.[x]] = x);
+    p.top <- t0 + 1;
+    p.heap <- Pia.Mem.Blocks.Blocks.give p.heap i;
+    (with taken in assert (forall (x : u32). taken p x = (x <> i && taken (old p) x)));
+    gave p (old p) i
 
 (* The instances this module proves, at u8: a generic over a record is
    proved at each instance (ADR 0043), and importers prove their own.
@@ -134,7 +198,7 @@ let put (xs : inout mutable [u8]) (v : u8) : unit
 
 let checks (m : borrowed mutable [u8]) (f : borrowed mutable [u32]) (q : borrowed mutable [u32]) : result u8 Pia.Mem.Alloc.oom
   requires len m = 64 && len f = 4 && len q = 4
-= let p : mutable pool u8 = { mem = m; free = f; pos = q; size = 16; cap = 4; top = 0; id = 1 } in
+= let p : mutable pool u8 = { mem = m; free = f; pos = q; size = 16; cap = 4; top = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
   reset p;
   let a : mutable lease u8 = take p? in
   put a.slot 5;
