@@ -48,6 +48,6 @@ struct MetaStats {
   void print(std::ostream &os) const;
 };
 
-}  // namespace pia::meta
+} // namespace pia::meta
 
-#endif  // PIA_META_STATS_H
+#endif // PIA_META_STATS_H

@@ -304,7 +304,8 @@ size_t Interpreter::arity(const std::string &name) const {
 void Interpreter::tick(const Node &) {
   if (stats_) {
     ++stats_->steps;
-    if (!frames_.empty()) ++frames_.back().entry->steps;
+    if (!frames_.empty())
+      ++frames_.back().entry->steps;
   }
   if (++fuel_ > kFuel)
     throw MetaError{site_, "the metaprogram ran out of fuel after " +
@@ -314,7 +315,8 @@ void Interpreter::tick(const Node &) {
 void Interpreter::enter(const std::string &name) {
   MetaStats::Entry *e = &stats_->entries[name];
   ++e->calls;
-  if (frames_.empty()) ++e->runs;
+  if (frames_.empty())
+    ++e->runs;
   ++depth_[e];
   frames_.push_back({e, nowNs()});
 }
@@ -324,7 +326,8 @@ void Interpreter::leave() {
   frames_.pop_back();
   uint64_t now = nowNs();
   // Only the outermost frame of a recursive metaprogram counts its time.
-  if (--depth_[f.entry] == 0) f.entry->ns += now - f.start;
+  if (--depth_[f.entry] == 0)
+    f.entry->ns += now - f.start;
   if (frames_.empty()) {
     stats_->runNs += now - f.start;
     // The run's steps so far, its arguments' included: what counts

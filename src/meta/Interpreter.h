@@ -197,7 +197,7 @@ class Interpreter {
   // (`piac --meta-stats`, ADR 0097); null, the default, counts nothing.
   void setStats(MetaStats *stats) { stats_ = stats; }
 
- private:
+private:
   ValuePtr eval(const syntax::Node &n, const EnvPtr &env);
   ValuePtr lookup(const syntax::Node &n, const EnvPtr &env);
   ValuePtr closure(std::vector<std::string> params, const syntax::Node &body,
@@ -241,7 +241,7 @@ class Interpreter {
   // how deeply each is in that stack, so recursion counts its time once.
   struct Frame {
     MetaStats::Entry *entry;
-    uint64_t start;  // steady clock, ns
+    uint64_t start; // steady clock, ns
   };
   MetaStats *stats_ = nullptr;
   std::vector<Frame> frames_;

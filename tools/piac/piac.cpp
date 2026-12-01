@@ -1914,11 +1914,13 @@ int main(int argc, char **argv) {
       };
 #endif
       pia::testmode::applyTestItems(*tree, testMode);
-      if (metaStats) meta.stats = &metaStatsSink;
+      if (metaStats)
+        meta.stats = &metaStatsSink;
       pia::meta::expand(*tree, diags, meta);
       // Printed even when expansion failed: a run out of steps is when the
       // numbers matter most.
-      if (metaStats) metaStatsSink.print(std::cerr);
+      if (metaStats)
+        metaStatsSink.print(std::cerr);
       meta.stats = nullptr;
       // A definition that states no contract takes its interface's (ADR
       // 0077) before the Lean statements are made from it. IRGen does the

@@ -16,7 +16,7 @@ std::string ms(uint64_t ns) {
   return buf;
 }
 
-}  // namespace
+} // namespace
 
 void MetaStats::print(std::ostream &os) const {
   uint64_t runs = 0, maxRun = 0, compiledCalls = 0, compiledNs = 0,
@@ -38,7 +38,8 @@ void MetaStats::print(std::ostream &os) const {
      << " compiled_ms=" << ms(compiledNs) << " compile_ms=" << ms(compileNs)
      << "\n";
   std::vector<const std::pair<const std::string, Entry> *> order;
-  for (const auto &kv : entries) order.push_back(&kv);
+  for (const auto &kv : entries)
+    order.push_back(&kv);
   std::stable_sort(order.begin(), order.end(), [](auto *a, auto *b) {
     return a->second.steps > b->second.steps;
   });
@@ -53,4 +54,4 @@ void MetaStats::print(std::ostream &os) const {
   }
 }
 
-}  // namespace pia::meta
+} // namespace pia::meta
