@@ -1,0 +1,23 @@
+(* A generic over Pia.Core.Order's Ord, in an importer, is proved once
+   over its type parameter whatever that parameter is called (#714).
+   The concept spells its own parameter `t`; a generic that calls its
+   parameter `k` was proved only per instance, with "unknown type 't'".
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+
+(* The larger of a and b, by Ord. *)
+let larger (k : type where Pia.Core.Order.Ord k) (a : k) (b : k) : k
+  ensures result = a || result = b
+  ensures less result a = false && less result b = false
+= if less a b then b else a
+
+let use (x : u8) (y : u8) : u8 = larger x y
+
+(*
+// CHECK-NOT: not proved generically: 'larger'
+// CHECK: order_generic.pia:13:3: proved: the postcondition holds [generic]
+// CHECK: 'larger<u8>' is an instance of the generic proof of 'larger' [generic]
+// CHECK: 11 proved, 0 failed, 0 skipped
+*)

@@ -68,13 +68,62 @@ C++'s `<algorithm>` and `<numeric>` on slices. Each takes its comparison or oper
 
 ## Memory
 
-Allocators, boxes and vectors, with no garbage collector and every allocation fallible ([ADR 0026](adr/0026-memory-manager.md), [ADR 0041](adr/0041-allocator-semantics-as-a-theory.md), [ADR 0042](adr/0042-lifetimes-liveness-and-escape-analysis.md)).
+Allocators, boxes, vectors, maps and sets, with no garbage collector and every allocation fallible ([ADR 0026](adr/0026-memory-manager.md), [ADR 0041](adr/0041-allocator-semantics-as-a-theory.md), [ADR 0042](adr/0042-lifetimes-liveness-and-escape-analysis.md)).
 
 | Module | What it gives |
 | --- | --- |
 | [`Pia.Mem.Alloc`](../lib/Pia/Mem/Alloc.pia) | `oom`, the one way an allocation fails; the concept `Allocator a t r`, an allocator of `t`s lent from the region `r`; the bump allocator `bump t r`; and `heap`, the process's heap over malloc and free, which a box over a concept leases an object too large for its line from (`make Heap v`) |
 | [`Pia.Mem.Box`](../lib/Pia/Mem/Box.pia) | `box t r`, an owning box of one `t`, whose fullness is spec-only state, so a use after `release` is a failed goal; its type parameter is `@unsized`, so it may be a concept, and `box Shape` holds any type that meets `Shape` ([tour](tour.md#boxes-over-concepts), [ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)) |
 | [`Pia.Mem.Vec`](../lib/Pia/Mem/Vec.pia) | `vec t a r`, a growable vector that holds its allocator, C++'s `std::vector` with every growth fallible |
+| [`Pia.Mem.Map`](../lib/Pia/Mem/Map.pia) | Maps and sets ([ADR 0092](adr/0092-maps-and-sets.md)): the concepts `Map c k v` and `Set c k`, stated over a model, `holds m x`; `flat_map k v ka va r` and `flat_set k ka r`, C++'s `std::flat_map` and `std::flat_set`, sorted keys searched by binary search, each buffer from its own allocator; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, and `from_entries`, `from_keys` and `from_sorted` to build one from a slice. Every key stays across an insert and every other key across an erase, a failed allocation leaves the container as it was, and the kernels under them are proved once for every ordered key type. The B-tree `map` and the hash containers follow |
+
+A flat map holds its keys and its values in two buffers, each from an allocator of its element type, and every growth returns `result _ oom`. Its contracts are stated over its keys with `has`, so a caller proves what it holds with no lemma of its own: after three inserts and an erase, the keys that stayed are there and the erased one is not. A key is compared by equivalence under `Ord`, as `std::map` does.
+
+Its importer builds the interfaces it names first:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Order.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Option.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Alloc.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Map.pia
+```
+
+<!-- example: grows.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+
+let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let m : mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) = Pia.Mem.Map.with_capacity<u16, u8> km vm 1? in
+  let a = Pia.Mem.Map.insert m 20 2? in
+  assert a && Pia.Mem.Map.size m = 1;
+  let b = Pia.Mem.Map.insert m 10 1? in
+  assert b && Pia.Mem.Map.size m = 2;
+  let c = Pia.Mem.Map.insert m 30 3? in
+  assert c && Pia.Mem.Map.size m = 3;
+  assert Pia.Mem.Map.contains m 10 && Pia.Mem.Map.contains m 20 && Pia.Mem.Map.contains m 30;
+  assert Pia.Mem.Map.contains m 15 = false;
+  let d = Pia.Mem.Map.erase m 10 in
+  assert d && Pia.Mem.Map.size m = 2;
+  assert Pia.Mem.Map.contains m 10 = false && Pia.Mem.Map.contains m 20 && Pia.Mem.Map.contains m 30;
+  Ok ()
+```
+
+Code generic over any map takes `(c : type where Pia.Mem.Map.Map c k v)` and calls `insert`, `contains` and `erase` through the concept, so it runs on every container that meets it.
 
 ## Text and data formats
 
@@ -121,7 +170,7 @@ The codecs are proved total and safe on every input, and allocate nothing: the c
 | [`Pia.Sys.Fs`](../lib/Pia/Sys/Fs.pia) | Files over `Pia.Sys.Posix`, written once for both targets: a `@linear` `file` that must be closed exactly once, `open_read`, `create`, `read_some`, `write_all` and `close`, each failing with a decoded `errno` |
 | [`Pia.Sys.Gen.arm64_macos`](../lib/Pia/Sys/Gen/arm64_macos.pia) | The bindings for arm64 macOS, generated from the system headers by `tools/bindings/gen.py`, which CI checks are current |
 | [`Pia.Sys.Gen.x86_64_linux`](../lib/Pia/Sys/Gen/x86_64_linux.pia) | The same for x86_64 Linux |
-| [`Pia.Par`](../lib/Pia/Par.pia) | The collectives a `spread` body calls, each a proved `@collective` function over every iteration's argument: `sum`, `least`, `most`, `any`, `every` and the barrier `exchange`; the interface `Sums` adds `total`, the exact sum over the spec fold `sum_upto` ([ADR 0086](adr/0086-spread-collectives.md), [Collectives](tour.md#collectives)) |
+| [`Pia.Par`](../lib/Pia/Par.pia) | The collectives a `spread` body calls, each a proved `@collective` function over every iteration's argument: `sum`, `least`, `most`, `any`, `every` and the barrier `exchange`; `sum`'s contract is the exact sum, over the spec fold `sum_upto` ([ADR 0086](adr/0086-spread-collectives.md), [Collectives](tour.md#collectives)) |
 | [`Pia.Gpu`](../lib/Pia/Gpu.pia) | Devices, buffers and kernels on the GPU through a Metal host shim, which `--trust-report` lists as trusted ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)) |
 
 A spread marked `@place(gpu)` runs on the GPU without calling `Pia.Gpu` itself: [the GPU demo](placed.pia.md) shows one.

@@ -35,5 +35,5 @@ let median (xs : borrowed inout mutable [u8]) : u8
 (* Every goal is proved, and each call is an instance of its proof.
 // CHECK-NOT: failed
 // CHECK-DAG: 'Pia.Core.Algo.PartialSort.partial_sort[lambda@partial_sort_edges.pia:{{[0-9:]+}}]<u8>' is an instance of the generic proof of 'Pia.Core.Algo.PartialSort.partial_sort#proof' [generic]
-// CHECK: 50 proved, 0 failed, 0 skipped
+// CHECK: 66 proved, 0 failed, 0 skipped
 *)

@@ -101,3 +101,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) | UI components whose layout is solved from their contracts, by the Pia solver running in wasm | Proposed |
 | [0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md) | A terminal UI library in 0.3.0 and a GPU-drawn GUI in 0.5.x, both on Pia.Ui | Proposed |
 | [0097](0097-metaprograms-call-proved-library-code.md) | Metaprograms call proved, compiled library code, run through ORC in a per-expansion arena | Proposed |
+| [0098](0098-optimising-from-proved-facts.md) | The optimiser uses only facts that Z3 or Lean proved, each tied to its goal; trusted facts are an opt-in (`--optimise-from=trusted`) listed in the trust report; facts are written into Pia IR and debug info | Accepted |

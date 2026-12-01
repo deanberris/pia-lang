@@ -14,7 +14,8 @@
 # night on main whatever changed. Running the workflow by hand runs it too.
 # It gates on Linux, in the `bench` job's three shards, with one parallel
 # pass on pull requests and pushes (about 10 minutes a shard), and both
-# passes and their determinism check at night. At night `bench-macos` also
+# passes and their determinism check at night (a manual run, such as a
+# release, takes the one pass). At night `bench-macos` also
 # proves the corpus in three macOS shards, to check that arm64 costs the
 # same; pull requests do not, since macOS runners are slower and scarcer.
 #
@@ -198,6 +199,12 @@ jobs:
         id: test
         timeout-minutes: 60
         run: bazel test --config=ci --keep_going //...
+
+      # `piac -g` (#658): lldb stops at a line of a Pia file and steps.
+      - name: Step through Pia in lldb
+        if: steps.test.outcome == 'success'
+        timeout-minutes: 5
+        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
 
       # Build time is a benchmark (ADR 0032). Linux gates every change (the
       # bench job below); once a night the bench-macos job proves the corpus
@@ -383,6 +390,16 @@ jobs:
         timeout-minutes: 30
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel test --config=ci --keep_going //...
 
+      # `piac -g` (#658): gdb stops at a line of a Pia file and steps. The
+      # tests ran on BuildBuddy's executors, which have no gdb, so this runs
+      # on the runner with the piac they built.
+      - name: Step through Pia in gdb
+        if: steps.test.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          command -v gdb > /dev/null || sudo apt-get install -y -qq gdb > /dev/null
+          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+
       # The library and examples stay migrated (ADR 0073, section 5): a
       # migration rule's pending rewrite fails here, and its suggestions
       # are printed for a person to judge.
@@ -547,14 +564,15 @@ jobs:
   # job's piac. The rlimit cost of a query is the same on Linux as on the
   # iMac and on macOS, so this gates on the one baseline; wall times are
   # reported, not gated, since the baseline was recorded on another host.
-  # Pull requests and pushes prove each file once, in parallel; the nightly
-  # and manual runs prove it on one thread too, and check that both agree.
+  # Pull requests, pushes and manual runs prove each file once, in
+  # parallel, as the gate a release is cut on; the nightly run proves it on
+  # one thread too, and checks that both agree.
   bench:
     name: proof benchmark (Linux, shard ${{ matrix.shard }}/3)
     if: needs.changes.outputs.bench == 'true' && needs.linux.result == 'success'
     needs: [changes, linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -572,12 +590,13 @@ jobs:
         run: tar -xzf "${{ runner.temp }}/bench-piac.tar.gz" -C "${{ runner.temp }}"
 
       - name: Proof build-time benchmark
-        # A shard takes about 10 minutes in one pass and 25 in two. The gate
+        # A shard takes about 10 minutes in one pass and, as the corpus
+        # grows, up to an hour in two. The gate
         # is the solver cost, not the wall time, so the limit only stops a
         # hang.
-        timeout-minutes: 50
+        timeout-minutes: 90
         env:
-          PASSES: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'both' || 'parallel' }}
+          PASSES: ${{ github.event_name == 'schedule' && 'both' || 'parallel' }}
         run: >-
           python3 tools/bench/proof_bench.py
           --piac "${{ runner.temp }}/piac"

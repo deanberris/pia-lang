@@ -49,7 +49,10 @@ let spec heap_top (t : type) (xs : [t]) (less : (a : t) -> (b : t) -> bool) (n :
   requires heap less xs n
   ensures forall (k in 0 .. n). less xs.[0] xs.[k] = false
   decreases n
-= if n <= 1 then true else heap_top xs less (n - 1)
+= if n <= 1 then true
+  (* The last element's parent is not less than it, and the first is not
+     less than the parent, by induction, so not less than it. *)
+  else not_less_trans less xs.[0] xs.[(n - 2) >> 1] xs.[n - 1] && heap_top xs less (n - 1)
 
 (* For a strict weak order, not less is transitive. A spec function, true,
    for its contract: asserting it gives a caller the fact. *)

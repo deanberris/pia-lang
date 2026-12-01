@@ -220,3 +220,4 @@ nav:
       - adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md
       - adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md
       - adr/0097-metaprograms-call-proved-library-code.md
+      - adr/0098-optimising-from-proved-facts.md

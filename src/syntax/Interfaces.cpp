@@ -229,6 +229,15 @@ void qualify(Node &root, const std::string &module,
       }
       params = &scopes.emplace_back(std::move(innerParams));
       typeParams = &scopes.emplace_back(std::move(innerTypes));
+    } else if (n.kind == N::Sig) {
+      // A concept's contracts name its own requirements, not the module's
+      // items of the same name: `valid m` in Map's `insert` is Map's
+      // `valid`, which each instance meets, not Pia.Mem.Map.valid.
+      std::set<std::string> inner = *params;
+      for (const NodePtr &k : n.kids)
+        if (k->kind == N::SigVal)
+          inner.insert(k->text);
+      params = &scopes.emplace_back(std::move(inner));
     } else {
       if (n.kind == N::Name && n.flags.empty() && members.count(n.text) &&
           !params->count(n.text))

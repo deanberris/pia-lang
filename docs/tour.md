@@ -315,6 +315,8 @@ let fold_halves (xs : inout mutable [u8]) : unit
 = add_into xs.[0 .. 4] xs.[4 .. 8]
 ```
 
+A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`).
+
 ## Records
 
 Types are values in Pia, so a record type is bound with `let` like anything else. Records are values too: they can be built, passed, returned and copied.
@@ -1274,7 +1276,7 @@ let totals (a : borrowed inout mutable [u32]) (res : borrowed inout mutable [u64
   done
 ```
 
-`add_all`'s precondition is proved because `a.[i]`, after `exchange a`, is the same expression in every iteration, so the gathered array is `a` itself; without the `exchange` it is a failed goal. `Pia.Par.Sums` has the same exact sum, `total`, over its spec fold `sum_upto`, and [pull_spread.pia.md](pull_spread.pia.md) adds up what leaves the map inside its spread this way.
+`add_all`'s precondition is proved because `a.[i]`, after `exchange a`, is the same expression in every iteration, so the gathered array is `a` itself; without the `exchange` it is a failed goal. `Pia.Par.sum` has the same exact contract, over its spec fold `sum_upto`, and [pull_spread.pia.md](pull_spread.pia.md) adds up what leaves the map inside its spread this way.
 
 ## Metaprograms
 
@@ -1370,4 +1372,4 @@ let sediment_step (grid : borrowed in mutable tiled<cell, 256, 256, halo = 1>) :
   record_outflow grid (all_reduce add (map outflow_of grid))
 ```
 
-**More floats and SIMD vectors.** `f16`, `@finite` to prove no NaN or infinity appears, the other two ways to allow reassociation (a `fast f32` type and a tolerance in `ensures`, ADR 0012), and float kernels proved against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.
+**More floats.** `f16`, and `@finite` to prove no NaN or infinity appears. (The licensed `fast f32` type, the tolerance `a ~= e within b` and float kernels proved against real arithmetic, [ADR 0038](adr/0038-float-kernels-against-real-theories.md), are built: see [Floats](#floats).) **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.

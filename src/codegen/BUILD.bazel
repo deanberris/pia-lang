@@ -10,6 +10,7 @@ cc_library(
     srcs = [
         "ArrayResults.cpp",
         "Codegen.cpp",
+        "DebugInfo.cpp",
         "Lowerings.cpp",
         "Meanings.cpp",
         "Phases.cpp",
@@ -19,6 +20,7 @@ cc_library(
     hdrs = [
         "ArrayResults.h",
         "Codegen.h",
+        "DebugInfo.h",
         "Lowerings.h",
         "Meanings.h",
         "Phases.h",
@@ -66,6 +68,7 @@ cc_library(
         "@llvm-project//mlir:IndexDialect",
         "@llvm-project//mlir:IndexToLLVM",
         "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:LLVMIRTransforms",
         "@llvm-project//mlir:LinalgDialect",
         "@llvm-project//mlir:LinalgTransforms",
         "@llvm-project//mlir:LLVMToLLVMIRTranslation",

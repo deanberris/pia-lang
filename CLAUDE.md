@@ -8,6 +8,14 @@ Pia is a language whose programs are proved before they compile: a C++ compiler 
 python3 tools/codemap/outline.py --grep <word> src/irgen/IRGen.cpp
 ```
 
+**The fast loop.** Most work needs neither a Bazel build nor the iMac:
+
+- **Prove with a prebuilt piac.** `B=$(tools/cloud/fetch-piac.sh)` gives `$B/piac` and `$B/pia` from green `main` in about 5 seconds (cached after that); `--branch <b>` gets the piac CI built for a branch, which is what its failing proofs ran with. Prototype in `$B/pia repl` before writing a library module.
+- **Before every push, run `tools/precheck.sh`** (seconds to a minute): conflict markers, the codemap, skills, docs and migration checks, `git clang-format` on changed lines, and every example in a changed skill or tested docs page, proved with the prebuilt piac. Nearly half of the red CI runs were one of these.
+- **After a push, `python3 tools/ci/checks.py`** (or `<pr number>`) lists each check and, for a failure, the log lines that say what failed. Do not wait on or read whole CI logs.
+- **Compiler changes** build and test narrow targets with `bazel test --config=cloud //tests/verify:<stem>_test`; CI runs the rest.
+- **Two agents** in `.claude/agents` keep bulk out of your context: `pia-locator` answers "where is X handled" with file:line ranges, and `pia-prover` makes a file prove, iterating with piac, and returns the diff.
+
 **Writing Pia?** Load the `pia-language` skill, and `pia-porting` when translating from another language. For lints, use `pia-idioms`; for failed goals, `pia-contracts`. To run the prover, use `piac-verify` and `pia-fast-proofs`; to compile and link, `piac-build`; and to work cell by cell, `pia-repl` or `pia-mcp`. The skills are in `skills/`, linked from `.claude/skills`. For a working example of a feature, look in `tests/verify/<feature>.pia`.
 
 **House rules:**

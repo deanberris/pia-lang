@@ -15,6 +15,7 @@ exports_files([
     "getting-started.md",
     "idioms.md",
     "json.md",
+    "library.md",
     "llm.pia.md",
     "index.md",
     "repl.md",
