@@ -6,7 +6,8 @@
 #
 #   tests/debug/debugger_test.sh <piac>
 set -eu
-piac=$1
+# Absolute, since the script works in a directory of its own.
+piac=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
