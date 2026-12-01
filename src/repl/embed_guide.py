@@ -20,6 +20,8 @@ TOPICS = [
      "copy a proved example; check a feature exists"),
     ("syntax", "pia-language", "Syntax at a glance",
      "an example and a table of every form"),
+    ("library", "pia-language", "Reach for the library first",
+     "which lib/Pia module to import for each job"),
     ("facts", "pia-language", "Where each fact goes",
      "types before contracts: the idiom ladder"),
     ("shapes", "pia-language", "The usual shapes",

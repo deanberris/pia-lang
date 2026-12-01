@@ -32,7 +32,7 @@ claude plugin install pia@pia-lang
 
 or, inside Claude Code, `/plugin marketplace add deanberris/pia-lang` and then `/plugin install pia@pia-lang`. The plugin follows the repository's `main` branch, so `claude plugin marketplace update pia-lang` brings the skills up to date with the language. Plugin skills are namespaced, as in `/pia:pia-porting`, and Claude loads them by itself when a task matches.
 
-The language server and the MCP server are the repository's own tools, so they must be on your `PATH`. There are no release binaries before 0.1; build them and link them (a link into `bazel-bin` stays current after each rebuild):
+The language server and the MCP server are the repository's own tools, so they must be on your `PATH`. Each release, from [0.1.0](releases/0.1.0.md) on, ships `pia` and `piac` prebuilt for macOS on arm64 and Linux on x86_64 (`pia-macos-arm64.tar.gz` and `pia-linux-x86_64.tar.gz` on the release's GitHub page); unpack them into a directory on your `PATH`. `pia-lsp` is not in the release yet, so build it, or all three, and link them (a link into `bazel-bin` stays current after each rebuild):
 
 ```sh
 bazel build //tools/pia //tools/pia-lsp //tools/piac
