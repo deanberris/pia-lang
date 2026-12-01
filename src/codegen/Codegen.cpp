@@ -5,6 +5,7 @@
 #include "codegen/DebugInfo.h"
 #include "codegen/Lowerings.h"
 #include "codegen/Phases.h"
+#include "codegen/Raise.h"
 #include "codegen/SliceBuffers.h"
 #include "codegen/Vectorize.h"
 #include "gpu/Place.h"
@@ -3968,6 +3969,13 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     return mlir::failure();
   lowerLibCalls(module);
   bool lowered = takeLoweredMark(module);
+  // Loops that are elementwise maps become linalg ops (#676), which the
+  // lowerings' vectoriser then takes, before the marks it reads are gone.
+  if (optLevel > 0 && vectorBits > 0) {
+    loadLoweringDialects(*ctx);
+    if (raiseLoops(module) > 0)
+      lowered = true;
+  }
 
   std::vector<Entry> entries;
   struct Apart {

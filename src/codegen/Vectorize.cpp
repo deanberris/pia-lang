@@ -4,13 +4,21 @@
 
 #include "mlir/Conversion/VectorToSCF/VectorToSCF.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Affine/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/Linalg/Transforms/Hoisting.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/IR/ValueBoundsOpInterfaceImpl.h"
+#include "mlir/Dialect/SCF/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/SCF/Transforms/TileUsingInterface.h"
+#include "mlir/Dialect/SCF/Transforms/Transforms.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/Dialect/Vector/Transforms/VectorRewritePatterns.h"
@@ -73,7 +81,31 @@ struct Plan {
   // vector loads and stores: the vector sizes, one full vector along
   // `inner`, whose lanes past the end are masked off.
   std::optional<llvm::SmallVector<int64_t>> masked;
+  // For an extent known only at run time: the op is tiled, and the loop
+  // over `inner` peeled, so that every tile but the last is a whole
+  // vector, which is then planned again with a static shape, and the
+  // last is the remainder (`kTail`).
+  bool peel = false;
+  // What the peeled-off last tile is marked: `kNarrow` after a tile of
+  // several vectors, `kTail` after a tile of one.
+  llvm::StringRef last;
 };
+
+// The remainder a peeled loop left, whose extent is known only at run time
+// and is less than a vector.
+constexpr llvm::StringLiteral kTail = "pia.vector_tail";
+
+// The remainder of a tile several vectors wide, which is planned again one
+// vector at a time.
+constexpr llvm::StringLiteral kNarrow = "pia.vector_narrow";
+
+// How many vectors wide a tile of a map is when its extent is known only
+// at run time: several independent vectors an iteration hide each one's
+// latency, as LLVM's loop vectoriser does by interleaving.
+constexpr int64_t kInterleave = 4;
+
+// A whole tile of several vectors, which is vectorised as one.
+constexpr llvm::StringLiteral kWide = "pia.vector_wide";
 
 // How `op` is vectorised, or nothing if it should stay scalar. Tiles are
 // one vector wide along the output's last dimension and up to four rows
@@ -104,7 +136,7 @@ std::optional<Plan> plan(mlir::linalg::LinalgOp op, unsigned vectorBits,
       narrowest = std::min(narrowest, t.getIntOrFloatBitWidth());
   }
   llvm::SmallVector<int64_t> ranges = op.getStaticLoopRanges();
-  if (ranges.empty() || llvm::any_of(ranges, mlir::ShapedType::isDynamic))
+  if (ranges.empty())
     return std::nullopt;
   mlir::OpOperand *init = op.getDpsInitOperand(0);
   mlir::AffineMap out = op.getMatchingIndexingMap(init);
@@ -121,6 +153,10 @@ std::optional<Plan> plan(mlir::linalg::LinalgOp op, unsigned vectorBits,
   std::optional<unsigned> inner = parallelDim(out.getResults().back());
   if (!inner || !unitInnerStride(init->get()))
     return std::nullopt;
+  // Only the vector's own dimension may be known only at run time.
+  for (unsigned d = 0; d < ranges.size(); ++d)
+    if (d != *inner && mlir::ShapedType::isDynamic(ranges[d]))
+      return std::nullopt;
   // Each buffer is read along `inner` contiguously, or not along it at all
   // (a broadcast, as `a` is in a matmul); anything else is a gather, which
   // LLVM's own vectoriser does as well.
@@ -147,6 +183,31 @@ std::optional<Plan> plan(mlir::linalg::LinalgOp op, unsigned vectorBits,
     if (std::optional<unsigned> rows =
             parallelDim(out.getResults()[out.getNumResults() - 2]))
       p.sizes[*rows] = largestDividing(ranges[*rows], 4);
+  bool reduces = llvm::any_of(iterators, [](mlir::utils::IteratorType t) {
+    return t == mlir::utils::IteratorType::reduction;
+  });
+  bool maskable = maskedBits && narrowest >= maskedBits && !reduces;
+  if (mlir::ShapedType::isDynamic(extent)) {
+    if (op->hasAttr(kTail)) {
+      // Fewer lanes than a vector: one masked vector, or scalar loops.
+      if (!maskable)
+        return std::nullopt;
+      p.masked = p.sizes;
+      (*p.masked)[*inner] = lanes;
+      return p;
+    }
+    if (lanes < 2)
+      return std::nullopt;
+    bool wide = !reduces && !op->hasAttr(kNarrow);
+    p.sizes[*inner] = wide ? lanes * kInterleave : lanes;
+    p.peel = true;
+    p.last = wide ? kNarrow : kTail;
+    return p;
+  }
+  if (op->hasAttr(kWide)) {
+    p.sizes[*inner] = extent;
+    return p;
+  }
   if (extent > lanes && extent % lanes != 0) {
     p.sizes[*inner] = lanes;
     p.split = extent - extent % lanes;
@@ -155,10 +216,7 @@ std::optional<Plan> plan(mlir::linalg::LinalgOp op, unsigned vectorBits,
   p.sizes[*inner] = largestDividing(extent, lanes);
   if (p.sizes[*inner] == extent && extent >= 2)
     return p;
-  bool reduces = llvm::any_of(iterators, [](mlir::utils::IteratorType t) {
-    return t == mlir::utils::IteratorType::reduction;
-  });
-  if (extent < lanes && maskedBits && narrowest >= maskedBits && !reduces) {
+  if (extent < lanes && maskable) {
     p.sizes[*inner] = extent;
     p.masked = p.sizes;
     (*p.masked)[*inner] = lanes;
@@ -167,6 +225,47 @@ std::optional<Plan> plan(mlir::linalg::LinalgOp op, unsigned vectorBits,
   if (p.sizes[*inner] < 2)
     return std::nullopt;
   return p;
+}
+
+// A remainder left scalar becomes its loops now, marked so that LLVM does
+// not vectorise them again: they run fewer times than a vector has lanes.
+void scalarTail(mlir::RewriterBase &rewriter, mlir::linalg::LinalgOp op) {
+  rewriter.setInsertionPoint(op);
+  mlir::FailureOr<mlir::linalg::LinalgLoops> loops =
+      mlir::linalg::linalgOpToLoops(rewriter, op);
+  if (mlir::failed(loops))
+    return;
+  mlir::MLIRContext *ctx = rewriter.getContext();
+  auto no = mlir::BoolAttr::get(ctx, true);
+  auto vectorize =
+      mlir::LLVM::LoopVectorizeAttr::get(ctx, no, {}, {}, {}, {}, {}, {});
+  auto annotation = mlir::LLVM::LoopAnnotationAttr::get(
+      ctx, {}, {}, vectorize, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {},
+      {});
+  for (mlir::Operation *loop : *loops)
+    loop->setAttr(mlir::LLVM::getLoopAnnotationAttrName(), annotation);
+  rewriter.eraseOp(op);
+}
+
+// Folds the extents peeling made constant into the views' types, and the
+// views' casts into the linalg ops that use them, so each whole tile has a
+// static shape.
+void foldShapes(mlir::scf::ForOp loop) {
+  mlir::MLIRContext *ctx = loop.getContext();
+  mlir::RewritePatternSet patterns(ctx);
+  mlir::memref::SubViewOp::getCanonicalizationPatterns(patterns, ctx);
+  mlir::memref::CastOp::getCanonicalizationPatterns(patterns, ctx);
+  mlir::affine::AffineMinOp::getCanonicalizationPatterns(patterns, ctx);
+  mlir::affine::AffineApplyOp::getCanonicalizationPatterns(patterns, ctx);
+  mlir::linalg::GenericOp::getCanonicalizationPatterns(patterns, ctx);
+  mlir::GreedyRewriteConfig config;
+  config.setRegionSimplificationLevel(
+      mlir::GreedySimplifyRegionLevel::Disabled);
+  // Only the loop's own ops: others are still on the vectoriser's list.
+  config.setStrictness(mlir::GreedyRewriteStrictness::ExistingAndNewOps);
+  llvm::SmallVector<mlir::Operation *> inside;
+  loop.getBody()->walk([&](mlir::Operation *op) { inside.push_back(op); });
+  (void)mlir::applyOpPatternsGreedily(inside, std::move(patterns), config);
 }
 
 } // namespace
@@ -178,6 +277,15 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
   mlir::MLIRContext *ctx = module.getContext();
   ctx->loadDialect<mlir::vector::VectorDialect, mlir::scf::SCFDialect,
                    mlir::memref::MemRefDialect, mlir::affine::AffineDialect>();
+  // Peeling a loop whose extent is known at run time reasons about the
+  // bounds of the values it computes.
+  mlir::DialectRegistry bounds;
+  mlir::affine::registerValueBoundsOpInterfaceExternalModels(bounds);
+  mlir::arith::registerValueBoundsOpInterfaceExternalModels(bounds);
+  mlir::linalg::registerValueBoundsOpInterfaceExternalModels(bounds);
+  mlir::memref::registerValueBoundsOpInterfaceExternalModels(bounds);
+  mlir::scf::registerValueBoundsOpInterfaceExternalModels(bounds);
+  ctx->appendDialectRegistry(bounds);
   llvm::SmallVector<mlir::linalg::LinalgOp> ops;
   module.walk([&](mlir::linalg::LinalgOp op) { ops.push_back(op); });
 
@@ -187,8 +295,11 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
   while (!ops.empty()) {
     mlir::linalg::LinalgOp op = ops.pop_back_val();
     std::optional<Plan> p = plan(op, vectorBits, maskedBits);
-    if (!p)
+    if (!p) {
+      if (op->hasAttr(kTail))
+        scalarTail(rewriter, op);
       continue;
+    }
     auto tileable = mlir::dyn_cast<mlir::TilingInterface>(op.getOperation());
     if (!tileable)
       continue;
@@ -214,6 +325,23 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
     bool fuses = !onFloats(op) ||
                  mlir::arith::bitEnumContainsAll(
                      licenceOf(op), mlir::arith::FastMathFlags::contract);
+    if (op->hasAttr(kTail)) {
+      // A run-time remainder is already one tile: one masked vector.
+      if (func)
+        changed.insert(func);
+      rewriter.setInsertionPoint(op);
+      llvm::SmallVector<bool> scalable(p->masked->size(), false);
+      if (mlir::succeeded(
+              mlir::linalg::vectorize(rewriter, op, *p->masked, scalable,
+                                      /*vectorizeNDExtract=*/false,
+                                      /*flatten1DDepthwiseConv=*/false,
+                                      /*assumeDynamicDimsMatchVecSizes=*/false,
+                                      /*createNamedContraction=*/fuses))) {
+        rewriter.eraseOp(op);
+        ++count;
+      }
+      continue;
+    }
     mlir::scf::SCFTilingOptions options;
     llvm::SmallVector<mlir::OpFoldResult> tiles;
     for (int64_t s : p->sizes)
@@ -228,6 +356,31 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
     rewriter.eraseOp(op);
     if (func)
       changed.insert(func);
+    if (p->peel) {
+      // Every tile of the loop over `inner` but the last is a whole
+      // vector. Peeling the last off lets MLIR fold the others' extent to
+      // the vector's width, and they are planned again with that shape;
+      // the last is the remainder.
+      auto loop = p->inner < tiled->loops.size()
+                      ? mlir::dyn_cast<mlir::scf::ForOp>(
+                            tiled->loops[p->inner].getOperation())
+                      : mlir::scf::ForOp();
+      mlir::scf::ForOp last;
+      if (!loop || mlir::failed(mlir::scf::peelForLoopAndSimplifyBounds(
+                       rewriter, loop, last)))
+        continue;
+      last.walk([&](mlir::linalg::LinalgOp t) {
+        t->setAttr(p->last, rewriter.getUnitAttr());
+        ops.push_back(t);
+      });
+      foldShapes(loop);
+      loop.walk([&](mlir::linalg::LinalgOp t) {
+        if (p->last == kNarrow)
+          t->setAttr(kWide, rewriter.getUnitAttr());
+        ops.push_back(t);
+      });
+      continue;
+    }
     mlir::Operation *tile = tiled->tiledOps.front();
     rewriter.setInsertionPoint(tile);
     llvm::SmallVector<int64_t> vectorSizes;
