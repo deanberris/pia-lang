@@ -39,7 +39,8 @@
             "-lm"
           ]
         }
-      ]
+      ],
+      "no_link_darwin": "on macOS the program also links the Metal shim and MLIR's async runtime, which only Bazel builds"
     },
     "streams": {
       "page": "streams.pia.md",

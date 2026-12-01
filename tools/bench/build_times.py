@@ -220,14 +220,20 @@ def link_demo(args, demo, rows, work):
         out["piac_link_s"] = median_of(args.runs, lambda: timed(
             [args.piac, "--link", "-o", linked, "-O3"] + PIAC_TARGET + bitcode))
         objects = [linked]
-    if demo.get("c") and demo["link"] != "none" and not demo.get("no_link"):
+    no_link = demo.get("no_link") or demo.get("no_link_" + sys.platform)
+    if demo.get("c") and demo["link"] != "none" and not no_link:
         exe = os.path.join(work, "program")
         cmd = ([args.cc] + DEMO_C_OPTS + ["-I" + ROOT, "-o", exe] +
                [os.path.join(ROOT, c) for c in demo["c"]] + objects + ["-lm"])
         out["c_compile_link_s"] = median_of(args.runs, lambda: timed(cmd))
         out["c_flags"] = " ".join(DEMO_C_OPTS)
-    elif demo.get("no_link"):
-        out["not_linked"] = demo["no_link"]
+    elif demo.get("c") and demo["link"] != "none":
+        # The C is still compiled, without the final link.
+        cmd = ([args.cc] + DEMO_C_OPTS + ["-I" + ROOT, "-c"] +
+               [os.path.join(ROOT, c) for c in demo["c"]])
+        out["c_compile_link_s"] = median_of(args.runs, lambda: timed(cmd, cwd=work))
+        out["c_flags"] = " ".join(DEMO_C_OPTS + ["-c"])
+        out["not_linked"] = no_link
     for other in demo.get("compare", []):
         # The program Pia's is compared with, fetched at a pinned commit and
         # compiled as the comparison compiles it.
