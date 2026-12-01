@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed
+Status: Proposed. Dean answered both questions on 2026-12-01, recorded at the end.
 
 ## Context
 
@@ -58,11 +58,11 @@ An axiom whose `requires` cannot hold says nothing, so an axiom that is meant to
 
 A trusted theory, with no model, gets the same check against its axioms: for each axiom, are the other axioms together with its `requires` satisfiable? `unsat` is the same error, naming the axioms in the core.
 
-*Sections 1 and 2 are errors, because they catch a theory that is wrong. Sections 3 and 4 are warnings, because a weak theory is often meant: `Lip`'s summary model is one. (Question 2.)*
+*Every check in sections 1 to 4 is an error (Dean, 2026-12-01). Sections 1 and 2 catch a theory that is wrong, and have no opt-out. Sections 3 and 4 catch a theory that is weak or whose meaning is unrecorded. That is sometimes intended, as with `Lip`'s summary model, so each has a named opt-out, `@allow(trivial_model)` or `@allow(unpinned_model)`, written on the theory or model. Every opt-out is listed in the trust report, so a weak theory is a visible, reviewed choice.*
 
 ### 3. The theory says enough
 
-**One-point models.** piac looks for a model of the theory in which every sort has exactly one element, which Z3 decides quickly by giving each sort a single value. If the axioms hold there, every value of every sort is equal as far as the theory can tell, and the lint `trivial_model` warns, showing the one-point model. A theory that is meant to be that coarse says `@allow(trivial_model)`. The check runs once per theory, at its definition.
+**One-point models.** piac looks for a model of the theory in which every sort has exactly one element, which Z3 decides quickly by giving each sort a single value. If the axioms hold there, every value of every sort is equal as far as the theory can tell, and it is an error, `trivial_model`, that shows the one-point model. A theory that is meant to be that coarse says `@allow(trivial_model)`, and the trust report lists it. The check runs once per theory, at its definition.
 
 **What must not follow.** A lemma proves what a theory must imply. A lemma marked `@refutable` states what it must *not* imply, and is proved by a model of the axioms in which its `ensures` is false:
 
@@ -88,7 +88,7 @@ let model reals : RealTrig = by lean TrigProofs.reals
   with rsin = "Real.sin", rcos = "Real.cos"
 ```
 
-`piac --emit=lean` then generates `RealTrig.holds Real.sin Real.cos` with the other functions (`qval`, `norm2`) existentially quantified, rather than `Nonempty RealTrig`. The pinned terms are part of the statement, so they are part of its hash, the receipt and the certificate, and the trust report says `modelled by Real.sin, Real.cos (Mathlib <commit>)`. A Lean model with no pinned term proves only consistency, and the lint `unpinned_model` warns. `Pia.Float.Trig` and `Pia.Float.Exp` move first. The change of statement makes their receipts stale, which is the receipts working as designed ([ADR 0061](0061-lean-proved-facts.md)); the Lean proofs change by one line each, since they already use these terms.
+`piac --emit=lean` then generates `RealTrig.holds Real.sin Real.cos` with the other functions (`qval`, `norm2`) existentially quantified, rather than `Nonempty RealTrig`. The pinned terms are part of the statement, so they are part of its hash, the receipt and the certificate, and the trust report says `modelled by Real.sin, Real.cos (Mathlib <commit>)`. A Lean model with no pinned term proves only consistency, and is an error, `unpinned_model`, unless it says `@allow(unpinned_model)`, which the trust report lists. `Pia.Float.Trig` and `Pia.Float.Exp` move first. The change of statement makes their receipts stale, which is the receipts working as designed ([ADR 0061](0061-lean-proved-facts.md)); the Lean proofs change by one line each, since they already use these terms.
 
 **Pia models can be the reference.** `@reference` on a model marks it as the theory's intended meaning, written as executable Pia. It changes nothing in a proof, since clients never see a model. It tells three things where to look: a reader, the documentation, which shows the reference model with the theory, and [ADR 0101](0101-property-based-tests.md), whose executable contracts use the reference model's definitions in place of the theory's abstract functions, so a property over a theory can be run, and whose walks use it as the oracle. A theory has at most one reference model.
 
@@ -125,7 +125,7 @@ In 0.2.0 this covers the BoringSSL wrapper's session states, the embedded REPL's
 
 ```
 theory 'RealTrig': modelled by 'reals' (lean, Real.sin, Real.cos, Mathlib 0df444a3); carriers inhabited; 8 axioms, each can apply
-theory 'Stack': modelled by 'flat'; warning: has a one-point model [trivial_model]
+theory 'Stack': modelled by 'flat'; has a one-point model, allowed by @allow(trivial_model) at stack.pia:1:1
 theory 'Hpack.Table': refined by 'Pia.Http2.Hpack.table' (proved, 4 operations); by 'Nghttp2.hd_table' (trusted; tested: 2,000 walks, seed 0x51c2, x86_64-linux and arm64-macos)
 ```
 
@@ -133,16 +133,16 @@ The certificate ([ADR 0024](0024-published-proof-certificates.md), [ADR 0073](00
 
 ### 9. Migration
 
-Sections 1 and 2 reject source that piac accepts today: a model with an empty carrier, and an axiom that can never apply. Both are wrong programs, so their migration rule ([ADR 0073](0073-prover-identity-abi-version-and-advisories.md), [migrations.md](../migrations.md)) cannot rewrite them; it reports the model or axiom and the reason, so `piac migrate --check` finds them before an upgrade does. Section 4's change to a Lean model's statement makes its receipt stale, and the migration rule rewrites nothing in Pia source; the Lean proof is changed by hand. Sections 3, 5 and 7 add warnings, attributes and tests, and break nothing.
+Sections 1 and 2 reject source that piac accepts today: a model with an empty carrier, and an axiom that can never apply. Both are wrong programs, so their migration rule ([ADR 0073](0073-prover-identity-abi-version-and-advisories.md), [migrations.md](../migrations.md)) cannot rewrite them; it reports the model or axiom and the reason, so `piac migrate --check` finds them before an upgrade does. Sections 3 and 4 also reject source that piac accepts today: a theory with a one-point model, and a Lean model with no pinned term. These programs are not wrong, so their migration rule keeps them accepted by adding `@allow(trivial_model)` or `@allow(unpinned_model)` where it applies, which makes the old behaviour visible in the source and in the trust report. The library's own theories and Lean models are fixed in the PR that adds each check rather than allowed: `Pia.Float.Trig` and `Pia.Float.Exp` pin their terms, which makes their receipts stale, and their Lean proofs change by hand. Sections 5 and 7 add attributes and tests, and break nothing.
 
 ## Implementation steps
 
-Each is one issue, labelled `release: 0.2.0` except the first, and one PR with its tests, its docs on pia-lang.dev (`verifier.md`'s theories section and `theories.md`) and its skills (`pia-contracts`, `pia-lean`, `pia-idioms` for the lints).
+Each is one issue, labelled `release: 0.2.0` except the first, and one PR with its tests, its docs on pia-lang.dev (`verifier.md`'s theories section and `theories.md`) and its skills (`pia-contracts`, `pia-lean`, `pia-idioms` for the opt-outs).
 
 1. **Inhabited carriers**, [#741](https://github.com/deanberris/pia-lang/issues/741), for 0.1.1, since it is a soundness hole: the obligation of section 1, witnesses, `@witness`.
 2. **Axioms that can apply** ([#751](https://github.com/deanberris/pia-lang/issues/751)), for models and trusted theories (section 2), with the instances kept.
 3. **`trivial_model` and `@refutable`** ([#752](https://github.com/deanberris/pia-lang/issues/752)) (section 3).
-4. **Pinned Lean models** ([#753](https://github.com/deanberris/pia-lang/issues/753)) (section 4): `with f = "Term"`, the statement and certificate, the `unpinned_model` lint, `Pia.Float.Trig` and `Pia.Float.Exp` moved; and `@reference` on Pia models.
+4. **Pinned Lean models** ([#753](https://github.com/deanberris/pia-lang/issues/753)) (section 4): `with f = "Term"`, the statement and certificate, the `unpinned_model` error and its `@allow`, `Pia.Float.Trig` and `Pia.Float.Exp` moved; and `@reference` on Pia models.
 5. **`@refines` and `@implements`** ([#754](https://github.com/deanberris/pia-lang/issues/754)) (section 5): generated commuting squares, and the trust report's refinement lines.
 6. **Target conformance and recurring litmus runs** ([#755](https://github.com/deanberris/pia-lang/issues/755)) (section 7).
 7. **Differential tests of the translations** ([#756](https://github.com/deanberris/pia-lang/issues/756)) (section 7): compiled Pia, Z3's evaluation and Lean's on sampled inputs. Needs ADR 0101's step 1.
@@ -160,11 +160,12 @@ Each is one issue, labelled `release: 0.2.0` except the first, and one PR with i
 ## Questions for Dean
 
 1. **Tests and unproved goals** (shared with [ADR 0101](0101-property-based-tests.md)). Test evidence is recorded next to a trusted obligation, never in place of a proof (recommended).
-2. **How strict.** Errors for an empty carrier and an axiom that cannot apply, warnings for a one-point model and an unpinned Lean model (recommended); or errors for all four; or all of them opt-in under a flag, like `--check-vacuity`.
+2. **How strict.** Errors for an empty carrier and an axiom that cannot apply, warnings for a one-point model and an unpinned Lean model; or errors for all four; or all of them opt-in under a flag, like `--check-vacuity`.
 
 ## Answers (Dean, 2026-12-01)
 
 1. Tests are evidence only, as recommended: a foreign implementation's obligations stay trusted, with their test results listed beside them (section 6).
+2. Everything is an error. A one-point model and an unpinned Lean model fail the build like an empty carrier does, with `@allow(trivial_model)` and `@allow(unpinned_model)` as explicit opt-outs listed in the trust report (sections 2 to 4 and 9).
 
 ## Prior art
 
