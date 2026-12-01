@@ -290,21 +290,22 @@ tests/codegen/lower_proved.pia proves a matmul and an elementwise add this way, 
 
 ## Debug info
 
-`piac -g` writes DWARF debug info, so gdb and lldb can stop at a line of a Pia file and step through it (#658). Today that is line tables:
+`piac -g` writes DWARF debug info, so gdb and lldb can stop at a line of a Pia file, step through it, and show its parameters and locals (#658). Today that is line tables and variables:
 
-- The object has one compile unit for the Pia file, with producer `piac`. DWARF has no language code for Pia, so the unit says C, which both debuggers print values in without a plugin.
-- Each function has a subprogram with its Pia name, such as `total`. A function with a C entry point has two: the entry point, whose symbol is the source name, and the body it calls, whose symbol is the link symbol (`__pia$Lines$total` in a module) and whose name is `total`, with the symbol as its linkage name. `break total` stops in the entry point, and a backtrace shows the body by its symbol. A breakpoint on a line, `break lines.pia:36`, is the usual way in.
+- The object has one compile unit for the Pia file. DWARF has no language code for Pia, so the unit says C, which both debuggers print values in without a plugin. Its producer is `clang LLVM (piac)`: gdb trusts the line table to find the end of a function's prologue only for a producer that starts `clang`, as rustc's does.
+- Each function has a subprogram with its Pia name, such as `total`. A function with a C entry point has two: the entry point, whose symbol is the source name, and the body it calls, whose symbol is the link symbol (`__pia$Lines$total` in a module) and whose name is `total`, with the symbol as its linkage name. `break total` stops in the entry point, and a backtrace shows the body by its symbol. A breakpoint on a line, `break lines.pia:22`, is the usual way in.
 - Every instruction carries the line and column IRGen gave the Pia expression it came from. Lowering keeps those locations, and an op a lowering spliced in (`@lower`) takes the location of the function it replaced. A call left with none gets line 0, which debuggers treat as compiler-generated.
+- Each parameter, `let` and loop index of a scalar type is a variable, named as in the source, with its Pia type's name: `int{0..999}` is an unsigned 16-bit integer named `int{0..999}`, `bool` a boolean, `f32` a float. Each assignment of a `mutable` local is a new value of the same variable. With `-g`, IRGen gives the op that computes a local's value a location that carries the name and the type (`debugName`), and lowering keeps it to the LLVM op that computes it. At `-O0` each variable has a stack slot that every value of it is stored to, as clang does, so `info locals` and `frame variable` read it anywhere in the function; optimised, each value is described where it is computed, so a value LLVM removed shows as optimised out. Spec values and contracts are erased, so they are not variables. A value of a record, an array or a slice is not described yet (step 3), and a loop's or a branch's result shows only once it is assigned.
 - On macOS the object has DWARF 4, which Apple's `dsymutil` and lldb expect, and on Linux DWARF 5. Run `dsymutil` on a macOS program to get its `.dSYM`.
 - `piac --link` keeps each module's debug info, since it comes in that module's bitcode.
 
 ```sh
 piac --emit=obj -g -O0 -o lines.o lines.pia
 cc -g -o lines main.c lines.o
-gdb -ex 'break lines.pia:36' -ex run ./lines
+gdb -ex 'break lines.pia:22' -ex run -ex 'info locals' ./lines
 ```
 
-Debug info is added after MLIR's passes, so it cannot change what they do. `-O0` keeps every line as written; at `-O3` lines move with the code, as in C. Variables and Pia's types come next (#658, steps 2 and 3), then `-g` from Bazel under `-c dbg` and a check that `-g` leaves the code of an `-O3` object unchanged (step 4). tests/debug/lines.pia checks the debug info in the LLVM IR, and `tests/debug/debugger_test.sh`, which CI runs on Linux with gdb and on macOS with lldb, stops at a line of it and steps into the function that line calls.
+Debug info is added after MLIR's passes, so it cannot change what they do: a name rides on a location, never on an op, and the debug records are added once MLIR is done. `-O0` keeps every line and variable as written; at `-O3` lines move with the code and values are optimised out, as in C. Pia's types for records, variants, slices, distinct types, `simd` and boxes come next (#658, step 3), with the facts proved about a variable (ADR 0098), then `-g` from Bazel under `-c dbg` and a check that `-g` leaves the code of an `-O3` object unchanged (step 4). tests/debug/lines.pia checks the debug info in the LLVM IR, and `tests/debug/debugger_test.sh`, which CI runs on Linux with gdb and on macOS with lldb, stops at a line of it, reads the loop's locals and steps into the function that line calls, whose parameters it reads.
 
 ## Tests
 
