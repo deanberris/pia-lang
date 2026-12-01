@@ -119,6 +119,7 @@ nav:
       - IRGen: irgen.md
       - Verifier: verifier.md
       - Codegen: codegen.md
+      - How the compiler is measured: performance.md
       - Style guide: style.md
   - Decision records:
       - Index: adr/README.md
@@ -216,3 +217,4 @@ nav:
       - adr/0092-maps-and-sets.md
       - adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
       - adr/0097-metaprograms-call-proved-library-code.md
+      - adr/0098-continuous-performance-and-quality-gates.md
