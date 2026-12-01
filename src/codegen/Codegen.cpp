@@ -4028,8 +4028,8 @@ void resolveFacts(mlir::ModuleOp module) {
       fn->removeAttr("pia.apart");
     fn->removeAttr("pia.apart_name");
   }
-  // `ends`: every goal raised in the function was proved, so each `while` loop's
-  // `decreases` goal and each recursive call's (docs/verifier.md,
+  // `ends`: every goal raised in the function was proved, so each `while`
+  // loop's `decreases` goal and each recursive call's (docs/verifier.md,
   // "Termination"), and whatever invariants those proofs used; a `for`
   // loop always ends. A loop with no measure has a skipped goal, which
   // drops the fact. Listed after the facts above.
@@ -4050,10 +4050,9 @@ void resolveFacts(mlir::ModuleOp module) {
       kept &= Goals::proved(op);
     });
     if (kept)
-      fn->setAttr(kFact,
-                  b.getDictionaryAttr(
-                      {b.getNamedAttr("kind", b.getStringAttr("ends")),
-                       b.getNamedAttr("goals", b.getArrayAttr(ids))}));
+      fn->setAttr(kFact, b.getDictionaryAttr(
+                             {b.getNamedAttr("kind", b.getStringAttr("ends")),
+                              b.getNamedAttr("goals", b.getArrayAttr(ids))}));
     record("ends", kept, ids, fn.getLoc(), fn, std::nullopt);
   }
   // A module with no facts carries no list, so its core IR says nothing
