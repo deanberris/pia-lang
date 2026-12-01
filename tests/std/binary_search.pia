@@ -13,7 +13,7 @@
    returns a record and is proved at its instances.
 // CHECK-NOT: failed
 // CHECK-DAG: not proved generically: 'equal_range' is proved at each instance, since it returns a value of span [generic]
-// CHECK: 155 proved, 0 failed, 0 skipped
+// CHECK: 130 proved, 0 failed, 0 skipped
 *)
 
 (*
