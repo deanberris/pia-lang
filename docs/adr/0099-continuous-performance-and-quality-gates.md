@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed. Dean answered all three questions on 2026-12-01; the answers are recorded at the end.
+Status: Accepted (Dean, 2026-12-01), with section 8 added at his request: hill-climbing a benchmark with `/goal`. His answers to the three questions are recorded at the end.
 
 Builds on [ADR 0025](0025-sanitizers.md) (sanitizers at the edges of the proof), [ADR 0032](0032-parallel-sliced-cached-proving.md) (proof build time as a tracked benchmark), [ADR 0067](0067-release-0-1-0-a-proved-small-llm.md) (the llama2.c target), [ADR 0075](0075-codegen-benchmarks-against-c-cpp-rust-zig.md) (codegen against C, C++, Rust and Zig) and the agent fast loop of PR #722 (`tools/precheck.sh`, `tools/ci/checks.py`, the `pia-locator` and `pia-prover` agents).
 
@@ -130,12 +130,36 @@ Every metric is in exactly one tier.
 - **CLAUDE.md** gains, on acceptance: read the quality gate before asking to merge; fix or `perf-accept` a regression, never re-baseline; write the `Performance:` line; a new pass adds a stress input to `bench/compiler/`, and a new kernel in `Pia.Linalg`, `Pia.Simd` or `Pia.Float` adds a kernel benchmark, in the same PR (`tools/bench/check.py` fails when one is missing, as `tools/skills/check.py` does for skills).
 - **A scout, so the work comes to us.** A scheduled agent reads the history and the latest nightly report, picks the three biggest opportunities (the largest gap to C in codegen or kernels, the costliest goals, the slowest phase per input size, any open `perf-trend` issue), and files each as an issue with its evidence and a proposed approach. It opens no PRs. Question 3 asks how often.
 
-### 8. Publishing
+### 8. Hill-climbing a benchmark with `/goal`
+
+Dean, on accepting this ADR: "I want to be able to run /goal on perf benchmarks to have you or a dedicated session find potential improvements and hill-climb on it."
+
+Claude Code's `/goal <condition>` keeps a session working, turn after turn, until a small model judges from the transcript that the condition holds, or that it cannot. That evaluator runs nothing itself: it reads what the session printed. So a perf goal is a command whose output says plainly whether the target is met, and a skill that tells the session how to climb towards it without cheating.
+
+- **`tools/bench/goal.py`** is the check. It names one metric from the catalogue of section 2 as `suite/name/metric` (`codegen/nqueen/pia/instructions`, `kernels/matvec_256/pia/instructions`, `proof/lib/Pia/Time.pia/cost`, `compiler/stress_2000_statements/irgen/instructions`, `e2e/stories260K/pia/instructions`), and a target: an absolute value (`--le 8.0e8`), a change against main (`--by -10%`), or a ratio to another metric (`--ratio-le 1.0 codegen/nqueen/control/instructions`). It builds what it needs (on BuildBuddy in a cloud session), measures the metric with the same harness as CI, runs the guardrails below, and prints one line the evaluator can judge, then the detail:
+
+  `GOAL codegen/nqueen/pia/instructions = 88.1M, target <= 1.00x control (93.7M): MET; guardrails: OK; best 88.1M at 3 of 7 tries`
+
+  A guardrail failure prints `NOT MET (guardrail: <which>)` whatever the number.
+- **The command.** Dean or the coordinator starts a session, the coordinator or one made for the goal, with:
+
+  `/goal python3 tools/bench/goal.py codegen/nqueen/pia/instructions --ratio-le 1.0 codegen/nqueen/control/instructions prints MET, or 30 turns have passed`
+
+  The turn clause is the budget, since `/goal` has no other. A goal on a wall clock is allowed only for the iMac's nightly series (section 4), with Dean's say-so, because a cloud runner's clock cannot tell a 2% change from noise; everything else climbs on counters.
+- **The loop**, taught by a `pia-hill-climb` skill in `.claude/skills/` and helped by the `pia-perf` agent (section 7): measure the baseline; profile where the metric is spent; write down a hypothesis; make one change; measure again with `goal.py`; keep the change if the metric improved and the guardrails pass, otherwise revert it; record the try, kept or not, with its numbers in `bench/goals/<goal>.md`. Each kept change that stands on its own becomes its own PR, with the goal's log in its description, so a climb never lands as one large unexplained diff. When the metric stops moving for five tries, the session says what it tried and stops: a plateau is a result.
+- **Guardrails**, checked by `goal.py` on every try, so the evaluator never judges a number reached by breaking something:
+  - every test that covers the change passes, and every proof that held still proves, with no new `assume`, `@trusted`, `@allow`, `--allow-unproved` or trusted lowering (`git diff` is searched for them);
+  - the program's output is unchanged (`<problem>_test`, the model's text against `run.c`);
+  - no other gated counter of the same suite regresses past its threshold;
+  - nothing benchmark-specific: the diff under `src/` and `lib/` must not name the benchmark, its file or its inputs, and the change must be one of the kinds that help every program with that shape (a pass, a lowering, a library kernel, a proof that gives the optimiser a fact) (Dean, 2026-11-27). A change that touches only the benchmark's own Pia port is allowed only in the same-algorithm lane's rules of ADR 0075, which keep the port's algorithm the reference's.
+- **What a climb reports.** At the end, the goal's log is the report: start and end values, every try with its hypothesis and numbers, the PRs it opened, and what it would try next. The scout (section 7) can propose goals; only Dean or the coordinator starts one.
+
+### 9. Publishing
 
 - **A public page**, `docs/performance.md`, explains what is measured and how, and shows the latest numbers and 90-day trends. A hook at docs build time (`tools/docs/hooks.py`) reads `bench-data` and draws the charts as inline SVG, so the site needs no script and the numbers are never typed by hand.
 - **Build times in every comparison.** Every table that compares Pia with another language shows, per program, its build time beside its run time (Dean, 2026-12-01). `tools/bench/build_times.py` (configured by `tools/bench/build_times.json`, published on `docs/build-times.md`, with the rule in ADR 0032's amendment of 2026-12-01 and ADR 0075 section 5) measures the columns: clean build, front end and encoding, proving, code generation, link, rebuild with proofs cached, and run. It writes records in the format of section 3, so those tables are generated from history like the rest.
 
-### 9. Steps
+### 10. Steps
 
 1. This ADR and `docs/performance.md`, describing what runs today.
 2. Records, `gate.py`, `gates.toml`; `proof_bench.py` and `codegen_bench.py` write records; `checks.py` reads `gate.json`. No new metric yet.
@@ -148,7 +172,8 @@ Every metric is in exactly one tier.
 9. Fuzz targets, the PR smoke run and the nightly run.
 10. Generated programs for differential tests, then verifier mutation testing.
 11. Charts on `docs/performance.md`, and build-time columns from records.
-12. The scout, at the cadence Dean picks.
+12. The scout, weekly.
+13. `goal.py` and the `pia-hill-climb` skill, built with step 2 so the first goals can climb the codegen and proof counters that exist today; each new suite joins `goal.py` as it lands.
 
 ## Consequences
 
