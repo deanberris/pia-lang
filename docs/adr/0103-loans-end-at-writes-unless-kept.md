@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed.
+Status: Accepted (Dean, 2026-12-01).
 
 Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee is the default), [ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md) (loans end at their last use) and [ADR 0092](0092-maps-and-sets.md) (maps and sets, whose dense tables move their entries).
 
@@ -88,6 +88,6 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 - A callee that only writes in place pays one storage goal per buffer, which intervals discharge without Z3.
 - The attribute is one more thing to learn. It appears only on functions that are called while their argument is lent. Allocators lend through regions, not through the allocator itself, so they need none; step 1 counts the rest across the library and tests.
 
-## Questions for Dean
+## Dean's answer (2026-12-01)
 
-1. Should a write end loans by default, with `@keeps` as the proved opt-in? Recommended: yes, because it is ADR 0004's rule applied to loans.
+1. Should a write end loans by default, with `@keeps` as the proved opt-in? Yes.
