@@ -51,6 +51,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | Integer `linalg` ops with static shapes, vectorised in MLIR at the target's width before they become loops | [codegen](codegen.md#lowerings-written-in-pia) | [lower_linalg](../tests/codegen/lower_linalg.pia), [linalg_vec](../tests/std/Inputs/linalg_vec.pia) |
 | Float `linalg` ops vectorised in MLIR, strict without a licence and fused under `@fp(contract)` | [codegen](codegen.md#lowerings-written-in-pia) | [lower_linalg_float](../tests/codegen/lower_linalg_float.pia) |
 | Plain loops that are elementwise maps raised to `linalg.generic` and vectorised in MLIR | [codegen](codegen.md#vectorisation) | [raise_loops](../tests/codegen/raise_loops.pia) |
+| Affine loop nests vectorised by MLIR's super-vectoriser, with unroll-and-jam | [codegen](codegen.md#vectorisation) | [affine_loops](../tests/codegen/affine_loops.pia) |
 | Vectorised linalg ops of any extent: whole vectors, then a narrower, masked (AVX2) or scalar remainder | [codegen](codegen.md#lowerings-written-in-pia) | [lower_linalg_tails](../tests/codegen/lower_linalg_tails.pia) |
 | Frames, `reads xs.[lo .. hi]` | [verifier](verifier.md#spread) | [frames](../tests/verify/frames.pia) |
 | Frames across calls, kept by the callee's ensures | [verifier](verifier.md#spread) | [frames_calls](../tests/verify/frames_calls.pia) |

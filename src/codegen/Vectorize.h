@@ -11,6 +11,7 @@
 #ifndef PIA_CODEGEN_VECTORIZE_H
 #define PIA_CODEGEN_VECTORIZE_H
 
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -36,6 +37,12 @@ constexpr llvm::StringLiteral kLinalgLicence = "pia.fp";
 // ops were vectorised.
 unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
                          unsigned maskedBits = 0);
+
+// Takes the vector code in `func` down to what ConvertVectorToLLVM takes,
+// once reads and writes that every iteration repeats have moved out of
+// their loops. vectorizeLinalg calls it on each function it changed, and
+// the affine path (src/codegen/Affine.h) on each of its own.
+void finishVectors(mlir::func::FuncOp func);
 
 } // namespace pia::codegen
 
