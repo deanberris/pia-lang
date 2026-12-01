@@ -212,7 +212,7 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --check f.pia` | parse only |
 | `piac --check --fragment=contracts f.pia` | parse a file of contract clauses alone |
 
-`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the machine piac runs on, its CPU included), and `-O0` to `-O3` the optimisation level (default `-O3`, LLVM's full pipeline with its vectorisers). `-g` writes DWARF line tables and variables, so gdb and lldb stop at lines of the Pia file and show its parameters and locals ([codegen.md](codegen.md#debug-info)). `--meta-cycles=N` caps metaprogram expansion (default 32), and `--meta-stats` prints each metaprogram's runs, steps and time to stderr ([meta.md](meta.md#what-metaprograms-cost)).
+`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the machine piac runs on, its CPU included), and `-O0` to `-O3` the optimisation level (default `-O3`, LLVM's full pipeline with its vectorisers). `-g` writes DWARF line tables and variables, so gdb and lldb stop at lines of the Pia file and show its parameters and locals ([codegen.md](codegen.md#debug-info)). `--meta-cycles=N` caps metaprogram expansion (default 32), `--meta-stats` prints each metaprogram's runs, steps and time to stderr ([meta.md](meta.md#what-metaprograms-cost)), and `--meta-memory=MiB` sizes the `arena` a compile-time call gets (default 256, [meta.md](meta.md#compile-time-calls)).
 
 The exit status is 0 on success, 1 when the program has an error or a goal fails, and 2 for a usage error.
 

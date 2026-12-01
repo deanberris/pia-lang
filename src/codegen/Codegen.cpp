@@ -1,6 +1,7 @@
 // Codegen v0 (milestone M6). docs/codegen.md describes the lowering.
 
 #include "codegen/Codegen.h"
+#include "codegen/Affine.h"
 #include "codegen/ArrayResults.h"
 #include "codegen/DebugInfo.h"
 #include "codegen/Lowerings.h"
@@ -2913,15 +2914,28 @@ void eraseContracts(mlir::ModuleOp module) {
   // slice) or is inside a loop or branch being erased with it, unless it
   // calls a spec function. A loop whose results only a contract reads,
   // such as an insertion sort's inner loop, still moves elements.
+  // A quantifier, `forall` or `exists`, never runs, so nothing in it can
+  // write: a call of a concept's function, such as `same x z` under a
+  // postcondition's `forall`, goes with it.
+  auto contractOp = [](mlir::Operation *op) {
+    return op->getDialect() &&
+           op->getDialect()->getNamespace() ==
+               contract::ContractDialect::getDialectNamespace();
+  };
   auto writes = [&](mlir::Operation *op) {
+    if (contractOp(op))
+      return false;
     bool w = false;
-    op->walk([&](mlir::Operation *in) {
+    op->walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation *in) {
+      if (in != op && contractOp(in))
+        return mlir::WalkResult::skip();
       if (auto e = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(in))
         if (e.hasEffect<mlir::MemoryEffects::Write>() ||
             e.hasEffect<mlir::MemoryEffects::Allocate>() ||
             e.hasEffect<mlir::MemoryEffects::Free>())
           w = true;
-      if (mlir::isa<StoreOp>(in)) w = true;
+      if (mlir::isa<StoreOp>(in))
+        w = true;
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(in)) {
         auto f = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
         bool spec = f && (f->hasAttr(PiaDialect::getSpecAttrName()) ||
@@ -2929,8 +2943,10 @@ void eraseContracts(mlir::ModuleOp module) {
         bool buffers = llvm::any_of(call.getOperandTypes(), [](Type t) {
           return mlir::isa<ArrayType, SliceType>(t);
         });
-        if (!spec && (in != op || buffers)) w = true;
+        if (!spec && (in != op || buffers))
+          w = true;
       }
+      return mlir::WalkResult::advance();
     });
     return w;
   };
@@ -4174,6 +4190,9 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   if (optLevel > 0 && vectorBits > 0) {
     loadLoweringDialects(*ctx);
     if (raiseLoops(module) > 0)
+      lowered = true;
+    // Nests of loops that are affine take MLIR's affine path (#675).
+    if (vectorizeAffine(module, vectorBits) > 0)
       lowered = true;
   }
 
