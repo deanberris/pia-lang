@@ -8029,13 +8029,30 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     if (outcomes[i].status != Status::Proved) it->second.first = false;
     if (outcomes[i].method == "smt") it->second.second = true;
   }
+  // Each op that raised a goal also gets its stable id (ADR 0079, section
+  // 5; ADR 0098): its index among its function's goal ops, in the order
+  // they were raised, so a fact can name the goals it rests on.
+  llvm::DenseMap<Operation *, int64_t> goalIndex;
   for (Operation *op : order) {
+    Operation *fn = mlir::isa<mlir::func::FuncOp>(op)
+                        ? op
+                        : op->getParentOfType<mlir::func::FuncOp>();
+    int64_t index = goalIndex[fn]++;
+    if (op != fn)
+      op->setAttr("pia.goal",
+                  mlir::IntegerAttr::get(
+                      mlir::IntegerType::get(module.getContext(), 64), index));
     auto state = proved.lookup(op);
     if (state.first && !partial.contains(op))
       op->setAttr("pia.proved",
                   mlir::StringAttr::get(module.getContext(),
                                         state.second ? "smt" : "intervals"));
   }
+  for (Operation *op : partial)
+    if (!op->hasAttr("pia.goal") && !mlir::isa<mlir::func::FuncOp>(op))
+      op->setAttr("pia.goal",
+                  mlir::IntegerAttr::get(
+                      mlir::IntegerType::get(module.getContext(), 64), -1));
   // ADR 0043: the goals proved over sorts, and the generics proved only at
   // their instances.
   for (const Outcome &o : outcomes)

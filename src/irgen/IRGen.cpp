@@ -6000,8 +6000,11 @@ class Gen {
       if (alone)
         marked.push_back(int64_t(i));
     }
-    if (marked.size() > 1)
+    if (marked.size() > 1) {
       fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+      // The name the overlap goals at its calls give it (pia.apart_of).
+      fn->setAttr("pia.apart_name", b_.getStringAttr(sig.name));
+    }
   }
 
   bool isScalar(Type t) {
@@ -6223,6 +6226,8 @@ class Gen {
             l, contract::ObligationKind::requires_,
             create<mlir::arith::OrIOp>(l, apart, empty));
         o->setAttr("pia.claim", b_.getStringAttr(what + " do not overlap"));
+        // The callee's `noalias` rests on this goal (ADR 0098).
+        o->setAttr("pia.apart_of", b_.getStringAttr(sig.name));
       }
     }
     return true;
@@ -9920,6 +9925,12 @@ class Gen {
         exports_[symbol] = header ? header->text : "";
         abiC_.insert(symbol);
       }
+    for (const std::string &name : options_.entryPoints)
+      for (const std::string &symbol : overloads_[name])
+        if (!sigs_.at(symbol).overloaded) {
+          exports_[symbol] = "";
+          abiC_.insert(symbol);
+        }
     if (!header) return;
     for (const syntax::NodePtr &a : header->kids[0]->kids)
       if (a->text != "trusted" || !a->kids.empty())
@@ -12726,6 +12737,12 @@ class Gen {
                                  std::to_string(attr.loc.column)));
     if (!trusted_ && !importedDefinition)
       fn->setAttr("pia.lower_proved", b_.getUnitAttr());
+    // The function's `@fp` licence covers the float ops of its lowering as
+    // it covers those of its body (ADR 0012): codegen puts it on them, and
+    // the vectoriser reads it to decide whether a contraction may fuse.
+    if (fpFlags_ != mlir::arith::FastMathFlags::none)
+      fn->setAttr("pia.lower_fp", mlir::arith::FastMathFlagsAttr::get(
+                                      b_.getContext(), fpFlags_));
     for (size_t i = 0; i < sig.params.size(); ++i) {
       fn.setArgAttr(i, "pia.lower_name", b_.getStringAttr(sig.params[i].name));
       if (mlir::DictionaryAttr access = loweringAccess(sig.params[i]))

@@ -1,5 +1,6 @@
 #include "codegen/Lowerings.h"
 #include "codegen/Codegen.h"
+#include "codegen/Vectorize.h"
 #include "dialect/LibDialect.h"
 #include "dialect/PiaDialect.h"
 
@@ -63,6 +64,9 @@ constexpr llvm::StringLiteral kThreaded = "pia.lower_threaded";
 // buffer its result is stored into.
 constexpr llvm::StringLiteral kResultView = "pia.lower_result_view";
 constexpr llvm::StringLiteral kDest = "pia.lower_dest";
+// The function's `@fp` licence (ADR 0012), which its lowering's float ops
+// carry as fast-math flags, and its linalg ops as `kOpLicence`.
+constexpr llvm::StringLiteral kFp = "pia.lower_fp";
 constexpr llvm::StringLiteral kLowered = "pia.lowered";
 // A function whose body is now its lowering, which a `pia_lib.call` of it
 // may substitute (ADR 0078).
@@ -598,6 +602,26 @@ mlir::LogicalResult checkEffects(mlir::func::FuncOp f, mlir::func::FuncOp tmp,
   return mlir::failure(r.wasInterrupted());
 }
 
+// Puts the function's `@fp` licence on its lowering's float ops, where
+// LLVM reads it once they are loops, and on each linalg op, where the
+// vectoriser reads it (a named op's body is not written in the text, so
+// the licence could not be written there).
+void license(mlir::func::FuncOp tmp, mlir::arith::FastMathFlagsAttr fp) {
+  tmp.walk([&](mlir::Operation *op) {
+    if (mlir::isa<mlir::linalg::LinalgOp>(op))
+      op->setAttr(kLinalgLicence, fp);
+    auto fm = mlir::dyn_cast<mlir::arith::ArithFastMathInterface>(op);
+    if (!fm)
+      return;
+    mlir::StringRef name = fm.getFastMathAttrName();
+    auto had = op->getAttrOfType<mlir::arith::FastMathFlagsAttr>(name);
+    mlir::arith::FastMathFlags flags =
+        had ? had.getValue() | fp.getValue() : fp.getValue();
+    op->setAttr(name,
+                mlir::arith::FastMathFlagsAttr::get(op->getContext(), flags));
+  });
+}
+
 mlir::FailureOr<Lowering> lowerOne(mlir::func::FuncOp f) {
   mlir::MLIRContext *ctx = f.getContext();
   llvm::StringRef text = f->getAttrOfType<mlir::StringAttr>(kText).getValue();
@@ -734,6 +758,8 @@ mlir::FailureOr<Lowering> lowerOne(mlir::func::FuncOp f) {
   // Errors in later passes, such as an op the pipeline cannot lower, point
   // at the attribute rather than at the parser's buffer.
   tmp.walk([&](mlir::Operation *op) { op->setLoc(at); });
+  if (auto fp = f->getAttrOfType<mlir::arith::FastMathFlagsAttr>(kFp))
+    license(tmp, fp);
   for (mlir::Block &b : tmp.getBody())
     for (mlir::BlockArgument a : b.getArguments())
       a.setLoc(at);
@@ -746,6 +772,7 @@ void unmark(mlir::func::FuncOp f) {
   f->removeAttr(kResultView);
   f->removeAttr(kAt);
   f->removeAttr(kProved);
+  f->removeAttr(kFp);
   for (unsigned i = 0; i < f.getNumArguments(); ++i) {
     f.removeArgAttr(i, kName);
     f.removeArgAttr(i, kView);

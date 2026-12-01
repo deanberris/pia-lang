@@ -1694,10 +1694,7 @@ struct Session::Impl {
   std::shared_ptr<mlir::ExecutionEngine>
   compile(mlir::ModuleOp module, const std::set<std::string> &defs,
           CellResult &r, std::vector<Event> &mlirErrors, bool gated) {
-    // An `:allow`ed goal may be one that `nsw`, `noalias` or `willreturn`
-    // would rest on, as for piac's --allow-unproved.
-    if (!options.allowUnproved.empty())
-      codegen::markUnprovedAccepted(module);
+    codegen::resolveFacts(module);
     codegen::eraseContracts(module);
     if (mlir::failed(codegen::lowerToCore(module)) ||
         mlir::failed(codegen::lowerToLLVM(module)) ||
