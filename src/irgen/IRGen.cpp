@@ -6000,8 +6000,11 @@ class Gen {
       if (alone)
         marked.push_back(int64_t(i));
     }
-    if (marked.size() > 1)
+    if (marked.size() > 1) {
       fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+      // The name the overlap goals at its calls give it (pia.apart_of).
+      fn->setAttr("pia.apart_name", b_.getStringAttr(sig.name));
+    }
   }
 
   bool isScalar(Type t) {
@@ -6223,6 +6226,8 @@ class Gen {
             l, contract::ObligationKind::requires_,
             create<mlir::arith::OrIOp>(l, apart, empty));
         o->setAttr("pia.claim", b_.getStringAttr(what + " do not overlap"));
+        // The callee's `noalias` rests on this goal (ADR 0098).
+        o->setAttr("pia.apart_of", b_.getStringAttr(sig.name));
       }
     }
     return true;
@@ -9920,6 +9925,12 @@ class Gen {
         exports_[symbol] = header ? header->text : "";
         abiC_.insert(symbol);
       }
+    for (const std::string &name : options_.entryPoints)
+      for (const std::string &symbol : overloads_[name])
+        if (!sigs_.at(symbol).overloaded) {
+          exports_[symbol] = "";
+          abiC_.insert(symbol);
+        }
     if (!header) return;
     for (const syntax::NodePtr &a : header->kids[0]->kids)
       if (a->text != "trusted" || !a->kids.empty())
@@ -10555,11 +10566,21 @@ class Gen {
       if (hasFlag(*it->second.item, "lemma") &&
           promised_.count(llvm::StringRef(k).split('.').first.str()))
         continue;
-      if (module_.lookupSymbol<mlir::func::FuncOp>(k)) continue;
+      if (module_.lookupSymbol<mlir::func::FuncOp>(k))
+        continue;
       size_t errors = diags_.count();
       genFunction(k);
       made.push_back(k);
       if (diags_.count() != errors) return dropProof(generic, made, errors);
+      // Another generic at the stand-ins is that generic's own proof over
+      // sorts with the sorts renamed: the verifier takes it as proved by
+      // that proof when there is one, and does not prove its body again
+      // in each generic that calls it, nor in every importer when the
+      // generic is imported (#714).
+      if (auto f = module_.lookupSymbol<mlir::func::FuncOp>(k))
+        if (!f->hasAttr("pia.proved_by"))
+          f->setAttr("pia.stand_in_of",
+                     b_.getStringAttr(llvm::StringRef(k).split('<').first));
     }
     // Each requirement: an uninterpreted function of the concept's theory,
     // `Ord<t>.less`, and its contract as that theory's axiom.
@@ -12726,6 +12747,12 @@ class Gen {
                                  std::to_string(attr.loc.column)));
     if (!trusted_ && !importedDefinition)
       fn->setAttr("pia.lower_proved", b_.getUnitAttr());
+    // The function's `@fp` licence covers the float ops of its lowering as
+    // it covers those of its body (ADR 0012): codegen puts it on them, and
+    // the vectoriser reads it to decide whether a contraction may fuse.
+    if (fpFlags_ != mlir::arith::FastMathFlags::none)
+      fn->setAttr("pia.lower_fp", mlir::arith::FastMathFlagsAttr::get(
+                                      b_.getContext(), fpFlags_));
     for (size_t i = 0; i < sig.params.size(); ++i) {
       fn.setArgAttr(i, "pia.lower_name", b_.getStringAttr(sig.params[i].name));
       if (mlir::DictionaryAttr access = loweringAccess(sig.params[i]))
