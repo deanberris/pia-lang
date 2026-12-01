@@ -7713,6 +7713,26 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       st.theories.push_back(std::move(c));
     }
   }
+  // A generic made at another generic proof's stand-ins is its own proof
+  // over sorts with the sorts renamed, when it has one: proved by it, like
+  // a higher-order function's specialisation (#714). The proof that made
+  // it then holds only if that one does (settleGenerics). Without one, it
+  // is proved here as part of the proof that made it. So is a recursive
+  // one: its termination goals are at its own calls of itself, which only
+  // this copy makes, so it is not taken as proved by another.
+  for (auto fn : module.getOps<mlir::func::FuncOp>())
+    if (auto g = fn->getAttrOfType<mlir::StringAttr>("pia.stand_in_of"))
+      if (!fn->hasAttr("pia.recursive_group") &&
+          !fn.walk([&](mlir::func::CallOp c) {
+               return c.getCallee() == fn.getSymName()
+                          ? mlir::WalkResult::interrupt()
+                          : mlir::WalkResult::advance();
+             }).wasInterrupted())
+        if (auto d = module.lookupSymbol<mlir::func::FuncOp>(
+                ("definition of " + g.getValue()).str());
+            d && !d.isExternal() &&
+            d->getAttrOfType<mlir::StringAttr>("pia.generic_proof") == g)
+          fn->setAttr("pia.proved_by", g);
   // ADR 0043: generics' proofs over sorts are solved first, and an instance
   // of a generic whose proof all held is discharged by it (step 2).
   std::vector<mlir::func::FuncOp> fnOrder;
@@ -7824,15 +7844,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     // is proved by that proof (settleGenerics).
     if (fn->hasAttr("pia.proved_by")) continue;
     // An imported generic's proof was made by its module (ADR 0043).
-    if (fn->hasAttr("pia.generic_imported")) continue;
-    // So is an imported generic made at another proof's stand-ins, when
-    // its module proved it over sorts: the same body with the sorts
-    // renamed (#714). Otherwise it is proved here as part of that proof.
-    if (auto g = fn->getAttrOfType<mlir::StringAttr>("pia.imported_proof"))
-      if (auto d = module.lookupSymbol<mlir::func::FuncOp>(
-              ("definition of " + g.getValue()).str());
-          d && d->hasAttr("pia.generic_imported"))
-        continue;
+    if (fn->hasAttr("pia.generic_imported"))
+      continue;
     // A law or requirement contract of an imported concept, at a type of
     // its module, was proved by that module (ADR 0039, step 6).
     if (fn->hasAttr("pia.certified")) continue;
