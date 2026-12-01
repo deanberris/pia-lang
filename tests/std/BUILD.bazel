@@ -62,6 +62,7 @@ filegroup(
         "//lib/Pia/Llm:tokenizer",
         "//lib/Pia/Mem:alloc",
         "//lib/Pia/Mem:box",
+        "//lib/Pia/Mem:hash_map",
         "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:vec",
         "//lib/Pia/Sys:fs",
@@ -162,6 +163,7 @@ lit_tests(
         "//lib/Pia/Llm:Tokenizer.pia",
         "//lib/Pia/Mem:Alloc.pia",
         "//lib/Pia/Mem:Box.pia",
+        "//lib/Pia/Mem:HashMap.pia",
         "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Vec.pia",
         "//lib/Pia/Sys:Fs.pia",
@@ -921,6 +923,28 @@ sh_test(
     srcs = ["map_run_test.sh"],
     args = ["$(rootpath :map_run)"],
     data = [":map_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "hash_map_run",
+    src = "Inputs/hash_map_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:hash_map",
+        "//lib/Pia/Mem:map",
+    ],
+)
+
+sh_test(
+    name = "hash_map_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :hash_map_run)"],
+    data = [":hash_map_run"],
     target_compatible_with = PIA_TARGETS,
 )
 
