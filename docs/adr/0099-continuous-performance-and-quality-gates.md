@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed. Three questions at the end.
+Status: Proposed. Dean answered question 3 on 2026-12-01; the answers are recorded at the end.
 
 Builds on [ADR 0025](0025-sanitizers.md) (sanitizers at the edges of the proof), [ADR 0032](0032-parallel-sliced-cached-proving.md) (proof build time as a tracked benchmark), [ADR 0067](0067-release-0-1-0-a-proved-small-llm.md) (the llama2.c target), [ADR 0075](0075-codegen-benchmarks-against-c-cpp-rust-zig.md) (codegen against C, C++, Rust and Zig) and the agent fast loop of PR #722 (`tools/precheck.sh`, `tools/ci/checks.py`, the `pia-locator` and `pia-prover` agents).
 
@@ -163,3 +163,7 @@ Every metric is in exactly one tier.
 1. **Wall-clock gates need a quiet machine.** Recommended: no new machine now. Gate on counters and trend wall times on GitHub's runners; revisit if a regression reaches a published number that the counters missed. The alternatives are a dedicated Linux machine (bare metal, fixed frequency, isolated cores) registered as a self-hosted runner that gates wall time at 3%, or using the iMac nightly, which goes against the iMac rule of 2026-11-26.
 2. **Who may accept a regression.** Recommended: the agent, with a `perf-accept:` line and its reason in the PR, which Dean sees in the merged PR and in the history, and an issue for anything over twice the threshold. The alternative is that only Dean accepts, through a `perf-accepted` label, which stops the PR until he looks.
 3. **How often the scout runs.** Recommended: weekly, filing up to three issues. Alternatives: nightly, or no scout, leaving trend issues as the only prompt.
+
+## Answers to the open questions
+
+3. **Weekly, up to three issues** (Dean, 2026-12-01). The scout runs once a week and files at most three issues, each with its evidence and a proposed approach. It opens no PRs.
