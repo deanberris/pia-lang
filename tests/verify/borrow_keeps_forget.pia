@@ -18,7 +18,7 @@ let poke (@keeps p : inout mutable pool) : unit
   ensures len p.mem = len (old p).mem && p.mem.[0] = 7
 = p.mem.[0] <- 7
 
-(* CHECK: borrow_keeps_forget.pia:[[@LINE+3]]:3: failed: the postcondition holds
+(* CHECK: borrow_keeps_forget.pia:[[@LINE+4]]:3: failed: the postcondition holds
 *)
 let stale (m : [u8]) : u8
   requires len m > 0 && m.[0] = 1

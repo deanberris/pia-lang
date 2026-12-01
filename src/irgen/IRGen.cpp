@@ -6669,11 +6669,17 @@ class Gen {
     // have written its elements: what those loans read is unknown now
     // (ADR 0103, step 2).
     if (out && !contract_ && !ghost_) {
+      // A borrower the call itself rebinds, as `push m v x` rebinds `v`,
+      // holds the callee's new value, which its postconditions describe.
       std::vector<size_t> through = threaded(sig);
+      std::set<Binding *> rebound;
+      for (const Rebind &r : rebind)
+        if (r.b)
+          rebound.insert(r.b.get());
       for (size_t k = 0; k < through.size() && k < rebind.size(); ++k)
         if (rebind[k].b && rebind[k].path.empty() &&
             sig.params[through[k]].keeps)
-          forgetLoans(loc(n), rebind[k].b);
+          forgetLoans(loc(n), rebind[k].b, rebound);
     }
     // A lambda passed for a borrowed reference that writes what it
     // captures stored its closure back: the captured variables are read
@@ -14047,7 +14053,8 @@ class Gen {
   // through another borrower, takes unknown elements: `lender` was passed
   // to a `@keeps` parameter, which kept their storage but may have written
   // it (ADR 0103, step 2).
-  void forgetLoans(Location l, const BindingPtr &lender) {
+  void forgetLoans(Location l, const BindingPtr &lender,
+                   const std::set<Binding *> &rebound) {
     std::vector<BindingPtr> work = {lender};
     std::set<Binding *> seen = {lender.get()};
     while (!work.empty()) {
@@ -14060,7 +14067,8 @@ class Gen {
             continue;
           seen.insert(x.get());
           work.push_back(x);
-          forgetBuffers(l, x->value, x->type);
+          if (!rebound.count(x.get()))
+            forgetBuffers(l, x->value, x->type);
         }
     }
   }
