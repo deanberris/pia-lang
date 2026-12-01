@@ -140,13 +140,13 @@ Sections 1 and 2 reject source that piac accepts today: a model with an empty ca
 Each is one issue, labelled `release: 0.2.0` except the first, and one PR with its tests, its docs on pia-lang.dev (`verifier.md`'s theories section and `theories.md`) and its skills (`pia-contracts`, `pia-lean`, `pia-idioms` for the lints).
 
 1. **Inhabited carriers**, [#741](https://github.com/deanberris/pia-lang/issues/741), for 0.1.1, since it is a soundness hole: the obligation of section 1, witnesses, `@witness`.
-2. **Axioms that can apply**, for models and trusted theories (section 2), with the instances kept.
-3. **`trivial_model` and `@refutable`** (section 3).
-4. **Pinned Lean models** (section 4): `with f = "Term"`, the statement and certificate, the `unpinned_model` lint, `Pia.Float.Trig` and `Pia.Float.Exp` moved; and `@reference` on Pia models.
-5. **`@refines` and `@implements`** (section 5): generated commuting squares, and the trust report's refinement lines.
-6. **Target conformance and recurring litmus runs** (section 7).
-7. **Differential tests of the translations** (section 7): compiled Pia, Z3's evaluation and Lean's on sampled inputs. Needs ADR 0101's step 1.
-8. **Foreign implementations tested against their theory** (section 6), with test evidence in the trust report and the certificate. Needs ADR 0101's steps 3 and 7.
+2. **Axioms that can apply** ([#751](https://github.com/deanberris/pia-lang/issues/751)), for models and trusted theories (section 2), with the instances kept.
+3. **`trivial_model` and `@refutable`** ([#752](https://github.com/deanberris/pia-lang/issues/752)) (section 3).
+4. **Pinned Lean models** ([#753](https://github.com/deanberris/pia-lang/issues/753)) (section 4): `with f = "Term"`, the statement and certificate, the `unpinned_model` lint, `Pia.Float.Trig` and `Pia.Float.Exp` moved; and `@reference` on Pia models.
+5. **`@refines` and `@implements`** ([#754](https://github.com/deanberris/pia-lang/issues/754)) (section 5): generated commuting squares, and the trust report's refinement lines.
+6. **Target conformance and recurring litmus runs** ([#755](https://github.com/deanberris/pia-lang/issues/755)) (section 7).
+7. **Differential tests of the translations** ([#756](https://github.com/deanberris/pia-lang/issues/756)) (section 7): compiled Pia, Z3's evaluation and Lean's on sampled inputs. Needs ADR 0101's step 1.
+8. **Foreign implementations tested against their theory** ([#757](https://github.com/deanberris/pia-lang/issues/757)) (section 6), with test evidence in the trust report and the certificate. Needs ADR 0101's steps 3 and 7.
 
 ## Consequences
 
