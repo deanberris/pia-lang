@@ -9925,6 +9925,12 @@ class Gen {
         exports_[symbol] = header ? header->text : "";
         abiC_.insert(symbol);
       }
+    for (const std::string &name : options_.entryPoints)
+      for (const std::string &symbol : overloads_[name])
+        if (!sigs_.at(symbol).overloaded) {
+          exports_[symbol] = "";
+          abiC_.insert(symbol);
+        }
     if (!header) return;
     for (const syntax::NodePtr &a : header->kids[0]->kids)
       if (a->text != "trusted" || !a->kids.empty())
