@@ -1875,6 +1875,7 @@ int main(int argc, char **argv) {
       irgenOptions.triple = cg.triple;
       irgenOptions.embeds = embedOptions;
       irgenOptions.resolvedEmbeds = &cg.embeds;
+      irgenOptions.debugNames = cg.debugInfo;
       if (test.enabled)
         irgenOptions.entryPoints = pia::testmode::callers(runCases);
       std::vector<pia::syntax::Diagnostic> explanations;
