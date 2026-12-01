@@ -96,8 +96,8 @@ static float randomFloat(void) {
 int main(void) {
   float a[64], b[64];
   int failures = 0;
-  const float corners[] = {0.0f, -0.0f, 1.0f, -1.0f, 0x1p-149f, 3.4e38f,
-                           INFINITY, -INFINITY, NAN};
+  const float corners[] = {0.0f,    -0.0f,    1.0f,      -1.0f, 0x1p-149f,
+                           3.4e38f, INFINITY, -INFINITY, NAN};
   for (int x = 0; x < 9; ++x)
     for (int y = 0; y < 9; ++y) {
       for (int i = 0; i < 16; ++i) {

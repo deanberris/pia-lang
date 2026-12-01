@@ -29,8 +29,13 @@ constexpr llvm::StringLiteral kLinalgLicence = "pia.fp";
 // the result is the same bit for bit. An op that does not fit is left as
 // it is, for `convert-linalg-to-loops`, with its licence on its body's ops
 // for LLVM (which is how a reduction along the contiguous dimension is
-// split, under `@fp(reassoc)`). Returns how many ops were vectorised.
-unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits);
+// split, under `@fp(reassoc)`). An extent no vector width divides is split
+// into whole vectors and a remainder, which is a narrower vector, a masked
+// one where the target masks lanes of `maskedBits` or wider (the `Target`
+// model's `masked_bits`, 0 for none), or scalar loops. Returns how many
+// ops were vectorised.
+unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
+                         unsigned maskedBits = 0);
 
 } // namespace pia::codegen
 
