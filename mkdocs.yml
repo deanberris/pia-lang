@@ -216,4 +216,5 @@ nav:
       - adr/0092-maps-and-sets.md
       - adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
       - adr/0097-metaprograms-call-proved-library-code.md
+      - adr/0098-optimising-from-proved-facts.md
       - adr/0100-freeing-allocators.md
