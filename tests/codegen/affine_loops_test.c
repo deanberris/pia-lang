@@ -1,6 +1,7 @@
 // Runs affine_loops.pia against C (#675), bit for bit: blur at every length
 // up to 70, so the whole vectors, the scalar rest and the empty case all
-// run, matmul16 on random floats of mixed magnitudes, stack on random
+// run, pair (two loops fused into one) at the same lengths, matmul16 on
+// random floats of mixed magnitudes, stack on random
 // bytes, carry, whose iterations depend on each other, and rows for every
 // row width that divides the length. Outputs have guard values past their
 // end.
@@ -16,6 +17,8 @@ void matmul16(const float *a, size_t na, const float *b, size_t nb, float *c,
 void stack(const uint8_t *src, size_t n, uint8_t *dst, size_t m);
 void carry(const int32_t *xs, size_t n, int32_t *dst, size_t m);
 void rows(const int32_t *src, size_t n, size_t width, int32_t *dst, size_t m);
+void pair(const float *xs, size_t n, float *sums, size_t ns, float *prods,
+          size_t np);
 
 enum { Max = 70, Guard = 16 };
 
@@ -67,6 +70,28 @@ static void checkMatmul(void) {
       if (!sameFloat(c[i * 16 + j], s))
         fail("matmul16", 16, (size_t)(i * 16 + j));
     }
+}
+
+static void checkPair(size_t n) {
+  float xs[Max + 2], sums[Max + Guard], prods[Max + Guard];
+  for (size_t i = 0; i < n + 2; ++i)
+    xs[i] = randomFloat();
+  memset(sums, 0xa5, sizeof sums);
+  memset(prods, 0xa5, sizeof prods);
+  pair(xs, n + 2, sums, n, prods, n);
+  for (size_t i = 0; i < n; ++i) {
+    float s = xs[i] + xs[i + 1];
+    float d = xs[i + 1] - xs[i + 2];
+    float p = s * d;
+    if (!sameFloat(sums[i], s))
+      fail("pair sums", n, i);
+    if (!sameFloat(prods[i], p))
+      fail("pair prods", n, i);
+  }
+  for (size_t i = n * sizeof(float); i < sizeof sums; ++i)
+    if (((unsigned char *)sums)[i] != 0xa5 ||
+        ((unsigned char *)prods)[i] != 0xa5)
+      fail("pair wrote past the end", n, i);
 }
 
 static void checkStack(void) {
@@ -124,6 +149,7 @@ int main(void) {
       checkBlur(n);
       checkCarry(n);
       checkRows(n);
+      checkPair(n);
     }
     checkMatmul();
     checkStack();
