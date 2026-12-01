@@ -2,7 +2,7 @@
 
 Date: 2026-11-30
 
-Status: Accepted (Dean, 2026-12-01, with section 6 added at his request)
+Status: Accepted (Dean, 2026-12-01, with section 6 added at his request). Step 1 built (#678).
 
 Builds on [ADR 0013](0013-auto-vectorisation.md) (vectorisation through LLVM), [ADR 0023](0023-minimal-core-self-hosted-stdlib.md) (`assume` and `@trusted` code), [ADR 0024](0024-published-proof-certificates.md) (certificates), [ADR 0036](0036-library-theories.md) (theories and their axioms), [ADR 0061](0061-lean-proved-facts.md) (Lean proofs) and [ADR 0065](0065-lowerings-written-in-pia.md) (lowerings, proved since #630). Part 3 of the optimisation plan (https://claude.ai/artifact/HzrvYvzrSfMhyoFnxv1RCz), tracked by #686. This ADR is #678. #679 to #685 build on it.
 
@@ -155,6 +155,7 @@ A build without `-g` carries none of this, and nothing is added to `.text`. This
    - `--optimise-from`.
    - The trust report section.
    - Tests: a `nowrap` fact whose goal used an `extern`'s `ensures` reaches LLVM IR only with `--optimise-from=trusted`, and is then reported.
+   - As built: a goal's premises are everything its query was given (each `assume`, each callee whose `ensures` it assumed, each axiom), not its unsat core, so a goal that could have been proved without a trusted item may still be trusted. That is the conservative case of section 2: a goal can only move from proved to trusted. A core alone is not enough, since the goals before it in the function are assumed untracked and can stand in for any premise; narrowing needs those tracked too (#758). A callee imported from another module counts as proved until step 3 records each exported contract's class.
 3. **Certificates and interfaces** record the policy and each exported contract's class (with #684).
 4. **Facts in Pia IR and debug info** (section 6):
    - the schema entries and the proof table's class column, with ADR 0079's step that writes the IR;

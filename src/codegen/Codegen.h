@@ -56,6 +56,10 @@ struct Options {
   // the code, so it is added after the MLIR passes and LLVM's see the same
   // instructions either way.
   bool debugInfo = false;
+  // `piac --optimise-from=trusted` (ADR 0098): codegen also uses facts
+  // whose proofs may rest on a trusted item, and the trust report lists
+  // each one. By default only proved facts reach LLVM.
+  bool trustedFacts = false;
   // Witness symbols (docs/abi.md, Layer 1): one byte each, defined for
   // every interface the module provides and referenced for every interface
   // it imports, so a link or load against a module whose interface hash
@@ -98,11 +102,14 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 //
 // `vectorBits`, the target's vector width (its `Target` model's
 // `vector_bits`), lets a lowering's linalg ops be vectorised in MLIR
-// (src/codegen/Vectorize.h); 0 leaves them to become loops. With
-// `debugInfo`, every function gets a DWARF subprogram and each op's Pia
-// location becomes its line (src/codegen/DebugInfo.h).
+// (src/codegen/Vectorize.h); 0 leaves them to become loops. `maskedBits`,
+// the model's `masked_bits`, lets a remainder narrower than a vector be
+// one masked vector. With `debugInfo`, every function gets a DWARF
+// subprogram and each op's Pia location becomes its line
+// (src/codegen/DebugInfo.h).
 mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly = false,
                                 unsigned optLevel = 3, unsigned vectorBits = 0,
+                                unsigned maskedBits = 0,
                                 bool debugInfo = false);
 
 // Translates to LLVM IR for the target and, with `optimise`, optimises
@@ -133,10 +140,19 @@ bool emitObject(llvm::Module &module, const Options &options,
                 llvm::raw_pwrite_stream &os, std::string &error,
                 bool assembly = false);
 
-// Records that the build accepted unproved goals (`--allow-unproved`), so
-// codegen tells LLVM nothing that rests on a goal: no `nsw` or `nuw`, no
-// `noalias` (#644).
-void markUnprovedAccepted(mlir::ModuleOp module);
+// Decides, after verification and before contracts are erased, which
+// facts codegen may give LLVM (ADR 0098): those whose goals were all
+// proved, and, when `trusted` (`--optimise-from=trusted`), those whose
+// proofs may rest on a trusted item too. A kept `nowrap` op gets
+// `pia.fact`; a `pia.apart` not kept is removed. Every fact, kept or not,
+// is listed in the module's `pia.resolved_facts`, for the trust report
+// and debug info (#658): its kind, class (proved, trusted or unproved),
+// whether it was kept, the trusted items it rests on, goal ids
+// ("function/index"), location, function and, for a parameter, its index
+// and source name. Classes come from the verifier's `pia.goal`,
+// `pia.proved` and `pia.trusted` (classifyTrust), so a module that was not
+// verified keeps only facts that rest on no goal.
+void resolveFacts(mlir::ModuleOp module, bool trusted = false);
 
 }  // namespace pia::codegen
 

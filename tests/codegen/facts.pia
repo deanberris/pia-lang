@@ -1,0 +1,46 @@
+(* Only facts whose goals were proved reach LLVM (ADR 0098), decided goal
+   by goal. The build accepts `drain`'s two unproved termination goals,
+   which once dropped every `nsw` and `noalias` in the module; now they
+   drop only facts that rest on them, which is none. `inc` keeps its
+   `nsw`, and `scale`, whose one call proves its views apart, keeps its
+   `noalias`. Every fact is listed in `pia.resolved_facts` for debug info,
+   with its goals and, for a parameter, its index and name.
+// RUN: piac -O0 --emit=llvm --no-lint --allow-unproved=drain %s 2>/dev/null | FileCheck %s
+// RUN: piac --emit=core --no-lint --allow-unproved=drain %s 2>/dev/null | FileCheck %s --check-prefix=LIST
+*)
+
+module Facts : Kernels
+
+interface Kernels @abi(c) = sig
+  let drain : (a : u32) -> u32
+  let inc : (x : i32) -> i32
+    requires x < 100
+  let halves : (xs : inout mutable [i32]) -> unit
+    requires len xs = 8
+end
+
+let drain (a : u32) : u32 =
+  let x : mutable u32 = a in
+  while x > 0 do x <- x - 1 done;
+  x
+
+let inc (x : i32) : i32 = x + 1
+
+let scale (src : [i32]) (dst : inout mutable [i32]) : unit
+  requires len src = len dst
+= for i in 0 .. len dst
+    invariant len dst = len src
+  do dst.[i] <- src.[i] +| src.[i] done
+
+let halves (xs : inout mutable [i32]) : unit
+= scale xs.[0 .. 4] xs.[4 .. 8]
+
+(* CHECK-LABEL: define {{.*}} @"__pia$Facts$inc"(
+   CHECK: add nsw
+   CHECK-LABEL: define internal void @scale(ptr noalias
+
+   LIST: pia.resolved_facts = [
+   LIST-SAME: {class = "proved", function = "inc", goals = ["inc/0"], kept = true, kind = "nowrap", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {arg = 0 : i64, class = "proved", function = "scale", goals = ["halves/{{[0-9]+}}"], kept = true, kind = "apart", loc = #loc{{[0-9]*}}, name = "src"}
+   LIST-SAME: {arg = 1 : i64, class = "proved", function = "scale", goals = ["halves/{{[0-9]+}}"], kept = true, kind = "apart", loc = #loc{{[0-9]*}}, name = "dst"}
+*)

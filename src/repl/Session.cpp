@@ -17,6 +17,8 @@
 
 #include "codegen/Codegen.h"
 #include "codegen/Lowerings.h"
+#include "comptime/Comptime.h"
+#include "comptime/Jit.h"
 #include "dialect/PiaDialect.h"
 #include "irgen/IRGen.h"
 #include "irgen/Target.h"
@@ -990,6 +992,16 @@ struct Session::Impl {
     mo.target = [](const std::string &name) {
       return irgen::targetModelValue("", name);
     };
+    // A metaprogram may call a proved function of the session, run
+    // compiled in an engine of its own (ADR 0097).
+    if (options.run) {
+      comptime::Options ct;
+      ct.file = "[cell]";
+      ct.source = a.source;
+      ct.verify.timeoutMs = options.timeoutMs;
+      ct.meta = mo;
+      mo.comptime = comptime::makeHost(std::move(ct));
+    }
     meta::expand(*a.tree, d, mo);
     takeDiagnostics(a, d);
     if (!a.errors.empty())
@@ -1366,6 +1378,9 @@ struct Session::Impl {
     auto verifyBegin = std::chrono::steady_clock::now();
     std::vector<verify::Outcome> outcomes =
         verify::verifyModule(*module, vo, &vst);
+    // Which facts rest on trusted items, so the JIT leaves them out as
+    // piac does by default (ADR 0098, section 2).
+    verify::classifyTrust(*module, outcomes);
     r.stats.verified = true;
     r.stats.verifyMs = msSince(verifyBegin);
     r.stats.solveMs = vst.solveMs;
@@ -1694,6 +1709,7 @@ struct Session::Impl {
   std::shared_ptr<mlir::ExecutionEngine>
   compile(mlir::ModuleOp module, const std::set<std::string> &defs,
           CellResult &r, std::vector<Event> &mlirErrors, bool gated) {
+    codegen::resolveFacts(module);
     codegen::eraseContracts(module);
     if (mlir::failed(codegen::lowerToCore(module)) ||
         mlir::failed(codegen::lowerToLLVM(module)) ||
@@ -1705,33 +1721,16 @@ struct Session::Impl {
       r.ok = false;
       return nullptr;
     }
-    codegen::Options cg;
-    cg.triple = llvm::sys::getProcessTriple();
-    cg.cpu = llvm::sys::getHostCPUName().str();
-    cg.embeds = resolvedEmbeds;
+    // The engine compile-time calls run in too (ADR 0097).
     std::string jitError;
-    mlir::ExecutionEngineOptions eo;
-    auto builder = [&](mlir::Operation *op, llvm::LLVMContext &llvmCtx) {
-      std::unique_ptr<llvm::Module> m = codegen::translate(
-          mlir::cast<mlir::ModuleOp>(op), llvmCtx, cg, jitError);
-      return m;
-    };
-    auto keep = [](llvm::Module *) { return llvm::Error::success(); };
-    eo.llvmModuleBuilder = builder;
-    eo.transformer = keep;
-    eo.enableGDBNotificationListener = false;
-    eo.enablePerfNotificationListener = false;
-    llvm::Expected<std::unique_ptr<mlir::ExecutionEngine>> created =
-        mlir::ExecutionEngine::create(module, eo);
+    std::unique_ptr<mlir::ExecutionEngine> created =
+        comptime::hostEngine(module, resolvedEmbeds, jitError);
     if (!created) {
-      error(r.events, "JIT: " + (jitError.empty()
-                                     ? llvm::toString(created.takeError())
-                                     : (llvm::consumeError(created.takeError()),
-                                        jitError)));
+      error(r.events, jitError);
       r.ok = false;
       return nullptr;
     }
-    std::shared_ptr<mlir::ExecutionEngine> engine = std::move(*created);
+    std::shared_ptr<mlir::ExecutionEngine> engine = std::move(created);
     for (const std::string &n : defs) {
       if (!slots.count(n))
         slots[n] = std::make_unique<std::atomic<void *>>(nullptr);

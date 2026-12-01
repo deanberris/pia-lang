@@ -103,7 +103,7 @@ let tick (x : u8) : u8 @overflow(wrap)
 let brighten (p : u8) : u8 = p +| 40
 ```
 
-Wrapping and saturating arithmetic are modelled exactly, so the postconditions above are proved too. In loops, LLVM vectorises saturating arithmetic into NEON's saturating instructions, such as `uqadd`.
+Wrapping and saturating arithmetic are modelled exactly, so the postconditions above are proved too. In loops, saturating arithmetic vectorises into NEON's saturating instructions, such as `uqadd`.
 
 ## Floats
 
@@ -315,7 +315,7 @@ let fold_halves (xs : inout mutable [u8]) : unit
 = add_into xs.[0 .. 4] xs.[4 .. 8]
 ```
 
-A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`).
+A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`). A record's own borrowed buffers are apart: a record literal or a field assignment that would put one buffer in two fields is an error, so a call may pass two different buffer fields of one record, one to be written, as `Pia.Mem.HashMap` passes its keys, values and tags to one kernel (`tests/irgen/record_buffers_apart.pia`).
 
 ## Records
 
@@ -592,7 +592,7 @@ let max (t : type where Ord t) (a : t) (b : t) : t =
 let biggest (a : u8) (b : u8) : u8 = max a b
 ```
 
-A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet.
+A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. In scope are this module's functions, the concept's module's, and those of the module that defines each record the concept is checked at, so an importer's `flat_hash_map` meets `Pia.Mem.Map`'s `Map` through `Pia.Mem.HashMap`'s functions, there and in every instance of a generic over it (`tests/std/hash_map_edges.pia`). Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet.
 
 An adapter supplies a concept's requirements for a type that does not meet it, or meets it in a way a caller does not want. Its functions are reached only through it, never by their own names:
 
@@ -1330,6 +1330,32 @@ make_byte ()
 
 let wide = type { v : byte; w : u8 } @derive(eq)
 ```
+
+A metaprogram can call an ordinary function of the program. The function is proved first, then compiled for the machine piac runs on and run there, so a metaprogram gets the language's own code at native speed rather than the interpreter's. Its arguments are checked against its parameter types and its `requires`, and before it runs, its proved cost bound at those arguments is charged to the expansion's budget of a million steps, so expansion still always stops. A function with a loop states `costs iterations`, and one that recurses states `costs calls` ([cost bounds](#cost-bounds)):
+
+```ocaml
+let gcd (a : u32) (b : u32) : u32
+  costs iterations <= b
+  costs calls <= 0
+= let x : mutable u32 = a in
+  let y : mutable u32 = b in
+  while y <> 0
+    invariant y <= b
+    invariant spent iterations + y <= b && spent calls = 0
+    decreases y
+  do
+    let t = x % y in
+    x <- y;
+    y <- t
+  done;
+  x
+
+let meta constant (name : string) (v : int) : item = `( let $name : u32 = $v )
+
+constant "common" (gcd 84 36)
+```
+
+`common` is `12`. Only proved code runs at compile time: a call that reaches an `extern`, an `assume` or an unproved goal is an error that names it, and so is a call whose arguments break the `requires`. Integers and `bool` cross between a metaprogram and compiled code so far ([compile-time calls](meta.md#compile-time-calls)).
 
 Quotes are hygienic: names a quote binds are renamed so they cannot capture yours, and free names in a quote refer to where the metaprogram is defined. [Metaprograms](meta.md) describes the interpreter, its builtins and the expansion loop.
 
