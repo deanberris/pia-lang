@@ -981,6 +981,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
                  const pia::verify::Options &verifyOptions, bool lower,
                  const std::vector<pia::verify::Outcome> &outcomes,
                  const pia::verify::Stats &stats) {
+  // Only facts whose goals were proved reach LLVM (ADR 0098).
+  pia::codegen::resolveFacts(module);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -1152,7 +1154,6 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     std::cerr << "piac: warning: " << obligations(allowed)
               << " not proved, accepted by --allow-unproved; see "
                  "piac --verify\n";
-    pia::codegen::markUnprovedAccepted(module);
   }
 
   return generateCode(module, mode, output, std::move(options), verifyOptions,
