@@ -4572,6 +4572,7 @@ void addEmbeds(llvm::Module &m, const Options &options) {
 // What LLVM may assume about every function of a Pia module, before it
 // optimises:
 //
+// - `mustprogress`, for a function marked `pia-ends`: its loops end.
 // - `nounwind`. Pia has no exceptions, and its foreign functions are C
 //   functions, which do not unwind either, as clang assumes when it
 //   compiles C.
@@ -4593,8 +4594,13 @@ static void markEffects(llvm::Module &m) {
     if (f.isIntrinsic())
       continue;
     f.setDoesNotThrow();
-    if (!f.isDeclaration() && f.hasFnAttribute(kEnds))
-      ends.insert(&f);
+    if (f.isDeclaration() || !f.hasFnAttribute(kEnds))
+      continue;
+    // Every loop of the function ends, so each makes progress (#681), and
+    // LLVM may delete one that has no effect, or rotate and widen it
+    // without proving it ends first.
+    f.addFnAttr(llvm::Attribute::MustProgress);
+    ends.insert(&f);
   }
   auto returns = [&](llvm::Function &f) {
     for (llvm::Instruction &i : llvm::instructions(f)) {
