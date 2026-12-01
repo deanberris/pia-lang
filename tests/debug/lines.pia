@@ -1,0 +1,40 @@
+(* `piac -g` line tables (#658, step 1). The RUN lines check the
+   compile unit, the subprograms and the lines in the LLVM IR, on any
+   host; debugger_test.sh stops in a debugger at a line of this file and
+   steps, on Linux with gdb and on macOS with lldb.
+// RUN: piac --emit=llvm --no-lint -g -O0 %s | FileCheck %s
+// CHECK: define internal {{.*}} @bump({{.*}} !dbg [[BUMP:![0-9]+]]
+// CHECK: define {{.*}} @"__pia$DebugLines$total"({{.*}} !dbg [[TOTAL:![0-9]+]]
+// CHECK: call {{.*}} @bump({{.*}} !dbg [[CALL:![0-9]+]]
+// CHECK: define {{.*}} @total({{.*}} !dbg [[ENTRY:![0-9]+]]
+// CHECK: [[FILE:![0-9]+]] = !DIFile(filename: "{{.*}}lines.pia"
+// CHECK: distinct !DICompileUnit(language: DW_LANG_C11, file: [[FILE]], producer: "piac", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+// CHECK: [[BUMP]] = distinct !DISubprogram(name: "bump", {{.*}}line: 30,
+// CHECK: [[TOTAL]] = distinct !DISubprogram(name: "total", linkageName: "__pia$DebugLines$total", {{.*}}line: 33,
+// CHECK: [[ENTRY]] = distinct !DISubprogram(name: "total", {{.*}}line: 33,
+// CHECK: [[CALL]] = !DILocation(line: 38, column: 10
+// CHECK: !{i32 2, !"Debug Info Version", i32 3}
+// CHECK: !{i32 7, !"Dwarf Version", i32 4}
+
+// Without -g there is none.
+// RUN: piac --emit=llvm --no-lint -O0 %s | FileCheck --check-prefix=NONE %s
+// NONE-NOT: !dbg
+// NONE-NOT: DICompileUnit
+*)
+module DebugLines : Run
+
+interface Run @abi(c) = sig
+  let total : (n : int{0..1000}) -> int{0..1000000}
+end
+
+let bump (t : int{0..999000}) (i : int{0..999}) : int{0..999999} =
+  t + i
+
+let total (n : int{0..1000}) : int{0..1000000} =
+  let t : mutable int{0..1000000} = 0 in
+  for i in 0 .. n
+    invariant t <= i * 999
+  do
+    t <- bump t i
+  done;
+  t
