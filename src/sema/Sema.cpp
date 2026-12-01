@@ -1894,6 +1894,7 @@ static void implicitValueParams(const Node &item, TypeResolver &types,
 // "regions:r,s" (irgen/Regions.cpp) -> {r, s}.
 static std::vector<std::string> regionsOf(llvm::StringRef flags) {
   std::vector<std::string> out;
+  flags.consume_front("keeps;");
   if (!flags.consume_front("regions:")) return out;
   llvm::SmallVector<llvm::StringRef> names;
   flags.split(names, ',', -1, false);
@@ -1995,6 +1996,13 @@ bool resolveSignature(FuncSig &sig, TypeResolver &types,
     Param param;
     param.regions = regionsOf(p->flags);
     param.spec = p->flags == "spec";
+    param.keeps = llvm::StringRef(p->flags).starts_with("keeps");
+    if (param.keeps && !sema::hasModifier(annot.kids[0]->text, "inout")) {
+      diags.error(p->loc, "'@keeps' is for an 'inout' parameter, whose "
+                          "loans it promises survive the call; '" +
+                              p->text + "' is not 'inout' (ADR 0103)");
+      ok = false;
+    }
     if (const Node *l = findLender(annot); l && l->flags == "region") {
       const std::string &mods = annot.kids[0]->text;
       if (findLentAnnot(annot) != &annot ||

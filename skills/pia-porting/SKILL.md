@@ -92,7 +92,7 @@ let be32 (p : [u8]) : u32
 - **`?` works the same way**, but error sets are closed variants and `a | b` is their union, so a caller's `handle` must cover exactly the errors that can reach it. There is no `From` conversion.
 - **A panic path is a goal.** Indexing, `unwrap`, overflow in debug builds and `unreachable!()` become proof obligations; `abort ()` is Pia's `unreachable!()`, proved unreachable.
 - **`as` casts truncate silently; Pia's narrowing is a goal.** Port `x as u8` as a `let y : u8 = x` and see whether it proves; if the truncation is meant, mask first (`x & 255`).
-- **Borrows look familiar.** `&T` is the default parameter, `&mut T` is `borrowed inout mutable`, and a move is `moved`. Loans end at their last use, as with non-lexical lifetimes, and there are no lifetime annotations.
+- **Borrows look familiar.** `&T` is the default parameter, `&mut T` is `borrowed inout mutable`, and a move is `moved`. Loans end at their last use, as with non-lexical lifetimes, and there are no lifetime annotations. As in Rust, a lender cannot be written while a loan is live, except through a `@keeps` parameter, which piac checks replaces none of its buffers: the place for an allocator that lends from itself, or a container's in-place update.
 - **`unsafe` blocks have no counterpart in Pia code**; `unsafe` is only for calling a C function without a contract. A `// SAFETY:` comment in Rust becomes the `requires` that proves it.
 - **Iterator chains become loops with invariants**, or calls taking lambdas; the verifier knows a lambda's body where it is passed.
 

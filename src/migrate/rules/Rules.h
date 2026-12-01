@@ -16,6 +16,10 @@ Rule typeMakesDistinct();
 // a concept in its signature.
 Rule boxStates();
 
+// ADR 0103: a write to a lender ends its loans unless the parameter is
+// `@keeps`.
+Rule keepsLoans();
+
 } // namespace pia::migrate
 
 #endif // PIA_MIGRATE_RULES_RULES_H

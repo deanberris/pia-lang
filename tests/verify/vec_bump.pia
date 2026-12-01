@@ -10,7 +10,7 @@
 let oom = type | OutOfMemory
 let bump = type { mem : [u8]; used : usize }
 
-let alloc (m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) out mutable [u8]) oom
+let alloc (@keeps m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) out mutable [u8]) oom
   requires m.used <= len m.mem
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures (match result with
@@ -24,7 +24,7 @@ let alloc (m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) ou
 
 let vec = type { buf : [u8]; len : usize }
 
-let with_capacity (m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) vec) oom
+let with_capacity (@keeps m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) vec) oom
   requires m.used <= len m.mem
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures (match result with
@@ -34,7 +34,7 @@ let with_capacity (m : borrowed inout mutable bump) (n : usize) : result (borrow
   Ok { buf = b; len = 0 }
 
 (* Moves the elements into a loan twice as large, plus one. *)
-let grow (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
+let grow (@keeps m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
   requires m.used <= len m.mem && v.len <= len v.buf
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures v.len = old v.len && v.len <= len v.buf
@@ -54,7 +54,7 @@ let grow (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) :
      Ok ())
 
 (* Makes room for one more element, growing the vector if it is full. *)
-let reserve (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
+let reserve (@keeps m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
   requires m.used <= len m.mem && v.len <= len v.buf
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures v.len = old v.len && v.len <= len v.buf
@@ -64,7 +64,7 @@ let reserve (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec
   ensures forall (i in 0 .. v.len). v.buf.[i] = old (v.buf.[i])
 = if v.len = len v.buf then grow m v else Ok ()
 
-let push (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) (x : u8) : result unit oom
+let push (@keeps m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) (x : u8) : result unit oom
   requires m.used <= len m.mem && v.len <= len v.buf
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures v.len <= len v.buf

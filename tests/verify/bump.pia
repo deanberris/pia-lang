@@ -9,7 +9,7 @@
 let oom = type | OutOfMemory
 let bump = type { mem : [u8]; used : usize }
 
-let alloc (m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) out mutable [u8]) oom
+let alloc (@keeps m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) out mutable [u8]) oom
   requires m.used <= len m.mem
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures (match result with
