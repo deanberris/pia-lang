@@ -52,6 +52,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | `piac --emit=bc`: ThinLTO bitcode that a C or C++ link with `-flto=thin` inlines into its callers | [codegen](codegen.md#stages) | [thinlto](../tests/codegen/thinlto.pia) |
 | A `requires` or loop invariant that names a parameter or a length reaches LLVM as `llvm.assume` | [codegen](codegen.md#what-llvm-may-assume-inside-a-function) | [assumes](../tests/codegen/assumes.pia) |
 | A range type, or an `ensures` that bounds a result by constants, reaches LLVM as `range` on arguments, results and loads | [codegen](codegen.md#ranges) | [ranges](../tests/codegen/ranges.pia) |
+| A buffer C passes is `dereferenceable` for the length its type fixes or its `requires` asks for | [codegen](codegen.md#buffers-c-passes) | [dereferenceable](../tests/codegen/dereferenceable.pia) |
 | Integer `linalg` ops with static shapes, vectorised in MLIR at the target's width before they become loops | [codegen](codegen.md#lowerings-written-in-pia) | [lower_linalg](../tests/codegen/lower_linalg.pia), [linalg_vec](../tests/std/Inputs/linalg_vec.pia) |
 | Float `linalg` ops vectorised in MLIR, strict without a licence and fused under `@fp(contract)` | [codegen](codegen.md#lowerings-written-in-pia) | [lower_linalg_float](../tests/codegen/lower_linalg_float.pia) |
 | Plain loops that are elementwise maps raised to `linalg.generic` and vectorised in MLIR | [codegen](codegen.md#vectorisation) | [raise_loops](../tests/codegen/raise_loops.pia) |

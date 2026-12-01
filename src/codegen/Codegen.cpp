@@ -696,6 +696,9 @@ struct ConstantLowering : mlir::OpConversionPattern<ConstantOp> {
 // A fact `resolveFacts` kept (ADR 0098): codegen may tell LLVM what it
 // says. Nothing else decides whether a goal was proved.
 constexpr llvm::StringLiteral kFact = "pia.fact";
+// On a function, the fewest elements each argument's `requires` asks its
+// buffer to have (#679), 0 for none.
+constexpr llvm::StringLiteral kMinLength = "pia.min_len";
 // The range of a range type's element, on a load of one (#680).
 constexpr llvm::StringLiteral kRange = "pia.range";
 
@@ -3650,6 +3653,9 @@ struct Entry {
   // is the next argument or result, or -1. C passes the pair as one
   // address, zero for the other constructor (ADR 0071).
   std::vector<int64_t> argOneAddress = {}, resultOneAddress = {};
+  // For each argument, the fewest elements a `requires` says its buffer
+  // has (#679), or 0.
+  std::vector<int64_t> minLength = {};
 };
 
 // The C types of one core argument: a buffer is its data pointer, plus its
@@ -3808,6 +3814,17 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
     if (auto m = mlir::dyn_cast<mlir::MemRefType>(t)) {
       // The memref descriptor: allocated and aligned pointers, offset,
       // size and stride.
+      // C passes as many elements as the type fixes, or as the
+      // `requires` asks for at least (#679), so the pointer is that many
+      // bytes that can be read, and not null.
+      int64_t least = m.isDynamicDim(0) ? e.minLength[i] : m.getDimSize(0);
+      unsigned bits = m.getElementType().isIntOrFloat()
+                          ? m.getElementType().getIntOrFloatBitWidth()
+                          : 0;
+      if (least > 0 && bits % 8 == 0 && bits > 0)
+        entry.setArgAttr(arg,
+                         mlir::LLVM::LLVMDialect::getDereferenceableAttrName(),
+                         b.getI64IntegerAttr(least * (bits / 8)));
       Value data = block->getArgument(arg++);
       Value size = e.lengthOf[i] >= 0 ? sizes[e.lengthOf[i]]
                    : m.isDynamicDim(0) ? block->getArgument(arg++)
@@ -4358,6 +4375,53 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
         fn.setArgAttr(i, mlir::LLVM::LLVMDialect::getRangeAttrName(), *range);
       record("range", ac, argItems, argIds, fn.getArgument(i).getLoc(), fn, i);
     }
+    // `dereferenceable` (#679): a `requires` such as `len xs >= 8` says
+    // how many elements a buffer argument has at least, which its C entry
+    // point tells LLVM. It rests on the goals at the calls in this module,
+    // as the `requires` does.
+    std::map<unsigned, llvm::APInt> least;
+    fn.walk([&](contract::RequiresOp req) {
+      if (req->getParentOp() != fn.getOperation())
+        return;
+      llvm::SmallVector<Value> parts;
+      conjuncts(req->getOperand(0), parts);
+      for (Value part : parts) {
+        auto cmp = part.getDefiningOp<CmpOp>();
+        if (!cmp)
+          continue;
+        for (Value side : {cmp.getLhs(), cmp.getRhs()}) {
+          Value of = side;
+          if (auto from = of.getDefiningOp<FromIndexOp>())
+            of = from->getOperand(0);
+          auto len = of.getDefiningOp<LenOp>();
+          auto buf =
+              len ? mlir::dyn_cast<mlir::BlockArgument>(len->getOperand(0))
+                  : nullptr;
+          if (!buf || buf.getOwner()->getParentOp() != fn.getOperation())
+            continue;
+          llvm::APInt lo(128, 0), hi = llvm::APInt::getSignedMaxValue(128);
+          auto it = least.find(buf.getArgNumber());
+          if (it != least.end())
+            lo = it->second;
+          boundsOn(part, side, lo, hi);
+          least[buf.getArgNumber()] = lo;
+        }
+      }
+    });
+    llvm::SmallVector<int64_t> minLength(fn.getNumArguments(), 0);
+    for (auto &[i, lo] : least) {
+      if (lo.isZero() || lo.getActiveBits() > 62)
+        continue;
+      llvm::SmallVector<mlir::Attribute> argIds, argItems;
+      Class ac = atCalls(argIds, argItems);
+      if (keeps(ac)) {
+        minLength[i] = lo.getZExtValue();
+        fn->setAttr(kMinLength, b.getDenseI64ArrayAttr(minLength));
+      }
+      record("dereferenceable", ac, argItems, argIds,
+             fn.getArgument(i).getLoc(), fn, i);
+    }
+
     // A load's rests on every goal of the function too: what its value
     // was proved to be is what the function's proofs assumed of it.
     bool loads = false;
@@ -4581,7 +4645,15 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
       auto one = f.getArgAttrOfType<mlir::IntegerAttr>(
           i, PiaDialect::getOneAddressAttrName());
       e.argOneAddress.push_back(one ? one.getInt() : -1);
+      // Only while the arguments are still the ones resolveFacts saw:
+      // splitting a slice of records into its fields renumbers them.
+      auto least = f->getAttrOfType<mlir::DenseI64ArrayAttr>(kMinLength);
+      e.minLength.push_back(least &&
+                                    least.size() == int64_t(f.getNumArguments())
+                                ? least.asArrayRef()[i]
+                                : 0);
     }
+    f->removeAttr(kMinLength);
     for (unsigned i = 0; i < f.getNumResults(); ++i) {
       e.resultErased.push_back(static_cast<bool>(f.getResultAttr(i, kErased)));
       auto one = f.getResultAttrOfType<mlir::IntegerAttr>(
