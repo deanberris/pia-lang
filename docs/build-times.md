@@ -1,0 +1,93 @@
+# Build times
+
+Every Pia program is proved before it compiles, so a build does more than a C compiler's. This page says how long that takes for each demo and each codegen benchmark, and how long the other languages' compilers take to build the same benchmarks. Every comparison of Pia's speed with another language gives these numbers beside the run times ([ADR 0032](adr/0032-parallel-sliced-cached-proving.md#amendment-2026-12-01-build-times-are-published-beside-every-benchmark)).
+
+## How we measured
+
+`tools/bench/build_times.py` builds each program outside Bazel, one command at a time, so that each number is one command on one stated machine. `tools/bench/build_times.json` lists what it builds. For a demo, it finds every module the demo's files import and builds each of them, in import order:
+
+```sh
+B=$(tools/cloud/fetch-piac.sh)
+python3 tools/bench/build_times.py --piac $B/piac --lean-receipts <dir> \
+    --run-times 5 --out build-times.json --summary build-times.md
+```
+
+For each module it times four commands, and the tables split them into these columns:
+
+| Column | What it is |
+| --- | --- |
+| **Clean build** | `piac --emit=obj --bitcode` with an empty proof cache: every goal proved, then the object compiled. Summed over the modules, plus the link. |
+| **Front end** | Parsing, expanding the metaprograms, type checking and generating the IR, and writing the interface. |
+| **Encoding** | Encoding every goal as an SMT query. `piac` does this on one thread (ADR 0032), and does it again on a rebuild, to look each goal up in the proof cache. `piac --verify-stats` reports it as `encode_ms`. |
+| **Proving** | Z3 solving the queries, on `--jobs` threads: the clean build less the rebuild. |
+| **Code generation** | Lowering through MLIR and LLVM at `-O3` to an object: the rebuild less a `piac --verify` that reads every proof from the cache. |
+| **Link** | `piac --link -O3`, which optimises a program's modules as one unit where the program is built that way, then the C compiler on the C harness. |
+| **Rebuild** | The same build again with every proof in the cache. This is what changing one module costs its importers, whose goals did not change. |
+
+Modules are built one at a time, each with one solver thread per core, so a clean build here is the time on one machine with nothing else to do. Bazel starts a module as soon as the interfaces it imports exist, so with enough cores a clean build takes about as long as its costliest module, which the tables name.
+
+Lemmas proved in Lean (`= by lean`), such as those of `Pia.Float.Exp` and `Pia.Float.Trig`, are checked against the receipts Bazel's `pia_lean_proof` writes, passed with `--lean-receipts`. Building those receipts runs Lean once per change to the lemma; it is not counted here.
+
+## Codegen benchmarks against C, C++, Rust and Zig
+
+These are the [codegen benchmarks](adr/0075-codegen-benchmarks-against-c-cpp-rust-zig.md): the same problem in Pia and in each other language, from public suites (plb2, hanabi1224's benchmarks and kostya's benchmarks), each built for the same CPU at its compiler's highest optimisation level. The run time is the median of 5 runs on the benchmark's input after one warm-up, on the same machine as the build. The C control is the Pia program transcribed into C, where the proof made the port differ from the reference.
+
+**Machine:** a 4-core Intel Xeon at 2.10 GHz (a cloud container, x86-64-v3), Ubuntu 24.04. **Compilers:** `piac 0.1.0+862.c19c258e1de2` with z3 5.4.1; Ubuntu clang 18.1.3 for C, C++ and Pia's C drivers; rustc 1.89.0; Zig 0.15.2, the versions `MODULE.bazel` pins. Medians of 3 builds, in seconds.
+
+| Problem | Program | Clean build | Front end | Encoding | Proving | Code generation | Link | Rebuild | Run |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| nqueen | Pia | 0.46 | 0.09 | 0.05 | 0.00 | 0.25 | 0.10 | 0.50 | 4.12 |
+| nqueen | C control | 0.10 | | | | | | 0.10 | 4.24 |
+| nqueen | C | 0.09 | | | | | | 0.09 | 3.77 |
+| nqueen | Rust | 0.23 | | | | | | 0.23 | 3.74 |
+| nqueen | Zig | 5.06 | | | | | | 0.58 | 3.88 |
+| nsieve | Pia | 0.60 | 0.09 | 0.04 | 0.11 | 0.28 | 0.09 | 0.49 | 0.78 |
+| nsieve | C | 0.11 | | | | | | 0.11 | 0.73 |
+| nsieve | C++ | 0.74 | | | | | | 0.74 | 0.59 |
+| nsieve | Rust | 0.24 | | | | | | 0.24 | 0.74 |
+| nsieve | Zig | 4.61 | | | | | | 0.77 | 0.74 |
+| matmul | Pia | 0.80 | 0.10 | 0.07 | 0.14 | 0.39 | 0.10 | 0.66 | 1.35 |
+| matmul | C | 0.14 | | | | | | 0.14 | 1.55 |
+| matmul | Rust | 0.28 | | | | | | 0.28 | 1.29 |
+| matmul | Zig | 5.03 | | | | | | 0.98 | 1.18 |
+| base64 | Pia | 66.12 | 2.69 | 39.72 | 15.45 | 8.17 | 0.09 | 50.67 | 1.45 |
+| base64 | C control | 0.18 | | | | | | 0.18 | 1.45 |
+| base64 | C | 0.23 | | | | | | 0.23 | 0.77 |
+
+The flags, from `bench/codegen/flags.bzl`:
+
+| Program | Build command |
+| --- | --- |
+| Pia | `piac --emit=obj -O3 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --jobs=4`, then `clang -O3 -ffp-contract=off -fno-stack-protector -fomit-frame-pointer -march=x86-64-v3` on the C driver and the link |
+| C, C control | `clang -O3 -ffp-contract=off -fno-stack-protector -fomit-frame-pointer -march=x86-64-v3` |
+| C++ | the same, with `clang++ -std=c++20` |
+| Rust | `rustc --edition=2021 -Copt-level=3 -Cdebuginfo=0 -Ctarget-cpu=x86-64-v3` |
+| Zig | `zig build-exe -OReleaseFast -mcpu=x86_64_v3` (`-lc` for nsieve) |
+
+A Zig clean build starts from empty caches, so it also builds Zig's runtime library, compiler_rt, which takes about 4 of its 5 seconds; its rebuild keeps that in the global cache. C, C++ and Rust keep nothing between builds.
+
+The three small problems build in under a second in Pia, a few tenths of a second more than in C. base64 takes a minute. Its 207 goals include the loop invariants that put every write of the encoder and decoder in bounds, and 40 of its 66 seconds are spent encoding those goals on one thread, which a rebuild pays again.
+
+## Demos
+
+**Machine and compilers:** as above, with `-O2 -DNDEBUG` for the demos' C harnesses, as `bazel build -c opt` compiles them. One build of each, in seconds.
+
+| Demo | Modules | Clean build | Front end | Encoding | Proving | Code generation | Link | Rebuild | Costliest module |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| [Edge detection](demo.md) | 1 | 9.2 | 0.2 | 0.5 | 6.0 | 2.4 | 0.2 | 3.2 | `edges.pia`, 9.1 |
+| [The proved language model](llm.md) (`stories`) | 17 | 636 | 12 | 168 | 390 | 30 | 36 | 246 | `Pia.Format.Safetensors`, 171 |
+| [Stream delineation, sediment and the pull step](streams.pia.md) | 15 | 909 | 19 | 474 | 396 | 21 | 0.2 | 514 | `Pia.Image.Gif.Lzw`, 218 |
+
+`stories` is linked as one unit by `piac --link -O3`, which takes 36 of its seconds; llama2.c's `run.c`, which it is [compared with](llm-speed.md#build-times), builds with `clang -O3 -ffast-math` in 0.39 s on the same machine. The streams demo's C is compiled but not linked here, because its programs also link MLIR's async runtime for `spread`, which only Bazel builds.
+
+On Dean's Apple M3, `stories` builds clean in 437 s and rebuilds in 180 s; [llm-speed.md](llm-speed.md#build-times) has that build step by step.
+
+## What the numbers say
+
+- **Small programs build about as fast as C.** The three small codegen benchmarks prove and compile in under a second, and Zig, from clean, takes longer.
+- **A clean build of a large program is mostly Z3.** In `stories`, 390 of 636 seconds are Z3 solving, and two modules, `Pia.Format.Safetensors` and `Pia.Text.Json.Read`, take 240 of them. On a machine with enough cores, Bazel proves the modules in parallel, and the clean build takes about as long as Safetensors.
+- **A rebuild is mostly encoding.** The proof cache skips Z3, but `piac` still encodes every goal, on one thread, to look it up. In the streams demo that is 474 of a 514-second rebuild. Encoding in parallel, and skipping the encoding of a function whose source and imports have not changed, is the next speed-up for builds.
+
+## Keeping this page current
+
+When a demo or a codegen benchmark is added, it gets a line in `tools/bench/build_times.json` and a row here. Any page or post that compares Pia's run time with another language's gives the build times too, for Pia and for each other compiler, with the compiler's version and flags and the machine.
