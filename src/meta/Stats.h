@@ -24,8 +24,9 @@ struct MetaStats {
     // Interpreter steps taken in its own body, not in the metaprograms it
     // called. They count against the step budget.
     uint64_t steps = 0;
-    // The most steps any one of its runs took, all metaprograms included:
-    // how close it came to the budget.
+    // The most steps of an expansion when one of its runs ended, all
+    // metaprograms and their arguments included: how close it came to the
+    // budget.
     uint64_t maxRunSteps = 0;
     // Wall time from entering it to leaving it, counted once however deeply
     // it recurses; it includes the metaprograms it called.

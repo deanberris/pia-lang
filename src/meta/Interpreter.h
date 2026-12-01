@@ -241,8 +241,7 @@ class Interpreter {
   // how deeply each is in that stack, so recursion counts its time once.
   struct Frame {
     MetaStats::Entry *entry;
-    uint64_t start;      // steady clock, ns
-    uint64_t runFuel;    // fuel_ when its run began, for the outermost
+    uint64_t start;  // steady clock, ns
   };
   MetaStats *stats_ = nullptr;
   std::vector<Frame> frames_;

@@ -316,7 +316,7 @@ void Interpreter::enter(const std::string &name) {
   ++e->calls;
   if (frames_.empty()) ++e->runs;
   ++depth_[e];
-  frames_.push_back({e, nowNs(), fuel_});
+  frames_.push_back({e, nowNs()});
 }
 
 void Interpreter::leave() {
@@ -327,8 +327,9 @@ void Interpreter::leave() {
   if (--depth_[f.entry] == 0) f.entry->ns += now - f.start;
   if (frames_.empty()) {
     stats_->runNs += now - f.start;
-    uint64_t used = fuel_ >= f.runFuel ? fuel_ - f.runFuel : fuel_;
-    f.entry->maxRunSteps = std::max(f.entry->maxRunSteps, used);
+    // The run's steps so far, its arguments' included: what counts
+    // against the budget.
+    f.entry->maxRunSteps = std::max(f.entry->maxRunSteps, fuel_);
   }
 }
 

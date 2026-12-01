@@ -70,11 +70,15 @@ Each expansion has a fuel budget of a million steps. Running out is an error.
 `piac --meta-stats` prints what each metaprogram spent during expansion to stderr ([ADR 0097](adr/0097-metaprograms-call-proved-library-code.md), section 7), first a line of totals and then a line per metaprogram, the one with the most steps first:
 
 ```
-meta-stats: metaprograms=3 runs=4 steps=171 max_run_steps=88 interp_ms=0.041 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
-meta-stats-meta: count runs=1 calls=12 steps=120 max_run_steps=30 ms=0.025 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats: metaprograms=3 runs=4 steps=135 max_run_steps=90 interp_ms=0.125 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: count runs=1 calls=12 steps=114 max_run_steps=44 ms=0.093 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: twice runs=1 calls=1 steps=7 max_run_steps=89 ms=0.048 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: konst runs=2 calls=2 steps=2 max_run_steps=90 ms=0.026 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
 ```
 
-`runs` counts the expansions a metaprogram started (a derive, a top-level call, a theory builder, a lowering or a tactic), and `calls` every time it was applied, from an expansion or from another metaprogram. `steps` are those of its own body, not of the metaprograms it called, and `max_run_steps` is the most any one of its runs took, every metaprogram in it included: how close it came to the budget of a million. `ms` is the time from entering it to leaving it, counted once however deeply it recurses. The totals line's `interp_ms` is the time of all runs. The `compiled_` and `compile_` fields count the calls a metaprogram makes of proved library code, which ADR 0097's later steps add. The lines are printed even when expansion fails, so a metaprogram that ran out of steps shows `max_run_steps=1000001`. `tests/meta/meta_stats.pia` checks the counts.
+That is `tests/meta/meta_stats.pia`, where `count` recurses, `twice` calls it twice and `konst` makes an item of the result.
+
+`runs` counts the expansions a metaprogram started (a derive, a top-level call, a theory builder, a lowering or a tactic), and `calls` every time it was applied, from an expansion or from another metaprogram. `steps` are those of its own body, not of the metaprograms it called, and `max_run_steps` is the most steps its expansion had taken when one of its runs ended, every metaprogram and argument in it included: how close it came to the budget of a million. A metaprogram only ever called by others shows 0 there. `ms` is the time from entering it to leaving it, counted once however deeply it recurses. The totals line's `interp_ms` is the time of all runs. A step takes about half a microsecond, so a run that uses the whole budget takes about half a second. Lists are the only collection, so membership is a linear `fold`: removing duplicates from `range 600` that way takes 908,115 steps, most of the budget. The `compiled_` and `compile_` fields count the calls a metaprogram makes of proved library code, which ADR 0097's later steps add. The lines are printed even when expansion fails, so a metaprogram that ran out of steps shows `max_run_steps=1000001`. `tests/meta/meta_stats.pia` checks the counts.
 
 ## Type-level metaprograms
 

@@ -24,11 +24,13 @@ konst "six" (twice 3)
    CHECK-DAG: meta-stats-meta: count runs=1 calls=12 steps={{[0-9]+}} max_run_steps={{[0-9]+}} ms={{[0-9.]+}} compiled_calls=0
    CHECK-DAG: meta-stats-meta: twice runs=1 calls=1 steps={{[0-9]+}}
    CHECK-DAG: meta-stats-meta: konst runs=2 calls=2 steps={{[0-9]+}}
-   CHECK: let three : u8 = 3
-   CHECK: let six : u8 = 6
+   CHECK: (LetItem "three"
+   CHECK: (IntLit "3")
+   CHECK: (LetItem "six"
+   CHECK: (IntLit "6")
 
    A run that runs out of steps is still counted, and its steps show how
    close it came: all of the budget.
    FUEL-DAG: meta-stats-meta: spin runs=1 calls={{[0-9]+}} steps={{[0-9]+}} max_run_steps=1000001
-   FUEL-DAG: error: the metaprogram ran out of fuel after 1000000 steps
+   FUEL-DAG: error: the metaprogram {{.*}} ran out of fuel after 1000000 steps
 *)
