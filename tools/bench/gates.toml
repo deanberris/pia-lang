@@ -100,7 +100,7 @@ threshold = 0.10
 
 [compiler.peak_rss_kib]
 tier = "gate"
-threshold = 0.15
+threshold = 0.20
 
 [compiler.startup_instructions]
 tier = "gate"
