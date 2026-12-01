@@ -10566,11 +10566,21 @@ class Gen {
       if (hasFlag(*it->second.item, "lemma") &&
           promised_.count(llvm::StringRef(k).split('.').first.str()))
         continue;
-      if (module_.lookupSymbol<mlir::func::FuncOp>(k)) continue;
+      if (module_.lookupSymbol<mlir::func::FuncOp>(k))
+        continue;
       size_t errors = diags_.count();
       genFunction(k);
       made.push_back(k);
       if (diags_.count() != errors) return dropProof(generic, made, errors);
+      // Another generic at the stand-ins is that generic's own proof over
+      // sorts with the sorts renamed: the verifier takes it as proved by
+      // that proof when there is one, and does not prove its body again
+      // in each generic that calls it, nor in every importer when the
+      // generic is imported (#714).
+      if (auto f = module_.lookupSymbol<mlir::func::FuncOp>(k))
+        if (!f->hasAttr("pia.proved_by"))
+          f->setAttr("pia.stand_in_of",
+                     b_.getStringAttr(llvm::StringRef(k).split('<').first));
     }
     // Each requirement: an uninterpreted function of the concept's theory,
     // `Ord<t>.less`, and its contract as that theory's axiom.
