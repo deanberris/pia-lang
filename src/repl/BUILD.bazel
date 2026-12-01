@@ -46,6 +46,8 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//src/codegen",
+        "//src/comptime",
+        "//src/comptime:jit",
         "//src/dialect",
         "//src/irgen",
         "//src/lsp",

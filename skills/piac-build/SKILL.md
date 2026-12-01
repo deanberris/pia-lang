@@ -151,3 +151,5 @@ When you change piac itself so that old source breaks, add the rule in the same 
 - `--explain-overloads=f.pia:L` prints, for each overloaded or generic call on line L, the candidates, why each was removed, and which one won.
 - `--dump-expanded` shows the program after metaprograms run: the place to look when a `@derive` or an operator does something surprising.
 - `--meta-stats` prints, to stderr, each metaprogram's runs, calls, steps (of the million-step budget per expansion) and time, most steps first: the place to look when expansion is slow or runs out of steps.
+- `--meta-memory=MiB` (default 256) is the length of `arena`, the fresh memory a metaprogram passes for a mutable slice parameter of a compile-time call.
+- With `--proof-cache=<dir>`, the code compiled for compile-time calls is cached in `<dir>/compiled` as well, so a warm run loads it instead of compiling it; `--meta-stats` reports `compiled_functions=` and `cached=`.

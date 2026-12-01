@@ -1,0 +1,72 @@
+(* Compile-time calls with buffers and records (ADR 0097, step 3). A
+   string or a list passes as a slice or an array, a list as a record,
+   field by field, and a record comes back as a list. A mutable slice
+   parameter takes `arena`, memory mapped fresh for the call, whose
+   length is `--meta-memory` over the element's size.
+// RUN: piac --meta-stats --dump-expanded %s 2>&1 | FileCheck %s
+// RUN: piac --verify %s | FileCheck %s --check-prefix=PROVED
+*)
+
+let point = type { x : u8; y : i16 }
+
+let total (xs : [u8]) : u32
+  requires len xs <= 1000
+  costs iterations <= len xs
+  costs calls <= 0
+= let s : mutable u32 = 0 in
+  for i in 0 .. len xs
+    invariant s <= 255 * i
+    invariant spent iterations = i && spent calls = 0
+  do s <- s + xs.[i] done;
+  s
+
+let middle (ys : [u16; 3]) : u16 = ys.[1]
+
+let make (x : u8) : point = { x = x; y = 0 - 5 }
+
+let sum (p : point) : i32 = p.y + p.x
+
+(* Fills the first `n` elements of the arena and reads the last back. *)
+let fill (mem : inout mutable [u32]) (n : u8) : u32
+  requires len mem >= 256
+  costs iterations <= n
+  costs calls <= 0
+= for i in 0 .. n
+    invariant spent iterations = i && spent calls = 0
+  do mem.[i] <- i * 3 done;
+  if n = 0 then 0 else mem.[n - 1]
+
+let meta constant (name : string) (v : int) : item = `( let $name : i64 = $v )
+let meta first (name : string) (v : list) : item =
+  `( let $name : i64 = $(nth v 0) )
+
+(* The counts come first, on stderr.
+   CHECK: meta-stats: {{.*}} compiled_calls=6
+   CHECK: LetItem "a"
+   CHECK: IntLit "532"
+*)
+constant "a" (total "hello")
+(* CHECK: LetItem "b"
+   CHECK: IntLit "6"
+*)
+constant "b" (total [1; 2; 3])
+(* CHECK: LetItem "c"
+   CHECK: IntLit "8"
+*)
+constant "c" (middle [7; 8; 9])
+(* CHECK: LetItem "d"
+   CHECK: IntLit "9"
+*)
+first "d" (make 9)
+(* CHECK: LetItem "e"
+   CHECK: IntLit "7"
+*)
+constant "e" (sum [3; 4])
+(* CHECK: LetItem "f"
+   CHECK: IntLit "27"
+*)
+constant "f" (fill arena 10)
+
+(* What the calls ran is proved.
+   PROVED: 0 failed, 0 skipped
+*)

@@ -8,12 +8,14 @@ cc_library(
     srcs = [
         "Expand.cpp",
         "Interpreter.cpp",
+        "Pure.cpp",
         "Stats.cpp",
         "Totality.cpp",
     ],
     hdrs = [
         "Expand.h",
         "Interpreter.h",
+        "Pure.h",
         "Stats.h",
         "Totality.h",
     ],

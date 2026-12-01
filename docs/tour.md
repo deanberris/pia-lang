@@ -1302,6 +1302,32 @@ make_byte ()
 let wide = type { v : byte; w : u8 } @derive(eq)
 ```
 
+A metaprogram can call an ordinary function of the program. The function is proved first, then compiled for the machine piac runs on and run there, so a metaprogram gets the language's own code at native speed rather than the interpreter's. Its arguments are checked against its parameter types and its `requires`, and before it runs, its proved cost bound at those arguments is charged to the expansion's budget of a million steps, so expansion still always stops. A function with a loop states `costs iterations`, and one that recurses states `costs calls` ([cost bounds](#cost-bounds)):
+
+```ocaml
+let gcd (a : u32) (b : u32) : u32
+  costs iterations <= b
+  costs calls <= 0
+= let x : mutable u32 = a in
+  let y : mutable u32 = b in
+  while y <> 0
+    invariant y <= b
+    invariant spent iterations + y <= b && spent calls = 0
+    decreases y
+  do
+    let t = x % y in
+    x <- y;
+    y <- t
+  done;
+  x
+
+let meta constant (name : string) (v : int) : item = `( let $name : u32 = $v )
+
+constant "common" (gcd 84 36)
+```
+
+`common` is `12`. Only proved code runs at compile time: a call that reaches an `extern`, an `assume` or an unproved goal is an error that names it, and so is a call whose arguments break the `requires`. Integers and `bool` cross between a metaprogram and compiled code so far ([compile-time calls](meta.md#compile-time-calls)).
+
 Quotes are hygienic: names a quote binds are renamed so they cannot capture yours, and free names in a quote refer to where the metaprogram is defined. [Metaprograms](meta.md) describes the interpreter, its builtins and the expansion loop.
 
 Metaprograms also write tests. `G.cases f`, from `Pia.Test.Gen`, reads `f`'s parameter types and contract and writes, for each combination of boundary values its `requires` allows, a lemma that some result can meet `f`'s `ensures` there and a lemma that `f` does. A contract that no result can meet, such as `ensures result = a + b` on a `u8` result, fails as a *specification failure* at the inputs that break it ([tests from contracts](meta.md#tests-from-contracts)).
