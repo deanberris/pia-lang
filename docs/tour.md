@@ -851,7 +851,36 @@ let first_big (xs : [u8]) : usize
 = find_first xs big
 ```
 
-An interface can state a bound as it states an `ensures`, and an importer counts the call by it without the definition. A definition that states no contract takes the interface's; one that states its own bound proves it is no larger. A concept's requirement can promise one too, as `costs calls <= 0` on a cheap `less`, and each instance's `less` proves it. `Pia.Math.Log` has the logarithms such bounds are written in, so `Pia.Core.Algo.BinarySearch`'s `lower_bound` promises C++'s "at most log2(n) + 1 comparisons" as `costs less <= Pia.Math.Log.bits (len xs)`, and `Pia.Mem.Vec`'s `push` promises `costs iterations <= (if v.len = len v.buf then v.len else 0)`: a copy only when full, so pushes into a vector made with room cost no iterations.
+An interface can state a bound as it states an `ensures`, and an importer counts the call by it without the definition. A definition that states no contract takes the interface's; one that states its own bound proves it is no larger. A concept's requirement can promise one too, as `costs calls <= 0` on a cheap `less`, and each instance's `less` proves it. `Pia.Math.Log` has the logarithms such bounds are written in, so `Pia.Core.Algo.BinarySearch`'s `lower_bound` promises C++'s "at most log2(n) + 1 comparisons" as `costs less <= Pia.Math.Log.bits (len xs)`, and `Pia.Mem.Vec`'s `push` promises the amortised bound below, with `phi v.len (len v.buf)` as its potential.
+
+A bound that uses `old` is **amortised**: it is read at the return, with `old` at entry, so it can charge a potential, a spec function of the state that a cheap call adds to and an expensive one spends. A stack that doubles when full copies every element on that push, but `2 len - cap` pays for it, so each push costs 2 plus what it takes out of `phi`, and a caller's loop keeps `spent iterations + phi` within 3 per push:
+
+```ocaml
+let stack = type { len : usize; cap : usize }
+
+let spec phi (n : usize) (c : usize) : usize
+  ensures result <= n
+  ensures n = 0 ==> result = 0
+= if n <= c then (if c - n <= n then n - (c - n) else 0) else 0
+
+let push (s : inout mutable stack) : unit
+  requires s.len <= s.cap && s.cap <= 1000000
+  ensures s.len = old s.len + 1
+  ensures s.cap = (if old s.len = old s.cap then 2 * old s.cap + 1 else old s.cap)
+  costs iterations <= 2 + phi (old s.len) (old s.cap) - phi s.len s.cap
+= if s.len = s.cap then
+    (for i in 0 .. s.len invariant spent iterations <= i do () done;
+     s.cap <- 2 * s.cap + 1);
+  s.len <- s.len + 1
+
+let pushes (n : int{0..1000}) : unit
+  costs iterations <= 3 * n
+= let s : mutable stack = { len = 0; cap = 0 } in
+  for i in 0 .. n
+    invariant s.len = i && s.len <= s.cap && s.cap <= 2 * i + 1
+    invariant spent iterations + phi s.len s.cap <= 3 * i
+  do push s done
+```
 
 ## Function values
 
