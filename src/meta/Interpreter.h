@@ -137,7 +137,7 @@ class Interpreter {
  public:
    // The steps one expansion may take before it is stopped (design.md,
    // "Termination").
-   static constexpr uint64_t kStepBudget = 1'000'000;
+   static constexpr uint64_t kStepBudget = 1000000;
 
    // `isTypeDefined` says whether a type name resolves now: a builtin type or
    // a type item in the program.
