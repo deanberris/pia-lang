@@ -7,6 +7,7 @@
 #include <array>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,13 @@ struct Outcome {
   // A goal of a generic's proof over sorts, which holds at every type that
   // meets its concepts (ADR 0043).
   bool generic = false;
+  // What the goal's query was given besides the function's code, which a
+  // proof may rest on (ADR 0098): `assume file:line:col` and
+  // `contract <callee>`. Theory axioms are in `axioms`.
+  std::vector<std::string> premises;
+  // The goal's id in its function (`pia.goal` on its op), or -1 for a
+  // goal about the whole function.
+  int64_t goal = -1;
 };
 
 struct Options {
@@ -187,6 +195,19 @@ bool selects(const std::string &spec, const std::string &where,
 std::vector<Outcome> verifyModule(mlir::ModuleOp module,
                                   const Options &options = {},
                                   Stats *stats = nullptr);
+
+// Marks each proved goal whose proof may rest on a trusted item (ADR 0098,
+// section 2) with `pia.trusted`, the list of those items, on its op (by
+// `pia.goal`), or on its function for a goal about the whole function. A
+// trusted item is an `assume`, an axiom of a theory with no model, the
+// contract of an extern, of a function in `trustedFunctions` (a lowering
+// not proved to refine its body), or of any function one of whose goals
+// is itself trusted, to a fixpoint; an instance discharged by a generic's
+// proof is trusted if that proof is. Every premise a goal's query was
+// given counts, not only its unsat core: the function's earlier goals are
+// assumed untracked and can stand in for any of them.
+void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
+                   const std::set<std::string> &trustedFunctions = {});
 
 // Decides each call IRGen left open between overloads told apart by their
 // preconditions, a `func.call` with `pia.overload_candidates` listing them

@@ -770,6 +770,9 @@ class Encoder {
   const std::vector<std::string> &sentAxioms() const { return sentAxioms_; }
   // The `assume`s the query asserts, as `assume file:line:col`.
   const std::vector<std::string> &sentAssumes() const { return sentAssumes_; }
+  const std::vector<std::string> &sentContracts() const {
+    return sentContracts_;
+  }
   const std::set<std::string> &sorts() const { return sorts_; }
   // The declarations of the datatypes the query uses (ADR 0047).
   std::string datatypeDecls() { return recDecls(); }
@@ -4786,10 +4789,17 @@ class Encoder {
         post.values[formal] = result;
       }
     });
+    bool assumed = false;
     callee.walk([&](contract::EnsuresOp e) {
-      if (Value p = demand(e.getPredicate(), post))
+      if (Value p = demand(e.getPredicate(), post)) {
         assume(guard ? implies(guard, p) : p);
+        assumed = true;
+      }
     });
+    // What the query rests on beyond the function's own code (ADR 0098):
+    // a callee's contract is as good as the callee's proof.
+    if (assumed && !llvm::is_contained(sentContracts_, callee.getSymName()))
+      sentContracts_.push_back(callee.getSymName().str());
     return true;
   }
 
@@ -5993,6 +6003,7 @@ class Encoder {
   mlir::smt::AssertOp goalAssert_;
   std::vector<std::string> sentAxioms_;
   std::vector<std::string> sentAssumes_;
+  std::vector<std::string> sentContracts_; // callees whose ensures it assumed
   unsigned minFuel_ = 0;  // a lemma's @fuel (ADR 0036, tactics)
   bool truncated_ = false;  // an unfolding stopped at the fuel (#188)
   // ADR 0063: the opaque functions revealed where the walk is, how many
@@ -6085,6 +6096,7 @@ struct Query {
   std::set<std::string> opaque;     // opaque functions left unrevealed
   std::vector<std::string> axioms;  // the axioms it was given
   std::vector<std::string> assumes;  // the `assume`s it asserts
+  std::vector<std::string> contracts; // callees whose ensures it assumes
   // A generic's proof over sorts (ADR 0043): its axioms are requirement
   // contracts, proved at each type, so which ones a proof used is not
   // reported, and the query is solved once.
@@ -6278,6 +6290,7 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
   q.axioms = enc.sentAxioms();
   q.genericProof = fn->hasAttr("pia.generic_proof");
   q.assumes = enc.sentAssumes();
+  q.contracts = enc.sentContracts();
   if (target < 0) return q;
   std::map<unsigned, std::string> axiomNames;
   unsigned k = 0;
@@ -7962,6 +7975,12 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
           llvm::errs() << "; " << out.where << ": " << out.claim << "\n"
                        << withStrategy(job.query.smtlib, job.strategy) << "\n";
         out.axioms = job.query.axioms;
+        // Everything the query was given that a proof may have used,
+        // whatever its unsat core says: an earlier goal of the function,
+        // assumed untracked, can stand in for any of them (ADR 0098).
+        out.premises = job.query.assumes;
+        for (const std::string &c : job.query.contracts)
+          out.premises.push_back("contract " + c);
         if (job.query.theories)
           if (auto w = witnessOf.find(fn.getSymName().str());
               w != witnessOf.end()) {
@@ -8054,11 +8073,16 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   // 5; ADR 0098): its index among its function's goal ops, in the order
   // they were raised, so a fact can name the goals it rests on.
   llvm::DenseMap<Operation *, int64_t> goalIndex;
+  llvm::DenseMap<Operation *, llvm::SmallVector<size_t>> outcomesOf;
+  for (size_t i = 0; i < outcomes.size(); ++i)
+    outcomesOf[opOf[i]].push_back(i);
   for (Operation *op : order) {
     Operation *fn = mlir::isa<mlir::func::FuncOp>(op)
                         ? op
                         : op->getParentOfType<mlir::func::FuncOp>();
     int64_t index = goalIndex[fn]++;
+    for (size_t i : outcomesOf.lookup(op))
+      outcomes[i].goal = op == fn ? -1 : index;
     if (op != fn)
       op->setAttr("pia.goal",
                   mlir::IntegerAttr::get(
@@ -8088,6 +8112,100 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     }
   if (stats) *stats = st;
   return outcomes;
+}
+
+void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
+                   const std::set<std::string> &trustedFunctions) {
+  mlir::MLIRContext *ctx = module.getContext();
+  // The proofs of each generic, by the name its instances give it.
+  std::map<std::string, std::vector<std::string>> proofsOf;
+  for (auto f : module.getOps<mlir::func::FuncOp>())
+    if (auto g = f->getAttrOfType<mlir::StringAttr>("pia.generic_proof"))
+      proofsOf[g.getValue().str()].push_back(f.getSymName().str());
+  // Functions some proof of which rests on a trusted item, to a fixpoint:
+  // a contract is as good as the proof behind it.
+  std::set<std::string> trusted;
+  std::vector<std::set<std::string>> items(outcomes.size());
+  auto itemsOf = [&](const Outcome &o) {
+    std::set<std::string> out;
+    for (const std::string &a : o.axioms)
+      if (auto f = module.lookupSymbol<mlir::func::FuncOp>(a))
+        if (f->hasAttr(PiaDialect::getAxiomAttrName()) &&
+            !f->hasAttr("pia.modelled"))
+          out.insert("the axiom '" + a + "'");
+    for (const std::string &p : o.premises) {
+      llvm::StringRef r(p);
+      if (r.starts_with("assume ")) {
+        out.insert("the '" + r.split('#').first.str() + "'");
+        continue;
+      }
+      if (!r.consume_front("contract "))
+        continue;
+      std::string callee = r.str();
+      auto f = module.lookupSymbol<mlir::func::FuncOp>(callee);
+      if (f && f->hasAttr("pia.extern"))
+        out.insert("the contract of the extern '" + callee + "'");
+      // A lowering not proved to refine its body (ADR 0065, section 3).
+      else if (trustedFunctions.count(callee) ||
+               (f && f->hasAttr("pia.lower") &&
+                !f->hasAttr("pia.lower_proved")))
+        out.insert("the lowering of '" + callee + "'");
+      else if (trusted.count(callee))
+        out.insert("the contract of '" + callee + "'");
+    }
+    // An instance discharged by a generic's proof is as good as that proof.
+    if (o.goal < 0)
+      if (auto f = module.lookupSymbol<mlir::func::FuncOp>(o.function))
+        if (auto inst = f->getAttrOfType<mlir::StringAttr>("pia.instance_of"))
+          for (const std::string &g : proofsOf[inst.getValue().str()])
+            if (trusted.count(g))
+              out.insert("the generic proof of '" + inst.getValue().str() +
+                         "'");
+    return out;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (size_t i = 0; i < outcomes.size(); ++i) {
+      if (outcomes[i].status != Status::Proved)
+        continue;
+      items[i] = itemsOf(outcomes[i]);
+      if (!items[i].empty() && trusted.insert(outcomes[i].function).second)
+        changed = true;
+    }
+  }
+  // Each goal op, and each function with a trusted goal about it as a
+  // whole, lists the trusted items its proofs may rest on.
+  std::map<std::string, llvm::DenseMap<int64_t, Operation *>> ops;
+  auto opFor = [&](const Outcome &o) -> Operation * {
+    auto f = module.lookupSymbol<mlir::func::FuncOp>(o.function);
+    if (!f)
+      return nullptr;
+    if (o.goal < 0)
+      return f;
+    auto inserted = ops.try_emplace(o.function);
+    llvm::DenseMap<int64_t, Operation *> &byGoal = inserted.first->second;
+    if (inserted.second)
+      f.walk([&](Operation *op) {
+        if (auto g = op->getAttrOfType<mlir::IntegerAttr>("pia.goal"))
+          byGoal[g.getInt()] = op;
+      });
+    return byGoal.lookup(o.goal);
+  };
+  for (size_t i = 0; i < outcomes.size(); ++i) {
+    if (items[i].empty())
+      continue;
+    Operation *op = opFor(outcomes[i]);
+    if (!op)
+      continue;
+    std::set<std::string> all = items[i];
+    if (auto old = op->getAttrOfType<mlir::ArrayAttr>("pia.trusted"))
+      for (mlir::Attribute a : old)
+        all.insert(mlir::cast<mlir::StringAttr>(a).str());
+    llvm::SmallVector<mlir::Attribute> list;
+    for (const std::string &t : all)
+      list.push_back(mlir::StringAttr::get(ctx, t));
+    op->setAttr("pia.trusted", mlir::ArrayAttr::get(ctx, list));
+  }
 }
 
 std::string solverVersion() {

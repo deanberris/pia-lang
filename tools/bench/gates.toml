@@ -1,0 +1,46 @@
+# Each benchmark metric's tier and threshold (ADR 0099, sections 1, 2 and 6),
+# read by tools/bench/gate.py and tools/bench/goal.py.
+#
+#   tier = "gate"    a deterministic counter: past `threshold` (a fraction,
+#                    0.10 is +10%) it fails the PR, unless the PR description
+#                    accepts it with a `perf-accept: <id> <why>` line
+#   tier = "trend"   a wall clock: recorded and watched, never fails a PR
+#   tier = "report"  shown in the summary, never fails a PR
+#
+# `total_threshold` gates the sum over every name in the suite that the
+# baseline also has. `min_base` skips names whose baseline value is below it,
+# where noise is larger than any regression.
+
+[proof.cost]
+tier = "gate"
+threshold = 0.10
+total_threshold = 0.02
+
+[proof.goals]
+tier = "report"
+
+[proof.solved]
+tier = "report"
+
+[proof.wall_ms_n]
+tier = "trend"
+min_base = 100
+
+[proof.wall_ms_1]
+tier = "trend"
+min_base = 100
+
+[proof.solve_ms_n]
+tier = "trend"
+
+[proof.encode_ms_n]
+tier = "trend"
+
+# Report only until ADR 0075's wave 1 is ported (Dean, 2026-11-28); then
+# tier = "gate" at +5%.
+[codegen.instructions]
+tier = "report"
+threshold = 0.05
+
+[codegen.wall_s]
+tier = "trend"

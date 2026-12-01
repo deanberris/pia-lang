@@ -1,0 +1,49 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//tools:copts.bzl", "PIA_MLIR_COPTS")
+
+# Compile-time calls (ADR 0097): metaprograms call proved, ordinary
+# functions, compiled for the host and run through ORC. `jit` is the engine
+# the REPL's cells run in too.
+cc_library(
+    name = "jit",
+    srcs = ["Jit.cpp"],
+    hdrs = ["Jit.h"],
+    copts = PIA_MLIR_COPTS,
+    strip_include_prefix = "/src",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//src/codegen",
+        "//src/syntax",
+        "//src/version",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:ExecutionEngine",
+        "@llvm-project//llvm:OrcJIT",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:config",
+        "@llvm-project//mlir:ExecutionEngine",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
+    name = "comptime",
+    srcs = ["Comptime.cpp"],
+    hdrs = ["Comptime.h"],
+    copts = PIA_MLIR_COPTS,
+    strip_include_prefix = "/src",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":jit",
+        "//src/codegen",
+        "//src/dialect",
+        "//src/irgen",
+        "//src/meta",
+        "//src/syntax",
+        "//src/verify",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ExecutionEngine",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+    ],
+)

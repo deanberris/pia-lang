@@ -1,0 +1,8 @@
+(* A metaprogram that takes more than the step budget, for
+   tests/meta/meta_stats.pia: the budget stops it, and --meta-stats still
+   counts the run. *)
+let meta spin (n : int) : int = fold (let (a) (x) => a + x) 0 (range n)
+
+let meta konst (v : int) : item = `( let never : u8 = $v )
+
+konst (spin 2000000)

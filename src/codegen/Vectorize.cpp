@@ -270,6 +270,49 @@ void foldShapes(mlir::scf::ForOp loop) {
 
 } // namespace
 
+void finishVectors(mlir::func::FuncOp func) {
+  mlir::MLIRContext *ctx = func.getContext();
+  // A matmul's accumulator tile is read and written once, around the
+  // loop over its reduction, instead of once an iteration. This is sound
+  // because a buffer the op writes shares no storage with the buffers it
+  // reads (#644).
+  mlir::linalg::hoistRedundantVectorTransfers(func);
+  // An unfused float contraction's tile is a multiply over [rows, lanes,
+  // 1] and a sum over the last, unit, dimension. The sum of one term is
+  // an add, and without the unit dimension the multiply is a row of
+  // lanes, rather than one lane at a time.
+  {
+    mlir::RewritePatternSet tidy(ctx);
+    mlir::vector::MultiDimReductionOp::getCanonicalizationPatterns(tidy, ctx);
+    mlir::vector::populateDropUnitDimWithShapeCastPatterns(tidy);
+    mlir::vector::populateVectorTransferDropUnitDimsPatterns(tidy);
+    mlir::vector::ShapeCastOp::getCanonicalizationPatterns(tidy, ctx);
+    mlir::vector::BroadcastOp::getCanonicalizationPatterns(tidy, ctx);
+    (void)mlir::applyPatternsGreedily(func, std::move(tidy));
+  }
+  // Then the vector ops go down to what ConvertVectorToLLVM takes:
+  // contractions as outer products (a broadcast and a multiply-add a
+  // row), and transfers of more than one dimension as one a row.
+  mlir::RewritePatternSet patterns(ctx);
+  mlir::vector::populateVectorTransferPermutationMapLoweringPatterns(patterns);
+  mlir::vector::populateVectorContractLoweringPatterns(
+      patterns, mlir::vector::VectorContractLowering::OuterProduct);
+  auto parallel = mlir::vector::VectorMultiReductionLowering::InnerParallel;
+  mlir::vector::populateVectorMultiReductionReorderPatterns(patterns, parallel);
+  mlir::vector::populateVectorMultiReductionFlatteningPatterns(patterns,
+                                                               parallel);
+  mlir::vector::populateVectorMultiReductionUnrollingPatterns(patterns,
+                                                              parallel);
+  mlir::vector::populateVectorBroadcastLoweringPatterns(patterns);
+  // A masked remainder's reads and writes take their masks as operands,
+  // which become LLVM's masked loads and stores.
+  mlir::vector::populateVectorMaskLoweringPatternsForSideEffectingOps(patterns);
+  mlir::vector::populateVectorMaskOpLoweringPatterns(patterns);
+  mlir::populateVectorToSCFConversionPatterns(
+      patterns, mlir::VectorTransferToSCFOptions().enableFullUnroll());
+  (void)mlir::applyPatternsGreedily(func, std::move(patterns));
+}
+
 unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
                          unsigned maskedBits) {
   if (vectorBits == 0)
@@ -401,50 +444,8 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
     ++count;
   }
 
-  for (mlir::func::FuncOp func : changed) {
-    // A matmul's accumulator tile is read and written once, around the
-    // loop over its reduction, instead of once an iteration. This is sound
-    // because a buffer the op writes shares no storage with the buffers it
-    // reads (#644).
-    mlir::linalg::hoistRedundantVectorTransfers(func);
-    // An unfused float contraction's tile is a multiply over [rows, lanes,
-    // 1] and a sum over the last, unit, dimension. The sum of one term is
-    // an add, and without the unit dimension the multiply is a row of
-    // lanes, rather than one lane at a time.
-    {
-      mlir::RewritePatternSet tidy(ctx);
-      mlir::vector::MultiDimReductionOp::getCanonicalizationPatterns(tidy, ctx);
-      mlir::vector::populateDropUnitDimWithShapeCastPatterns(tidy);
-      mlir::vector::populateVectorTransferDropUnitDimsPatterns(tidy);
-      mlir::vector::ShapeCastOp::getCanonicalizationPatterns(tidy, ctx);
-      mlir::vector::BroadcastOp::getCanonicalizationPatterns(tidy, ctx);
-      (void)mlir::applyPatternsGreedily(func, std::move(tidy));
-    }
-    // Then the vector ops go down to what ConvertVectorToLLVM takes:
-    // contractions as outer products (a broadcast and a multiply-add a
-    // row), and transfers of more than one dimension as one a row.
-    mlir::RewritePatternSet patterns(ctx);
-    mlir::vector::populateVectorTransferPermutationMapLoweringPatterns(
-        patterns);
-    mlir::vector::populateVectorContractLoweringPatterns(
-        patterns, mlir::vector::VectorContractLowering::OuterProduct);
-    auto parallel = mlir::vector::VectorMultiReductionLowering::InnerParallel;
-    mlir::vector::populateVectorMultiReductionReorderPatterns(patterns,
-                                                              parallel);
-    mlir::vector::populateVectorMultiReductionFlatteningPatterns(patterns,
-                                                                 parallel);
-    mlir::vector::populateVectorMultiReductionUnrollingPatterns(patterns,
-                                                                parallel);
-    mlir::vector::populateVectorBroadcastLoweringPatterns(patterns);
-    // A masked remainder's reads and writes take their masks as operands,
-    // which become LLVM's masked loads and stores.
-    mlir::vector::populateVectorMaskLoweringPatternsForSideEffectingOps(
-        patterns);
-    mlir::vector::populateVectorMaskOpLoweringPatterns(patterns);
-    mlir::populateVectorToSCFConversionPatterns(
-        patterns, mlir::VectorTransferToSCFOptions().enableFullUnroll());
-    (void)mlir::applyPatternsGreedily(func, std::move(patterns));
-  }
+  for (mlir::func::FuncOp func : changed)
+    finishVectors(func);
   return count;
 }
 

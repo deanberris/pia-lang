@@ -1,0 +1,36 @@
+(* piac --meta-stats (ADR 0097, section 7): per metaprogram, the runs it
+   started, the times it was applied, the steps of its own body, the most
+   steps of one of its runs, and its time. Times vary, so only the counts
+   are checked.
+// RUN: piac --meta-stats --dump-expanded %s 2>&1 | FileCheck %s
+// RUN: not piac --meta-stats --dump-expanded %S/Inputs/meta_stats_fuel.pia 2>&1 | FileCheck %s --check-prefix=FUEL
+*)
+
+(* `count` recurses: each level is one call, but its time is counted once,
+   from the outermost. An argument is evaluated before the call, so
+   `count 3` below is a run of its own, before `konst`'s: `count` runs
+   once and is called 12 times, 4 levels (3 down to 0) for each of its
+   three calls, two of them from `twice`. *)
+let meta count (n : int) : int = if n = 0 then 0 else 1 + count (n - 1)
+
+let meta twice (n : int) : int = count n + count n
+
+let meta konst (name : string) (v : int) : item = `( let $name : u8 = $v )
+
+konst "three" (count 3)
+konst "six" (twice 3)
+
+(* CHECK: meta-stats: metaprograms=3 runs=4 steps={{[0-9]+}} max_run_steps={{[0-9]+}} interp_ms={{[0-9.]+}} compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+   CHECK-DAG: meta-stats-meta: count runs=1 calls=12 steps={{[0-9]+}} max_run_steps={{[0-9]+}} ms={{[0-9.]+}} compiled_calls=0
+   CHECK-DAG: meta-stats-meta: twice runs=1 calls=1 steps={{[0-9]+}}
+   CHECK-DAG: meta-stats-meta: konst runs=2 calls=2 steps={{[0-9]+}}
+   CHECK: (LetItem "three"
+   CHECK: (IntLit "3")
+   CHECK: (LetItem "six"
+   CHECK: (IntLit "6")
+
+   A run that runs out of steps is still counted, and its steps show how
+   close it came: all of the budget.
+   FUEL-DAG: meta-stats-meta: spin runs=1 calls={{[0-9]+}} steps={{[0-9]+}} max_run_steps=1000001
+   FUEL-DAG: error: the metaprogram {{.*}} ran out of fuel after 1000000 steps
+*)

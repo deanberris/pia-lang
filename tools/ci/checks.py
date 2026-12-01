@@ -2,14 +2,18 @@
 """Summarises a branch's CI in a few lines: each check, and for a failure,
 the lines of its log that say what failed.
 
-Usage: python3 tools/ci/checks.py [<branch> | <pr number>] [--all] [--log N]
+Usage: python3 tools/ci/checks.py [<branch> | <pr number>] [--all] [--gate] [--log N]
 
 With no argument it reads the current branch. It prints one line per check
 run on the branch's newest commit (pending ones too), then, for each failed
 check, the log lines that name the failure: Bazel's FAILED and `//target
 FAILED in` lines, FileCheck's `error:` and the line after it, proof_bench's
-regressions, and and, when none of those match, the log's last 20 lines. `--log N` keeps up
-to N such lines per check (default 40); `--all` lists the passed checks too.
+regressions, the quality gate's `gate:` lines, and, when none of those
+match, the log's last 20 lines. `--log N` keeps up to N such lines per check
+(default 40); `--all` lists the passed checks too. `--gate` prints the
+quality gate's `gate:` lines (failures, accepted regressions, totals,
+reshuffles) even when it passed, so a PR's Performance line can be copied
+from it (ADR 0099).
 
 It reads GitHub's REST API through `gh api` and needs nothing else, so a
 session can tell in seconds why a push went red without opening the logs.
@@ -31,7 +35,8 @@ PATTERNS = [
     r"^ERROR: ",                        # Bazel build errors
     r"error: ",                         # compilers, FileCheck
     r"^\S+:\d+:\d+: (error|warning): ", # file:line:col diagnostics
-    r"proof_bench: regression",        # the proof-cost gate
+    r"^gate: ",                        # the quality gate (tools/bench/gate.py)
+    r"proof_bench: regression",        # a shard's own report
     r"^::error",                        # workflow annotations
     r"^(skills|docs|codemap|migrate): ", # the pure-Python checks
     r"^[+-](?![+-])",                  # clang-format's diff
@@ -83,8 +88,25 @@ def failure_lines(job_id, limit):
     return unique
 
 
+def gate_lines(runs):
+    """The `gate:` lines of the quality gate's log, which tools/bench/gate.py
+    prints, whatever its result."""
+    for run in runs:
+        if run["name"] == "proof benchmark (Linux)" and run["conclusion"]:
+            try:
+                log = gh(f"repos/{REPO}/actions/jobs/{run['id']}/logs", raw=True)
+            except subprocess.CalledProcessError:
+                return ["(log not available yet)"]
+            lines = [TIMESTAMP.sub("", l).rstrip() for l in log.splitlines()]
+            found = [l for l in lines if l.startswith("gate: ")]
+            return found or ["(the gate did not run: nothing it measures changed)"]
+    return ["(the quality gate has not finished)"]
+
+
 def main():
     args = sys.argv[1:]
+    show_gate = "--gate" in args
+    args = [a for a in args if a != "--gate"]
     show_all = "--all" in args
     limit = 40
     if "--log" in args:
@@ -104,6 +126,10 @@ def main():
             failed.append(run)
         if show_all or state not in ("success", "skipped", "neutral"):
             print(f"  {state:12} {run['name']}")
+    if show_gate:
+        print("\n== quality gate")
+        for line in gate_lines(runs):
+            print("  " + line)
     if not failed:
         passed = sum(r["conclusion"] == "success" for r in runs)
         pending = sum(r["conclusion"] is None for r in runs)
