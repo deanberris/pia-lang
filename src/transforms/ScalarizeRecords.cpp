@@ -783,7 +783,10 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
     auto &[f, ps] = params[k];
     unsigned next = 0;
     llvm::SmallVector<mlir::DictionaryAttr> attrs;
+    // Where each parameter's leaves start, for `pia.apart` below.
+    llvm::SmallVector<unsigned> starts;
     for (size_t i = 0; i < ps.size(); ++i) {
+      starts.push_back(next);
       std::vector<std::string> names;
       leafNames(ps[i].type, ps[i].name, names);
       // The field buffers of a slice of records share one length, which
@@ -850,7 +853,23 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
         ++next;
       }
     }
+    starts.push_back(next);
     f.setAllArgAttrs(attrs);
+    // IRGen's `pia.apart` names parameters: it now names their leaves,
+    // with the new count first. A record IRGen marked holds one buffer,
+    // and codegen marks only the leaves that are buffers.
+    if (auto marks = f->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart")) {
+      llvm::ArrayRef<int64_t> m = marks.asArrayRef();
+      if (m.empty() || m[0] != int64_t(ps.size())) {
+        f->removeAttr("pia.apart");
+        continue;
+      }
+      llvm::SmallVector<int64_t> leaves{int64_t(next)};
+      for (int64_t i : m.drop_front())
+        for (unsigned l = starts[i]; l < starts[i + 1]; ++l)
+          leaves.push_back(l);
+      f->setAttr("pia.apart", mlir::DenseI64ArrayAttr::get(ctx, leaves));
+    }
   }
   for (auto &[f, ts] : declArgs) {
     llvm::SmallVector<bool> spec;

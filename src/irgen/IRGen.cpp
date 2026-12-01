@@ -94,6 +94,9 @@ struct Binding {
   // the result of a call whose result type is `borrowed(m) ...`, or a part
   // of one.
   std::vector<std::shared_ptr<Binding>> lenders;
+  // The locals and parameters whose buffers its value holds as a copy,
+  // such as `x` for `{ data = x }`: not a borrow, but not apart (#677).
+  std::vector<std::shared_ptr<Binding>> holds;
   // A buffer borrowed with a result type that lets it be written,
   // `borrowed(m) out mutable [u8]`.
   bool writable = false;
@@ -5957,40 +5960,77 @@ class Gen {
   // proves apart from the buffers the callee may write
   // (checkDisjointArguments), so codegen may say `noalias`. Only where every
   // call goes through that check and nothing else reaches the buffers during
-  // the call: no parameter is a function, a box or a record, which could write
-  // a buffer or hold two views of one, the function is never called through a
-  // reference, and its signature relates no two parameters.
+  // the call: no parameter is a function or a box, which could write a
+  // buffer, no record holds two buffers, which could be two views of one,
+  // the function is never called through a reference, and its signature
+  // relates no two parameters. A record's index is its own;
+  // ScalarizeRecords moves the list to its leaves.
   void markApart(mlir::func::FuncOp fn, const sema::FuncSig &sig) {
     if (references_.count(sig.name) ||
         fn.getNumArguments() != sig.params.size())
       return;
-    // Codegen erases spec parameters, which would move the indices.
+    // Codegen erases spec parameters, which would move the indices. A
+    // range parameter makes a collective, whose gathered buffers every
+    // iteration shares.
     for (const sema::Param &p : sig.params)
-      if (p.spec)
+      if (p.spec || p.type == types_.rangeType())
         return;
+    // A record's buffer must be one the overlap check looks at.
     for (const sema::Param &p : sig.params)
       if (!p.type ||
-          (!mlir::isa<ArrayType, SliceType>(p.type) &&
-           !mlir::isa<IntType, mlir::FloatType>(p.type) && !isBool(p.type)))
+          (!mlir::isa<ArrayType, SliceType>(p.type) && !isScalar(p.type) &&
+           (buffersOfPlainRecord(p.type) > 1 ||
+            (buffersOfPlainRecord(p.type) == 1 && !holdsBuffer(p.type)))))
         return;
     // The number of parameters first, so that codegen can tell the
     // indices still mean what they meant here.
     llvm::SmallVector<int64_t> marked{int64_t(sig.params.size())};
     for (size_t i = 0; i < sig.params.size(); ++i) {
       // A buffer of scalars: one of slices holds addresses of storage
-      // that its own `noalias` would not cover (ADR 0048).
-      Type e = elementType(sig.params[i].type);
-      if (!mlir::isa<SliceType, ArrayType>(sig.params[i].type) || !e ||
-          !(mlir::isa<IntType, mlir::FloatType>(e) || isBool(e)))
+      // that its own `noalias` would not cover (ADR 0048). Or a record
+      // holding one, which the overlap check sees as one buffer.
+      Type t = sig.params[i].type, e = elementType(t);
+      bool buffer = mlir::isa<SliceType, ArrayType>(t) && e && isScalar(e);
+      if (!buffer && buffersOfPlainRecord(t) != 1)
         continue;
       bool alone = true;
       for (size_t j = 0; j < sig.params.size(); ++j)
-        alone &= j == i || !related(sig.params[i], sig.params[j]);
+        alone &= j == i || !(lent(sig.params[i], sig.params[j]) ||
+                             shareRegion(sig.params[i], sig.params[j]));
       if (alone)
         marked.push_back(int64_t(i));
     }
     if (marked.size() > 1)
       fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+  }
+
+  bool isScalar(Type t) {
+    return mlir::isa<IntType, mlir::FloatType>(t) || isBool(t);
+  }
+
+  // How many buffers a record of scalars and slices of scalars holds, or
+  // 2 for anything else: a spec field, which codegen erases, would move
+  // the indices of the leaves after it, and an array field or a buffer of
+  // records lowers to buffers the overlap check does not tell apart.
+  unsigned buffersOfPlainRecord(Type t) {
+    auto r = mlir::dyn_cast<RecordType>(t);
+    if (!r)
+      return 2;
+    unsigned n = 0;
+    for (auto [i, f] : llvm::enumerate(r.getFieldTypes())) {
+      if (r.isSpecField(i))
+        return 2;
+      if (isScalar(f))
+        continue;
+      if (mlir::isa<RecordType>(f))
+        n += buffersOfPlainRecord(f);
+      else if (Type e = elementType(f);
+               mlir::isa<SliceType>(f) && e && isScalar(e))
+        ++n;
+      else
+        return 2;
+    }
+    return std::min(n, 2u);
   }
 
   // Whether the callee may write through parameter `p`: `out`, `inout` or
@@ -6005,11 +6045,38 @@ class Gen {
     return t && (mlir::isa<ArrayType, SliceType>(t) || mayBorrow(t));
   }
 
+  // The local or parameter an argument names, through fields and
+  // indexing; null for anything else.
+  BindingPtr rootOf(const Node &a) {
+    const Node *r = &a;
+    while ((r->kind == NodeKind::Field || r->kind == NodeKind::Index) &&
+           !r->kids.empty())
+      r = r->kids[0].get();
+    if (r->kind == NodeKind::Name && r->flags.empty())
+      return lookup(r->text);
+    return nullptr;
+  }
+
+  // The locals and parameters whose storage a value holds without
+  // borrowing it: the name it reads, and what that local holds, or what
+  // a record it builds holds (#677).
+  std::vector<BindingPtr> heldBy(const Node &a) {
+    if (auto it = held_.find(&a); it != held_.end())
+      return it->second;
+    std::vector<BindingPtr> out;
+    if (BindingPtr b = rootOf(a)) {
+      addLenders(out, {b});
+      addLenders(out, b->holds);
+    }
+    return out;
+  }
+
   // The locals and parameters an argument's storage may belong to: its
-  // root name, through fields and indexing, and what any part of it
-  // borrows from. Empty for a fresh value.
+  // root name, through fields and indexing, what any part of it borrows
+  // from, and what it holds. Empty for a fresh value.
   std::vector<BindingPtr> storageOf(const Node &a) {
     std::vector<BindingPtr> out = lendersOf(a);
+    addLenders(out, heldBy(a));
     const Node *r = &a;
     while ((r->kind == NodeKind::Field || r->kind == NodeKind::Index) &&
            !r->kids.empty()) {
@@ -6069,13 +6136,18 @@ class Gen {
            sameStorage(fa->getOperand(0), fb->getOperand(0));
   }
 
-  // Whether the callee's signature says two of its parameters may share
-  // storage, so that its proof already allows for it: one is borrowed
-  // from the other (`borrowed(m)`), or their types name a region in
-  // common (ADR 0042).
-  static bool related(const sema::Param &p, const sema::Param &q) {
-    if (p.lender == q.name || q.lender == p.name)
-      return true;
+  // Whether the callee's signature says one of two parameters is borrowed
+  // from the other (`borrowed(m)`), so that its proof already allows for
+  // them to share storage.
+  static bool lent(const sema::Param &p, const sema::Param &q) {
+    return p.lender == q.name || q.lender == p.name;
+  }
+
+  // Whether two parameters' types name a region in common (ADR 0042). That
+  // is an allocator in common: an allocator and what it lent share
+  // storage, which the callee's types allow for, but two buffers it lent
+  // are apart, and two views of one buffer still need the goal (#677).
+  static bool shareRegion(const sema::Param &p, const sema::Param &q) {
     return llvm::any_of(p.regions, [&](const std::string &r) {
       return llvm::is_contained(q.regions, r);
     });
@@ -6106,7 +6178,7 @@ class Gen {
         continue;
       for (size_t j = 0; j < args.size(); ++j) {
         if (j == i || !holdsBuffer(operands[j].getType()) ||
-            related(sig.params[i], sig.params[j]))
+            lent(sig.params[i], sig.params[j]))
           continue;
         // Each pair once, when both may be written.
         if (j < i && mayWriteThrough(sig.params[j]))
@@ -6123,6 +6195,15 @@ class Gen {
                 return !x->region && llvm::is_contained(b, x);
               }))
             continue;
+          // One lives in the storage of the other, as a vector does in its
+          // allocator's, which the callee's types allow for; but not one
+          // object passed twice, nor two that borrow one buffer.
+          if (shareRegion(sig.params[i], sig.params[j])) {
+            BindingPtr x = rootOf(*args[i]), y = rootOf(*args[j]);
+            if (x && y && x != y &&
+                (llvm::is_contained(b, x) || llvm::is_contained(a, y)))
+              continue;
+          }
           fail(*args[j], what + " may share storage, and '" +
                              sig.params[i].name +
                              "' may be written: pass views of one buffer "
@@ -13312,6 +13393,21 @@ class Gen {
   // A copied value, such as an integer read from a borrowed slice, borrows
   // nothing.
   void noteLenders(const Node &n, const TV &r) {
+    // A record built with a field that holds a buffer holds the storage
+    // that field names, so that `{ data = x }` and `x`, or two such
+    // records, are not apart (#677). Storage, not a borrow: the record
+    // may outlive a local it was built from, as a copy.
+    if (!contract_ && !ghost_ && n.kind == NodeKind::RecordLit)
+      if (auto rt = mlir::dyn_cast<RecordType>(r.type)) {
+        std::vector<BindingPtr> held;
+        for (const syntax::NodePtr &f : n.kids) {
+          std::optional<unsigned> i = rt.fieldIndex(f->text);
+          if (!f->kids.empty() && i && holdsBuffer(rt.getFieldTypes()[*i]))
+            addLenders(held, heldBy(*f->kids[0]));
+        }
+        if (!held.empty())
+          held_[&n] = std::move(held);
+      }
     // An element of a writable buffer that owns its slices, such as a box,
     // may be written through (ADR 0048): ownership keeps the elements'
     // slices apart.
@@ -16769,6 +16865,8 @@ class Gen {
       if (valueNode.kind != NodeKind::Name)
         b->arrowType = types_.bareArrow(ft);
     b->lenders = lendersOf(valueNode);
+    if (holdsBuffer(v->type))
+      b->holds = heldBy(valueNode);
     b->writable = writable(valueNode);
     b->closure = valueNode.kind == NodeKind::Lambda;
     // A closure that writes a capture is threaded through its calls.
@@ -16903,6 +17001,8 @@ class Gen {
   unsigned loopDepth_ = 0;
   // What each expression generated so far is borrowed from (#70).
   std::map<const Node *, std::vector<BindingPtr>> lent_;
+  // What a record literal holds without borrowing it (#677): heldBy.
+  std::map<const Node *, std::vector<BindingPtr>> held_;
   std::map<std::string, BindingPtr> regionBindings_;  // per function
   std::set<const void *> lentTypes_;  // the types borrowed results borrow
   std::set<const Node *> writable_;    // borrowed buffers that may be written

@@ -81,7 +81,7 @@ LLVM recognises the widen-clamp-truncate pattern, so `add_px` on `u8` with `@ove
 
 ### Vectorisation
 
-Pia relies on LLVM's loop vectoriser (ADR 0013) and gives it loops with nothing in the way: the proof has already removed every bounds and overflow check, so a proved loop body is plain arithmetic on loads and stores, and a buffer a function may write shares no storage with any other buffer argument, which every call proves (#644). Codegen marks each such parameter of scalars `noalias`, so LLVM vectorises the loop with no run-time check that the buffers overlap (`tests/codegen/noalias.pia`). An elementwise loop therefore vectorises as written and stays strict IEEE, because each element is still rounded once: clamp-and-scale in `tests/codegen/vectorise.pia` becomes `fcmgt.4s`, `bsl.16b` and `fmul.4s` on an M1 and `vminps` and `vmulps` on `ymm` registers on x86-64-v3, and its `u8` version `umin.16b` and `vpminub`. `vectorise_test.c` checks both against C bit for bit at lengths around every vector width. A float reduction, such as a dot product, is the exception: its sum must be reordered to use lanes, which strict IEEE forbids, so it vectorises only under `@fp(reassoc)` (`tests/codegen/fp_licence.pia`, above).
+Pia relies on LLVM's loop vectoriser (ADR 0013) and gives it loops with nothing in the way: the proof has already removed every bounds and overflow check, so a proved loop body is plain arithmetic on loads and stores, and a buffer a function may write shares no storage with any other buffer argument, which every call proves (#644). Codegen marks each such parameter of scalars `noalias`, and the buffer of a record that holds exactly one, so LLVM vectorises the loop with no run-time check that the buffers overlap (`tests/codegen/noalias.pia`, `tests/codegen/noalias_records.pia`). An elementwise loop therefore vectorises as written and stays strict IEEE, because each element is still rounded once: clamp-and-scale in `tests/codegen/vectorise.pia` becomes `fcmgt.4s`, `bsl.16b` and `fmul.4s` on an M1 and `vminps` and `vmulps` on `ymm` registers on x86-64-v3, and its `u8` version `umin.16b` and `vpminub`. `vectorise_test.c` checks both against C bit for bit at lengths around every vector width. A float reduction, such as a dot product, is the exception: its sum must be reordered to use lanes, which strict IEEE forbids, so it vectorises only under `@fp(reassoc)` (`tests/codegen/fp_licence.pia`, above).
 
 A lowering's `linalg` ops are vectorised earlier, in MLIR, at the target's width, so LLVM gets vector code for them instead of loops to rebuild it from ([Lowerings written in Pia](#lowerings-written-in-pia)).
 
@@ -285,6 +285,24 @@ let addv (a : [i32; 16]) (b : [i32; 16]) (c : inout mutable [i32; 16]) : unit @o
 - **Errors.** Outside a `@trusted` file, a lowering with an op piac has no meaning for (`memref.copy`, `math.sqrt`, any float op yet), or of a function with no `ensures`, is an error at the attribute, and a refinement goal that fails is a failed goal. Functions of a literate file, overloads and functions in nested modules are not restated yet, and records with `@lower` are views of a field rather than whole buffers, so their lowerings have no meaning yet and stay trusted in a `@trusted` file.
 
 tests/codegen/lower_proved.pia proves a matmul and an elementwise add this way, with bodies proved too and no `@trusted`, and checks that the certificate lists nothing; tests/irgen/lower_untrusted.pia holds the errors.
+
+## Debug info
+
+`piac -g` writes DWARF debug info, so gdb and lldb can stop at a line of a Pia file and step through it (#658). Today that is line tables:
+
+- The object has one compile unit for the Pia file, with producer `piac`. DWARF has no language code for Pia, so the unit says C, which both debuggers print values in without a plugin.
+- Each function has a subprogram with its Pia name, such as `total`. A function with a C entry point has two: the entry point, whose symbol is the source name, and the body it calls, whose symbol is the link symbol (`__pia$Lines$total` in a module) and whose name is `total`, with the symbol as its linkage name. `break total` stops in the entry point, and a backtrace shows the body by its symbol. A breakpoint on a line, `break lines.pia:36`, is the usual way in.
+- Every instruction carries the line and column IRGen gave the Pia expression it came from. Lowering keeps those locations, and an op a lowering spliced in (`@lower`) takes the location of the function it replaced. A call left with none gets line 0, which debuggers treat as compiler-generated.
+- On macOS the object has DWARF 4, which Apple's `dsymutil` and lldb expect, and on Linux DWARF 5. Run `dsymutil` on a macOS program to get its `.dSYM`.
+- `piac --link` keeps each module's debug info, since it comes in that module's bitcode.
+
+```sh
+piac --emit=obj -g -O0 -o lines.o lines.pia
+cc -g -o lines main.c lines.o
+gdb -ex 'break lines.pia:36' -ex run ./lines
+```
+
+Debug info is added after MLIR's passes, so it cannot change what they do. `-O0` keeps every line as written; at `-O3` lines move with the code, as in C. Variables and Pia's types come next (#658, steps 2 and 3), then `-g` from Bazel under `-c dbg` and a check that `-g` leaves the code of an `-O3` object unchanged (step 4). tests/debug/lines.pia checks the debug info in the LLVM IR, and `tests/debug/debugger_test.sh`, which CI runs on Linux with gdb and on macOS with lldb, stops at a line of it and steps into the function that line calls.
 
 ## Tests
 
