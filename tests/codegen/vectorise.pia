@@ -1,22 +1,22 @@
 (* Milestone M10 (ADR 0013): loops that need no licence vectorise as they
-   are, because the proof has already removed what would stop LLVM's
+   are, because the proof has already removed what would stop a
    vectoriser (bounds checks, overflow checks) and slices do not alias
-   (ADR 0042). Clamp-and-scale is elementwise, so it is strict IEEE and
-   vectorised at once, and vectorise_test.c checks it against C bit for
+   (ADR 0042). Clamp-and-scale is elementwise, so it is strict IEEE, and
+   it is raised to a linalg map and vectorised in MLIR (#676), and vectorise_test.c checks it against C bit for
    bit. A reduction needs ADR 0012's licence (fp_licence.pia).
 // RUN: piac --emit=asm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
 // RUN: piac --emit=asm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
 *)
 
-(* NEON-LABEL: {{^}}_clamp_scale:
+(* NEON-LABEL: {{^}}___pia$Vectorise$clamp_scale:
    NEON: fmul.4s
-   NEON-LABEL: {{^}}_clamp_scale_u8:
+   NEON-LABEL: {{^}}___pia$Vectorise$clamp_scale_u8:
    NEON: umin.16b
 
-   AVX-LABEL: {{^}}clamp_scale:
+   AVX-LABEL: {{^}}__pia$Vectorise$clamp_scale:
    AVX: vminps {{.*}}%ymm
    AVX: vmulps {{.*}}%ymm
-   AVX-LABEL: {{^}}clamp_scale_u8:
+   AVX-LABEL: {{^}}__pia$Vectorise$clamp_scale_u8:
    AVX: vpminub
 *)
 module Vectorise : Kernels
