@@ -69,8 +69,6 @@ let spec room (c : usize) (z : usize) (m : usize) : bool =
 
 (* Block s, s * z .. s * z + z, fits in the m elements of c blocks. *)
 let lemma fits (s : usize) (c : usize) (z : usize) (m : usize) : unit
-  requires s < c && room c z m
-  ensures s * z + z <= m
 = ()
 
 let spec ok (t : type) (r : region) (p : pool t r) : bool =

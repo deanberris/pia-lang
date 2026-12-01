@@ -1,0 +1,52 @@
+(* Importers of Pia.Mem.Slab prove their own instances from its
+   interface (ADR 0043). A sparse group's growth (ADR 0092, #664): a
+   group of 3 entries holds a block of 4 slots; a fifth entry takes a
+   block of 8, copies the entries over, and gives the old block back.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Pool.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Slab.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Pool.Pools
+import Pia.Mem.Slab.Slabs
+
+let put3 (xs : inout mutable [u64]) : unit
+  requires len xs >= 3
+  ensures len xs = old (len xs) && xs.[0] = 10 && xs.[1] = 20 && xs.[2] = 30
+= xs.[0] <- 10; xs.[1] <- 20; xs.[2] <- 30
+
+(* The first n entries of src, into dst. *)
+let copy (dst : inout mutable [u64]) (src : borrowed [u64]) (n : usize) : unit
+  requires n <= len src && n <= len dst
+  ensures len dst = old (len dst)
+  ensures forall (i in 0 .. n). dst.[i] = src.[i]
+= for i in 0 .. n
+    invariant len dst = old (len dst)
+    invariant forall (j in 0 .. i). dst.[j] = src.[j]
+  do dst.[i] <- src.[i] done
+
+let grows (m : borrowed mutable [u64]) (bits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (pos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) : result u64 Pia.Mem.Alloc.oom
+  requires len m = 128 && len bits = 2 && len cls = 2 && len pos = 2 && len lst = 16 && len tops = 7 && len cnt = 7
+= let p : mutable Pia.Mem.Slab.slab u64 = { mem = m; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = 2; used = 0; id = 3 } in
+  Pia.Mem.Slab.reset p;
+  let g : mutable Pia.Mem.Pool.lease u64 = Pia.Mem.Slab.take p 3? in
+  assert len g.slot >= 3;
+  put3 g.slot;
+  match Pia.Mem.Slab.take p 5 with
+  | Err e -> (Pia.Mem.Slab.give p g; Err e)
+  | Ok hh ->
+    let h : mutable Pia.Mem.Pool.lease u64 = hh in
+    assert len h.slot >= 5;
+    Pia.Mem.Slab.apart p g.i h.i;
+    copy h.slot g.slot 3;
+    Pia.Mem.Slab.give p g;
+    let x = h.slot.[2] in
+    assert x = 30;
+    Pia.Mem.Slab.give p h;
+    Ok x
+
+(*
+// CHECK-NOT: failed
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+*)

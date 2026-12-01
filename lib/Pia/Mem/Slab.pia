@@ -1,0 +1,484 @@
+(* Pia.Mem.Slab: a freeing allocator of blocks of 1 to 64 slots by size
+   class (ADR 0100): what a sparse hash group needs, to grow by giving its
+   block back for one of the next class.
+
+   - Memory is n spans of 64 slots. A span gets a class c the first time
+     that class needs room, and then holds 64 >> c blocks of 2^c slots,
+     with a u64 mask of its free blocks.
+   - Class c's list is lst.[k * 8 + c] for k < cnt.[c]: those below
+     tops.[c] are spans with a free block, the rest are full, and pos.[s]
+     is span s's place, so a span moves between the parts by a swap and no
+     list can overflow. Metadata is about 45 bytes a span.
+   - `take p k` rounds k up to a power of two and hands out a lease of
+     that many slots, from the top span with a free block (its lowest free
+     block, by ctz) or a new span; `give` sets the block's bit back. Both
+     are O(1), and say what they do to `live`, so users reason with `live`.
+   - A block i packs its span (i >> 9), its place in the span
+     ((i >> 3) & 63) and its class (i & 7). It covers base i .. base i +
+     size i of mem, and `apart` proves two live blocks' slots disjoint.
+
+   Memory comes from the caller, from any region. Nothing here calls
+   malloc. Spans never change class, and the slab does not grow: a slab
+   over mapped pages that does is ADR 0100's step 4. *)
+module Pia.Mem.Slab : Slabs
+
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Pool.Pools
+
+interface Slabs = sig
+  let slab = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; bits : borrowed(r) mutable [u64]; cls : borrowed(r) mutable [u8]; pos : borrowed(r) mutable [u32]; lst : borrowed(r) mutable [u32]; tops : borrowed(r) mutable [u32]; cnt : borrowed(r) mutable [u32]; n : usize; used : usize; id : int }
+  let spec full : (c : u8) -> u64
+  let spec shape : (t : type) -> (r : region) -> (p : slab t r) -> bool
+  let spec listed : (t : type) -> (r : region) -> (p : slab t r) -> bool
+  let spec placed_in : (t : type) -> (r : region) -> (p : slab t r) -> bool
+  let spec masks : (t : type) -> (r : region) -> (p : slab t r) -> bool
+  let spec ok : (t : type) -> (r : region) -> (p : slab t r) -> bool
+  let spec span : (i : u32) -> u32
+  let spec blk : (i : u32) -> u32
+  let spec cl : (i : u32) -> u32
+  let spec has : (b : u64) -> (j : u32) -> bool
+  let spec live : (t : type) -> (r : region) -> (p : slab t r) -> (i : u32) -> bool
+  let spec size : (i : u32) -> int{1..128}
+  let spec csize : (c : u32) -> usize
+  let spec base : (i : u32) -> usize
+  let mask : (c : int{0..6}) -> u64
+    ensures result = full c
+  let class_of : (k : int{1..64}) -> int{0..6}
+    ensures csize result >= k && csize result < 2 * k
+  let lemma full_bits : (c : u8) -> unit
+    requires c < 7
+    ensures full c <> 0 && forall (j : u32). j < (64 >> c) ==> has (full c) j
+  let lemma set_bit : (c : u8) -> (b : u64) -> (j : u32) -> unit
+    requires c < 7 && j < (64 >> c) && (b & ~(full c)) = 0
+    ensures ((b | (1u64 << j)) & ~(full c)) = 0 && (b | (1u64 << j)) <> 0
+    ensures forall (k : u32). has (b | (1u64 << j)) k = (has b k || k = j)
+  let lemma low_bit : (b : u64) -> (c : u8) -> unit
+    requires c < 7 && b <> 0 && (b & ~(full c)) = 0
+    ensures ctz b < (64 >> c) && has b (ctz b)
+    ensures forall (j : u32). has (b & (b - 1)) j = (has b j && j <> ctz b)
+  let lemma pieces : (i : u32) -> unit
+    ensures forall (x : u32). x <> i ==> (span x <> span i || blk x <> blk i || cl x <> cl i)
+  let lemma unpack : (i : u32) -> (s : u32) -> (j : u32) -> (c : u32) -> unit
+    requires s < 8388608 && j < 64 && c < 8 && i = ((s << 9) | (j << 3) | c)
+    ensures span i = s && blk i = j && cl i = c
+  let lemma span_ok : (t : type) -> (r : region) -> (p : slab t r) -> (s : usize) -> unit
+    requires ok p && s < p.used
+    ensures p.cls.[s] < 7 && (p.bits.[s] & ~(full p.cls.[s])) = 0
+  let lemma at_top : (t : type) -> (r : region) -> (p : slab t r) -> (c : u8) -> unit
+    requires ok p && c < 7 && p.tops.[c] > 0
+    ensures p.lst.[(p.tops.[c] - 1) * 8 + c] < p.used && p.cls.[p.lst.[(p.tops.[c] - 1) * 8 + c]] = c
+            && p.bits.[p.lst.[(p.tops.[c] - 1) * 8 + c]] <> 0
+            && p.pos.[p.lst.[(p.tops.[c] - 1) * 8 + c]] = (p.tops.[c] - 1) * 8 + c
+  let refill : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (s : usize) -> (nb : u64) -> unit
+    requires ok p && s < p.used && nb <> 0 && (nb & ~(full p.cls.[s])) = 0
+    ensures shape p && p.n = old p.n && p.id = old p.id && p.used = old p.used && p.bits.[s] = nb
+    ensures listed p
+    ensures placed_in p
+    ensures masks p
+    ensures forall (y in 0 .. p.used). p.cls.[y] = old p.cls.[y] && (y = s || p.bits.[y] = old p.bits.[y])
+  let assign : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> unit
+    requires ok p && p.used < p.n
+    ensures shape p && p.n = old p.n && p.id = old p.id && p.used = old p.used + 1
+    ensures listed p
+    ensures placed_in p
+    ensures masks p
+    ensures p.cls.[old p.used] = c && p.bits.[old p.used] = 0
+    ensures forall (y in 0 .. old p.used). p.cls.[y] = old p.cls.[y] && p.bits.[y] = old p.bits.[y]
+  let clear : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> (s : usize) -> unit
+    requires ok p && p.tops.[c] > 0 && s = p.lst.[(p.tops.[c] - 1) * 8 + c]
+    requires s < p.used && p.cls.[s] = c && p.bits.[s] <> 0 && p.pos.[s] = (p.tops.[c] - 1) * 8 + c
+    ensures shape p && p.n = old p.n && p.id = old p.id && p.used = old p.used
+    ensures listed p
+    ensures placed_in p
+    ensures masks p
+    ensures p.bits.[s] = old (p.bits.[s] & (p.bits.[s] - 1))
+    ensures forall (y in 0 .. p.used). p.cls.[y] = old p.cls.[y] && (y = s || p.bits.[y] = old p.bits.[y])
+  let grow : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> unit
+    requires ok p
+    ensures ok p && p.n = old p.n && p.id = old p.id
+    ensures forall (x : u32). live p x = live (old p) x
+  let pick : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> u32
+    requires ok p && p.tops.[c] > 0
+    ensures ok p && p.n = old p.n && p.id = old p.id
+    ensures result & 7 = c && live p result && live (old p) result = false
+    ensures forall (x : u32). x <> result ==> live p x = live (old p) x
+  let lemma fit : (j : u32) -> (c : u32) -> unit
+    requires c < 7 && j < (64 >> c)
+    ensures j * csize c + csize c <= 64
+  let lemma placed : (t : type) -> (r : region) -> (p : slab t r) -> (i : u32) -> unit
+    requires ok p && live p i
+    ensures (i >> 9) * 64 <= base i && base i + size i <= (i >> 9) * 64 + 64
+    ensures base i + size i <= len p.mem
+  let bsize : (i : u32) -> int{1..128}
+    ensures result = size i
+  let offset : (i : u32) -> (z : int{1..128}) -> usize
+    requires z = size i
+    ensures result = base i
+  let take : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (k : int{1..64}) -> result (Pia.Mem.Pool.lease t r) Pia.Mem.Alloc.oom
+    requires ok p
+    ensures ok p && p.n = old p.n && p.id = old p.id
+    ensures (match result with | Ok b -> b.owner = p.id && len b.slot = size b.i && len b.slot >= k | Err _ -> true)
+    ensures (match result with | Ok b -> live p b.i && live (old p) b.i = false | Err _ -> true)
+    ensures (match result with
+             | Ok b -> forall (x : u32). x <> b.i ==> live p x = live (old p) x
+             | Err _ -> forall (x : u32). live p x = live (old p) x)
+  let lemma order : (a : u32) -> (b : u32) -> (z : int{1..128}) -> unit
+    requires a < b && b <= 64
+    ensures a * z + z <= b * z
+  let lemma step : (a : u32) -> (b : u32) -> unit
+    requires (a >> 9) = (b >> 9) && (a & 7) = (b & 7) && (a & 7) < 7 && ((a >> 3) & 63) < ((b >> 3) & 63)
+    requires ((b >> 3) & 63) < (64 >> (b & 7))
+    ensures base a + size a <= base b
+  let lemma apart : (t : type) -> (r : region) -> (p : slab t r) -> (a : u32) -> (b : u32) -> unit
+    requires ok p && live p a && live p b && a <> b
+    ensures base a + size a <= base b || base b + size b <= base a
+  let lemma split : (i : u32) -> unit
+    ensures span i = i >> 9 && blk i = (i >> 3) & 63 && cl i = i & 7
+  let give : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (b : moved Pia.Mem.Pool.lease t r) -> unit
+    requires ok p && b.owner = p.id && live p b.i
+    ensures ok p && p.n = old p.n && p.id = old p.id
+    ensures live p b.i = false
+    ensures forall (x : u32). x <> b.i ==> live p x = live (old p) x
+  let lemma empty : (t : type) -> (r : region) -> (p : slab t r) -> unit
+    requires shape p && p.used = 0
+    ensures ok p
+  let reset : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> unit
+    requires p.n <= 8388608 && len p.bits = p.n && len p.cls = p.n && len p.pos = p.n && len p.tops = 7 && len p.cnt = 7
+    requires (if p.n <= 8388608 then p.n * 64 <= len p.mem && len p.lst = p.n * 8 else false)
+    ensures ok p && p.n = old p.n && p.id = old p.id
+    ensures forall (x : u32). live p x = false
+end
+
+
+(* Spans of 64 slots; span s holds blocks of 2^c slots for its class c.
+   Class c's list is lst.[k * 8 + c] for k < cnt.[c]: positions below
+   tops.[c] hold spans with a free block, the rest are full. pos.[s] is the
+   index k * 8 + c of span s in lst, so a list index is linear in k. *)
+let slab = let (t : type) (r : region) => type {
+  mem : borrowed(r) mutable [t]; bits : borrowed(r) mutable [u64]; cls : borrowed(r) mutable [u8];
+  pos : borrowed(r) mutable [u32]; lst : borrowed(r) mutable [u32];
+  tops : borrowed(r) mutable [u32]; cnt : borrowed(r) mutable [u32];
+  n : usize; used : usize; id : int }
+
+(* The mask of the 64 >> c blocks of a span of class c. *)
+let spec full (c : u8) : u64 = if c < 7 then 18446744073709551615 >> (64 - (64 >> c)) else 0
+
+(* The sizes; every goal sees these. *)
+let spec shape (t : type) (r : region) (p : slab t r) : bool =
+  p.n <= 8388608 && p.used <= p.n
+  && (if p.n <= 8388608 then p.n * 64 <= len p.mem && len p.lst = p.n * 8 else false)
+  && len p.bits = p.n && len p.cls = p.n && len p.pos = p.n && len p.tops = 7 && len p.cnt = 7
+  && (forall (c in 0 .. 7). p.tops.[c] <= p.cnt.[c] && p.cnt.[c] <= p.used)
+
+(* The lists and the spans agree, in three opaque pieces revealed only
+   where the lists change. Every listed span is in use, at its place. *)
+let spec listed (t : type) (r : region) (p : slab t r) : bool @opaque =
+  shape p
+  && (forall (q in 0 .. len p.lst). ((q & 7) < 7 && (q >> 3) < p.cnt.[q & 7]) ==>
+        (p.lst.[q] < p.used && p.pos.[p.lst.[q]] = q))
+
+(* Every span in use is listed in its class's list. *)
+let spec placed_in (t : type) (r : region) (p : slab t r) : bool @opaque =
+  shape p
+  && (forall (s in 0 .. p.used). p.cls.[s] < 7 && (p.pos.[s] & 7) = p.cls.[s]
+        && (p.pos.[s] >> 3) < p.cnt.[p.cls.[s]] && p.pos.[s] < len p.lst && p.lst.[p.pos.[s]] = s)
+
+(* A span's free mask is within its class, and nonzero exactly in the
+   free part of the list. *)
+let spec masks (t : type) (r : region) (p : slab t r) : bool @opaque =
+  shape p
+  && (forall (s in 0 .. p.used). p.cls.[s] < 7 && (p.bits.[s] & ~(full p.cls.[s])) = 0
+        && ((p.pos.[s] >> 3) < p.tops.[p.cls.[s]]) = (p.bits.[s] <> 0))
+
+let spec ok (t : type) (r : region) (p : slab t r) : bool = shape p && listed p && placed_in p && masks p
+
+(* Block i: span i >> 9, block (i >> 3) & 63 in it, class i & 7. The
+   pieces and the bit test are opaque, so a goal about which blocks are
+   live is mostly equalities; lemmas below say what they are. *)
+let spec span (i : u32) : u32 @opaque = i >> 9
+let spec blk (i : u32) : u32 @opaque = (i >> 3) & 63
+let spec cl (i : u32) : u32 @opaque = i & 7
+let spec has (b : u64) (j : u32) : bool @opaque = if j < 64 then ((b >> j) & 1) = 1 else false
+
+let spec live (t : type) (r : region) (p : slab t r) (i : u32) : bool @opaque =
+  let s = span i in
+  if s < p.used && s < len p.cls && s < len p.bits then
+    if cl i < 7 then p.cls.[s] = cl i && blk i < (64 >> cl i) && has p.bits.[s] (blk i) = false else false
+  else false
+
+let spec size (i : u32) : int{1..128} = let one : int{1..128} = 1 in one << (i & 7)
+let spec csize (c : u32) : usize = if c < 8 then 1 << c else 0
+let spec base (i : u32) : usize @opaque = (i >> 9) * 64 + ((i >> 3) & 63) * size i
+
+let mask (c : int{0..6}) : u64
+= let w : u64 = 18446744073709551615 in let c8 : u8 = c in let sixty4 : u8 = 64 in w >> (sixty4 - (sixty4 >> c8))
+
+(* The smallest class that holds k slots. *)
+let class_of (k : int{1..64}) : int{0..6}
+= if k <= 1 then 0 else if k <= 2 then 1 else if k <= 4 then 2 else if k <= 8 then 3
+  else if k <= 16 then 4 else if k <= 32 then 5 else 6
+
+(* Every block of a class-c span is in its full mask. *)
+let lemma full_bits (c : u8) : unit
+  with has
+= ()
+
+(* Setting the bit of block j keeps a mask within the class. *)
+let lemma set_bit (c : u8) (b : u64) (j : u32) : unit
+  with has
+= ()
+
+(* The lowest free block of a mask within class c, and clearing it. *)
+let lemma low_bit (b : u64) (c : u8) : unit
+  with has
+= ()
+
+(* An id is its three pieces. *)
+let lemma pieces (i : u32) : unit
+  with span, blk, cl
+= ()
+
+let lemma unpack (i : u32) (s : u32) (j : u32) (c : u32) : unit
+  with span, blk, cl
+= ()
+
+let lemma span_ok (t : type) (r : region) (p : slab t r) (s : usize) : unit
+  requires ok p && s < p.used
+  ensures p.cls.[s] < 7 && (p.bits.[s] & ~(full p.cls.[s])) = 0
+  with listed, placed_in, masks
+= ()
+
+let lemma at_top (t : type) (r : region) (p : slab t r) (c : u8) : unit
+  requires ok p && c < 7 && p.tops.[c] > 0
+  ensures p.lst.[(p.tops.[c] - 1) * 8 + c] < p.used && p.cls.[p.lst.[(p.tops.[c] - 1) * 8 + c]] = c
+          && p.bits.[p.lst.[(p.tops.[c] - 1) * 8 + c]] <> 0
+          && p.pos.[p.lst.[(p.tops.[c] - 1) * 8 + c]] = (p.tops.[c] - 1) * 8 + c
+  with listed, placed_in, masks
+= ()
+
+(* Span s gets the free mask nb; if it was full it moves to the top of
+   its class's free part. *)
+let refill (t : type) (r : region) (p : inout mutable slab t r) (s : usize) (nb : u64) : unit
+  requires ok p && s < p.used && nb <> 0 && (nb & ~(full p.cls.[s])) = 0
+  ensures shape p && p.n = old p.n && p.id = old p.id && p.used = old p.used && p.bits.[s] = nb
+  ensures listed p
+  ensures placed_in p
+  ensures masks p
+  ensures forall (y in 0 .. p.used). p.cls.[y] = old p.cls.[y] && (y = s || p.bits.[y] = old p.bits.[y])
+  with listed, placed_in, masks
+= let b0 = p.bits.[s] in
+  p.bits.[s] <- nb;
+  if b0 = 0 then
+    (let c = p.cls.[s] in
+     let k = p.pos.[s] in
+     let t0 = p.tops.[c] in
+     let q0 = t0 * 8 + c in
+     let u = p.lst.[q0] in
+     assert (k & 7) = c && (k >> 3) >= t0 && u < p.used && p.pos.[u] = q0 && p.cls.[u] = c;
+     p.lst.[q0] <- s;
+     p.lst.[k] <- u;
+     p.pos.[u] <- k;
+     p.pos.[s] <- q0;
+     p.tops.[c] <- t0 + 1)
+  else ()
+
+(* A fresh span for class c, with no free block yet. *)
+let assign (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) : unit
+  requires ok p && p.used < p.n
+  ensures shape p && p.n = old p.n && p.id = old p.id && p.used = old p.used + 1
+  ensures listed p
+  ensures placed_in p
+  ensures masks p
+  ensures p.cls.[old p.used] = c && p.bits.[old p.used] = 0
+  ensures forall (y in 0 .. old p.used). p.cls.[y] = old p.cls.[y] && p.bits.[y] = old p.bits.[y]
+  with listed, placed_in, masks
+= let s = p.used in
+  let nc = p.cnt.[c] in
+  let q = nc * 8 + c in
+  p.cls.[s] <- c;
+  p.bits.[s] <- 0;
+  p.lst.[q] <- s;
+  p.pos.[s] <- q;
+  p.cnt.[c] <- nc + 1;
+  p.used <- s + 1
+
+(* Clear the lowest free bit of span s, the top free span of class c. *)
+let clear (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) (s : usize) : unit
+  requires ok p && p.tops.[c] > 0 && s = p.lst.[(p.tops.[c] - 1) * 8 + c]
+  requires s < p.used && p.cls.[s] = c && p.bits.[s] <> 0 && p.pos.[s] = (p.tops.[c] - 1) * 8 + c
+  ensures shape p && p.n = old p.n && p.id = old p.id && p.used = old p.used
+  ensures listed p
+  ensures placed_in p
+  ensures masks p
+  ensures p.bits.[s] = old (p.bits.[s] & (p.bits.[s] - 1))
+  ensures forall (y in 0 .. p.used). p.cls.[y] = old p.cls.[y] && (y = s || p.bits.[y] = old p.bits.[y])
+  with listed, placed_in, masks
+= let tc = p.tops.[c] in
+  let b = p.bits.[s] in
+  let nb = b & (b - 1) in
+  p.bits.[s] <- nb;
+  p.tops.[c] <- (if nb = 0 then tc - 1 else tc)
+
+(* Assign a fresh span to class c if it has no span with a free block. *)
+let grow (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) : unit
+  requires ok p
+  ensures ok p && p.n = old p.n && p.id = old p.id
+  ensures forall (x : u32). live p x = live (old p) x
+  with live
+= if p.tops.[c] = 0 && p.used < p.n then
+    (let s = p.used in
+     assign p c;
+     full_bits c;
+     refill p s (mask c))
+  else ()
+
+(* Take the lowest free block of the top free span of class c. *)
+let pick (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) : u32
+  requires ok p && p.tops.[c] > 0
+  ensures ok p && p.n = old p.n && p.id = old p.id
+  ensures result & 7 = c && live p result && live (old p) result = false
+  ensures forall (x : u32). x <> result ==> live p x = live (old p) x
+  with live
+= at_top p c;
+  let tc = p.tops.[c] in
+  let s = p.lst.[(tc - 1) * 8 + c] in
+  let b = p.bits.[s] in
+  span_ok p s;
+  low_bit b c;
+  let j : u32 = ctz b in
+  let c32 : u32 = c in
+  clear p c s;
+  let i : u32 = ((s << 9) | (j << 3) | c32) in
+  unpack i s j c32;
+  pieces i;
+  i
+
+(* Block j of a class-c span fits in the span. *)
+let lemma fit (j : u32) (c : u32) : unit @solver(smt)
+= ()
+
+(* A live block's slots are base i .. base i + size i, inside its span
+   (i >> 9) * 64 .. + 64 of mem. *)
+let lemma placed (t : type) (r : region) (p : slab t r) (i : u32) : unit
+  requires ok p && live p i
+  ensures (i >> 9) * 64 <= base i && base i + size i <= (i >> 9) * 64 + 64
+  ensures base i + size i <= len p.mem
+  with live, span, blk, cl, base
+= fit ((i >> 3) & 63) (i & 7)
+
+(* The code twin of the spec `size`, which code cannot call. *)
+let bsize (i : u32) : int{1..128} @allow(duplicate_function, generic_candidate)
+= let one : int{1..128} = 1 in one << (i & 7)
+
+let offset (i : u32) (z : int{1..128}) : usize @solver(smt)
+  with base
+= let s : usize = i >> 9 in let j : usize = (i >> 3) & 63 in s * 64 + j * z
+
+let take (t : type) (r : region) (p : inout mutable slab t r) (k : int{1..64}) : result (Pia.Mem.Pool.lease t r) Pia.Mem.Alloc.oom
+  requires ok p
+  ensures ok p && p.n = old p.n && p.id = old p.id
+  ensures (match result with | Ok b -> b.owner = p.id && len b.slot = size b.i && len b.slot >= k | Err _ -> true)
+  ensures (match result with | Ok b -> live p b.i && live (old p) b.i = false | Err _ -> true)
+  ensures (match result with
+           | Ok b -> forall (x : u32). x <> b.i ==> live p x = live (old p) x
+           | Err _ -> forall (x : u32). live p x = live (old p) x)
+= let c = class_of k in
+  grow p c;
+  if p.tops.[c] = 0 then Err OutOfMemory
+  else
+    (let i = pick p c in
+     placed p i;
+     let z = bsize i in
+     let at = offset i z in
+     Ok { slot = p.mem.[at .. at + z]; i = i; owner = p.id })
+
+(* Blocks a < b of size z do not overlap. *)
+let lemma order (a : u32) (b : u32) (z : int{1..128}) : unit
+= ()
+
+(* Of two blocks of one span and class, the lower ends before the other. *)
+let lemma step (a : u32) (b : u32) : unit @solver(smt)
+  with base
+= order ((a >> 3) & 63) ((b >> 3) & 63) (size a)
+
+(* Two distinct live blocks have disjoint slots. *)
+let lemma apart (t : type) (r : region) (p : slab t r) (a : u32) (b : u32) : unit
+  requires ok p && live p a && live p b && a <> b
+  ensures base a + size a <= base b || base b + size b <= base a
+  with live, span, blk, cl
+= placed p a;
+  placed p b;
+  if (a >> 9) = (b >> 9) then
+    (if ((a >> 3) & 63) < ((b >> 3) & 63) then step a b else step b a)
+  else ()
+
+let lemma split (i : u32) : unit
+  with span, blk, cl
+= ()
+
+let give (t : type) (r : region) (p : inout mutable slab t r) (b : moved Pia.Mem.Pool.lease t r) : unit
+  requires ok p && b.owner = p.id && live p b.i
+  ensures ok p && p.n = old p.n && p.id = old p.id
+  ensures live p b.i = false
+  ensures forall (x : u32). x <> b.i ==> live p x = live (old p) x
+  with live
+= match b with
+  | { slot; i } ->
+    let s = i >> 9 in
+    let j = (i >> 3) & 63 in
+    split i;
+    pieces i;
+    span_ok p s;
+    let nb = (p.bits.[s] | (1u64 << j)) in
+    set_bit p.cls.[s] p.bits.[s] j;
+    refill p s nb
+
+let lemma empty (t : type) (r : region) (p : slab t r) : unit
+  requires shape p && p.used = 0
+  ensures ok p
+  with listed, placed_in, masks
+= ()
+
+(* Every span unused, so every block free: the slab's state before its
+   first take, from buffers of the right lengths. *)
+let reset (t : type) (r : region) (p : inout mutable slab t r) : unit
+  requires p.n <= 8388608 && len p.bits = p.n && len p.cls = p.n && len p.pos = p.n && len p.tops = 7 && len p.cnt = 7
+  requires (if p.n <= 8388608 then p.n * 64 <= len p.mem && len p.lst = p.n * 8 else false)
+  ensures ok p && p.n = old p.n && p.id = old p.id
+  ensures forall (x : u32). live p x = false
+  with live
+= for c in 0 .. 7
+    invariant len p.tops = 7 && len p.cnt = 7
+    invariant forall (d in 0 .. c). p.tops.[d] = 0 && p.cnt.[d] = 0
+  do p.tops.[c] <- 0; p.cnt.[c] <- 0 done;
+  p.used <- 0;
+  empty p
+
+let fill1 (xs : inout mutable [u8]) (v : u8) : unit
+  requires len xs >= 1
+  ensures len xs = old (len xs) && xs.[0] = v
+= xs.[0] <- v
+
+(* The instances this module proves, at u8: a generic over a record is
+   proved at each instance (ADR 0043), and importers prove their own.
+   Two blocks of different sizes, written, given back, and a block taken
+   again from the freed space. *)
+let checks (m : borrowed mutable [u8]) (bits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (pos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) : result u8 Pia.Mem.Alloc.oom
+  requires len m = 256 && len bits = 4 && len cls = 4 && len pos = 4 && len lst = 32 && len tops = 7 && len cnt = 7
+= let p : mutable slab u8 = { mem = m; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = 4; used = 0; id = 1 } in
+  reset p;
+  let a : mutable Pia.Mem.Pool.lease u8 = take p 3? in
+  fill1 a.slot 5;
+  match take p 16 with
+  | Ok bb ->
+    let b : mutable Pia.Mem.Pool.lease u8 = bb in
+    (apart p a.i b.i;
+     fill1 b.slot 9;
+     let x = a.slot.[0] in
+     assert x = 5;
+     give p b;
+     give p a;
+     match take p 3 with
+     | Ok cc -> (give p cc; Ok x)
+     | Err e -> Err e)
+  | Err e -> (give p a; Err e)

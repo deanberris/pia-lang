@@ -14,6 +14,7 @@ exports_files([
     "Box.pia",
     "Map.pia",
     "Pool.pia",
+    "Slab.pia",
     "Vec.pia",
 ])
 
@@ -64,4 +65,16 @@ pia_library(
     src = "Pool.pia",
     target_compatible_with = PIA_TARGETS,
     deps = [":alloc"],
+)
+
+# Blocks of 1 to 64 slots by size class, for sparse hash groups (ADR 0100):
+# tests/std/slab.pia checks its goals; tests/std/slab_edges.pia imports it.
+pia_library(
+    name = "slab",
+    src = "Slab.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":pool",
+    ],
 )

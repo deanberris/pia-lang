@@ -47,11 +47,11 @@ A pool hands out blocks of `size` elements from `mem`, block `i` being `mem.[i *
 
 A slab serves blocks of 1, 2, 4, 8, 16, 32 or 64 slots: `take p k` rounds `k` up to the next power of two. Memory is `n` spans of 64 slots. A span is given a class the first time that class needs room, and then holds `64 >> c` blocks of `2^c` slots, with a `u64` mask of its free blocks.
 
-- **Each class lists its spans.** `lst.[c * n .. c * n + cnt.[c]]` lists class `c`'s spans. Those below `tops.[c]` have a free block, and the rest are full. `pos.[s]` is span `s`'s place in its class's list.
+- **Each class lists its spans.** `lst.[k * 8 + c]` for `k < cnt.[c]` lists class `c`'s spans, interleaved so that every index is linear in `k`. Those below `tops.[c]` have a free block, and the rest are full. `pos.[s]` is span `s`'s place in `lst`.
 - **No counting argument is needed.** A span moves between the two parts of its own class's list by a swap, as a pool block moves between free and live. So no list can overflow, and the proof needs no pigeonhole argument.
 - **O(1) for `take` and `give`.** `take` takes the lowest free block of the top span with a free block (`ctz`, then clearing the bit), or gives a new span to the class. `give` sets the block's bit and, if its span was full, swaps the span into the free part.
 - **Blocks are apart by arithmetic.** A block is `s * 64 + j * 2^c` to `+ 2^c`, with `j < 64 >> c`, so two different blocks never overlap (the `apart` lemma).
-- **Waste and metadata.** Rounding up wastes less than half a block, a quarter on average. Metadata is about 41 bytes per span: the mask, the class, the place, and one list entry per class.
+- **Waste and metadata.** Rounding up wastes less than half a block, a quarter on average. Metadata is 45 bytes per span: the mask, the class, the place, and eight list entries, one per class and a spare that keeps the index arithmetic a shift.
 - **Memory never moves between classes.** A span keeps its class. TCMalloc returns empty spans to a page heap, and the slab will do the same when it gets one (step 4).
 
 This is what a sparse group needs: a group of `k` entries holds a block of class `ceil(log2 k)`, grows in place until the block is full, and then takes the next class's block, copies, and gives the old one back.
