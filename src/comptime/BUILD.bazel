@@ -14,9 +14,13 @@ cc_library(
     deps = [
         "//src/codegen",
         "//src/syntax",
+        "//src/version",
         "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:ExecutionEngine",
+        "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:config",
         "@llvm-project//mlir:ExecutionEngine",
         "@llvm-project//mlir:IR",
     ],

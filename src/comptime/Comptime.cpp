@@ -225,7 +225,9 @@ struct Callee {
 
 struct Compiled {
   std::unique_ptr<mlir::MLIRContext> ctx;
-  std::unique_ptr<mlir::ExecutionEngine> engine;
+  std::unique_ptr<HostCode> code;
+  // The callee's packed entry point, in `code`.
+  void (*entry)(void **) = nullptr;
   Callee callee;
 };
 
@@ -239,7 +241,7 @@ public:
   }
 
   ValuePtr call(Interpreter &in, const Node &fn,
-                const std::vector<ValuePtr> &args, uint64_t &compileNs) {
+                const std::vector<ValuePtr> &args, meta::CompileCost &cost) {
     const std::string &name = fn.text;
     auto found = compiled_.find(name);
     if (found == compiled_.end()) {
@@ -250,14 +252,17 @@ public:
       building_.insert(name);
       uint64_t start = nowNs();
       std::string error;
-      std::unique_ptr<Compiled> c = build(in, name, error);
-      compileNs += nowNs() - start;
+      bool cached = false;
+      std::unique_ptr<Compiled> c = build(in, name, error, cached);
+      cost.ns += nowNs() - start;
+      cost.built += c != nullptr;
+      cost.cached += c && cached;
       building_.erase(name);
       if (!c)
         throw MetaError{in.site(), error};
       found = compiled_.emplace(name, std::move(c)).first;
     }
-    return run(in, *found->second, args, compileNs);
+    return run(in, *found->second, args, cost);
   }
 
 private:
@@ -429,7 +434,7 @@ private:
   };
 
   ValuePtr run(Interpreter &in, Compiled &c, const std::vector<ValuePtr> &args,
-               uint64_t &compileNs) {
+               meta::CompileCost &cost) {
     const Callee &f = c.callee;
     const std::string &name = f.item->text;
     std::map<std::string, ValuePtr> vars;
@@ -466,7 +471,7 @@ private:
                                 "the program"};
       if (xs.size() != item->kids[0]->kids.size())
         throw meta::PureUnknown{"it calls '" + callee + "' partially"};
-      return call(in, *item, xs, compileNs);
+      return call(in, *item, xs, cost);
     };
     auto pure = [&](const Node &e, const std::string &what) {
       try {
@@ -506,25 +511,25 @@ private:
 
     // The bound is charged before anything runs, so a call that could
     // exceed the budget fails here, with the bound (ADR 0097, section 2).
-    uint64_t cost = 1;
+    uint64_t charge = 1;
     auto addBound = [&](const Node *bound, const std::string &counter) {
       ValuePtr v = pure(*bound, "the bound 'costs " + counter + "'");
       if (v->kind != K::Int || v->i < 0)
         throw MetaError{in.site(), "the bound 'costs " + counter + "' of '" +
                                        name + "' is not a count"};
       if (v->i > static_cast<MetaInt>(Interpreter::kStepBudget))
-        cost += Interpreter::kStepBudget + 1;
+        charge += Interpreter::kStepBudget + 1;
       else
-        cost += static_cast<uint64_t>(v->i);
+        charge += static_cast<uint64_t>(v->i);
     };
     if (f.iterations)
       addBound(f.iterations, "iterations");
     if (f.calls)
       addBound(f.calls, "calls");
     else if (f.staticCalls)
-      cost += *f.staticCalls;
-    in.charge(cost, "the call of '" + name + "' at " + listArgs(f, args) +
-                        ", by its cost bound,");
+      charge += *f.staticCalls;
+    in.charge(charge, "the call of '" + name + "' at " + listArgs(f, args) +
+                          ", by its cost bound,");
 
     // A scalar result, or a record that flattens to one, comes back in the
     // result slot; any other record through a pointer, the last argument.
@@ -539,10 +544,7 @@ private:
         cargs.pointer(out.data());
       }
     }
-    if (llvm::Error e = c.engine->invokePacked(f.symbol, cargs.packed))
-      throw MetaError{in.site(),
-                      "cannot call '" + name +
-                          "' at compile time: " + llvm::toString(std::move(e))};
+    c.entry(cargs.packed.data());
     if (!f.result)
       return std::make_shared<const meta::Value>();
     const Shape &r = *f.result;
@@ -601,7 +603,8 @@ private:
   // Compiles `root` and what it reaches, or says why it cannot be called
   // at compile time.
   std::unique_ptr<Compiled> build(const Interpreter &in,
-                                  const std::string &root, std::string &error) {
+                                  const std::string &root, std::string &error,
+                                  bool &cached) {
     auto fail = [&](std::string why) {
       error = std::move(why);
       return nullptr;
@@ -889,16 +892,18 @@ private:
       return fail("'" + root +
                   "' cannot be compiled at compile time: " + mlirError);
     std::string jitError;
-    c->engine = hostEngine(*module, std::move(embeds), jitError);
-    if (!c->engine)
+    c->code = cachedHostCode(*module, std::move(embeds),
+                             options_.verify.cacheDir, jitError, cached);
+    if (!c->code)
       return fail("'" + root +
                   "' cannot be compiled at compile time: " + jitError);
     // ORC compiles on the first lookup; do it now, so the time counts as
     // compiling.
-    if (llvm::Expected<void (*)(void **)> fn = c->engine->lookupPacked(root);
-        !fn)
+    llvm::Expected<void (*)(void **)> fn = c->code->lookupPacked(root);
+    if (!fn)
       return fail("'" + root + "' cannot be compiled at compile time: " +
                   llvm::toString(fn.takeError()));
+    c->entry = *fn;
     f.item = syntax::clone(*rootItem->second);
     // The bounds point into the clone.
     f.iterations = f.calls = nullptr;
@@ -969,8 +974,8 @@ meta::ComptimeHost makeHost(Options options) {
   auto host = std::make_shared<Host>(std::move(options));
   meta::ComptimeHost h;
   h.call = [host](Interpreter &in, const Node &fn,
-                  const std::vector<ValuePtr> &args, uint64_t &compileNs) {
-    return host->call(in, fn, args, compileNs);
+                  const std::vector<ValuePtr> &args, meta::CompileCost &cost) {
+    return host->call(in, fn, args, cost);
   };
   return h;
 }

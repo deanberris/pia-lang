@@ -376,8 +376,9 @@ ValuePtr Interpreter::compiledCall(const Node &fn,
                                "' is an ordinary function, and a metaprogram "
                                "that calls one runs it compiled (ADR 0097), "
                                "which needs piac built with MLIR"};
-  uint64_t start = nowNs(), compileNs = 0;
-  ValuePtr out = comptime_.call(*this, fn, args, compileNs);
+  uint64_t start = nowNs();
+  CompileCost cost;
+  ValuePtr out = comptime_.call(*this, fn, args, cost);
   if (stats_) {
     MetaStats::Entry &e = frames_.empty() ? stats_->entries["(top level)"]
                                           : *frames_.back().entry;
@@ -385,8 +386,10 @@ ValuePtr Interpreter::compiledCall(const Node &fn,
     ++e.compiledCalls;
     if (!frames_.empty())
       stats_->compiledInRunsNs += total;
-    e.compileNs += compileNs;
-    e.compiledNs += total > compileNs ? total - compileNs : 0;
+    e.compileNs += cost.ns;
+    e.compiledNs += total > cost.ns ? total - cost.ns : 0;
+    stats_->builtFunctions += cost.built;
+    stats_->cachedFunctions += cost.cached;
   }
   return out;
 }

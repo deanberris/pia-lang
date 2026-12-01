@@ -122,6 +122,14 @@ struct TypeHost {
 
 class Interpreter;
 
+// What compiling for a compile-time call cost: the time, and the functions
+// compiled, of which `cached` came from the compiled-code cache.
+struct CompileCost {
+  uint64_t ns = 0;
+  uint64_t built = 0;
+  uint64_t cached = 0;
+};
+
 // Compile-time calls (ADR 0097): a metaprogram that applies an ordinary
 // function of the program, `gcd 12 18`, runs it compiled. The host proves,
 // compiles and calls it (src/comptime). Without one, as in a build without
@@ -129,11 +137,10 @@ class Interpreter;
 struct ComptimeHost {
   // Calls the function `fn` (its item, as the listing holds it) on `args`,
   // which match its parameters in number. It charges the call's cost bound
-  // to the interpreter (`charge`) before running anything, adds the time it
-  // spent compiling to `compileNs`, and throws MetaError on failure.
+  // to the interpreter (`charge`) before running anything, adds what it
+  // spent compiling to `cost`, and throws MetaError on failure.
   std::function<ValuePtr(Interpreter &, const syntax::Node &fn,
-                         const std::vector<ValuePtr> &args,
-                         uint64_t &compileNs)>
+                         const std::vector<ValuePtr> &args, CompileCost &cost)>
       call;
 };
 

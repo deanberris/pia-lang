@@ -35,7 +35,8 @@ void MetaStats::print(std::ostream &os) const {
      << " steps=" << steps << " max_run_steps=" << maxRun
      << " interp_ms=" << ms(interpNs) << " compiled_calls=" << compiledCalls
      << " compiled_ms=" << ms(compiledNs) << " compile_ms=" << ms(compileNs)
-     << "\n";
+     << " compiled_functions=" << builtFunctions
+     << " cached=" << cachedFunctions << "\n";
   std::vector<const std::pair<const std::string, Entry> *> order;
   for (const auto &kv : entries)
     order.push_back(&kv);

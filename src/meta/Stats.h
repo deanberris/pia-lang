@@ -43,6 +43,10 @@ struct MetaStats {
   uint64_t steps = 0;
   // The part of runNs spent in compile-time calls, compiling or running.
   uint64_t compiledInRunsNs = 0;
+  // The functions compiled for compile-time calls, and how many of them
+  // the compiled-code cache had (ADR 0097, section 4).
+  uint64_t builtFunctions = 0;
+  uint64_t cachedFunctions = 0;
 
   // Prints one `meta-stats:` line with the totals, then one
   // `meta-stats-meta:` line per metaprogram, most steps first, as
