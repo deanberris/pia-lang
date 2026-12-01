@@ -162,6 +162,27 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# raise_loops.pia, plain loops raised to linalg.generic and vectorised in
+# MLIR (#676), against C bit for bit at every length up to 70.
+genrule(
+    name = "raise_loops_obj",
+    srcs = ["raise_loops.pia"],
+    outs = ["raise_loops.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "raise_loops_run_test",
+    srcs = [
+        "raise_loops_test.c",
+        ":raise_loops_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # bits.pia, the bit operators (#48), against C over every u8 input.
 genrule(
     name = "bits_obj",
@@ -797,6 +818,27 @@ cc_test(
     ],
     copts = ["-ffp-contract=off"],
     linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# lower_linalg_tails.pia, linalg ops whose extents no vector width
+# divides, split into whole vectors and a remainder (#674), against C.
+genrule(
+    name = "lower_linalg_tails_obj",
+    srcs = ["lower_linalg_tails.pia"],
+    outs = ["lower_linalg_tails.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_linalg_tails_run_test",
+    srcs = [
+        "lower_linalg_tails_test.c",
+        ":lower_linalg_tails_obj",
+    ],
+    copts = ["-ffp-contract=off"],
     target_compatible_with = PIA_TARGETS,
 )
 
