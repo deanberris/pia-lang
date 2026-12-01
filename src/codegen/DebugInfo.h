@@ -1,9 +1,9 @@
 // DWARF debug info for `piac -g` (#658).
 //
-// Step 1 is line tables: a compile unit for the Pia file, a subprogram for
-// each function, and the Pia `FileLineColLoc` IRGen gave every op, kept
-// through lowering, as each instruction's line. Variables and Pia types
-// follow (steps 2 and 3 of #658).
+// A compile unit for the Pia file, a subprogram for each function, and the
+// Pia `FileLineColLoc` IRGen gave every op, kept through lowering, as each
+// instruction's line (step 1); each parameter and local IRGen named as a
+// variable (step 2), with its Pia type as a DWARF type (step 3).
 
 #ifndef PIA_CODEGEN_DEBUGINFO_H
 #define PIA_CODEGEN_DEBUGINFO_H

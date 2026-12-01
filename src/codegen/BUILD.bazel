@@ -36,6 +36,7 @@ cc_library(
         "//src/cert",
         "//src/dialect",
         "//src/gpu",
+        "//src/sema",
         "//src/syntax",
         "//src/transforms",
         "@llvm-project//llvm:AllTargetsCodeGens",
