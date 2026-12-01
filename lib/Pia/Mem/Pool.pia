@@ -1,0 +1,158 @@
+(* Pia.Mem.Pool: a freeing allocator of blocks of one size (ADR 0100,
+   ADR 0026's free-list reuse), and the lease every freeing allocator
+   hands out.
+
+   - `lease t r`: a block's memory, `slot`, from the region `r`, the
+     block's number `i`, and a spec-only `owner`. A lease is `@linear`, so
+     it is given back exactly once, and a slice read from it is lent from
+     it, so it cannot be used after the lease is given back.
+   - `pool t r`: blocks of `size` elements over a caller's buffer `mem`,
+     block i being mem.[i * size .. i * size + size]. Its free list is
+     side metadata, not pointers in freed blocks: free.[0 .. top] is a
+     stack of free block numbers, and pos its inverse, 8 bytes a block.
+   - `reset` makes every block free; `take` hands out a block that was not
+     live, or OutOfMemory with nothing changed; `give` takes one back.
+     Each says what it does to `live` and nothing else changes, so users
+     reason with `live` alone.
+
+   Memory comes from the caller, from any region: a with_arena, a bump, or
+   mapped pages. Nothing here calls malloc. Pia.Mem.Slab serves blocks of
+   1 to 64 slots by size class. *)
+module Pia.Mem.Pool : Pools
+
+import Pia.Mem.Alloc.Allocators
+
+interface Pools = sig
+  (** A block lent by a freeing allocator: its memory, its number, and (spec-only) the allocator it came from. *)
+  let lease = let (t : type) (r : region) => type { slot : borrowed(r) mutable [t]; i : u32; owner : int } @linear
+  (** Blocks of `size` elements over `mem`; `free.[0 .. top]` are the free ones, and `pos` is where each block sits in `free`. *)
+  let pool = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; free : borrowed(r) mutable [u32]; pos : borrowed(r) mutable [u32]; size : usize; cap : usize; top : usize; id : int }
+  (** `c` blocks of `z` elements fit in `m` elements. *)
+  let spec room : (c : usize) -> (z : usize) -> (m : usize) -> bool
+  (** Block `s` of `c` blocks of `z` elements fits in `m` elements. *)
+  let lemma fits : (s : usize) -> (c : usize) -> (z : usize) -> (m : usize) -> unit
+    requires s < c && room c z m
+    ensures s * z + z <= m
+  (** The pool is well formed: its free list and `pos` agree. *)
+  let spec ok : (t : type) -> (r : region) -> (p : pool t r) -> bool
+  (** Block `s` is lent out. *)
+  let spec live : (t : type) -> (r : region) -> (p : pool t r) -> (s : u32) -> bool
+  (** Every block free, from buffers of the right lengths. *)
+  let reset : (t : type) -> (r : region) -> (p : inout mutable pool t r) -> unit
+    requires p.cap <= 1048576 && p.size >= 1 && p.size <= 4096 && len p.free = p.cap && len p.pos = p.cap
+    requires room p.cap p.size (len p.mem)
+    ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
+    ensures forall (s : u32). live p s = false
+  (** A block that was not live, or OutOfMemory with nothing changed. *)
+  let take : (t : type) -> (r : region) -> (p : inout mutable pool t r) -> result (lease t r) Pia.Mem.Alloc.oom
+    requires ok p
+    ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
+    ensures (match result with
+             | Ok b -> b.owner = p.id && len b.slot = p.size && b.i < p.cap && live p b.i && live (old p) b.i = false
+                       && (forall (s : u32). s <> b.i ==> live p s = live (old p) s)
+             | Err _ -> forall (s : u32). live p s = live (old p) s)
+  (** Takes back a live block of this pool; no other block changes. *)
+  let give : (t : type) -> (r : region) -> (p : inout mutable pool t r) -> (b : moved lease t r) -> unit
+    requires ok p && b.owner = p.id && live p b.i
+    ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
+    ensures live p b.i = false
+    ensures forall (s : u32). s <> b.i ==> live p s = live (old p) s
+end
+
+let lease = let (t : type) (r : region) => type { slot : borrowed(r) mutable [t]; i : u32; owner : int } @linear
+
+let pool = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; free : borrowed(r) mutable [u32]; pos : borrowed(r) mutable [u32]; size : usize; cap : usize; top : usize; id : int }
+
+(* Whether cap blocks of size elements fit in m elements. *)
+let spec room (c : usize) (z : usize) (m : usize) : bool =
+  if c <= 1048576 && z <= 4096 then c * z <= m else false
+
+(* Block s, s * z .. s * z + z, fits in the m elements of c blocks. *)
+let lemma fits (s : usize) (c : usize) (z : usize) (m : usize) : unit
+  requires s < c && room c z m
+  ensures s * z + z <= m
+= ()
+
+let spec ok (t : type) (r : region) (p : pool t r) : bool =
+  p.cap <= 1048576 && p.size >= 1 && p.size <= 4096 && room p.cap p.size (len p.mem)
+  && len p.free = p.cap && len p.pos = p.cap && p.top <= p.cap
+  && (forall (j in 0 .. p.cap). p.free.[j] < p.cap && p.pos.[p.free.[j]] = j)
+  && (forall (s in 0 .. p.cap). p.pos.[s] < p.cap && p.free.[p.pos.[s]] = s)
+
+let spec live (t : type) (r : region) (p : pool t r) (s : u32) : bool =
+  if s < p.cap && p.cap = len p.pos then p.pos.[s] >= p.top else false
+
+let reset (t : type) (r : region) (p : inout mutable pool t r) : unit
+  requires p.cap <= 1048576 && p.size >= 1 && p.size <= 4096 && len p.free = p.cap && len p.pos = p.cap
+  requires room p.cap p.size (len p.mem)
+  ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
+  ensures forall (s : u32). live p s = false
+= let n = p.cap in
+  for j in 0 .. n
+    invariant p.cap = n && len p.free = n && len p.pos = n
+    invariant forall (k in 0 .. j). p.free.[k] = k && p.pos.[k] = k
+  do p.free.[j] <- j; p.pos.[j] <- j done;
+  p.top <- n
+
+let take (t : type) (r : region) (p : inout mutable pool t r) : result (lease t r) Pia.Mem.Alloc.oom
+  requires ok p
+  ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
+  ensures (match result with
+           | Ok b -> b.owner = p.id && len b.slot = p.size && b.i < p.cap && live p b.i && live (old p) b.i = false
+                     && (forall (s : u32). s <> b.i ==> live p s = live (old p) s)
+           | Err _ -> forall (s : u32). live p s = live (old p) s)
+= if p.top = 0 then Err OutOfMemory
+  else
+    (let j = p.top - 1 in
+     let s = p.free.[j] in
+     p.top <- j;
+     fits s p.cap p.size (len p.mem);
+     Ok { slot = p.mem.[s * p.size .. s * p.size + p.size]; i = s; owner = p.id })
+
+let give (t : type) (r : region) (p : inout mutable pool t r) (b : moved lease t r) : unit
+  requires ok p && b.owner = p.id && live p b.i
+  ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
+  ensures live p b.i = false
+  ensures forall (s : u32). s <> b.i ==> live p s = live (old p) s
+= match b with
+  | { slot; i } ->
+    let t0 = p.top in
+    let k = p.pos.[i] in
+    let u = p.free.[t0] in
+    p.free.[t0] <- i;
+    p.free.[k] <- u;
+    p.pos.[u] <- k;
+    p.pos.[i] <- t0;
+    p.top <- t0 + 1
+
+(* The instances this module proves, at u8: a generic over a record is
+   proved at each instance (ADR 0043), and importers prove their own.
+   Take two blocks, write each, give one back and take again: the other
+   block's contents stay. *)
+let put (xs : inout mutable [u8]) (v : u8) : unit
+  requires len xs >= 1
+  ensures len xs = old (len xs) && xs.[0] = v
+= xs.[0] <- v
+
+let checks (m : borrowed mutable [u8]) (f : borrowed mutable [u32]) (q : borrowed mutable [u32]) : result u8 Pia.Mem.Alloc.oom
+  requires len m = 64 && len f = 4 && len q = 4
+= let p : mutable pool u8 = { mem = m; free = f; pos = q; size = 16; cap = 4; top = 0; id = 1 } in
+  reset p;
+  let a : mutable lease u8 = take p? in
+  put a.slot 5;
+  match take p with
+  | Ok bb ->
+    let b : mutable lease u8 = bb in
+    (put b.slot 9;
+     give p b;
+     match take p with
+     | Ok cc ->
+       let c : mutable lease u8 = cc in
+       (put c.slot 1;
+        let x = a.slot.[0] in
+        assert x = 5;
+        give p c;
+        give p a;
+        Ok x)
+     | Err e -> (give p a; Err e))
+  | Err e -> (give p a; Err e)

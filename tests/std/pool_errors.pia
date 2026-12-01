@@ -1,0 +1,25 @@
+(* A slice read from a lease is lent from the lease (ADR 0100, section 2),
+   so the lease cannot be given back while the slice is still used: that
+   would be a use after free, since the pool may hand the block out again.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Pool.pia
+// RUN: not piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Pool.Pools
+
+let first (xs : borrowed [u8]) : u8
+  requires len xs >= 1
+= xs.[0]
+
+(* Given back, then read.
+// CHECK: pool_errors.pia:[[@LINE+8]]:23: error: 'a' is lent to 's', so it cannot be moved to 'Pia.Mem.Pool.give<u8>' here
+*)
+let stale (m : borrowed mutable [u8]) (f : borrowed mutable [u32]) (q : borrowed mutable [u32]) : result u8 Pia.Mem.Alloc.oom
+  requires len m = 16 && len f = 1 && len q = 1
+= let p : mutable Pia.Mem.Pool.pool u8 = { mem = m; free = f; pos = q; size = 16; cap = 1; top = 0; id = 1 } in
+  Pia.Mem.Pool.reset p;
+  let a = Pia.Mem.Pool.take p? in
+  let s = a.slot in
+  Pia.Mem.Pool.give p a;
+  Ok (first s)

@@ -93,6 +93,7 @@ Before writing a helper, check whether `lib/Pia` has it proved already; [docs/li
 | `gcd`, `midpoint`, `abs`, saturating ops; `<bit>` | `Pia.Core.Int`, `Pia.Core.Bit` | C++'s undefined cases are preconditions |
 | UTF-8, ASCII classes, integer to and from text | `Pia.Core.Utf8`, `Pia.Core.Ascii`, `Pia.Core.Charconv` | round trips proved |
 | allocators, `box t`, growable `vec` | `Pia.Mem.Alloc`, `Pia.Mem.Box`, `Pia.Mem.Vec` | every growth is a `result _ oom` |
+| freeing allocators: blocks given back and reused | `Pia.Mem.Pool` (`pool`, `lease`) | `take p?` gives a `@linear` lease; write through `l.slot` with a kernel taking `inout mutable [t]`; `give p l` once, after the last use of any slice read from it |
 | maps and sets | `Pia.Mem.Map`: `flat_map k v ka va r`, `flat_set k ka r`, concepts `Map` and `Set` | contracts over `has`, so what a map holds after inserts and erases is proved for you; B-tree and hash maps are 0.1.1 work (ADR 0092) |
 | `sqrt`, `exp`, `sin`, `cos` on floats (no libm) | `Pia.Math` (`sqrt`, correctly rounded), `Pia.Float.Exp` (`x <= 0`), `Pia.Float.Trig` (`\|x\| <= 65536`) | proved within 1e-7 of Mathlib's real functions |
 | float sums, dot products, matvec with error bounds | `Pia.Float.Error`, `Pia.Float.Matvec`, `Pia.Float.MatvecGpu` | Higham's γₙ bounds; the GPU one is a `result unit gpu_error` |

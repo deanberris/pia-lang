@@ -2,7 +2,7 @@ load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
 # Pia.Mem: allocators, box, vec, maps and sets (ADR 0026, ADR 0041,
-# ADR 0046, ADR 0092). Each
+# ADR 0046, ADR 0092, ADR 0100). Each
 # module is proved and compiled on its own, and importers build against
 # its interface artifacts.
 
@@ -13,6 +13,7 @@ exports_files([
     "Alloc.pia",
     "Box.pia",
     "Map.pia",
+    "Pool.pia",
     "Vec.pia",
 ])
 
@@ -53,4 +54,14 @@ pia_library(
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",
     ],
+)
+
+# The freeing pool and its lease (ADR 0100): tests/std/pool.pia checks its
+# goals; tests/std/pool_edges.pia imports it, and
+# tests/std/pool_errors.pia shows a use after give refused.
+pia_library(
+    name = "pool",
+    src = "Pool.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [":alloc"],
 )

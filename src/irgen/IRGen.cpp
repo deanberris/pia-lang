@@ -13450,6 +13450,13 @@ class Gen {
       case NodeKind::Field:
         l = lendersOf(*n.kids[0]);
         w = writable(*n.kids[0]);
+        // A slice read from a local that owns its slices, such as an
+        // allocator's lease, is lent from that local: it cannot be given
+        // back, freeing the slice, while the slice is used (ADR 0100).
+        if (n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty())
+          if (BindingPtr b = lookup(n.kids[0]->text))
+            if (ownsSlices(b->type))
+              addLenders(l, {b});
         break;
       case NodeKind::Index:
         if (n.kids[1]->kind == NodeKind::Range) {
