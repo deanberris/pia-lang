@@ -4028,20 +4028,26 @@ void resolveFacts(mlir::ModuleOp module) {
       fn->removeAttr("pia.apart");
     fn->removeAttr("pia.apart_name");
   }
-  // `ends`: every goal of the function was proved, so each `while` loop's
+  // `ends`: every goal raised in the function was proved, so each `while` loop's
   // `decreases` goal and each recursive call's (docs/verifier.md,
   // "Termination"), and whatever invariants those proofs used; a `for`
   // loop always ends. A loop with no measure has a skipped goal, which
   // drops the fact. Listed after the facts above.
   for (auto fn : module.getOps<mlir::func::FuncOp>()) {
-    if (fn.isExternal())
+    // Spec functions, lemmas and axioms never run (eraseContracts).
+    if (fn.isExternal() || fn->hasAttr(PiaDialect::getSpecAttrName()) ||
+        fn->hasAttr(PiaDialect::getLemmaAttrName()) ||
+        fn->hasAttr(PiaDialect::getAxiomAttrName()))
       continue;
     llvm::SmallVector<mlir::Attribute> ids;
     bool kept = true;
-    fn.walk([&](contract::ObligationOp o) {
-      if (o->hasAttr("pia.goal"))
-        ids.push_back(goals.id(o));
-      kept &= Goals::proved(o);
+    // Every op the verifier raised a goal at: obligations, and the loops,
+    // measures and calls that termination goals are raised at.
+    fn.walk([&](mlir::Operation *op) {
+      if (op == fn.getOperation() || !op->hasAttr("pia.goal"))
+        return;
+      ids.push_back(goals.id(op));
+      kept &= Goals::proved(op);
     });
     if (kept)
       fn->setAttr(kFact,
