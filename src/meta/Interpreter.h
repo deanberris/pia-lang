@@ -48,7 +48,11 @@ struct Value {
     List,
     Closure,
     Builtin,
-    Type
+    Type,
+    // `arena`: the expansion's memory, passed for a mutable slice
+    // parameter of a compile-time call (ADR 0097, section 3). For a
+    // contract at the call, `i` is the slice's length in elements.
+    Arena
   };
   Kind kind = Kind::Unit;
   MetaInt i = 0;

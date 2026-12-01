@@ -116,6 +116,8 @@ const char *kindName(K k) {
     case K::List: return "a list";
     case K::Closure: case K::Builtin: return "a function";
     case K::Type: return "a type";
+    case K::Arena:
+      return "the arena";
   }
   return "?";
 }
@@ -513,6 +515,13 @@ ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
           auto name = makeNode(NodeKind::Name, site_, n.text);
           return syntaxValue(std::move(name));
         }
+  }
+  // The expansion's memory, for a compile-time call that allocates (ADR
+  // 0097, section 3).
+  if (n.text == "arena") {
+    Value v;
+    v.kind = K::Arena;
+    return make(std::move(v));
   }
   // Built-in type names (`f32`, `u8`, `i32`, ...), so a theory-building
   // metaprogram can take a type argument such as `lanes_theory f32 4`

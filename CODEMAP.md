@@ -60,7 +60,7 @@ Design: [docs/design.md](docs/design.md) covers the language and [docs/architect
 | facts the optimiser may use: only proved ones (ADR 0098) | the verifier's `pia.goal` ids and `pia.proved` marks (end of `verifyModule` in `src/verify/Verifier.cpp`); IRGen's `pia.apart_name` and `pia.apart_of` | `resolveFacts` in `src/codegen/Codegen.cpp` (the `pia.fact` op attribute and the module's `pia.resolved_facts` list, for debug info), called by piac and the REPL before `eraseContracts`; test `tests/codegen/facts.pia` |
 | atomics: cells, orders, overflow modes (ADR 0052) | `genAtomic` in `src/irgen/IRGen.cpp`, the `pia.atomic.*` ops in `src/dialect/Pia.td` | the `Atomic*Lowering` patterns in `src/codegen/Codegen.cpp`; tests in `tests/verify/atomics.pia`, `tests/irgen/atomic_errors.pia`, `tests/codegen/atomics.pia` |
 | a metaprogram builtin or expansion | `src/meta/Interpreter.cpp`, `Expand.cpp` | `docs/meta.md`; tests in `tests/meta` |
-| a compile-time call of an ordinary function (ADR 0097) | `compiledCall` and `charge` in `src/meta/Interpreter.cpp`, the host in `src/comptime/Comptime.cpp`, contracts at the arguments in `src/meta/Pure.cpp` | `docs/meta.md` ("Compile-time calls"); tests in `tests/meta/comptime.pia`, `comptime_errors.pia` |
+| a compile-time call of an ordinary function (ADR 0097) | `compiledCall` and `charge` in `src/meta/Interpreter.cpp`, the host in `src/comptime/Comptime.cpp`, contracts at the arguments in `src/meta/Pure.cpp` | `docs/meta.md` ("Compile-time calls"); tests in `tests/meta/comptime.pia`, `comptime_buffers.pia`, `comptime_errors.pia` |
 | type checking, overloads, concepts, deduction | `src/sema/Sema.{h,cpp}` | `IRGen.cpp`: `genCall`, `genGenericCall`, `--explain-overloads` |
 | a new kind of expression or statement | `IRGen.cpp`: `genExprOf` dispatches | `tests/irgen`, then `tests/verify` |
 | a new proof goal, or why a goal fails | `IRGen.cpp`, where the `pia_contract.obligation` op is created | `src/verify/Verifier.cpp` (the `Encoder` class); `tests/verify` |
@@ -154,7 +154,7 @@ Line counts are as of 2026-11-23. For a file over 1,500 lines, run `outline.py` 
 
 ### src/comptime: compile-time calls
 
-- `src/comptime/Comptime.{h,cpp}` is the host for compile-time calls (ADR 0097): the first call of a function expands, generates and proves what it reaches, refuses externs, imports, `assume` and functions with loops or recursion and no `costs` bound, and compiles the rest into a JIT engine; each call checks the arguments' types and the `requires`, charges the bound to the step budget and runs the code. piac sets it in `meta::Options::comptime`, and so does the REPL for each cell.
+- `src/comptime/Comptime.{h,cpp}` is the host for compile-time calls (ADR 0097): the first call of a function expands, generates and proves what it reaches, refuses externs, imported functions without a body, variants, `assume` and functions with loops or recursion and no `costs` bound, and compiles the rest into a JIT engine; each call converts the arguments to the C entry point's (integers, `bool`, slices, arrays, records, and a fresh `arena` mapping for a mutable slice), checks the `requires`, charges the bound to the step budget and runs the code. piac sets it in `meta::Options::comptime`, and so does the REPL for each cell.
 - `src/comptime/Jit.{h,cpp}` makes the ORC engine (through MLIR's ExecutionEngine) that compile-time calls and the REPL's cells run in.
 
 ### src/repl, src/lsp: tools on top of the pipeline

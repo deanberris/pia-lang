@@ -3,6 +3,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -21,6 +22,8 @@
 #include "mlir/IR/MLIRContext.h"
 #include "syntax/Interfaces.h"
 #include "llvm/Support/Error.h"
+
+#include <sys/mman.h>
 
 namespace pia::comptime {
 
@@ -49,17 +52,57 @@ MetaInt toMeta(const llvm::APInt &a) {
                               words[0]);
 }
 
-// A value that crosses between a metaprogram and compiled code: an integer
-// of a range, stored in `bytes` bytes, or a bool.
-struct Crossing {
-  bool isBool = false;
+// A value that crosses between a metaprogram and compiled code, and how
+// the C entry point takes it (docs/codegen.md, "C ABI"): an integer of a
+// range, stored in `bytes` bytes; a bool; a slice (data, length) or an
+// array (data) of those, from a list or a string; a record, as its
+// fields, from a list of them; or, for a mutable slice, the arena.
+struct Shape {
+  enum class Kind { Int, Bool, Slice, Array, Record, Arena } kind = Kind::Int;
   MetaInt lo = 0, hi = 0;
   unsigned bytes = 0;
   bool isSigned = false;
+  std::vector<Shape> parts;       // the element, or the record's fields
+  std::vector<std::string> names; // the record's fields
+  std::string record;             // the record's name
+  uint64_t length = 0;            // an array's
+
+  bool scalar() const { return kind == Kind::Int || kind == Kind::Bool; }
+
+  // Its size and alignment in C, for a scalar or a record of scalars:
+  // each field at its natural offset.
+  size_t size() const {
+    if (scalar())
+      return bytes;
+    size_t at = 0;
+    for (const Shape &f : parts)
+      at = (at + f.align() - 1) / f.align() * f.align() + f.size();
+    return (at + align() - 1) / align() * align();
+  }
+  size_t align() const {
+    if (scalar())
+      return bytes;
+    size_t a = 1;
+    for (const Shape &f : parts)
+      a = std::max(a, f.align());
+    return a;
+  }
 
   std::string spelling() const {
-    if (isBool)
+    switch (kind) {
+    case Kind::Bool:
       return "bool";
+    case Kind::Slice:
+      return "[" + parts[0].spelling() + "]";
+    case Kind::Arena:
+      return "mutable [" + parts[0].spelling() + "]";
+    case Kind::Array:
+      return "[" + parts[0].spelling() + "; " + std::to_string(length) + "]";
+    case Kind::Record:
+      return record;
+    case Kind::Int:
+      break;
+    }
     for (unsigned bits : {8u, 16u, 32u, 64u}) {
       MetaInt top = (MetaInt(1) << bits) - 1, half = MetaInt(1) << (bits - 1);
       if (lo == 0 && hi == top)
@@ -71,10 +114,13 @@ struct Crossing {
   }
 };
 
-std::optional<Crossing> crossingOf(mlir::Type t) {
-  Crossing c;
+std::string typeText(mlir::Type t);
+
+// The shape of a parameter or result of type `t`, or why it cannot cross.
+std::optional<Shape> shapeOf(mlir::Type t, bool isMutable, std::string &why) {
+  Shape c;
   if (t.isInteger(1)) {
-    c.isBool = true;
+    c.kind = Shape::Kind::Bool;
     c.bytes = 1;
     return c;
   }
@@ -85,6 +131,49 @@ std::optional<Crossing> crossingOf(mlir::Type t) {
     c.isSigned = it.isSigned();
     return c;
   }
+  if (auto r = mlir::dyn_cast<RecordType>(t)) {
+    c.kind = Shape::Kind::Record;
+    c.record = r.getName().str();
+    for (unsigned i = 0; i < r.getFieldTypes().size(); ++i) {
+      if (r.isSpecField(i))
+        continue;
+      std::optional<Shape> f = shapeOf(r.getFieldTypes()[i], false, why);
+      if (!f)
+        return std::nullopt;
+      if (!f->scalar() && f->kind != Shape::Kind::Record) {
+        why = "the record " + c.record + " holds " + f->spelling() +
+              ", and only records of integers, bools and records cross";
+        return std::nullopt;
+      }
+      c.parts.push_back(*f);
+      c.names.push_back(r.getFieldNames()[i].str());
+    }
+    return c;
+  }
+  if (mlir::isa<SliceType, ArrayType>(t)) {
+    mlir::Type e = mlir::isa<SliceType>(t)
+                       ? mlir::cast<SliceType>(t).getElementType()
+                       : mlir::cast<ArrayType>(t).getElementType();
+    std::optional<Shape> el = shapeOf(e, false, why);
+    if (!el)
+      return std::nullopt;
+    if (!el->scalar()) {
+      why = "a buffer of " + el->spelling() +
+            " is passed as one buffer per field, which does not cross yet";
+      return std::nullopt;
+    }
+    c.parts.push_back(*el);
+    if (auto a = mlir::dyn_cast<ArrayType>(t)) {
+      c.kind = Shape::Kind::Array;
+      c.length = a.getLength();
+    } else {
+      c.kind = isMutable ? Shape::Kind::Arena : Shape::Kind::Slice;
+    }
+    return c;
+  }
+  why = typeText(t) + " does not cross between a metaprogram and compiled "
+                      "code: integers, bool, slices, arrays and records of "
+                      "them do";
   return std::nullopt;
 }
 
@@ -121,8 +210,9 @@ void visit(const Node &n, const std::function<void(const Node &)> &f) {
 struct Callee {
   std::string symbol; // the function's C entry point
   std::vector<std::string> params;
-  std::vector<Crossing> paramTypes;
-  Crossing result;
+  std::vector<Shape> paramTypes;
+  // Its result, or none for unit.
+  std::optional<Shape> result;
   // The function as expanded, whose contracts are checked at each call.
   NodePtr item;
   // `costs iterations` and `costs calls`, when stated.
@@ -145,6 +235,7 @@ public:
     options_.meta.comptime = {};
     options_.meta.stats = nullptr;
     options_.verify.only.clear();
+    arenaBytes_ = static_cast<size_t>(options_.memoryMiB) << 20;
   }
 
   ValuePtr call(Interpreter &in, const Node &fn,
@@ -179,21 +270,190 @@ private:
     return nullptr;
   }
 
+  // The C arguments of one call, each in memory the packed entry point
+  // reads it from: scalars in slots, buffers' elements beside them.
+  struct CArgs {
+    std::deque<std::array<unsigned char, 16>> slots;
+    std::deque<std::vector<unsigned char>> buffers;
+    std::vector<void *> packed;
+
+    unsigned char *slot() {
+      slots.emplace_back();
+      slots.back().fill(0);
+      packed.push_back(slots.back().data());
+      return slots.back().data();
+    }
+    void pointer(void *p) { std::memcpy(slot(), &p, sizeof p); }
+  };
+
+  // Writes the scalar `v` of shape `t` at `at`, or says why it does not
+  // fit.
+  static bool writeScalar(const Shape &t, const ValuePtr &v,
+                          unsigned char *at) {
+    if (t.kind == Shape::Kind::Bool) {
+      if (v->kind != K::Bool)
+        return false;
+      at[0] = v->b ? 1 : 0;
+      return true;
+    }
+    if (v->kind != K::Int || v->i < t.lo || v->i > t.hi)
+      return false;
+    MetaInt x = v->i;
+    std::memcpy(at, &x, t.bytes); // little endian, as every target Pia has
+    return true;
+  }
+
+  static ValuePtr readScalar(const Shape &t, const unsigned char *at) {
+    if (t.kind == Shape::Kind::Bool)
+      return Interpreter::boolValue((at[0] & 1) != 0);
+    uint64_t u = 0;
+    std::memcpy(&u, at, t.bytes);
+    unsigned bits = t.bytes * 8;
+    if (!t.isSigned)
+      return Interpreter::intValue(static_cast<MetaInt>(u));
+    int64_t v = bits == 64
+                    ? static_cast<int64_t>(u)
+                    : static_cast<int64_t>(u << (64 - bits)) >> (64 - bits);
+    return Interpreter::intValue(v);
+  }
+
+  // A string or embedded bytes as the list of their bytes, so a `[u8]`
+  // takes either.
+  static ValuePtr asList(const ValuePtr &v) {
+    if (v->kind != K::Str && v->kind != K::Bytes)
+      return v;
+    meta::Value l;
+    l.kind = K::List;
+    if (v->kind == K::Str)
+      for (unsigned char c : v->s)
+        l.list.push_back(Interpreter::intValue(c));
+    else
+      for (uint8_t c : *v->bytes)
+        l.list.push_back(Interpreter::intValue(c));
+    return std::make_shared<const meta::Value>(std::move(l));
+  }
+
+  // Lays out a record's fields at their C offsets in `out`.
+  static bool writeRecord(const Shape &t, const ValuePtr &v,
+                          unsigned char *out) {
+    if (v->kind != K::List || v->list.size() != t.parts.size())
+      return false;
+    size_t at = 0;
+    for (size_t i = 0; i < t.parts.size(); ++i) {
+      const Shape &f = t.parts[i];
+      at = (at + f.align() - 1) / f.align() * f.align();
+      bool ok = f.scalar() ? writeScalar(f, v->list[i], out + at)
+                           : writeRecord(f, v->list[i], out + at);
+      if (!ok)
+        return false;
+      at += f.size();
+    }
+    return true;
+  }
+
+  static ValuePtr readRecord(const Shape &t, const unsigned char *in) {
+    meta::Value l;
+    l.kind = K::List;
+    size_t at = 0;
+    for (const Shape &f : t.parts) {
+      at = (at + f.align() - 1) / f.align() * f.align();
+      l.list.push_back(f.scalar() ? readScalar(f, in + at)
+                                  : readRecord(f, in + at));
+      at += f.size();
+    }
+    return std::make_shared<const meta::Value>(std::move(l));
+  }
+
+  // Appends the C arguments for `v`, of shape `t`; false when it does not
+  // fit. A record is passed as its fields, a slice as its data and length,
+  // an array as its data, and the arena as `arena`'s memory and length.
+  bool pass(const Shape &t, const ValuePtr &v, CArgs &c) {
+    switch (t.kind) {
+    case Shape::Kind::Int:
+    case Shape::Kind::Bool:
+      return writeScalar(t, v, c.slot());
+    case Shape::Kind::Record:
+      if (v->kind != K::List || v->list.size() != t.parts.size())
+        return false;
+      for (size_t i = 0; i < t.parts.size(); ++i)
+        if (!pass(t.parts[i], v->list[i], c))
+          return false;
+      return true;
+    case Shape::Kind::Slice:
+    case Shape::Kind::Array: {
+      ValuePtr l = asList(v);
+      if (l->kind != K::List ||
+          (t.kind == Shape::Kind::Array && l->list.size() != t.length))
+        return false;
+      const Shape &e = t.parts[0];
+      c.buffers.emplace_back(std::max<size_t>(1, l->list.size() * e.bytes));
+      unsigned char *data = c.buffers.back().data();
+      for (size_t i = 0; i < l->list.size(); ++i)
+        if (!writeScalar(e, l->list[i], data + i * e.bytes))
+          return false;
+      c.pointer(data);
+      if (t.kind == Shape::Kind::Slice) {
+        uint64_t n = l->list.size();
+        std::memcpy(c.slot(), &n, sizeof n);
+      }
+      return true;
+    }
+    case Shape::Kind::Arena: {
+      if (v->kind != K::Arena)
+        return false;
+      c.pointer(arena_);
+      uint64_t n = arenaBytes_ / t.parts[0].bytes;
+      std::memcpy(c.slot(), &n, sizeof n);
+      return true;
+    }
+    }
+    return false;
+  }
+
+  // A fresh arena for one call (ADR 0097, section 3): fresh zero pages, so
+  // a call cannot see what an earlier one left, and nothing outlives it.
+  struct ArenaScope {
+    Host &host;
+    explicit ArenaScope(Host &h, bool needed) : host(h) {
+      if (!needed)
+        return;
+      void *p = mmap(nullptr, host.arenaBytes_, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      host.arena_ = p == MAP_FAILED ? nullptr : p;
+    }
+    ~ArenaScope() {
+      if (host.arena_)
+        munmap(host.arena_, host.arenaBytes_);
+      host.arena_ = nullptr;
+    }
+  };
+
   ValuePtr run(Interpreter &in, Compiled &c, const std::vector<ValuePtr> &args,
                uint64_t &compileNs) {
     const Callee &f = c.callee;
     const std::string &name = f.item->text;
     std::map<std::string, ValuePtr> vars;
+    bool usesArena = false;
     for (size_t i = 0; i < args.size(); ++i) {
-      const Crossing &t = f.paramTypes[i];
-      const ValuePtr &a = args[i];
-      bool fits = t.isBool ? a->kind == K::Bool
-                           : a->kind == K::Int && a->i >= t.lo && a->i <= t.hi;
-      if (!fits)
-        throw MetaError{in.site(), "'" + name + "' takes " + f.params[i] +
-                                       " : " + t.spelling() + ", which " +
-                                       describe(a) + " is not"};
+      const Shape &t = f.paramTypes[i];
+      ValuePtr a = asList(args[i]);
+      if (t.kind == Shape::Kind::Arena) {
+        usesArena = true;
+        if (a->kind != K::Arena)
+          throw MetaError{in.site(), "'" + name + "' takes " + f.params[i] +
+                                         " : " + t.spelling() +
+                                         ", which only 'arena', the "
+                                         "expansion's memory, is passed for"};
+        meta::Value n;
+        n.kind = K::Arena;
+        n.i = static_cast<MetaInt>(arenaBytes_ / t.parts[0].bytes);
+        a = std::make_shared<const meta::Value>(std::move(n));
+      }
       vars[f.params[i]] = a;
+      if (t.kind == Shape::Kind::Record && a->kind == K::List &&
+          a->list.size() == t.parts.size())
+        for (size_t k = 0; k < t.parts.size(); ++k)
+          vars[f.params[i] + "." + t.names[k]] = a->list[k];
     }
 
     // A call inside a contract runs compiled too.
@@ -217,6 +477,21 @@ private:
                             "' has no value at compile time: " + u.why};
       }
     };
+
+    // The arguments are converted first, so a type error is reported as
+    // one rather than as a precondition that has no value.
+    ArenaScope scope(*this, usesArena);
+    if (usesArena && !arena_)
+      throw MetaError{in.site(), "cannot map the arena of " +
+                                     std::to_string(arenaBytes_ >> 20) +
+                                     " MiB (--meta-memory) for '" + name + "'"};
+    CArgs cargs;
+    for (size_t i = 0; i < args.size(); ++i)
+      if (!pass(f.paramTypes[i], args[i], cargs))
+        throw MetaError{in.site(), "'" + name + "' takes " + f.params[i] +
+                                       " : " + f.paramTypes[i].spelling() +
+                                       ", which " + describe(args[i]) +
+                                       " is not"};
 
     for (const NodePtr &k : f.item->kids[2]->kids) {
       if (k->kind != NodeKind::Requires)
@@ -251,47 +526,68 @@ private:
     in.charge(cost, "the call of '" + name + "' at " + listArgs(f, args) +
                         ", by its cost bound,");
 
-    // Each argument in its own 16 bytes, as its storage type in memory
-    // (little endian, as on every target Pia has), then the result's.
-    std::vector<std::array<unsigned char, 16>> slots(args.size() + 1);
-    std::vector<void *> packed;
-    for (size_t i = 0; i < args.size(); ++i) {
-      slots[i].fill(0);
-      if (f.paramTypes[i].isBool) {
-        slots[i][0] = args[i]->b ? 1 : 0;
+    // A scalar result, or a record that flattens to one, comes back in the
+    // result slot; any other record through a pointer, the last argument.
+    std::vector<unsigned char> out;
+    unsigned char *resultSlot = nullptr;
+    if (f.result) {
+      const Shape &r = *f.result;
+      if (r.scalar() || flatOne(r)) {
+        resultSlot = cargs.slot();
       } else {
-        MetaInt v = args[i]->i;
-        std::memcpy(slots[i].data(), &v, f.paramTypes[i].bytes);
+        out.assign(std::max<size_t>(1, r.size()), 0);
+        cargs.pointer(out.data());
       }
-      packed.push_back(slots[i].data());
     }
-    slots.back().fill(0);
-    packed.push_back(slots.back().data());
-    if (llvm::Error e = c.engine->invokePacked(f.symbol, packed))
+    if (llvm::Error e = c.engine->invokePacked(f.symbol, cargs.packed))
       throw MetaError{in.site(),
                       "cannot call '" + name +
                           "' at compile time: " + llvm::toString(std::move(e))};
-    const unsigned char *r = slots.back().data();
-    if (f.result.isBool)
-      return Interpreter::boolValue((r[0] & 1) != 0);
-    uint64_t u = 0;
-    std::memcpy(&u, r, f.result.bytes);
-    unsigned bits = f.result.bytes * 8;
-    MetaInt v;
-    if (f.result.isSigned)
-      v = bits == 64 ? static_cast<int64_t>(u)
-                     : static_cast<int64_t>(u << (64 - bits)) >> (64 - bits);
-    else
-      v = static_cast<MetaInt>(u);
-    return Interpreter::intValue(v);
+    if (!f.result)
+      return std::make_shared<const meta::Value>();
+    const Shape &r = *f.result;
+    if (r.scalar())
+      return readScalar(r, resultSlot);
+    if (resultSlot)
+      return readScalar(*leafOf(r), resultSlot);
+    return readRecord(r, out.data());
+  }
+
+  // A record of one scalar, at any depth, is returned as that scalar
+  // (docs/codegen.md, "C ABI").
+  static const Shape *leafOf(const Shape &t) {
+    if (t.scalar())
+      return &t;
+    if (t.kind == Shape::Kind::Record && t.parts.size() == 1)
+      return leafOf(t.parts[0]);
+    return nullptr;
+  }
+  static bool flatOne(const Shape &t) {
+    return t.kind == Shape::Kind::Record && leafOf(t);
   }
 
   static std::string describe(const ValuePtr &v) {
-    if (v->kind == K::Int)
+    switch (v->kind) {
+    case K::Int:
       return meta::decimal(v->i);
-    if (v->kind == K::Bool)
+    case K::Bool:
       return v->b ? "true" : "false";
-    return std::string("a ") + Interpreter::kindName(v->kind);
+    case K::List: {
+      std::string s = "[";
+      for (size_t i = 0; i < v->list.size(); ++i) {
+        if (i == 8) {
+          s += "; ...";
+          break;
+        }
+        s += (i ? "; " : "") + describe(v->list[i]);
+      }
+      return s + "]";
+    }
+    case K::Str:
+      return "\"" + v->s + "\"";
+    default:
+      return Interpreter::kindName(v->kind);
+    }
   }
 
   static std::string listArgs(const Callee &f,
@@ -310,7 +606,8 @@ private:
       error = std::move(why);
       return nullptr;
     };
-    std::map<std::string, const Node *> lets;
+    // A name's overloads are all walked.
+    std::multimap<std::string, const Node *> lets;
     for (const Node *item : in.listing())
       if (item->kind == NodeKind::LetItem)
         lets.emplace(item->text, item);
@@ -324,14 +621,14 @@ private:
       work.pop_back();
       if (!keep.insert(n).second)
         continue;
-      auto it = lets.find(n);
-      if (it == lets.end())
-        continue;
-      visit(*it->second, [&](const Node &x) {
-        if (x.kind == NodeKind::Name && lets.count(x.text) &&
-            !keep.count(x.text))
-          work.push_back(x.text);
-      });
+      auto [from, to] = lets.equal_range(n);
+      for (auto it = from; it != to; ++it)
+        visit(*it->second, [&](const Node &x) {
+          if ((x.kind == NodeKind::Name || x.kind == NodeKind::TypeName ||
+               x.kind == NodeKind::TypeInst) &&
+              lets.count(x.text) && !keep.count(x.text))
+            work.push_back(x.text);
+        });
     }
 
     // The program without its expansions, and with only the `let`s the
@@ -341,8 +638,11 @@ private:
       if (item->kind == NodeKind::ExprItem ||
           (item->kind == NodeKind::Theory && item->flags == "call"))
         continue;
+      // Imported definitions stay: a generic body's concept requirements,
+      // such as an allocator's `alloc`, are found by type, not by name.
       if (item->kind == NodeKind::LetItem &&
           item->flags.find("meta") == std::string::npos &&
+          item->flags.find("from:") == std::string::npos &&
           !keep.count(item->text))
         continue;
       program->add(syntax::clone(*item));
@@ -356,13 +656,20 @@ private:
 
     // The code it runs: its body's calls, transitively, not its contracts'
     // and not a lemma's, which is a fact and compiles to nothing.
-    std::map<std::string, const Node *> expanded;
+    // A call of an overloaded name may run any of its overloads.
+    std::multimap<std::string, const Node *> expanded;
     for (const NodePtr &item : program->kids)
       if (item->kind == NodeKind::LetItem)
         expanded.emplace(item->text, item.get());
     auto rootItem = expanded.find(root);
     if (rootItem == expanded.end())
       return fail("'" + root + "' is not a function of the program");
+    auto bodies = [&](const std::string &n,
+                      const std::function<void(const Node &)> &fn) {
+      auto [from, to] = expanded.equal_range(n);
+      for (auto it = from; it != to; ++it)
+        visit(bodyOf(*it->second), fn);
+    };
     std::map<std::string, std::set<std::string>> callsOf;
     std::vector<std::string> code;
     std::set<std::string> seen;
@@ -373,18 +680,23 @@ private:
       if (!seen.insert(n).second)
         continue;
       code.push_back(n);
-      const Node &item = *expanded.at(n);
-      if (isImported(item))
-        return fail(reaches(root, n,
-                            "imported: a compile-time call reaches only "
-                            "functions defined in the program so far (ADR "
-                            "0097, step 3 adds imported library code)"));
-      if (isExtern(item))
-        return fail(reaches(root, n,
-                            "an extern, and a compile-time call runs only "
-                            "proved code (ADR 0097)"));
+      auto [from, to] = expanded.equal_range(n);
+      for (auto it = from; it != to; ++it) {
+        // An interface shows a generic function's body, which compiles
+        // here; any other imported function is only its signature.
+        if (isImported(*it->second))
+          return fail(
+              reaches(root, n,
+                      "imported without its body: its interface shows only its "
+                      "signature, and compile-time calls do not link library "
+                      "objects yet (ADR 0097)"));
+        if (isExtern(*it->second))
+          return fail(reaches(root, n,
+                              "an extern, and a compile-time call runs only "
+                              "proved code (ADR 0097)"));
+      }
       std::string bad;
-      visit(bodyOf(item), [&](const Node &x) {
+      bodies(n, [&](const Node &x) {
         if (x.kind == NodeKind::Assume && bad.empty())
           bad = "an 'assume' at line " + std::to_string(x.loc.line);
         if (x.kind == NodeKind::Apply && x.kids[0]->kind == NodeKind::Name) {
@@ -407,7 +719,7 @@ private:
     // number of calls, each counted once along every path.
     std::string loopIn, recursive;
     for (const std::string &n : code) {
-      visit(bodyOf(*expanded.at(n)), [&](const Node &x) {
+      bodies(n, [&](const Node &x) {
         if (loopIn.empty() &&
             (x.kind == NodeKind::For || x.kind == NodeKind::While ||
              x.kind == NodeKind::Spread))
@@ -441,7 +753,7 @@ private:
         if (m != memo.end())
           return m->second;
         uint64_t total = 0;
-        visit(bodyOf(*expanded.at(n)), [&](const Node &x) {
+        bodies(n, [&](const Node &x) {
           if (x.kind == NodeKind::Apply && x.kids[0]->kind == NodeKind::Name &&
               callsOf[n].count(x.kids[0]->text))
             total += 1 + count(x.kids[0]->text);
@@ -483,29 +795,74 @@ private:
     f.symbol = root;
     mlir::FunctionType ft = func.getFunctionType();
     const Node &params = *rootItem->second->kids[0];
+    if (ft.getNumInputs() != params.kids.size())
+      return fail("'" + root +
+                  "' takes parameters that a compile-time call "
+                  "cannot pass yet, such as a function or a type");
+    // A variant is a record of its tag and payloads to codegen, but its
+    // tags' numbering is not something a metaprogram should depend on.
+    std::set<std::string> variants;
+    for (const NodePtr &item : program->kids)
+      if (item->kind == NodeKind::LetItem && item->kids.size() > 3 &&
+          (item->kids[3]->kind == NodeKind::TypeValue ||
+           item->kids[3]->kind == NodeKind::Lambda))
+        visit(*item->kids[3], [&](const Node &x) {
+          if (x.kind == NodeKind::Variants)
+            variants.insert(item->text);
+        });
+    std::function<const Shape *(const Shape &)> variantIn =
+        [&](const Shape &t) -> const Shape * {
+      if (t.kind == Shape::Kind::Record &&
+          variants.count(t.record.substr(0, t.record.find('<'))))
+        return &t;
+      for (const Shape &part : t.parts)
+        if (const Shape *v = variantIn(part))
+          return v;
+      return nullptr;
+    };
+    auto variantWhy = [](const Shape &v) {
+      return v.record + " is a variant, and variants do not cross between "
+                        "a metaprogram and compiled code yet";
+    };
     for (size_t i = 0; i < ft.getNumInputs(); ++i) {
-      std::optional<Crossing> t = crossingOf(ft.getInput(i));
-      std::string pname =
-          i < params.kids.size() ? params.kids[i]->text : std::to_string(i);
+      const Node &p = *params.kids[i];
+      // `mutable` among its modifiers: `borrowed mutable [t]`.
+      bool isMutable = false;
+      if (!p.kids.empty() && p.kids[0]->kind == NodeKind::Annot &&
+          !p.kids[0]->kids.empty())
+        isMutable =
+            p.kids[0]->kids[0]->text.find("mutable") != std::string::npos;
+      std::string why;
+      std::optional<Shape> t = shapeOf(ft.getInput(i), isMutable, why);
+      if (t)
+        if (const Shape *v = variantIn(*t)) {
+          why = variantWhy(*v);
+          t.reset();
+        }
       if (!t)
-        return fail("'" + root + "' takes " + pname + " : " +
-                    typeText(ft.getInput(i)) +
-                    ", and only integers and bool cross between a "
-                    "metaprogram and compiled code so far (ADR 0097, step 3 "
-                    "adds slices, arrays and records)");
-      f.params.push_back(pname);
+        return fail("'" + root + "' takes " + p.text + ", and " + why);
+      f.params.push_back(p.text);
       f.paramTypes.push_back(*t);
     }
-    std::optional<Crossing> result =
-        ft.getNumResults() == 1 ? crossingOf(ft.getResult(0)) : std::nullopt;
-    if (!result)
-      return fail("'" + root + "' returns " +
-                  (ft.getNumResults() == 1 ? typeText(ft.getResult(0))
-                                           : std::string("unit")) +
-                  ", and only integers and bool cross between compiled code "
-                  "and a metaprogram so far (ADR 0097, step 3 adds slices, "
-                  "arrays and records)");
-    f.result = *result;
+    if (ft.getNumResults() > 1)
+      return fail("'" + root + "' returns several values");
+    if (ft.getNumResults() == 1) {
+      std::string why;
+      std::optional<Shape> result = shapeOf(ft.getResult(0), false, why);
+      if (result)
+        if (const Shape *v = variantIn(*result)) {
+          why = variantWhy(*v);
+          result.reset();
+        }
+      if (result && !result->scalar() && result->kind != Shape::Kind::Record)
+        why = "a " + result->spelling() +
+              " result does not cross back to a metaprogram yet: return a "
+              "record or a scalar";
+      else if (result)
+        f.result = *result;
+      if (!f.result)
+        return fail("'" + root + "' returns a value, and " + why);
+    }
 
     // Proved first: every goal of what it reaches.
     verify::Options vo = options_.verify;
@@ -601,6 +958,9 @@ private:
   Options options_;
   std::map<std::string, std::unique_ptr<Compiled>> compiled_;
   std::set<std::string> building_;
+  // The arena of the call running now, mapped for it alone.
+  size_t arenaBytes_ = 0;
+  void *arena_ = nullptr;
 };
 
 } // namespace

@@ -1,8 +1,9 @@
 (* What a compile-time call refuses (ADR 0097): arguments outside the
    parameters' types or the precondition, functions that loop or recurse
    without a cost bound, a bound past the step budget, unproved code, an
-   extern, and types that do not cross yet.
-// RUN: not piac --dump-expanded %s 2>&1 | FileCheck %s
+   extern, types that do not cross yet, and an arena too small for the
+   precondition.
+// RUN: not piac --meta-memory=1 --dump-expanded %s 2>&1 | FileCheck %s
 *)
 
 let square (x : u16) : u32 = x * x
@@ -48,7 +49,7 @@ let meta constant (v : int) : item = `( let c : i64 = $v )
 *)
 constant (square 70000)
 
-(* CHECK: [[@LINE+2]]:1: error: {{.*}}'half' is called with n = 150, where its precondition at line 11 does not hold
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'half' is called with n = 150, where its precondition at line {{[0-9]+}} does not hold
 *)
 constant (half 150)
 
@@ -72,6 +73,32 @@ constant (wrong 3)
 *)
 constant (calls_foreign 3)
 
-(* CHECK: [[@LINE+2]]:1: error: {{.*}}'first' takes xs : {{.*}}, and only integers and bool cross between a metaprogram and compiled code so far
+(* CHECK: [[@LINE+2]]:1: error: the metaprogram 'constant' failed: 'first' is called with xs = [], where its precondition at line {{[0-9]+}} does not hold
 *)
-constant (first [1; 2])
+constant (first [])
+
+let maybe = type | Nothing | Just of u8
+
+let just_or (o : maybe) : u8 =
+  match o with
+  | Just x -> x
+  | Nothing -> 0
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'just_or' takes o, and maybe is a variant, and variants do not cross between a metaprogram and compiled code yet
+*)
+constant (just_or 3)
+
+(* A mutable slice takes `arena`, not a list, and 1 MiB holds 262144
+   `u32`s. *)
+let fill (mem : inout mutable [u32]) : u32
+  requires len mem >= 300000
+= mem.[0] <- 7;
+  mem.[0]
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'fill' takes mem : mutable [u32], which only 'arena', the expansion's memory, is passed for
+*)
+constant (fill [1; 2])
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'fill' is called with mem = the arena, where its precondition at line {{[0-9]+}} does not hold
+*)
+constant (fill arena)

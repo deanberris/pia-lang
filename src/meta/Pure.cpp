@@ -113,6 +113,26 @@ ValuePtr evalPure(const Node &e, const std::map<std::string, ValuePtr> &vars,
       overflow("-");
     return Interpreter::intValue(r);
   }
+  case NodeKind::Index: {
+    ValuePtr xs = evalPure(*e.kids[0], vars, call);
+    MetaInt i = needInt(evalPure(*e.kids[1], vars, call), ".[]");
+    if (xs->kind != K::List)
+      throw PureUnknown{"it indexes " +
+                        std::string(Interpreter::kindName(xs->kind))};
+    if (i < 0 || static_cast<size_t>(i) >= xs->list.size())
+      throw PureUnknown{"it indexes outside its slice, at " + decimal(i)};
+    return xs->list[static_cast<size_t>(i)];
+  }
+  // A record crosses as a list of its fields; `vars` also names each
+  // field of a record parameter, as `p.x`.
+  case NodeKind::Field: {
+    if (e.kids[0]->kind == NodeKind::Name) {
+      auto v = vars.find(e.kids[0]->text + "." + e.text);
+      if (v != vars.end())
+        return v->second;
+    }
+    throw PureUnknown{"it reads the field '" + e.text + "'"};
+  }
   case NodeKind::If: {
     bool c = needBool(evalPure(*e.kids[0], vars, call), "if");
     if (c)
@@ -142,6 +162,13 @@ ValuePtr evalPure(const Node &e, const std::map<std::string, ValuePtr> &vars,
     std::vector<ValuePtr> args;
     for (size_t i = 1; i < e.kids.size(); ++i)
       args.push_back(evalPure(*e.kids[i], vars, call));
+    if (name == "len" && args.size() == 1) {
+      const ValuePtr &x = args[0];
+      if (x->kind == K::List)
+        return Interpreter::intValue(static_cast<MetaInt>(x->list.size()));
+      if (x->kind == K::Arena)
+        return Interpreter::intValue(x->i);
+    }
     if (ValuePtr v = builtin(name, args))
       return v;
     return call(name, args);

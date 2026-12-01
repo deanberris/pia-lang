@@ -489,9 +489,18 @@ A metaprogram may call an ordinary function of the program, a `let` with paramet
 
 The function is refused, with the reason, unless:
 
-- everything it reaches is defined in the program: no `extern`, and no imported function yet (step 3);
+- everything it reaches has a body to compile: no `extern`, and of imported code only what its interface shows the body of, such as `Pia.Mem.Vec`'s generic functions. An imported function its interface shows only the signature of would be linked from the library's objects, which is not built yet;
 - nothing it reaches uses `assume`, and every goal of what it reaches proves. A lowering is never used: the proved Pia body runs, as with `--lower=off`;
-- its parameters and result are integers or `bool`, which cross by value. Slices, arrays and records are step 3.
+- its parameters and result cross, as the C entry point takes them ([codegen.md](codegen.md)):
+
+| Pia | From a metaprogram | Back |
+| --- | --- | --- |
+| an integer, `bool` | an integer, a bool | the same |
+| `[t]`, `[t; n]` of integers or `bool` | a list, or a string as its bytes | not yet |
+| a record of those | a list of its fields, in order | a list of its fields |
+| `borrowed mutable [t]`, `inout mutable [t]` | `arena` only | |
+
+A mutable slice is memory the function may write, so a metaprogram passes `arena`: memory mapped fresh for that call and unmapped after it, `--meta-memory` MiB (default 256) long, so `len` is that size over the element's. The pages are reserved, not committed, so only what the call touches costs memory. That is what lets library code that allocates run, `Pia.Mem`'s bump allocator over the arena and the `vec`s it lends. A variant, `option` or `result`, does not cross yet.
 
 At each call, before anything runs:
 
@@ -533,7 +542,7 @@ The loop stops when a pass changes nothing. A metaprogram still waiting then is 
 | `waiting.pia` | a derive waiting for a type that is never defined |
 | `cycles.pia` | `--meta-cycles` and its default |
 | `meta_stats.pia` | `--meta-stats`: runs, calls and steps per metaprogram, and a run that ran out of steps |
-| `comptime.pia`, `comptime_errors.pia` | compile-time calls of proved functions: loops and recursion with cost bounds, a `requires` that calls a function, and what is refused |
+| `comptime.pia`, `comptime_buffers.pia`, `comptime_errors.pia` | compile-time calls of proved functions: loops and recursion with cost bounds, a `requires` that calls a function, strings, lists, records and `arena`, and what is refused |
 | `shadowing.pia`, `builtin_name.pia` | the no-shadowing rule, and that quote binders never trip it |
 | `comments.pia` | where comments attach, and that quotes, splices, derives and operators keep them |
 | `doc_lint.pia` | a metaprogram that walks `listing ()` and insists on doc comments |
