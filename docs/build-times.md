@@ -77,8 +77,10 @@ The three small problems build in under a second in Pia, a few tenths of a secon
 | [Edge detection](demo.md) | 1 | 9.2 | 0.2 | 0.5 | 6.0 | 2.4 | 0.2 | 3.2 | `edges.pia`, 9.1 |
 | [The proved language model](llm.md) (`stories`) | 17 | 636 | 12 | 168 | 390 | 30 | 36 | 246 | `Pia.Format.Safetensors`, 171 |
 | [Stream delineation, sediment and the pull step](streams.pia.md) | 15 | 909 | 19 | 474 | 396 | 21 | 0.2 | 514 | `Pia.Image.Gif.Lzw`, 218 |
+| Codecs: zlib, GIF decode and encode ([library](library.md)) | 13 | 848 | 17 | 427 | 391 | 19 | | 457 | `Pia.Compress.Huffman`, 238 |
+| [JSON](json.md): read, write and the document | 6 | 255 | 5 | 107 | 133 | 10 | | 122 | `Pia.Text.Json.Write`, 110 |
 
-`stories` is linked as one unit by `piac --link -O3`, which takes 36 of its seconds; llama2.c's `run.c`, which it is [compared with](llm-speed.md#build-times), builds with `clang -O3 -ffast-math` in 0.39 s on the same machine. The streams demo's C is compiled but not linked here, because its programs also link MLIR's async runtime for `spread`, which only Bazel builds.
+`stories` is linked as one unit by `piac --link -O3`, which takes 36 of its seconds; llama2.c's `run.c`, which it is [compared with](llm-speed.md#build-times), builds with `clang -O3 -ffast-math` in 0.39 s on the same machine. The codecs and JSON are libraries with no program of their own, so they have no link step. The streams demo's C is compiled but not linked here, because its programs also link MLIR's async runtime for `spread`, which only Bazel builds.
 
 On Dean's Apple M3, `stories` builds clean in 437 s and rebuilds in 180 s; [llm-speed.md](llm-speed.md#build-times) has that build step by step.
 
