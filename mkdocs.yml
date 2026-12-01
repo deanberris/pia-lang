@@ -221,3 +221,4 @@ nav:
       - adr/0099-continuous-performance-and-quality-gates.md
       - adr/0101-property-based-tests.md
       - adr/0102-theories-and-models-are-checked-not-trusted.md
+      - adr/0103-loans-end-at-writes-unless-kept.md

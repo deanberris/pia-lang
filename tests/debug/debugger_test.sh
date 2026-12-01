@@ -1,8 +1,11 @@
 #!/bin/sh
-# `piac -g` in a debugger (#658, step 1): lines.pia, built with -g and
-# linked with lines_main.c, stops at a breakpoint on a line of the Pia file
-# and steps into the Pia function that line calls. gdb on Linux, lldb on
-# macOS. CI runs it after the tests, on the piac they built.
+# `piac -g` in a debugger (#658, steps 1 to 3): lines.pia, built with -g
+# and linked with lines_main.c, stops at a breakpoint on a line of the Pia
+# file, shows the loop's locals on its second iteration, and steps into the
+# Pia function that line calls, whose parameters it shows. types.pia stops
+# in `f` and prints its record, distinct, slice, variant and array
+# parameters. gdb on Linux, lldb on macOS. CI runs it after the tests, on
+# the piac they built.
 #
 #   tests/debug/debugger_test.sh <piac>
 set -eu
@@ -12,29 +15,71 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-cp "$here/lines.pia" "$here/lines_main.c" .
+cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" .
 "$piac" --emit=obj -g -O0 --no-lint -o lines.o lines.pia
 cc -g -O0 -o lines lines_main.c lines.o
+"$piac" --emit=obj -g -O0 --no-lint -o types.o types.pia
+cc -g -O0 -o types types_main.c types.o
 # The line of the call in `total`'s loop, and of `bump`'s `let`.
 call=$(grep -n 't <- bump t i' lines.pia | cut -d: -f1)
 bump=$(grep -n '^let bump' lines.pia | cut -d: -f1)
-# A step stops at the function's line (gdb) or its body's (lldb).
+# A step stops at the body's first line, after the prologue that stores
+# the parameters; the function's own line is accepted too.
 body=$((bump + 1))
 
+# The second stop on the call's line is the loop's second iteration, where
+# `i` is 1 and `t` is 0, and the step goes into `bump t i` with those.
 if [ "$(uname)" = Darwin ]; then
   dsymutil lines
   lldb --batch -o "breakpoint set --file lines.pia --line $call" -o run \
-    -o 'thread backtrace' -o step -o 'thread backtrace' -o kill \
+    -o continue -o 'thread backtrace' -o 'frame variable' -o step \
+    -o 'thread backtrace' -o 'frame variable' -o kill \
     ./lines > out.txt 2>&1 || true
-  stop="frame #0: .*total at lines.pia:$call:"
-  stepped="frame #0: .*bump at lines.pia:($bump|$body):"
+  stop="frame #0: .*total.* at lines.pia:$call:"
+  stepped="frame #0: .*bump\\(t=0, i=1\\) at lines.pia:($bump|$body):"
+  locals=") i = 1\$"
 else
-  gdb -nx -batch -ex "break lines.pia:$call" -ex run -ex bt -ex step -ex bt \
-    -ex kill ./lines > out.txt 2>&1 || true
+  gdb -nx -batch -ex "break lines.pia:$call" -ex run -ex continue -ex bt \
+    -ex 'info locals' -ex step -ex bt -ex 'info args' -ex kill \
+    ./lines > out.txt 2>&1 || true
   stop="^#0  .*total \\(.* at lines.pia:$call\$"
-  stepped="^#0  .*bump \\(.* at lines.pia:($bump|$body)\$"
+  stepped="^#0  .*bump \\(t=0, i=1\\) at lines.pia:($bump|$body)\$"
+  locals="^i = 1\$"
 fi
 cat out.txt
 grep -Eq "$stop" out.txt || { echo "FAIL: no stop at lines.pia:$call"; exit 1; }
-grep -Eq "$stepped" out.txt || { echo "FAIL: step did not reach bump at lines.pia:$bump"; exit 1; }
+grep -Eq "$locals" out.txt || { echo "FAIL: the loop's 'i' is not 1 on its second iteration"; exit 1; }
+grep -Eq "$stepped" out.txt || { echo "FAIL: step did not reach bump (t=0, i=1) at lines.pia:$bump"; exit 1; }
+
+# `f`'s parameters, field by field, and a slice's elements through its
+# pointer. A debugger for C prints an 8-bit integer as a character too.
+if [ "$(uname)" = Darwin ]; then
+  dsymutil types
+  lldb --batch -o "breakpoint set --name f" -o run -o 'frame variable' \
+    -o 'expression -- s.ptr[1]' -o 'expression -- a[3]' -o kill \
+    ./types > types.txt 2>&1 || true
+  expect='\(point\) p = \(x = 5, y = .*\)$
+\(metres\) m = 42$
+^ *len = 2$
+^ *tag = Dot$
+^ *Dot = \(x = 9, y = .*\)$
+\$0 = 20$
+\$1 = .*4.*$'
+else
+  gdb -nx -batch -ex 'break f' -ex run -ex 'info args' \
+    -ex 'print s.ptr[1]' -ex 'print/d a[3]' -ex kill \
+    ./types > types.txt 2>&1 || true
+  expect='^p = \{x = 5, y = -1 .*\}$
+^m = 42$
+^s = \{ptr = 0x[0-9a-f]+, len = 2\}$
+^o = \{tag = Dot, Dot = \{x = 9, y = 3 .*\}\}$
+= 20$
+= 4$'
+fi
+cat types.txt
+while IFS= read -r line; do
+  grep -Eq -- "$line" types.txt || { echo "FAIL: types.pia: no line matching '$line'"; exit 1; }
+done <<EOF
+$expect
+EOF
 echo "PASS"

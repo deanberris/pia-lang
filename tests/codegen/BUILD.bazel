@@ -183,6 +183,27 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# affine_loops.pia, plain loop nests through MLIR's affine path (#675),
+# against C bit for bit.
+genrule(
+    name = "affine_loops_obj",
+    srcs = ["affine_loops.pia"],
+    outs = ["affine_loops.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "affine_loops_run_test",
+    srcs = [
+        "affine_loops_test.c",
+        ":affine_loops_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # bits.pia, the bit operators (#48), against C over every u8 input.
 genrule(
     name = "bits_obj",

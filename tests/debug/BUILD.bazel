@@ -5,11 +5,16 @@ load("//tests/lit:lit.bzl", "lit_tests")
 # tests, on the piac they built.
 lit_tests(
     name = "debug_tests",
-    srcs = ["lines.pia"],
+    srcs = [
+        "lines.pia",
+        "types.pia",
+    ],
     tools = ["//tools/piac"],
 )
 
 exports_files([
     "debugger_test.sh",
     "lines_main.c",
+    "types.pia",
+    "types_main.c",
 ])

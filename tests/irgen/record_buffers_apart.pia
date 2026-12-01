@@ -1,0 +1,46 @@
+(* A record's borrowed buffers are apart: a record literal, and an
+   assignment to one of its buffer fields, must not give two fields one
+   buffer. So a call may pass two different buffer fields of one record,
+   one to be written, as Pia.Mem.HashMap passes its keys, values and tags
+   to one kernel. Two reads of one field are one buffer, and get the
+   overlap goal as any two views of one buffer do (#677).
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+
+let cells = let (r : region) => type { a : borrowed(r) mutable [i32]; b : borrowed(r) mutable [i32] }
+
+let both (x : borrowed inout mutable [i32]) (y : borrowed inout mutable [i32]) : unit = ()
+
+(* Two fields, through locals: apart. *)
+let fields (r : region) (c : inout mutable cells r) : unit =
+  let p = c.a in
+  let q = c.b in
+  both p q
+
+(* Two fields, passed directly: apart. *)
+let direct (r : region) (c : inout mutable cells r) : unit = both c.a c.b
+
+(* A record of two buffers lent by one region: apart. *)
+let built (x : borrowed mutable [i32]) (y : borrowed mutable [i32]) : unit =
+  let c : mutable cells = { a = x; b = y } in
+  both c.a c.b
+
+(* Wrong: one buffer in two fields. *)
+let twice (x : borrowed mutable [i32]) : unit =
+  let c : mutable cells = { a = x; b = x } in
+  both c.a c.b
+
+(* Wrong: a field given another field's buffer. *)
+let shifted (r : region) (c : inout mutable cells r) : unit = c.b <- c.a
+
+(* Wrong: the same, through a local. *)
+let aliased (r : region) (c : inout mutable cells r) : unit =
+  let p = c.a in
+  c.b <- p
+
+(*
+// CHECK-NOT: record_buffers_apart.pia:{{1[0-9]|2[0-6]}}:
+// CHECK: record_buffers_apart.pia:30:40: error: the fields 'a' and 'b' of cells may share storage
+// CHECK: record_buffers_apart.pia:34:70: error: the fields 'a' and 'b' of cells may share storage
+// CHECK: record_buffers_apart.pia:39:10: error: the fields 'a' and 'b' of cells may share storage
+*)
