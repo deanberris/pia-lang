@@ -2,7 +2,7 @@
 
 Date: 2026-11-30
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-01, with section 6 added at his request)
 
 Builds on [ADR 0013](0013-auto-vectorisation.md) (vectorisation through LLVM), [ADR 0023](0023-minimal-core-self-hosted-stdlib.md) (`assume` and `@trusted` code), [ADR 0024](0024-published-proof-certificates.md) (certificates), [ADR 0036](0036-library-theories.md) (theories and their axioms), [ADR 0061](0061-lean-proved-facts.md) (Lean proofs) and [ADR 0065](0065-lowerings-written-in-pia.md) (lowerings, proved since #630). Part 3 of the optimisation plan (https://claude.ai/artifact/HzrvYvzrSfMhyoFnxv1RCz), tracked by #686. This ADR is #678. #679 to #685 build on it.
 
@@ -48,10 +48,10 @@ The verifier already knows the premises. With `--trust-report --why`, each outco
 
 ### 1. A fact names its goal
 
-IRGen gives every obligation it emits a stable goal id: the `pia.claim` text plus its location, the same key the proof cache and `--allow-unproved=<file:line>` already use. Any op or function that codegen may optimise from a goal gets a `pia.fact` attribute. It holds the kind of fact and the ids of every goal it rests on:
+IRGen gives every obligation it emits a stable goal id: ADR 0079's obligation id, which is the function, then the goal's index in walk order (section 6). Its `pia.claim` text and location stay with it for messages and for `--allow-unproved=<file:line>`. Any op or function that codegen may optimise from a goal gets a `pia.fact` attribute. It holds the kind of fact and the ids of every goal it rests on:
 
 ```mlir
-%s = pia.add %a, %b {pia.fact = #pia.fact<nowrap, goals = ["f.pia:12:7 the sum fits u32"]>}
+%s = pia.add %a, %b {pia.fact = #pia.fact<nowrap, goals = ["f/3"]>}
 func.func @axpy(...) attributes {pia.fact = #pia.fact<apart, args = [1, 2], goals = [...]>}
 ```
 
@@ -106,13 +106,43 @@ A certificate (ADR 0024) records the `--optimise-from` policy. With `trusted`, i
 
 Across modules (#684), a callee's `ensures` is a fact for the caller only if the callee's certificate says that goal was proved. A trusted callee `ensures` is a trusted fact in the caller.
 
+### 6. Facts are written into Pia IR and into debug info
+
+Dean, approving this ADR (2026-12-01): "I also want the computed facts to show up in the bytecode and in debug info". Every fact is written down, including the ones `resolveFacts` dropped. A reader can then see what the optimiser was given, what it was refused, and why.
+
+**In Pia IR ([ADR 0079](0079-pia-module-format.md)).**
+
+- `#pia.fact` is an attribute of the ops and functions it is on, so section 3.2 already writes it losslessly. The schema gains its kinds and fields.
+- The goal ids in a fact are ADR 0079's stable obligation ids (the function, then the goal's index in walk order). They are not a second scheme, so a fact's goals are rows of the module's proof table.
+- The proof table gains a column for each goal's class: proved, trusted with the trusted items its core named, or unproved.
+- Whether a fact is kept follows from its goals' classes and the policy recorded beside the table, so it is never stored twice.
+- Reading a module back gives the same facts and the same decisions without solving. The proof table's hash already ties them to the certificate.
+
+**In debug info.** Under `-g` (#658), each function's facts go into a `.debug_pia_facts` section, versioned and documented in `docs/abi.md`. Each record holds:
+
+- the function's linkage name;
+- the fact's source location (file, line, column, as in the line table);
+- its kind and the parameter or op it is about;
+- its goal ids;
+- the goal's class;
+- whether `resolveFacts` kept it, and if not, why: unproved, or trusted without the opt-in.
+
+The name starts with `.debug_`, so `strip -g` removes it with the rest of the debug info, and a build without `-g` carries none of it. It adds nothing to `.text`. This is #658's rule that debug info changes no code.
+
+A section of its own, rather than vendor DWARF tags under each `DW_TAG_subprogram`, for two reasons:
+
+- LLVM's `DIBuilder` has no way to emit a vendor tag, and Pia uses stock LLVM.
+- Debuggers already skip sections they do not know.
+
+`pia-cert facts <binary>` prints the section, joined to the line table, so a reader sees each fact at its source line beside the code it changed. On Mach-O, the step checks that `dsymutil` carries the section into the `.dSYM`. If it does not, the section goes in the `__PIA` segment beside the certificate, still only under `-g`.
+
 ## Consequences
 
 - **The rule is enforced in one place.** Codegen sees only facts that passed `resolveFacts`, so no lowering can use a goal that was not proved.
 - **Accepting a goal costs less.** Accepting one goal with `--allow-unproved` drops only the facts that rest on it, not every fact in the module.
 - **Some facts are lost.** Code that calls an `extern` with a contract loses the facts whose proofs used that contract, unless the build opts in. This is the point of the rule, but it can cost speed in code over POSIX. `docs/codegen.md` says how to see which facts were dropped and why. Facts left after the opt-in show in the trust report; a `--verify-stats` count shows the facts dropped by the default.
 - **Proving costs a little more.** Unsat cores for goals with trusted premises cost solver time. This is measured on the proof benchmark before the step that adds it merges. If it is above the noise, cores are taken only for goals that carry a fact.
-- **The interface and certificate formats change.** Interfaces carry each exported contract's class. Certificates carry the policy and the trusted facts. [ADR 0079](0079-pia-module-format.md)'s format version goes up.
+- **The interface, certificate and IR formats change.** Interfaces carry each exported contract's class. Certificates carry the policy and the trusted facts. The proof table carries each goal's class. [ADR 0079](0079-pia-module-format.md)'s format version goes up.
 
 ## Steps
 
@@ -128,6 +158,10 @@ Across modules (#684), a callee's `ensures` is a fact for the caller only if the
    - The trust report section.
    - Tests: a `nowrap` fact whose goal used an `extern`'s `ensures` reaches LLVM IR only with `--optimise-from=trusted`, and is then reported.
 3. **Certificates and interfaces** record the policy and each exported contract's class (with #684).
-4. #679 to #683 each add a kind of fact on this footing, and #684 and #685 cross modules.
+4. **Facts in Pia IR and debug info** (section 6):
+   - the schema entries and the proof table's class column, with ADR 0079's step that writes the IR;
+   - `.debug_pia_facts` and `pia-cert facts`, with #658 (`piac -g`).
+   - Tests: a module read back keeps its facts and decisions; a `-g` build lists a dropped fact with its reason; `.text` is the same with and without `-g`.
+5. #679 to #683 each add a kind of fact on this footing, and #684 and #685 cross modules.
 
 Each step updates `docs/codegen.md`, `docs/getting-started.md` (the flag) and the `piac-build` skill.
