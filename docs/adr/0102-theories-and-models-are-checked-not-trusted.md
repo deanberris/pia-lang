@@ -162,6 +162,10 @@ Each is one issue, labelled `release: 0.2.0` except the first, and one PR with i
 1. **Tests and unproved goals** (shared with [ADR 0101](0101-property-based-tests.md)). Test evidence is recorded next to a trusted obligation, never in place of a proof (recommended).
 2. **How strict.** Errors for an empty carrier and an axiom that cannot apply, warnings for a one-point model and an unpinned Lean model (recommended); or errors for all four; or all of them opt-in under a flag, like `--check-vacuity`.
 
+## Answers (Dean, 2026-12-01)
+
+1. Tests are evidence only, as recommended: a foreign implementation's obligations stay trusted, with their test results listed beside them (section 6).
+
 ## Prior art
 
 - Isabelle's Nitpick and Kodkod-based model finders, and Alloy: searching for small models and counter-models of a specification; Isabelle's `locale` interpretations, which require a witness that a locale's assumptions can be met.

@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed
+Status: Proposed. Dean answered the question on 2026-12-01, recorded at the end.
 
 ## Context
 
@@ -178,6 +178,10 @@ Each is one issue, labelled `release: 0.2.0`, and one PR with its tests, its doc
 ## Questions for Dean
 
 1. **Tests and unproved goals.** Should passing generated tests ever accept a goal the prover could not prove, as a new `tested` status in the trust report, or are they evidence only, with the goal still needing `--allow-unproved` (recommended, and what section 1 says)?
+
+## Answers (Dean, 2026-12-01)
+
+1. Tests are evidence only. A passing test never accepts an unproved goal: the goal still needs `--allow-unproved`, and the report shows the cases that passed and the seed next to it, as section 1 says.
 
 ## Prior art
 
