@@ -11,7 +11,9 @@
    floats round as written. A loop that carries a value from one iteration
    to the next, such as `carry`, stays scalar, and `rows`, whose subscript
    multiplies a loop variable by a length, is not affine and stays a loop
-   for LLVM. affine_loops_test.c runs every function against C, bit for
+   for LLVM. Two nests over one range, where the second reads what the
+   first wrote at the same iteration, are fused, as in `pair`.
+   affine_loops_test.c runs every function against C, bit for
    bit.
 // RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
 // RUN: piac --emit=llvm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
@@ -31,6 +33,8 @@ interface Kernels @abi(c) = sig
     requires len xs = len dst
   let rows : (src : [i32]) -> (n : usize) -> (dst : out mutable [i32]) -> unit
     requires n > 0 && len src = len dst && len dst % n = 0
+  let pair : (xs : [f32]) -> (sums : out mutable [f32]) -> (prods : out mutable [f32]) -> unit
+    requires len xs = len sums + 2 && len prods = len sums
 end
 
 (* A three-point stencil over a length known at run time: whole vectors,
@@ -75,6 +79,17 @@ let rows (src : [i32]) (n : usize) (dst : out mutable [i32]) : unit @overflow(wr
     done
   done
 
+(* Two nests over one range, the second reading what the first wrote at
+   the same index: fused into one loop, so each sum is used while it is
+   still in a register. *)
+let pair (xs : [f32]) (sums : out mutable [f32]) (prods : out mutable [f32]) : unit
+= for i in 0 .. len sums do
+    sums.[i] <- xs.[i] + xs.[i + 1]
+  done;
+  for i in 0 .. len sums do
+    prods.[i] <- sums.[i] * (xs.[i + 1] - xs.[i + 2])
+  done
+
 (*
 // The super-vectoriser's loads are plain; LLVM's loop vectoriser names its
 // own `wide.load`, so a nest MLIR vectorised has none.
@@ -94,6 +109,12 @@ let rows (src : [i32]) (n : usize) (dst : out mutable [i32]) : unit @overflow(wr
 // NEON-NOT: x i32>
 // NEON-LABEL: define void @"__pia$AffineLoops$rows"(
 // NEON: wide.load
+// The two loops of `pair` are one: the sum feeds the product in a
+// register, with no branch between them.
+// NEON-LABEL: define void @"__pia$AffineLoops$pair"(
+// NEON: fadd <4 x float>
+// NEON-NOT: br
+// NEON: fmul <4 x float>
 // NEON: !{!"llvm.loop.vectorize.disable"}
 
 // AVX-LABEL: define void @"__pia$AffineLoops$blur"(

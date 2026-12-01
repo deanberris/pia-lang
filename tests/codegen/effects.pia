@@ -1,0 +1,43 @@
+(* What LLVM may assume about a function's effects (#683). Every function
+   is `nounwind`, since neither Pia nor C unwinds, and so is each foreign
+   declaration. A function whose loops the proof shows end, and whose
+   calls all return, is `willreturn`: `find`'s loop has a `decreases`
+   measure, and `found` only calls `find`. LLVM cannot see that a `while`
+   loop ends, so without the proof it would keep a call of `find` whose
+   result is unused. A call of a foreign function, or a call through a
+   function reference, keeps `willreturn` off.
+// RUN: piac --emit=llvm -O0 %s | FileCheck %s
+*)
+
+let find (xs : [i32]) (x : i32) : usize =
+  let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> x
+    invariant i <= len xs
+    decreases len xs - i
+  do
+    i <- i + 1
+  done;
+  i
+
+let found (xs : [i32]) (x : i32) : bool = find xs x < len xs
+
+let ticks (n : u32) : u32 ensures true = extern "ticks"
+
+let timed (n : u32) : u32 = ticks n
+
+let keep (x : u8) : u8 ensures result = x = x
+
+let apply (op : u8) (y : u8) : u8 =
+  let h : mutable ((x : u8) -> u8) ensures result = x = keep in
+  if op = 1 then h <- keep else ();
+  h y
+
+(* CHECK-DAG: define internal i64 @find({{.*}}) #[[ENDS:[0-9]+]] {
+   CHECK-DAG: define internal i1 @found({{.*}}) #[[ENDS]] {
+   CHECK-DAG: define internal i32 @timed({{.*}}) #[[CALLS:[0-9]+]] {
+   CHECK-DAG: define internal i8 @apply({{.*}}) #[[CALLS]] {
+   CHECK-DAG: declare i32 @ticks(i32) #[[FOREIGN:[0-9]+]]
+   CHECK-DAG: attributes #[[ENDS]] = { nounwind willreturn "pia-ends" }
+   CHECK-DAG: attributes #[[CALLS]] = { nounwind "pia-ends" }
+   CHECK-DAG: attributes #[[FOREIGN]] = { nounwind }
+*)

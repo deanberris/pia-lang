@@ -317,6 +317,26 @@ let fold_halves (xs : inout mutable [u8]) : unit
 
 A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`). A record's own borrowed buffers are apart: a record literal or a field assignment that would put one buffer in two fields is an error, so a call may pass two different buffer fields of one record, one to be written, as `Pia.Mem.HashMap` passes its keys, values and tags to one kernel (`tests/irgen/record_buffers_apart.pia`).
 
+A value borrowed from another, as `borrowed(p)` in a result type says, keeps its lender from changing while the borrow is live: the lender cannot be moved, assigned, or passed `out` or `inout`, since a write may move what the borrow views. The exception is a parameter marked `@keeps`, which promises that every loan taken from its argument survives the call, and piac checks the promise: the function may write the buffers its parameter holds element by element and change its fields that hold no buffer, but may not replace a buffer, by assignment or by passing it on to a parameter that is not `@keeps`. So `take` below may be called while an earlier ticket is live, and a hash map's `insert`, which may grow the table and move every entry, may not ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md); `tests/verify/borrow_keeps.pia`, `tests/irgen/borrow_keeps_errors.pia`):
+
+```ocaml
+let pool = type { next : u8; mem : [u8] }
+let ticket = type { n : u8 }
+
+let take (@keeps p : inout mutable pool) : borrowed(p) ticket
+  requires p.next < 255
+  ensures p.next = old p.next + 1
+= let n = p.next in
+  p.next <- n + 1;
+  { n = n }
+
+let two (m : [u8]) : u8 =
+  let p : mutable pool = { next = 0; mem = m } in
+  let a = take p in
+  let b = take p in
+  if a.n < b.n then a.n else b.n
+```
+
 ## Records
 
 Types are values in Pia, so a record type is bound with `let` like anything else. Records are values too: they can be built, passed, returned and copied.

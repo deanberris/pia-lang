@@ -5,10 +5,13 @@
 
 #include "codegen/Raise.h"
 #include "codegen/Vectorize.h"
+#include "mlir/Analysis/AliasAnalysis.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
+#include "mlir/Dialect/Affine/Analysis/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Affine/LoopFusionUtils.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
 #include "mlir/Dialect/Affine/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -21,6 +24,7 @@
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -567,6 +571,128 @@ void lowerNests(mlir::func::FuncOp f, mlir::RewriterBase &rewriter) {
   }
 }
 
+// Whether every op at the top of `entry` that reads or writes memory is
+// an affine nest. Fusion sees only what the nests read and write, through
+// the buffers flatten made, so a loop it does not see that touched the
+// same parameter could be reordered past them.
+bool onlyNests(mlir::Block &entry) {
+  for (mlir::Operation &op : entry) {
+    if (mlir::isa<affine::AffineForOp>(op) ||
+        op.hasTrait<mlir::OpTrait::IsTerminator>())
+      continue;
+    if (!mlir::isMemoryEffectFree(&op))
+      return false;
+  }
+  return true;
+}
+
+bool sameBounds(affine::AffineForOp a, affine::AffineForOp b) {
+  return a.getStepAsInt() == b.getStepAsInt() &&
+         a.getLowerBoundMap() == b.getLowerBoundMap() &&
+         a.getUpperBoundMap() == b.getUpperBoundMap() &&
+         llvm::equal(a.getLowerBoundOperands(), b.getLowerBoundOperands()) &&
+         llvm::equal(a.getUpperBoundOperands(), b.getUpperBoundOperands());
+}
+
+// Whether `slice` runs exactly one iteration of each of the source's
+// first `depth` loops for each iteration of the loops it is fused into,
+// and all of the source's loops below them. Fused that way, the fused nest
+// does each of the source's iterations once, so the source can go.
+bool oneToOne(const affine::ComputationSliceState &slice, unsigned depth) {
+  if (slice.ivs.size() < depth)
+    return false;
+  for (unsigned k = 0; k < slice.ivs.size(); ++k) {
+    mlir::AffineMap lb = slice.lbs[k], ub = slice.ubs[k];
+    if (k >= depth) {
+      if (lb || ub)
+        return false;
+      continue;
+    }
+    if (!lb || !ub || lb.getNumResults() != 1 || ub.getNumResults() != 1 ||
+        slice.lbOperands[k] != slice.ubOperands[k] ||
+        lb.getNumDims() != ub.getNumDims())
+      return false;
+    AffineExpr width = mlir::simplifyAffineExpr(
+        ub.getResult(0) - lb.getResult(0), lb.getNumDims(), lb.getNumSymbols());
+    auto c = mlir::dyn_cast<mlir::AffineConstantExpr>(width);
+    if (!c || c.getValue() != 1)
+      return false;
+  }
+  return true;
+}
+
+// The buffers `nest` reads and the ones it writes.
+void accesses(affine::AffineForOp nest, llvm::SmallPtrSetImpl<Value> &reads,
+              llvm::SmallPtrSetImpl<Value> &writes) {
+  nest.walk([&](mlir::Operation *op) {
+    if (auto load = mlir::dyn_cast<affine::AffineLoadOp>(op))
+      reads.insert(load.getMemRef());
+    else if (auto store = mlir::dyn_cast<affine::AffineStoreOp>(op))
+      writes.insert(store.getMemRef());
+  });
+}
+
+// Whether `dst` writes only buffers `src` does not touch. Then the only
+// dependences between them run from what `src` writes to what `dst`
+// reads, which the producer-consumer slice accounts for, and nothing
+// `dst` does can change what a later iteration of `src` sees.
+bool consumerOnly(affine::AffineForOp src, affine::AffineForOp dst) {
+  llvm::SmallPtrSet<Value, 4> srcReads, srcWrites, dstReads, dstWrites;
+  accesses(src, srcReads, srcWrites);
+  accesses(dst, dstReads, dstWrites);
+  for (Value w : dstWrites)
+    if (srcReads.contains(w) || srcWrites.contains(w))
+      return false;
+  return true;
+}
+
+// Fuses each nest of `f` into the next where their outer loops run over
+// the same range and MLIR's affine dependence analysis shows the fused
+// loop does what the two did: a consumer that reads what its producer
+// wrote at the same iterations then reads it while it is still in a
+// register. Every buffer is a parameter, which the caller may read, so a
+// producer is fused only when the fused nest does each of its iterations
+// once, after which it goes.
+void fuse(mlir::func::FuncOp f, mlir::RewriterBase &rewriter) {
+  mlir::Block &entry = f.getBody().front();
+  bool fused = false;
+  for (bool changed = true; changed;) {
+    changed = false;
+    auto loops = llvm::to_vector(entry.getOps<affine::AffineForOp>());
+    for (unsigned i = 0; i + 1 < loops.size() && !changed; ++i) {
+      affine::AffineForOp src = loops[i], dst = loops[i + 1];
+      llvm::SmallVector<affine::AffineForOp> srcBand, dstBand;
+      affine::getPerfectlyNestedLoops(srcBand, src);
+      affine::getPerfectlyNestedLoops(dstBand, dst);
+      unsigned depth = 0;
+      while (depth < srcBand.size() && depth < dstBand.size() &&
+             sameBounds(srcBand[depth], dstBand[depth]))
+        ++depth;
+      if (depth == 0)
+        continue;
+      if (!consumerOnly(src, dst))
+        continue;
+      affine::ComputationSliceState slice;
+      if (affine::canFuseLoops(src, dst, depth, &slice,
+                               affine::FusionStrategy::ProducerConsumer)
+                  .value != affine::FusionResult::Success ||
+          !oneToOne(slice, depth))
+        continue;
+      affine::fuseLoops(src, dst, slice);
+      rewriter.eraseOp(src);
+      changed = fused = true;
+    }
+  }
+  if (!fused)
+    return;
+  // What the producer stored and the consumer loads at the same place in
+  // one iteration is passed on in a register.
+  mlir::DominanceInfo dominance(f);
+  mlir::PostDominanceInfo postDominance(f);
+  mlir::AliasAnalysis aliases(f);
+  affine::affineScalarReplace(f, dominance, postDominance, aliases);
+}
+
 } // namespace
 
 unsigned vectorizeAffine(mlir::ModuleOp module, unsigned vectorBits) {
@@ -585,6 +711,7 @@ unsigned vectorizeAffine(mlir::ModuleOp module, unsigned vectorBits) {
     for (auto loop : entry.getOps<mlir::scf::ForOp>())
       roots.push_back(loop);
     llvm::DenseMap<Value, Flat> flats;
+    llvm::SmallVector<affine::AffineForOp> nests;
     unsigned here = 0;
     for (mlir::scf::ForOp root : roots) {
       // What a loop computes the same way each iteration, such as a row's
@@ -611,8 +738,13 @@ unsigned vectorizeAffine(mlir::ModuleOp module, unsigned vectorBits) {
           rewriter.eraseOp(op);
         erased = !dead.empty();
       }
-      here += vectorizeNest(nest, vectorBits, rewriter);
+      nests.push_back(nest);
     }
+    if (nests.size() > 1 && onlyNests(entry))
+      fuse(f, rewriter);
+    llvm::errs() << f << "\n";
+    for (auto nest : llvm::to_vector(entry.getOps<affine::AffineForOp>()))
+      here += vectorizeNest(nest, vectorBits, rewriter);
     if (flats.empty())
       continue;
     lowerNests(f, rewriter);

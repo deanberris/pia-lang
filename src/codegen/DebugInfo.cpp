@@ -11,7 +11,9 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Location.h"
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/PassManager.h"
+#include "sema/Sema.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -67,70 +69,267 @@ mlir::LLVM::DIFileAttr diFile(mlir::MLIRContext *ctx, llvm::StringRef path) {
   return mlir::LLVM::DIFileAttr::get(ctx, path, cwd);
 }
 
-// The name IRGen gave a local's value (`debugName` in IRGen.cpp), and the
-// metadata beside it: its Pia type and the type's text.
+// A local IRGen named (`debugName` in IRGen.cpp) that a value holds, or
+// holds part of: `q` is the local, and `q.x` its field `x`, which
+// ScalarizeRecords keeps once it drops the record. Beside the name is the
+// whole local's Pia type, the type's text and, for a type holding variants,
+// their constructors.
 struct Local {
-  mlir::NameLoc name;
+  llvm::StringRef root, path;
+  mlir::Type type;
   mlir::DictionaryAttr meta;
 };
 
-std::optional<Local> localOf(mlir::Location loc) {
-  std::optional<Local> out;
+llvm::SmallVector<Local> localsOf(mlir::Location loc) {
+  llvm::SmallVector<Local> out;
   loc->walk([&](mlir::Location l) {
     auto n = mlir::dyn_cast<mlir::NameLoc>(l);
     if (!n)
       return mlir::WalkResult::advance();
-    out = Local{n, {}};
-    if (auto f = mlir::dyn_cast<mlir::FusedLoc>(n.getChildLoc()))
-      out->meta = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(f.getMetadata());
-    return mlir::WalkResult::interrupt();
+    auto f = mlir::dyn_cast<mlir::FusedLoc>(n.getChildLoc());
+    auto meta =
+        f ? mlir::dyn_cast_or_null<mlir::DictionaryAttr>(f.getMetadata())
+          : mlir::DictionaryAttr();
+    mlir::TypeAttr type =
+        meta ? meta.getAs<mlir::TypeAttr>("type") : mlir::TypeAttr();
+    if (type) {
+      auto [root, path] = n.getName().getValue().split('.');
+      out.push_back({root, path, type.getValue(), meta});
+    }
+    return mlir::WalkResult::skip();
   });
   return out;
 }
 
-// A DWARF base type for a value of LLVM type `t`, named for its Pia type
-// where IRGen recorded one: `int{0..99}` is an unsigned 8-bit integer
-// named `int{0..99}`. Null for what is not a scalar yet (#658, step 3).
-mlir::LLVM::DITypeAttr baseType(mlir::Type t, mlir::DictionaryAttr meta) {
-  mlir::MLIRContext *ctx = t.getContext();
-  std::string name;
-  mlir::Type pia;
-  if (meta) {
-    if (auto n = meta.getAs<mlir::StringAttr>("name"))
-      name = n.str();
-    if (auto ty = meta.getAs<mlir::TypeAttr>("type"))
-      pia = ty.getValue();
+using mlir::LLVM::DITypeAttr;
+
+// What lowering keeps of a Pia value in one LLVM value, and where it is in
+// the variable as the debugger sees it. A scalar is one value. A buffer is
+// a memref descriptor: five arguments of a function, or one struct an op
+// computes. The debugger sees a slice as its data pointer and length, and
+// an array as its data.
+struct Piece {
+  std::string path; // "" for the whole value, "x", "Dot.x"
+  uint64_t offset = 0;
+  mlir::Type llvm;    // a scalar's LLVM type
+  uint64_t bits = 0;  // a scalar's size to the debugger
+  mlir::Type element; // a buffer's element
+  bool slice = false; // a buffer with a length
+};
+
+// A Pia type to the debugger, and its pieces. Records are structs, with
+// their fields in order and each aligned to its size, as C lays them out;
+// a distinct type is a typedef of the type it wraps; a variant is a struct
+// whose `tag` is an enumeration of its constructors, beside each payload.
+// A slice is `{ptr, len}`; an array is its elements, behind a pointer
+// inside another type.
+struct Layout {
+  DITypeAttr type;
+  DITypeAttr array; // an array's elements, for a variable that is one
+  uint64_t size = 0, align = 8;
+  llvm::SmallVector<Piece> pieces;
+  bool scalar() const {
+    return pieces.size() == 1 && pieces[0].path.empty() && pieces[0].llvm;
   }
-  // A value lowering split out of an aggregate, such as a slice's length,
-  // is not the local itself; step 3 of #658 describes aggregates whole.
-  if (pia && !mlir::isa<pia::IntType, mlir::IntegerType, mlir::FloatType>(pia))
-    return {};
-  unsigned encoding = 0;
-  uint64_t bits = 0;
-  if (auto i = mlir::dyn_cast<mlir::IntegerType>(t)) {
-    bits = i.getWidth();
-    if (bits == 1)
-      encoding = llvm::dwarf::DW_ATE_boolean;
-    else if (auto range = mlir::dyn_cast_or_null<pia::IntType>(pia))
-      encoding = range.isSigned() ? llvm::dwarf::DW_ATE_signed
-                                  : llvm::dwarf::DW_ATE_unsigned;
-    else
-      encoding = llvm::dwarf::DW_ATE_signed;
-    if (name.empty())
-      name = bits == 1 ? "bool" : "i" + std::to_string(bits);
-  } else if (auto f = mlir::dyn_cast<mlir::FloatType>(t)) {
-    bits = f.getWidth();
-    encoding = llvm::dwarf::DW_ATE_float;
-    if (name.empty())
-      name = "f" + std::to_string(bits);
-  } else {
+};
+
+class Types {
+public:
+  Types(mlir::MLIRContext *ctx, mlir::DictionaryAttr cases, uint64_t ptrBits)
+      : ctx_(ctx), cases_(cases), ptrBits_(ptrBits) {}
+
+  Layout get(mlir::Type t) {
+    if (auto i = mlir::dyn_cast<pia::IntType>(t)) {
+      unsigned bits = i.getStorageWidth();
+      return scalar(t, mlir::IntegerType::get(ctx_, bits), bits,
+                    i.isSigned() ? llvm::dwarf::DW_ATE_signed
+                                 : llvm::dwarf::DW_ATE_unsigned);
+    }
+    if (t.isInteger(1))
+      return scalar(t, t, 8, llvm::dwarf::DW_ATE_boolean);
+    if (auto f = mlir::dyn_cast<mlir::FloatType>(t))
+      return scalar(t, t, f.getWidth(), llvm::dwarf::DW_ATE_float);
+    if (auto r = mlir::dyn_cast<pia::RecordType>(t))
+      return record(r);
+    if (auto s = mlir::dyn_cast<pia::SliceType>(t))
+      return buffer(t, s.getElementType(), std::nullopt);
+    if (auto a = mlir::dyn_cast<pia::ArrayType>(t))
+      return buffer(t, a.getElementType(), a.getLength());
     return {};
   }
-  // A DWARF boolean is a byte, as C's `bool` is.
-  uint64_t size = bits == 1 ? 8 : bits;
-  return mlir::LLVM::DIBasicTypeAttr::get(ctx, llvm::dwarf::DW_TAG_base_type,
-                                          mlir::StringAttr::get(ctx, name),
-                                          size, encoding);
+
+private:
+  mlir::StringAttr str(llvm::StringRef s) {
+    return mlir::StringAttr::get(ctx_, s);
+  }
+
+  DITypeAttr basic(llvm::StringRef name, uint64_t bits, unsigned encoding) {
+    return mlir::LLVM::DIBasicTypeAttr::get(ctx_, llvm::dwarf::DW_TAG_base_type,
+                                            str(name), bits, encoding);
+  }
+
+  DITypeAttr derived(unsigned tag, llvm::StringRef name, DITypeAttr base,
+                     uint64_t bits, uint64_t offset) {
+    return mlir::LLVM::DIDerivedTypeAttr::get(
+        ctx_, tag, name.empty() ? mlir::StringAttr() : str(name),
+        /*file=*/{}, /*line=*/0, /*scope=*/{}, base, bits, /*align=*/0, offset,
+        /*dwarfAddressSpace=*/std::nullopt, mlir::LLVM::DIFlags::Zero,
+        /*extraData=*/{});
+  }
+
+  DITypeAttr composite(unsigned tag, llvm::StringRef name, DITypeAttr base,
+                       uint64_t bits,
+                       llvm::ArrayRef<mlir::LLVM::DINodeAttr> elements) {
+    return mlir::LLVM::DICompositeTypeAttr::get(
+        ctx_, tag, name.empty() ? mlir::StringAttr() : str(name),
+        /*file=*/{}, /*line=*/0, /*scope=*/{}, base, mlir::LLVM::DIFlags::Zero,
+        bits, /*align=*/0, /*dataLocation=*/{},
+        /*rank=*/{}, /*allocated=*/{}, /*associated=*/{}, /*identifier=*/{},
+        /*discriminator=*/{}, elements);
+  }
+
+  Layout scalar(mlir::Type pia, mlir::Type llvmType, uint64_t bits,
+                unsigned encoding) {
+    Layout l;
+    l.type = basic(sema::typeName(pia), bits, encoding);
+    l.size = l.align = bits;
+    Piece p;
+    p.llvm = llvmType;
+    p.bits = bits;
+    l.pieces.push_back(std::move(p));
+    return l;
+  }
+
+  Layout record(pia::RecordType r) {
+    std::string name = sema::typeName(r);
+    auto fields = r.getFieldNames();
+    // A distinct type (ADR 0064) is a record of one `raw#` field.
+    if (fields.size() == 1 && fields[0].getValue().starts_with("raw#")) {
+      Layout inner = get(r.getFieldTypes()[0]);
+      if (!inner.type)
+        return {};
+      inner.type = derived(llvm::dwarf::DW_TAG_typedef, name, inner.type,
+                           /*bits=*/0, /*offset=*/0);
+      prefix(inner.pieces, fields[0].getValue(), 0);
+      return inner;
+    }
+    mlir::ArrayAttr ctors =
+        cases_ ? cases_.getAs<mlir::ArrayAttr>(name) : mlir::ArrayAttr();
+    Layout l;
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> members;
+    for (auto [i, field] : llvm::enumerate(fields)) {
+      if (r.isSpecField(i))
+        continue;
+      Layout f = get(r.getFieldTypes()[i]);
+      if (!f.type)
+        continue;
+      if (ctors && field.getValue() == "tag")
+        f.type = tags(name, f, ctors);
+      uint64_t offset = llvm::alignTo(l.size, f.align);
+      members.push_back(mlir::cast<mlir::LLVM::DINodeAttr>(
+          derived(llvm::dwarf::DW_TAG_member, field.getValue(), f.type, f.size,
+                  offset)));
+      prefix(f.pieces, field.getValue(), offset);
+      l.pieces.append(f.pieces.begin(), f.pieces.end());
+      l.size = offset + f.size;
+      l.align = std::max(l.align, f.align);
+    }
+    l.size = llvm::alignTo(l.size, l.align);
+    l.type = composite(llvm::dwarf::DW_TAG_structure_type, name, {}, l.size,
+                       members);
+    return l;
+  }
+
+  // A variant's tag, as an enumeration of its constructors.
+  DITypeAttr tags(llvm::StringRef variant, const Layout &tag,
+                  mlir::ArrayAttr ctors) {
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> values;
+    for (auto [i, c] : llvm::enumerate(ctors))
+      values.push_back(mlir::LLVM::DIEnumeratorAttr::get(
+          ctx_, mlir::cast<mlir::StringAttr>(c),
+          mlir::IntegerAttr::get(mlir::IntegerType::get(ctx_, 64), i),
+          /*isUnsigned=*/true));
+    return composite(llvm::dwarf::DW_TAG_enumeration_type,
+                     (variant + ".tag").str(), tag.type, tag.size, values);
+  }
+
+  Layout buffer(mlir::Type t, mlir::Type element,
+                std::optional<uint64_t> length) {
+    // A buffer of records holds one buffer per field (ScalarizeRecords),
+    // which no one C type describes; only a buffer of scalars has one.
+    Layout e = get(element);
+    if (!e.scalar())
+      return {};
+    DITypeAttr ptr =
+        derived(llvm::dwarf::DW_TAG_pointer_type, "", e.type, ptrBits_, 0);
+    Layout l;
+    Piece p;
+    p.element = e.pieces[0].llvm;
+    p.slice = !length;
+    l.pieces.push_back(std::move(p));
+    l.align = ptrBits_;
+    if (length) {
+      auto count =
+          mlir::IntegerAttr::get(mlir::IntegerType::get(ctx_, 64), *length);
+      l.array = composite(
+          llvm::dwarf::DW_TAG_array_type, "", e.type, e.size * *length,
+          {mlir::LLVM::DISubrangeAttr::get(ctx_, count, {}, {}, {})});
+      l.size = ptrBits_;
+      l.type =
+          derived(llvm::dwarf::DW_TAG_pointer_type, "", l.array, ptrBits_, 0);
+      return l;
+    }
+    l.size = 2 * ptrBits_;
+    l.type = composite(
+        llvm::dwarf::DW_TAG_structure_type, sema::typeName(t), {}, l.size,
+        {mlir::cast<mlir::LLVM::DINodeAttr>(
+             derived(llvm::dwarf::DW_TAG_member, "ptr", ptr, ptrBits_, 0)),
+         mlir::cast<mlir::LLVM::DINodeAttr>(
+             derived(llvm::dwarf::DW_TAG_member, "len",
+                     basic("usize", ptrBits_, llvm::dwarf::DW_ATE_unsigned),
+                     ptrBits_, ptrBits_))});
+    return l;
+  }
+
+  static void prefix(llvm::SmallVectorImpl<Piece> &pieces,
+                     llvm::StringRef field, uint64_t offset) {
+    for (Piece &p : pieces) {
+      p.path = p.path.empty() ? field.str() : (field + "." + p.path).str();
+      p.offset += offset;
+    }
+  }
+
+  mlir::MLIRContext *ctx_;
+  mlir::DictionaryAttr cases_;
+  uint64_t ptrBits_;
+};
+
+mlir::LLVM::DIExpressionAttr expression(
+    mlir::MLIRContext *ctx,
+    llvm::ArrayRef<std::pair<unsigned, llvm::SmallVector<uint64_t>>> ops) {
+  llvm::SmallVector<mlir::LLVM::DIExpressionElemAttr> elems;
+  for (auto &[op, args] : ops)
+    elems.push_back(mlir::LLVM::DIExpressionElemAttr::get(ctx, op, args));
+  return mlir::LLVM::DIExpressionAttr::get(ctx, elems);
+}
+
+mlir::LLVM::DIExpressionAttr fragment(mlir::MLIRContext *ctx, uint64_t offset,
+                                      uint64_t bits) {
+  return expression(ctx, {{llvm::dwarf::DW_OP_LLVM_fragment, {offset, bits}}});
+}
+
+bool isZero(mlir::Value v) {
+  auto c = v.getDefiningOp<mlir::LLVM::ConstantOp>();
+  auto i =
+      c ? mlir::dyn_cast<mlir::IntegerAttr>(c.getValue()) : mlir::IntegerAttr();
+  return i && i.getValue().isZero();
+}
+
+// A memref descriptor of rank 1, as an op computes it.
+bool isDescriptor(mlir::Type t) {
+  auto s = mlir::dyn_cast<mlir::LLVM::LLVMStructType>(t);
+  return s && s.getBody().size() == 5 &&
+         mlir::isa<mlir::LLVM::LLVMPointerType>(s.getBody()[1]);
 }
 
 // Describes each local and parameter IRGen named to the debugger. A
@@ -139,42 +338,62 @@ mlir::LLVM::DITypeAttr baseType(mlir::Type t, mlir::DictionaryAttr meta) {
 // assignment of a `mutable` local is one more value of it.
 //
 // Optimised, each value gets an `llvm.intr.dbg.value` after the op that
-// computes it, or at the top of the block whose argument carries it. Debug
-// records are no uses to LLVM, so they change no code, and they are added
-// after every MLIR pass for the same reason. At -O0, as clang does, each
-// variable has a stack slot that every value of it is stored to, described
-// by `llvm.intr.dbg.declare`, so it can be read anywhere in its function.
+// computes it, or at the top of the block whose argument carries it; a
+// piece of a record is a fragment of it. Debug records are no uses to
+// LLVM, so they change no code, and they are added after every MLIR pass
+// for the same reason. At -O0, as clang does, each variable has a stack
+// slot that every value of it is stored to, laid out as its DWARF type is,
+// and described by `llvm.intr.dbg.declare`, so it can be read anywhere in
+// its function.
 void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
                   mlir::LLVM::DIFileAttr file, bool optimised) {
   mlir::MLIRContext *ctx = f.getContext();
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(ctx);
+  uint64_t ptrBits = mlir::DataLayout::closest(f).getTypeSizeInBits(ptrType);
   struct Def {
-    mlir::Value value;
+    size_t piece;
+    llvm::SmallVector<mlir::Value> values; // one, or a descriptor's five
     mlir::Location at;
     mlir::Operation *after; // null for a block argument
   };
   struct Var {
-    Local local;
-    mlir::LLVM::DITypeAttr type;
-    mlir::Type llvmType;
+    std::string name;
+    Layout layout;
     unsigned line = 0, arg = 0;
     mlir::LLVM::DIFileAttr file;
     std::vector<Def> defs;
   };
   std::vector<Var> vars;
   std::map<std::pair<std::string, const void *>, size_t> byKey;
-  auto add = [&](const Local &local, mlir::Value v, mlir::Location at,
-                 mlir::Operation *after, unsigned arg) {
-    mlir::LLVM::DITypeAttr type = baseType(v.getType(), local.meta);
-    if (!type)
-      return;
+  constexpr size_t none = ~size_t(0);
+  // The variable a local names, or `none` for one whose type the debugger
+  // is not told of yet.
+  auto varOf = [&](const Local &local) -> size_t {
     auto key =
-        std::make_pair(local.name.getName().str(), type.getAsOpaquePointer());
+        std::make_pair(local.root.str(), local.type.getAsOpaquePointer());
     auto [it, fresh] = byKey.emplace(key, vars.size());
-    if (fresh)
-      vars.push_back({local, type, v.getType(), 0, 0, file, {}});
-    Var &var = vars[it->second];
-    var.defs.push_back({v, at, after});
-    var.arg = std::max(var.arg, arg);
+    if (fresh) {
+      Types types(ctx, local.meta.getAs<mlir::DictionaryAttr>("cases"),
+                  ptrBits);
+      vars.push_back({local.root.str(), types.get(local.type), 0, 0, file, {}});
+    }
+    return vars[it->second].layout.type ? it->second : none;
+  };
+  auto pieceOf = [&](size_t v, llvm::StringRef path) -> size_t {
+    for (auto [i, p] : llvm::enumerate(vars[v].layout.pieces))
+      if (p.path == path)
+        return i;
+    return none;
+  };
+  // Whether `value` is what lowering made of piece `i`.
+  auto fits = [&](size_t v, size_t i, mlir::Value value) {
+    const Piece &p = vars[v].layout.pieces[i];
+    return p.llvm ? value.getType() == p.llvm : isDescriptor(value.getType());
+  };
+  auto note = [&](size_t v, mlir::Location at, unsigned arg) {
+    Var &var = vars[v];
+    if (arg)
+      var.arg = var.arg ? std::min(var.arg, arg) : arg;
     // The variable is declared where its first value is.
     if (mlir::FileLineColLoc where = fileLoc(at))
       if (var.line == 0 || where.getLine() < var.line) {
@@ -182,20 +401,59 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
         var.file = diFile(ctx, where.getFilename().getValue());
       }
   };
+
   for (mlir::Block &block : f.getBody()) {
+    // A buffer parameter is five arguments, in the descriptor's order.
+    llvm::MapVector<std::pair<size_t, size_t>, Def> buffers;
     for (mlir::BlockArgument a : block.getArguments())
-      if (std::optional<Local> local = localOf(a.getLoc()))
-        add(*local, a, a.getLoc(), nullptr,
-            block.isEntryBlock() ? a.getArgNumber() + 1 : 0);
+      for (const Local &local : localsOf(a.getLoc())) {
+        size_t v = varOf(local);
+        size_t i = v == none ? none : pieceOf(v, local.path);
+        if (i == none)
+          continue;
+        note(v, a.getLoc(), block.isEntryBlock() ? a.getArgNumber() + 1 : 0);
+        if (vars[v].layout.pieces[i].llvm) {
+          if (fits(v, i, a))
+            vars[v].defs.push_back({i, {a}, a.getLoc(), nullptr});
+          continue;
+        }
+        auto it = buffers.insert({{v, i}, Def{i, {}, a.getLoc(), nullptr}});
+        it.first->second.values.push_back(a);
+      }
+    for (auto &[key, def] : buffers)
+      if (def.values.size() == 5 &&
+          mlir::isa<mlir::LLVM::LLVMPointerType>(def.values[1].getType()))
+        vars[key.first].defs.push_back(std::move(def));
+
     // Lowering one Pia op may make several LLVM ops with its location; the
-    // last of them in the block computes the value.
-    llvm::MapVector<mlir::Location, mlir::Operation *> last;
-    for (mlir::Operation &op : block)
-      if (op.getNumResults() == 1 && localOf(op.getLoc()))
-        last[op.getLoc()] = &op;
-    for (auto &[loc, op] : last)
-      add(*localOf(loc), op->getResult(0), loc, op, 0);
+    // last of them in the block that has the piece's type computes it.
+    llvm::MapVector<std::pair<size_t, size_t>, mlir::Operation *> last;
+    for (mlir::Operation &op : block) {
+      if (op.getNumResults() != 1)
+        continue;
+      for (const Local &local : localsOf(op.getLoc())) {
+        size_t v = varOf(local);
+        if (v == none)
+          continue;
+        size_t i = pieceOf(v, local.path);
+        // A record a call returns is one struct, which lowering takes
+        // apart field by field, in the order of the pieces.
+        auto extract = mlir::dyn_cast<mlir::LLVM::ExtractValueOp>(op);
+        if (i == none && local.path.empty() && extract &&
+            extract.getPosition().size() == 1 &&
+            size_t(extract.getPosition()[0]) < vars[v].layout.pieces.size())
+          i = extract.getPosition()[0];
+        if (i != none && fits(v, i, op.getResult(0)))
+          last[{v, i}] = &op;
+      }
+    }
+    for (auto &[key, op] : last) {
+      note(key.first, op->getLoc(), 0);
+      vars[key.first].defs.push_back(
+          {key.second, {op->getResult(0)}, op->getLoc(), op});
+    }
   }
+  llvm::erase_if(vars, [](const Var &v) { return v.defs.empty(); });
   if (vars.empty())
     return;
 
@@ -210,6 +468,7 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
         coroutine = true;
   mlir::OpBuilder b(ctx);
   mlir::Block &entry = f.getBody().front();
+  auto i8 = mlir::IntegerType::get(ctx, 8);
   mlir::Value one;
   // The slots and the parameters' stores are the function's prologue. They
   // have no line, as clang's have none, so LLVM puts `prologue_end` after
@@ -220,43 +479,108 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
   mlir::Location declared = f.getLoc();
   if (mlir::FileLineColLoc where = fileLoc(declared))
     declared = where;
+  auto whole = mlir::LLVM::DIExpressionAttr::get(ctx, {});
+  auto deref = expression(ctx, {{llvm::dwarf::DW_OP_deref, {}}});
   for (Var &v : vars) {
+    const Layout &layout = v.layout;
+    // An array is its elements, in memory where its data pointer points.
+    bool array = bool(layout.array);
     auto info = mlir::LLVM::DILocalVariableAttr::get(
-        ctx, sub, v.local.name.getName(), v.file, v.line, v.arg,
-        /*alignInBits=*/0, v.type, mlir::LLVM::DIFlags::Zero);
+        ctx, sub, mlir::StringAttr::get(ctx, v.name), v.file, v.line, v.arg,
+        /*alignInBits=*/0, array ? layout.array : layout.type,
+        mlir::LLVM::DIFlags::Zero);
+    // The part of the variable at `offset`: all of it, or a fragment.
+    auto part = [&](uint64_t offset, uint64_t bits) {
+      return offset == 0 && bits >= layout.size ? whole
+                                                : fragment(ctx, offset, bits);
+    };
     auto at = [&](const Def &d) {
       if (d.after)
         b.setInsertionPointAfter(d.after);
       else
-        b.setInsertionPointToStart(mlir::Value(d.value).getParentBlock());
+        b.setInsertionPointToStart(mlir::Value(d.values[0]).getParentBlock());
     };
     if (optimised || coroutine) {
       for (const Def &d : v.defs) {
+        const Piece &p = layout.pieces[d.piece];
         at(d);
-        mlir::LLVM::DbgValueOp::create(b, d.at, d.value, info);
+        if (p.llvm) {
+          mlir::LLVM::DbgValueOp::create(b, d.at, d.values[0], info,
+                                         part(p.offset, p.bits));
+          continue;
+        }
+        // An op's descriptor is one struct, which a debug record cannot
+        // take apart; nor can it add an argument's offset to its pointer.
+        if (d.values.size() != 5)
+          continue;
+        if (p.slice)
+          mlir::LLVM::DbgValueOp::create(b, d.at, d.values[3], info,
+                                         part(p.offset + ptrBits, ptrBits));
+        if (isZero(d.values[2]))
+          mlir::LLVM::DbgValueOp::create(b, d.at, d.values[1], info,
+                                         array ? deref
+                                               : part(p.offset, ptrBits));
       }
       continue;
     }
     // The slot is made at the top of the entry block, after the arguments'
-    // own stores, so it dominates every store.
+    // own stores, so it dominates every store. It is laid out as the
+    // variable's DWARF type is: bytes, which each piece is stored into at
+    // its offset.
     b.setInsertionPointToStart(&entry);
-    mlir::Location declAt = prologue;
     if (!one)
-      one = mlir::LLVM::ConstantOp::create(b, declAt, b.getI64Type(),
+      one = mlir::LLVM::ConstantOp::create(b, prologue, b.getI64Type(),
                                            b.getI64IntegerAttr(1));
     else
       b.setInsertionPointAfter(one.getDefiningOp());
+    mlir::Type slotType =
+        layout.scalar() ? layout.pieces[0].llvm
+        : array
+            ? mlir::Type(ptrType)
+            : mlir::Type(mlir::LLVM::LLVMArrayType::get(i8, layout.size / 8));
     auto slot = mlir::LLVM::AllocaOp::create(
-        b, declAt, mlir::LLVM::LLVMPointerType::get(ctx), v.llvmType, one);
-    mlir::LLVM::DbgDeclareOp::create(b, declared, slot, info);
+        b, prologue, ptrType, slotType, one,
+        layout.scalar() ? 0 : unsigned(layout.align / 8));
+    mlir::LLVM::DbgDeclareOp::create(b, declared, slot, info,
+                                     array ? deref : whole);
     for (const Def &d : v.defs) {
+      const Piece &p = layout.pieces[d.piece];
       at(d);
       // A block argument's store comes after the slot when both are at
       // the top of the entry block.
-      bool param = !d.after && mlir::Value(d.value).getParentBlock() == &entry;
+      bool param =
+          !d.after && mlir::Value(d.values[0]).getParentBlock() == &entry;
       if (param)
         b.setInsertionPointAfter(slot);
-      mlir::LLVM::StoreOp::create(b, param ? prologue : d.at, d.value, slot);
+      mlir::Location loc = param ? prologue : d.at;
+      auto addr = [&](uint64_t offset) -> mlir::Value {
+        if (offset == 0)
+          return slot;
+        return mlir::LLVM::GEPOp::create(
+            b, loc, ptrType, i8, slot,
+            llvm::ArrayRef<mlir::LLVM::GEPArg>{int32_t(offset / 8)});
+      };
+      if (p.llvm) {
+        mlir::LLVM::StoreOp::create(b, loc, d.values[0], addr(p.offset));
+        continue;
+      }
+      mlir::Value aligned, offset, len;
+      if (d.values.size() == 5) {
+        aligned = d.values[1];
+        offset = d.values[2];
+        len = d.values[3];
+      } else {
+        mlir::Value s = d.values[0];
+        aligned = mlir::LLVM::ExtractValueOp::create(b, loc, s, {1});
+        offset = mlir::LLVM::ExtractValueOp::create(b, loc, s, {2});
+        len = mlir::LLVM::ExtractValueOp::create(b, loc, s, {3, 0});
+      }
+      mlir::Value data =
+          mlir::LLVM::GEPOp::create(b, loc, ptrType, p.element, aligned,
+                                    llvm::ArrayRef<mlir::LLVM::GEPArg>{offset});
+      mlir::LLVM::StoreOp::create(b, loc, data, addr(p.offset));
+      if (p.slice)
+        mlir::LLVM::StoreOp::create(b, loc, len, addr(p.offset + ptrBits));
     }
   }
 }
@@ -276,7 +600,7 @@ void addDebugScopes(mlir::ModuleOp module, bool optimised) {
   mlir::LLVM::DIFileAttr file =
       diFile(ctx, moduleLoc ? moduleLoc.getFilename().getValue() : "<stdin>");
   // DWARF has no code for Pia. C is the language both gdb and lldb print
-  // values in without a plugin, and step 3 names Pia's types.
+  // values in without a plugin, and the types keep Pia's names.
   auto unit = mlir::LLVM::DICompileUnitAttr::get(
       mlir::DistinctAttr::create(mlir::UnitAttr::get(ctx)),
       llvm::dwarf::DW_LANG_C11, file, mlir::StringAttr::get(ctx, kProducer),

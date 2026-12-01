@@ -590,6 +590,18 @@ class Parser {
         paramContracts(*p);
         expect(K::RParen, "')' after the parameter's type");
         ps->add(std::move(p));
+      } else if (atKeepsParam()) {
+        // `(@keeps m : inout mutable t)`: the callee proves that every loan
+        // taken from the argument survives the call (ADR 0103).
+        take();
+        take(); // @keeps
+        auto p = makeNode(N::Param, loc(), text());
+        p->flags = "keeps";
+        take();
+        take();
+        p->add(annot());
+        expect(K::RParen, "')' after the parameter's type");
+        ps->add(std::move(p));
       } else if (atSpecParam()) {
         // `(spec ref : inout [u8; 4096])`: a spec parameter (ADR 0058),
         // which callers and the callee share as spec state.
@@ -650,6 +662,13 @@ class Parser {
 
   // `(spec name :`, which opens a spec parameter (ADR 0058). `spec` is not
   // a keyword here, so a parameter may still be named `spec`.
+  // `(@keeps name :`, a parameter whose loans survive the call (ADR 0103).
+  bool atKeepsParam() const {
+    return at(K::LParen) && kind(1) == K::Attr && tok(1).text == "@keeps" &&
+           (kind(2) == K::Ident || kind(2) == K::SpliceIdent) &&
+           kind(3) == K::Colon;
+  }
+
   bool atSpecParam() const {
     return at(K::LParen) && kind(1) == K::Ident && tok(1).text == "spec" &&
            (kind(2) == K::Ident || kind(2) == K::SpliceIdent) &&
@@ -1008,13 +1027,19 @@ class Parser {
     SourceLoc start = loc();
     auto dom = makeNode(N::Domain, start);
     bool specDom = atSpecParam();
-    if (specDom ||
+    bool keepsDom = atKeepsParam();
+    if (specDom || keepsDom ||
         (at(K::LParen) && kind(1) == K::Ident && kind(2) == K::Colon)) {
       take();
       if (specDom) {
         // `(spec ref : inout [u8; 4096]) -> r` in a signature (ADR 0058).
         take();
         dom->flags = "spec";
+      }
+      if (keepsDom) {
+        // `(@keeps m : inout mutable t) -> r` (ADR 0103).
+        take();
+        dom->flags = "keeps";
       }
       dom->text = text();
       take();

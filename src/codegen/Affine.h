@@ -27,14 +27,17 @@ namespace pia::codegen {
 // expression. A loop variable times a value known only at run time, such
 // as `i * n + j`, is not affine, so such a nest stays as it is.
 //
-// In a nest that fits, the innermost loop that is parallel (no iteration
-// reads what another writes), carries no value and touches each buffer
-// contiguously or at one place is vectorised: its whole vectors first,
-// and the iterations left over as a scalar loop that LLVM is told not to
-// vectorise again. Each lane computes one iteration, in the iteration's
-// own order, so floats round as written. When that loop holds a loop of
-// its own, such as a matrix product's sum, the parallel loop around it is
-// unrolled and jammed four ways, so the rows share what they read.
+// Adjacent nests over one range, the second reading what the first wrote
+// at the same iterations and writing nothing the first touches, are fused
+// into one first. In a nest that fits, the innermost loop that is
+// parallel (no iteration reads what another writes), carries no value and
+// touches each buffer contiguously or at one place is vectorised: its
+// whole vectors first, and the iterations left over as a scalar loop that
+// LLVM is told not to vectorise again. Each lane computes one iteration,
+// in the iteration's own order, so floats round as written. When that
+// loop holds a loop of its own, such as a matrix product's sum, the
+// parallel loop around it is unrolled and jammed four ways, so the rows
+// share what they read.
 unsigned vectorizeAffine(mlir::ModuleOp module, unsigned vectorBits);
 
 } // namespace pia::codegen

@@ -122,6 +122,9 @@ struct Binding {
   // A `let spec` local or a spec parameter (ADR 0058): code may write it,
   // and only contracts, invariants, asserts and lemma calls may read it.
   bool spec = false;
+  // `(@keeps m : inout mutable t)`: no buffer it holds may be replaced, so
+  // its caller's loans from it survive the call (ADR 0103).
+  bool keeps = false;
   // `(xs : [t; r])`: the range parameter whose positions index it, so
   // `xs.[k]` is its cell `k - r.lo` (ADR 0086).
   std::shared_ptr<Binding> over;
@@ -391,6 +394,8 @@ class Gen {
     for (const syntax::NodePtr &item : program.kids)
       if (auto it = symbolOf.find(item.get()); it != symbolOf.end())
         if (sigs_.at(it->second).isGeneric()) checkDefinition(it->second);
+    for (auto &[req, key, symbol] : genericInterfaceChecks_)
+      checkGenericInterface(*req, key, sigs_.at(symbol));
     if (diags_.hasErrors()) return nullptr;
     // Each higher-order function is proved once too, with its function
     // parameters abstract (ADR 0044, step 6). Callees first, so that the
@@ -885,33 +890,103 @@ class Gen {
   // The location of the op that computes it, or of the block argument that
   // carries it into a loop, becomes `NameLoc(name, FusedLoc<{type, name}>
   // ([where]))`: the local's name, then its Pia type and the type's text as
-  // the fused location's metadata. Lowering keeps locations, so codegen
-  // finds the name and the type on the LLVM op that computes the value
-  // (src/codegen/DebugInfo.cpp). Contracts and spec values are erased, and
-  // a value that already holds another local's keeps its first name.
+  // the fused location's metadata, and for a type holding variants, each
+  // variant's constructors in tag order as `cases`. Lowering keeps
+  // locations, so codegen finds the name and the type on the LLVM op that
+  // computes the value (src/codegen/DebugInfo.cpp). Contracts and spec
+  // values are erased.
+  //
+  // A record built here names each field's value as `q.x`, with the whole
+  // record's type, since ScalarizeRecords keeps the fields and drops the
+  // record; it names a record parameter's arguments the same way. An op
+  // may hold several locals, and gets each name; a block argument keeps its
+  // first, which the verifier and ScalarizeRecords read.
   void debugName(Value v, llvm::StringRef name, Type t) {
     if (!options_.debugNames || contract_ || ghost_ || !v || !t ||
         name.empty() || name.starts_with("__") ||
         name.find_first_of("#$ ") != llvm::StringRef::npos)
       return;
-    auto named = [&](Location at) -> Location {
-      if (at->findInstanceOf<mlir::NameLoc>())
-        return at;
-      mlir::Attribute meta = b_.getDictionaryAttr(
-          {b_.getNamedAttr("type", mlir::TypeAttr::get(t)),
-           b_.getNamedAttr("name", b_.getStringAttr(sema::typeName(t)))});
+    llvm::SmallVector<mlir::NamedAttribute> meta{
+        b_.getNamedAttr("type", mlir::TypeAttr::get(t)),
+        b_.getNamedAttr("name", b_.getStringAttr(sema::typeName(t)))};
+    llvm::SmallVector<mlir::NamedAttribute> cases;
+    debugCases(t, cases);
+    if (!cases.empty())
+      meta.push_back(b_.getNamedAttr("cases", b_.getDictionaryAttr(cases)));
+    debugPiece(v, name.str(), b_.getDictionaryAttr(meta), t);
+  }
+
+  // Each variant `t` holds, by name, with its constructors in tag order.
+  void debugCases(Type t, llvm::SmallVectorImpl<mlir::NamedAttribute> &out) {
+    if (auto a = mlir::dyn_cast<ArrayType>(t))
+      return debugCases(a.getElementType(), out);
+    if (auto s = mlir::dyn_cast<SliceType>(t))
+      return debugCases(s.getElementType(), out);
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt)
+      return;
+    std::string name = sema::typeName(rt);
+    if (types_.isVariant(rt) &&
+        llvm::none_of(out, [&](auto &n) { return n.getName() == name; })) {
+      std::vector<const sema::Ctor *> ctors = types_.ctorsOf(rt);
+      llvm::SmallVector<mlir::Attribute> names(ctors.size(),
+                                               b_.getStringAttr(""));
+      for (const sema::Ctor *c : ctors)
+        if (c->tag < names.size())
+          names[c->tag] = b_.getStringAttr(c->name);
+      out.push_back(b_.getNamedAttr(name, b_.getArrayAttr(names)));
+    }
+    for (Type f : rt.getFieldTypes())
+      debugCases(f, out);
+  }
+
+  void debugPiece(Value v, const std::string &name, mlir::DictionaryAttr meta,
+                  Type t) {
+    auto named = [&](Location at) {
       return mlir::NameLoc::get(b_.getStringAttr(name),
                                 mlir::FusedLoc::get(&ctx_, {at}, meta));
     };
+    auto rt = mlir::dyn_cast<RecordType>(t);
     if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
-      arg.setLoc(named(arg.getLoc()));
+      if (!arg.getLoc()->findInstanceOf<mlir::NameLoc>())
+        arg.setLoc(named(arg.getLoc()));
+      return;
+    }
+    mlir::Operation *op = v.getDefiningOp();
+    if (!op)
+      return;
+    if (auto record = mlir::dyn_cast<RecordOp>(op); record && rt) {
+      for (auto [i, field] : llvm::enumerate(record.getFields()))
+        if (!rt.isSpecField(i))
+          debugPiece(field, name + "." + rt.getFieldNames()[i].str(), meta,
+                     rt.getFieldTypes()[i]);
       return;
     }
     // A loop's or a branch's result has no one op that computes it once
     // lowered, so it stays unnamed.
-    mlir::Operation *op = v.getDefiningOp();
-    if (op && op->getNumResults() == 1 && op->getNumRegions() == 0)
-      op->setLoc(named(op->getLoc()));
+    if (op->getNumResults() != 1 || op->getNumRegions() != 0)
+      return;
+    Location at = op->getLoc();
+    bool named_ = false, has = false;
+    at->walk([&](mlir::Location l) {
+      if (auto n = mlir::dyn_cast<mlir::NameLoc>(l)) {
+        named_ = true;
+        has |= n.getName().getValue() == name;
+      }
+      return mlir::WalkResult::advance();
+    });
+    if (has)
+      return;
+    if (!named_) {
+      op->setLoc(named(at));
+      return;
+    }
+    // Translation merges a fused location's parts into one line, so the
+    // next name wraps the op's own line, which it already has.
+    Location line = at;
+    if (auto f = at->findInstanceOf<mlir::FileLineColLoc>())
+      line = f;
+    op->setLoc(mlir::FusedLoc::get(&ctx_, {at, named(line)}));
   }
 
   // --- functions ------------------------------------------------------
@@ -1333,6 +1408,7 @@ class Gen {
       b->modifiers = p.modifiers;
       b->isParam = true;
       b->spec = p.spec;
+      b->keeps = p.keeps;
       b->entry = entry->getArgument(i);
       for (const std::string &r : p.regions) b->lenders.push_back(regionBinding(r));
       // A parameter of a type with regions, which names none, has one of
@@ -6464,15 +6540,27 @@ class Gen {
       if (!emptyBox(*args[i], c->type, sig, sig.params[i]) ||
           !fullForGeneric(*args[i], *c, sig, i))
         return std::nullopt;
-      // `inout` may update a lender, as `alloc` updates its allocator:
-      // what the callee's contract promises keeps the loans valid. `out`
-      // makes it anew, which would end them.
-      if (sema::hasModifier(sig.params[i].modifiers, "out") &&
+      // A write ends the lender's loans (ADR 0103): `out` makes it anew,
+      // and `inout` may replace the buffers its loans view, unless the
+      // parameter is `@keeps`, which the callee proves it does not.
+      const sema::Param &param = sig.params[i];
+      bool isOut = sema::hasModifier(param.modifiers, "out");
+      bool isInout = !isOut && sema::hasModifier(param.modifiers, "inout");
+      if ((isOut || (isInout && !param.keeps)) && !param.spec &&
           args[i]->kind == NodeKind::Name && args[i]->flags.empty())
         if (BindingPtr b = lookup(args[i]->text))
-          if (!notLent(b, *args[i], "passed to '" + sig.params[i].name +
-                                        "', which makes it anew,"))
+          if (!notLent(
+                  b, *args[i],
+                  isOut ? "passed to '" + param.name + "', which makes it anew,"
+                        : "passed to '" + sig.name + "', whose '" + param.name +
+                              "' is not '@keeps' and so "
+                              "may move what it lent,"))
             return std::nullopt;
+      if ((isOut || (isInout && !param.keeps)) && !param.spec &&
+          !keepsStorage(*args[i], c->type,
+                        "it cannot be passed to '" + sig.name + "', whose '" +
+                            param.name + "' is not '@keeps'"))
+        return std::nullopt;
       operands.push_back(c->value);
     }
     Lenders lenders;
@@ -10280,8 +10368,12 @@ class Gen {
                                   "interface of '" + header.text + "' lists");
         bool found = false;
         for (const std::string &symbol : overloads_[r.text])
-          found = found || (sigs_.at(symbol).isGeneric() &&
-                            sameSignature(r, *sigs_.at(symbol).item));
+          if (!found && sigs_.at(symbol).isGeneric() &&
+              sameSignature(r, *sigs_.at(symbol).item)) {
+            found = true;
+            if (!r.kids[2]->kids.empty())
+              genericInterfaceChecks_.emplace_back(&r, key, symbol);
+          }
         if (auto h = hofs_.find(r.text); h != hofs_.end())
           for (const sema::FuncSig &f : h->second)
             found = found || (f.isGeneric() && sameSignature(r, *f.item));
@@ -10373,6 +10465,120 @@ class Gen {
     }
   }
 
+  // A generic is exported with its definition, and importers instantiate
+  // the definition with its own contract, but the interface's contract
+  // must still follow from it: otherwise the interface promises what the
+  // module never proved (#725). The check is a generic of its own, with
+  // the definition's parameters, proved once over its type parameters as
+  // any generic is: a lemma whose precondition is the interface's, which
+  // asserts the definition's preconditions and ensures the interface's
+  // postconditions of a call; or, when the interface bounds a cost or the
+  // function writes a parameter, a function with the interface's contract
+  // whose body is the call (as queueContractCall makes for a monomorphic
+  // function). A check that cannot be proved over its type parameters is
+  // an error, since nothing would prove it at all.
+  void checkGenericInterface(const Node &req, const std::string &key,
+                             const sema::FuncSig &generic) {
+    const Node &def = *generic.item;
+    syntax::SourceLoc at = req.loc;
+    // The definition's own contract is what importers get with its body,
+    // so an interface that states it exactly has nothing to prove.
+    if (sameTree(*def.kids[2], *req.kids[2]))
+      return;
+    auto unproved = [&](const std::string &why) {
+      diags_.error(at, "the interface's contract of '" + req.text +
+                           "' is not its definition's, and cannot be proved "
+                           "from it over its type parameters, since " +
+                           why +
+                           "; state the definition's contract in the "
+                           "interface exactly");
+    };
+    if (!generic.valueParams.empty())
+      return unproved("it has a value parameter");
+    std::string what =
+        overloadSet(req.text).size() > 1 ? generic.name : req.text;
+    std::string symbol = key + "." + what + ".contract";
+    if (sigs_.count(symbol))
+      return;
+    auto call = syntax::makeNode(NodeKind::Apply, at);
+    call->add(syntax::makeNode(NodeKind::Name, at, req.text));
+    for (const syntax::NodePtr &p : def.kids[0]->kids)
+      if (p->kind == NodeKind::Param && !sema::isTypeParam(*p))
+        call->add(syntax::makeNode(NodeKind::Name, at, p->text));
+    bool costs = llvm::any_of(req.kids[2]->kids, [](const NodePtr &c) {
+      return c->kind == NodeKind::Costs;
+    });
+    bool lemma = !costs && !writesParam(*req.kids[0]->kids[1]);
+    auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
+    if (lemma)
+      item->flags = "lemma";
+    item->add(syntax::clone(*def.kids[0]));
+    if (lemma) {
+      Node *ret = item->add(syntax::makeNode(NodeKind::RetAnnot, at));
+      Node *annot = ret->add(syntax::makeNode(NodeKind::Annot, at));
+      annot->add(syntax::makeNode(NodeKind::Modifiers, at));
+      annot->add(syntax::makeNode(NodeKind::TypeName, at, "unit"));
+      annot->add(syntax::makeNode(NodeKind::None, at));
+      ret->add(syntax::makeNode(NodeKind::Attrs, at));
+    } else {
+      item->add(syntax::clone(*def.kids[1]));
+    }
+    auto contracts = syntax::makeNode(NodeKind::Contracts, at);
+    for (const syntax::NodePtr &c : req.kids[2]->kids) {
+      NodePtr copy = syntax::clone(*c);
+      renameNames(*copy, {},
+                  lemma && c->kind == NodeKind::Ensures ? call.get() : nullptr);
+      contracts->add(std::move(copy));
+    }
+    item->add(std::move(contracts));
+    // A call proves the definition's preconditions where it is made; the
+    // lemma, which has none, asserts them instead.
+    NodePtr body =
+        lemma ? syntax::makeNode(NodeKind::Unit, at) : syntax::clone(*call);
+    if (lemma)
+      for (size_t i = def.kids[2]->kids.size(); i-- > 0;) {
+        const Node &c = *def.kids[2]->kids[i];
+        if (c.kind != NodeKind::Requires)
+          continue;
+        auto seq = syntax::makeNode(NodeKind::Sequence, at);
+        Node *a = seq->add(syntax::makeNode(NodeKind::Assert, c.loc));
+        a->add(syntax::clone(*c.kids[0]));
+        seq->add(std::move(body));
+        body = std::move(seq);
+      }
+    item->add(std::move(body));
+    // Its proof over sorts is `definition of <symbol>`, and says the same.
+    std::string claim = "the interface '" +
+                        llvm::StringRef(key).rsplit('.').second.str() +
+                        "' gives the precondition of '" + req.text + "'";
+    assertClaims_.emplace(symbol, claim);
+    assertClaims_.emplace("definition of " + symbol, claim);
+    sema::FuncSig sig;
+    sig.name = symbol;
+    sig.item = item.get();
+    for (const NodePtr &q : item->kids[0]->kids)
+      if (sema::isTypeParam(*q))
+        sig.typeParams.push_back(q->text);
+    synthesized_.push_back(std::move(item));
+    sigs_.emplace(symbol, std::move(sig));
+    size_t errors = diags_.count(), notes = notParametric_.size();
+    checkDefinition(symbol);
+    if (diags_.count() > errors) {
+      std::string why = diags_.errors()[errors].message;
+      diags_.truncate(errors);
+      notParametric_.resize(notes);
+      return unproved("the check cannot be made: " + why);
+    }
+    if (notParametric_.size() > notes ||
+        !module_.lookupSymbol<mlir::func::FuncOp>("definition of " + symbol)) {
+      std::string why = notParametric_.size() > notes
+                            ? notParametric_[notes].why
+                            : "it is not parametric";
+      notParametric_.resize(notes);
+      unproved(why);
+    }
+  }
+
   // Whether a signature's type takes a type parameter, `(t : type) -> ...`.
   static bool isGenericSig(const Node &type) {
     for (const Node *cur = &type; cur->kind == NodeKind::ArrowType;
@@ -10398,6 +10604,10 @@ class Gen {
       // A spec parameter is erased at the call, so both must agree on it
       // (ADR 0058).
       if ((dom.flags == "spec") != (p->flags == "spec"))
+        return false;
+      // So must they on `@keeps`, which callers rely on (ADR 0103).
+      if (llvm::StringRef(dom.flags).starts_with("keeps") !=
+          llvm::StringRef(p->flags).starts_with("keeps"))
         return false;
       if (dom.text != p->text || dom.kids.size() < 2 || annot.kids.size() < 2 ||
           !sameTree(*dom.kids[0], *annot.kids[0]) ||
@@ -12251,6 +12461,10 @@ class Gen {
                          "as 'let " + obj.text + " : mutable T = ...'");
       if (!notLent(b, obj, "assigned")) return std::nullopt;
       std::optional<unsigned> i = rt.fieldIndex(place.text);
+      if (i && !rt.isSpecField(*i) &&
+          !keepsStorage(place, rt.getFieldTypes()[*i],
+                        "its field '" + place.text + "' cannot be replaced"))
+        return std::nullopt;
       struct AddLenders {
         Gen &g;
         BindingPtr b;
@@ -12339,6 +12553,8 @@ class Gen {
         return unit();
       }
       if (!notLent(b, place, "assigned")) return std::nullopt;
+      if (!keepsStorage(place, b->type, "it cannot be assigned"))
+        return std::nullopt;
       R v = genExpr(valueNode, b->type);
       if (!v) return v;
       R c = coerce(*v, b->type, valueNode);
@@ -13824,6 +14040,22 @@ class Gen {
 
   // `b` is about to change: not while something that borrows from it is
   // used later.
+  // `place`, of type `t`, is about to be replaced. When it is, or is part
+  // of, a `@keeps` parameter and holds a buffer, that is an error: the
+  // caller's loans from the parameter view those buffers (ADR 0103). Its
+  // elements may still be written in place.
+  bool keepsStorage(const Node &place, Type t, const std::string &how) {
+    if (contract_ || ghost_ || !t || !holdsSlice(t))
+      return true;
+    BindingPtr r = rootOf(place);
+    if (!r || !r->keeps)
+      return true;
+    fail(place, "'" + r->name + "' is '@keeps', so " + how + ": that may " +
+                    "move a buffer its caller's loans view; write the " +
+                    "buffer's elements instead (ADR 0103)");
+    return false;
+  }
+
   bool notLent(const BindingPtr &b, const Node &at, const std::string &how) {
     if (contract_ || ghost_) return true;
     auto [x, use] = borrowerOf(b, at);
@@ -17240,6 +17472,10 @@ class Gen {
   bool usesGpu_ = false;
   syntax::NodePtr gpuPrelude_;
   syntax::NodePtr functionConcept_;
+  // The generic functions an interface lists with a contract, checked
+  // against their definitions once the generics are (#725).
+  std::vector<std::tuple<const Node *, std::string, std::string>>
+      genericInterfaceChecks_;
   bool usesArenas_ = false;  // the program has a `with_arena`
   std::vector<std::map<std::string, BindingPtr>> scopes_;
   bool contract_ = false;
