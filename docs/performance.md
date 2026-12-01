@@ -18,10 +18,17 @@ Wall times are still recorded, and compared only between runs on the same kind o
 | `bazel test` on Linux x86_64 and macOS arm64 | builds the compiler, the library and every test, and proves every library module and example | anything fails |
 | `proof benchmark (Linux)` | Z3's resource count and the wall times for every file in the proof corpus, in three shards, when the change can move them | a file's cost grows by more than 10%, the corpus's total by more than 2%, or one thread and many disagree. The shards report and one quality gate decides, so a pull request can accept a regression it means, with a `perf-accept:` line in its description that names the metric and says why |
 | codegen benchmark | instructions and wall time for each benchmark program in Pia, C, C++, Rust and Zig | a program prints the wrong answer (the instruction counts are reported, not gated, until the first set of problems is ported) |
+| compiler benchmark | instructions per compiler phase under callgrind, IR counts and peak memory, on stress inputs | a phase's instructions grow by more than 5%, an IR count by more than 10%, or peak memory by more than 15%, unless a `perf-accept:` line accepts it |
 | `git clang-format` | the format of the C++ lines the change touched | a changed line is not formatted |
 | docs, skills, codemap, migrations | that every keyword, flag and feature is taught, every example proves, and every breaking change ships a migration | any of them is missing |
 
 The proof benchmark also runs nightly on main, on Linux and macOS, with one solver thread as well as many.
+
+## The compiler's own cost
+
+`piac --stats=<file>` writes what one run of piac cost, as JSON, when it exits: each phase's wall time (parse, expand, irgen, verify, lower, llvm, emit), the MLIR ops IRGen made and lowering left, the goals and Z3's resource count, the LLVM instructions, the object's size, and peak memory.
+
+The compiler benchmark, `tools/bench/compiler_bench.py`, runs it on stress inputs that `bench/compiler/gen.py` writes (many functions, one long function, deep nesting, many loops) and on a few real files, and counts the instructions each phase retires under callgrind, with the proof cache warm so Z3's search is the proof benchmark's to count. It also counts the instructions of `piac --version`, which is startup, and piac's size. CI runs it on every pull request after the Linux tests, and the quality gate holds each phase's instructions to within 5% of `bench/compiler/baseline.json`, the IR counts to within 10%, and peak memory, which moves a few percent with Z3's allocations, to within 15%. The wall times are recorded for the trend.
 
 ## Hill-climbing one benchmark
 
@@ -31,7 +38,7 @@ A benchmark can also be a target. `tools/bench/goal.py` measures one metric, suc
 
 ADR 0099 adds, in steps:
 
-- **The compiler's own cost.** `piac --stats` writes each phase's time, the IR each phase makes, and peak memory. A compiler benchmark counts instructions per phase on stress inputs (thousands of statements, deep nesting, heavy metaprograms), and gates them, with piac's startup, size and peak memory.
+- **Heavier compiler inputs.** Metaprogram-heavy stress inputs, and inputs of thousands of statements once encoding each goal costs less than it does today.
 - **Micro and end-to-end benchmarks.** Library kernels (matrix-vector products, softmax, RMSNorm, `exp`, sort, inflate) counted alone and against plain C loops, and the small llama2.c model counted end to end on Linux.
 - **Correctness signals.** clang-tidy and the clang static analyzer on changed lines; the compiler's tests under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer; fuzzing of everything piac reads from outside (source, module interfaces, proof certificates, the language server's messages); generated programs compiled by Pia and C and compared; and verifier mutation testing, which breaks proved code on purpose and expects a goal to fail.
 - **History and trends.** Every run on main is recorded, baselines follow main so improvements are locked in, and a sustained change in a wall time opens an issue.
