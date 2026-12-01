@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed. Dean answered question 3 on 2026-12-01; the answers are recorded at the end.
+Status: Proposed. Dean answered questions 2 and 3 on 2026-12-01; the answers are recorded at the end.
 
 Builds on [ADR 0025](0025-sanitizers.md) (sanitizers at the edges of the proof), [ADR 0032](0032-parallel-sliced-cached-proving.md) (proof build time as a tracked benchmark), [ADR 0067](0067-release-0-1-0-a-proved-small-llm.md) (the llama2.c target), [ADR 0075](0075-codegen-benchmarks-against-c-cpp-rust-zig.md) (codegen against C, C++, Rust and Zig) and the agent fast loop of PR #722 (`tools/precheck.sh`, `tools/ci/checks.py`, the `pia-locator` and `pia-prover` agents).
 
@@ -31,6 +31,7 @@ What is not measured at all:
 - **Fuzzing.** No target exists, though piac reads untrusted input in three places: source, module interfaces (ADR 0079) and proof certificates (ADR 0024).
 - **Static analysis.** clang-tidy and the clang static analyzer are #729, open.
 - **Micro benchmarks of library kernels and compiler passes.** The codegen benchmark has whole programs; nothing times `Pia.Linalg`, `Pia.Simd` or `Pia.Float` kernels alone, or one pass on a stress input.
+- **Where front-end time goes.** Measuring build times found that on `Pia.Text.Json.Write`, encoding goals takes 67 of a 101-second clean verify on one thread, so the proof cache barely helps that module. Encoding is still sequential (ADR 0032), and nothing tracked it.
 - **History.** Every benchmark compares with a checked-in baseline. There is no series over commits, so a drift of 2% a week never trips a 10% gate, and nobody can see a trend.
 
 ### What went wrong without it
@@ -132,7 +133,7 @@ Every metric is in exactly one tier.
 ### 8. Publishing
 
 - **A public page**, `docs/performance.md`, explains what is measured and how, and shows the latest numbers and 90-day trends. A hook at docs build time (`tools/docs/hooks.py`) reads `bench-data` and draws the charts as inline SVG, so the site needs no script and the numbers are never typed by hand.
-- **Build times in every comparison.** Every table that compares Pia with another language shows, per program, the time to prove, to compile and to link beside the run time, from the same records (Dean, 2026-12-01). The thread publishing build times for the demos and benchmarks owns which columns and the first numbers; this ADR makes them come from the records, so they stay current.
+- **Build times in every comparison.** Every table that compares Pia with another language shows, per program, its build time beside its run time (Dean, 2026-12-01). `tools/bench/build_times.py` (configured by `tools/bench/build_times.json`, published on `docs/build-times.md`, with the rule in ADR 0032's amendment of 2026-12-01 and ADR 0075 section 5) measures the columns: clean build, front end and encoding, proving, code generation, link, rebuild with proofs cached, and run. It writes records in the format of section 3, so those tables are generated from history like the rest.
 
 ### 9. Steps
 
@@ -166,4 +167,5 @@ Every metric is in exactly one tier.
 
 ## Answers to the open questions
 
+2. **The agent, with a `perf-accept:` line** (Dean, 2026-12-01). An agent may accept a regression past a gate by writing `perf-accept: <suite>/<name>/<metric> <why>` in the PR description. The history marks the commit, and an accepted regression over twice its threshold opens an issue to win it back.
 3. **Weekly, up to three issues** (Dean, 2026-12-01). The scout runs once a week and files at most three issues, each with its evidence and a proposed approach. It opens no PRs.
