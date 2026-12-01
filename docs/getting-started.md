@@ -207,11 +207,11 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --dump-tokens f.pia` | print the token stream |
 | `piac --dump-ast f.pia` | print the syntax tree |
 | `piac --dump-expanded f.pia` | print the syntax tree after metaprograms run |
-| `piac --test --test-link=f.c f.pia` | `--verify` with the file's `@test` items, then run the cases `Pia.Test.Gen` wrote for each `extern` in a C harness built with `$CC` and the `--test-link` files, checking each `ensures` at run time ([meta.md](meta.md#running-an-externs-cases)); `--harness=h.c` only writes the harness, and `--dump-cases` lists the cases and their inputs |
+| `piac --test --test-link=f.c f.pia` | `--verify` with the file's `@test` items, then compile the file with a caller for each run case `Pia.Test.Gen` wrote (an `extern`'s rows, an imported function's rows, each example) and run them in a C harness built with `$CC`, the file's object and the `--test-link` files, checking each `ensures` at run time ([meta.md](meta.md#run-cases)); `--run-proved` also runs the rows of the file's proved functions, `--harness=h.c --test-object=t.o` only writes the harness and the object (the `pia_test` Bazel rule links and runs them), and `--dump-cases` lists the cases and their inputs |
 | `piac --check f.pia` | parse only |
 | `piac --check --fragment=contracts f.pia` | parse a file of contract clauses alone |
 
-`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the machine piac runs on, its CPU included), and `-O0` to `-O3` the optimisation level (default `-O3`, LLVM's full pipeline with its vectorisers). `--meta-cycles=N` caps metaprogram expansion (default 32).
+`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the machine piac runs on, its CPU included), and `-O0` to `-O3` the optimisation level (default `-O3`, LLVM's full pipeline with its vectorisers). `-g` writes DWARF line tables and variables, so gdb and lldb stop at lines of the Pia file and show its parameters and locals ([codegen.md](codegen.md#debug-info)). `--meta-cycles=N` caps metaprogram expansion (default 32).
 
 The exit status is 0 on success, 1 when the program has an error or a goal fails, and 2 for a usage error.
 

@@ -7713,6 +7713,26 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       st.theories.push_back(std::move(c));
     }
   }
+  // A generic made at another generic proof's stand-ins is its own proof
+  // over sorts with the sorts renamed, when it has one: proved by it, like
+  // a higher-order function's specialisation (#714). The proof that made
+  // it then holds only if that one does (settleGenerics). Without one, it
+  // is proved here as part of the proof that made it. So is a recursive
+  // one: its termination goals are at its own calls of itself, which only
+  // this copy makes, so it is not taken as proved by another.
+  for (auto fn : module.getOps<mlir::func::FuncOp>())
+    if (auto g = fn->getAttrOfType<mlir::StringAttr>("pia.stand_in_of"))
+      if (!fn->hasAttr("pia.recursive_group") &&
+          !fn.walk([&](mlir::func::CallOp c) {
+               return c.getCallee() == fn.getSymName()
+                          ? mlir::WalkResult::interrupt()
+                          : mlir::WalkResult::advance();
+             }).wasInterrupted())
+        if (auto d = module.lookupSymbol<mlir::func::FuncOp>(
+                ("definition of " + g.getValue()).str());
+            d && !d.isExternal() &&
+            d->getAttrOfType<mlir::StringAttr>("pia.generic_proof") == g)
+          fn->setAttr("pia.proved_by", g);
   // ADR 0043: generics' proofs over sorts are solved first, and an instance
   // of a generic whose proof all held is discharged by it (step 2).
   std::vector<mlir::func::FuncOp> fnOrder;
@@ -7824,7 +7844,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     // is proved by that proof (settleGenerics).
     if (fn->hasAttr("pia.proved_by")) continue;
     // An imported generic's proof was made by its module (ADR 0043).
-    if (fn->hasAttr("pia.generic_imported")) continue;
+    if (fn->hasAttr("pia.generic_imported"))
+      continue;
     // A law or requirement contract of an imported concept, at a type of
     // its module, was proved by that module (ADR 0039, step 6).
     if (fn->hasAttr("pia.certified")) continue;
@@ -8029,13 +8050,30 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     if (outcomes[i].status != Status::Proved) it->second.first = false;
     if (outcomes[i].method == "smt") it->second.second = true;
   }
+  // Each op that raised a goal also gets its stable id (ADR 0079, section
+  // 5; ADR 0098): its index among its function's goal ops, in the order
+  // they were raised, so a fact can name the goals it rests on.
+  llvm::DenseMap<Operation *, int64_t> goalIndex;
   for (Operation *op : order) {
+    Operation *fn = mlir::isa<mlir::func::FuncOp>(op)
+                        ? op
+                        : op->getParentOfType<mlir::func::FuncOp>();
+    int64_t index = goalIndex[fn]++;
+    if (op != fn)
+      op->setAttr("pia.goal",
+                  mlir::IntegerAttr::get(
+                      mlir::IntegerType::get(module.getContext(), 64), index));
     auto state = proved.lookup(op);
     if (state.first && !partial.contains(op))
       op->setAttr("pia.proved",
                   mlir::StringAttr::get(module.getContext(),
                                         state.second ? "smt" : "intervals"));
   }
+  for (Operation *op : partial)
+    if (!op->hasAttr("pia.goal") && !mlir::isa<mlir::func::FuncOp>(op))
+      op->setAttr("pia.goal",
+                  mlir::IntegerAttr::get(
+                      mlir::IntegerType::get(module.getContext(), 64), -1));
   // ADR 0043: the goals proved over sorts, and the generics proved only at
   // their instances.
   for (const Outcome &o : outcomes)

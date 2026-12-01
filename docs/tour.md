@@ -103,7 +103,7 @@ let tick (x : u8) : u8 @overflow(wrap)
 let brighten (p : u8) : u8 = p +| 40
 ```
 
-Wrapping and saturating arithmetic are modelled exactly, so the postconditions above are proved too. In loops, LLVM vectorises saturating arithmetic into NEON's saturating instructions, such as `uqadd`.
+Wrapping and saturating arithmetic are modelled exactly, so the postconditions above are proved too. In loops, saturating arithmetic vectorises into NEON's saturating instructions, such as `uqadd`.
 
 ## Floats
 
@@ -314,6 +314,8 @@ let fold_halves (xs : inout mutable [u8]) : unit
   requires len xs = 8
 = add_into xs.[0 .. 4] xs.[4 .. 8]
 ```
+
+A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`).
 
 ## Records
 
@@ -849,7 +851,7 @@ let first_big (xs : [u8]) : usize
 = find_first xs big
 ```
 
-An interface can state a bound as it states an `ensures`, and an importer counts the call by it without the definition. A definition that states no contract takes the interface's; one that states its own bound proves it is no larger. A concept's requirement can promise one too, as `costs calls <= 0` on a cheap `less`, and each instance's `less` proves it. `Pia.Math.Log` has the logarithms such bounds are written in, so `Pia.Core.Algo.BinarySearch`'s `lower_bound` promises C++'s "at most log2(n) + 1 comparisons" as `costs less <= Pia.Math.Log.bits (len xs)`.
+An interface can state a bound as it states an `ensures`, and an importer counts the call by it without the definition. A definition that states no contract takes the interface's; one that states its own bound proves it is no larger. A concept's requirement can promise one too, as `costs calls <= 0` on a cheap `less`, and each instance's `less` proves it. `Pia.Math.Log` has the logarithms such bounds are written in, so `Pia.Core.Algo.BinarySearch`'s `lower_bound` promises C++'s "at most log2(n) + 1 comparisons" as `costs less <= Pia.Math.Log.bits (len xs)`, and `Pia.Mem.Vec`'s `push` promises `costs iterations <= (if v.len = len v.buf then v.len else 0)`: a copy only when full, so pushes into a vector made with room cost no iterations.
 
 ## Function values
 

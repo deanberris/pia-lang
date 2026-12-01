@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <sstream>
 
 namespace pia::testmode {
@@ -27,13 +28,16 @@ const Node *attrsOf(const Node &item) {
   return nullptr;
 }
 
+// `@case(run|compiled|example, f, k)`: a case checked by running f.
 Node *runAttribute(const Node &item) {
   const Node *attrs = attrsOf(item);
   if (!attrs)
     return nullptr;
   for (const NodePtr &a : attrs->kids)
     if (a->text == "case" && a->kids.size() >= 3 &&
-        a->kids[0]->kind == NodeKind::Name && a->kids[0]->text == "run")
+        a->kids[0]->kind == NodeKind::Name &&
+        (a->kids[0]->text == "run" || a->kids[0]->text == "compiled" ||
+         a->kids[0]->text == "example"))
       return a.get();
   return nullptr;
 }
@@ -106,6 +110,36 @@ public:
         aliases_[item->text] = item->kids.back().get();
   }
 
+  // The bounds of an integer type.
+  bool bounds(const Node *t, __int128 &lo, __int128 &hi, int depth = 0) const {
+    if (!t || depth > 16)
+      return false;
+    if (t->kind == NodeKind::TypeValue && !t->kids.empty())
+      return bounds(t->kids[0].get(), lo, hi, depth + 1);
+    if (t->kind == NodeKind::RangeType && t->kids.size() == 2)
+      return literal(*t->kids[0], lo) && literal(*t->kids[1], hi);
+    // `max u8` names its type as a value.
+    if (t->kind != NodeKind::TypeName && t->kind != NodeKind::Name)
+      return false;
+    static const std::map<std::string, int> widths = {
+        {"u8", 8},  {"u16", 16},  {"u32", 32},  {"u64", 64},  {"usize", 64},
+        {"i8", -8}, {"i16", -16}, {"i32", -32}, {"i64", -64}, {"isize", -64}};
+    auto w = widths.find(t->text);
+    if (w != widths.end()) {
+      int bits = w->second < 0 ? -w->second : w->second;
+      if (w->second < 0) {
+        lo = -(static_cast<__int128>(1) << (bits - 1));
+        hi = (static_cast<__int128>(1) << (bits - 1)) - 1;
+      } else {
+        lo = 0;
+        hi = (static_cast<__int128>(1) << bits) - 1;
+      }
+      return true;
+    }
+    auto a = aliases_.find(t->text);
+    return a != aliases_.end() && bounds(a->second, lo, hi, depth + 1);
+  }
+
   bool scalar(const Node *t, CType &out, int depth = 0) const {
     if (!t || depth > 16)
       return false;
@@ -121,17 +155,17 @@ public:
     if (t->kind != NodeKind::TypeName)
       return false;
     static const std::map<std::string, CType> builtins = {
-        {"u8", {"uint8_t", false, false}},
-        {"u16", {"uint16_t", false, false}},
-        {"u32", {"uint32_t", false, false}},
-        {"u64", {"uint64_t", false, false}},
-        {"usize", {"uint64_t", false, false}},
-        {"i8", {"int8_t", true, false}},
-        {"i16", {"int16_t", true, false}},
-        {"i32", {"int32_t", true, false}},
-        {"i64", {"int64_t", true, false}},
-        {"isize", {"int64_t", true, false}},
-        {"bool", {"bool", false, true}}};
+        {"u8", {"uint8_t", false, false, ""}},
+        {"u16", {"uint16_t", false, false, ""}},
+        {"u32", {"uint32_t", false, false, ""}},
+        {"u64", {"uint64_t", false, false, ""}},
+        {"usize", {"uint64_t", false, false, ""}},
+        {"i8", {"int8_t", true, false, ""}},
+        {"i16", {"int16_t", true, false, ""}},
+        {"i32", {"int32_t", true, false, ""}},
+        {"i64", {"int64_t", true, false, ""}},
+        {"isize", {"int64_t", true, false, ""}},
+        {"bool", {"bool", false, true, ""}}};
     auto b = builtins.find(t->text);
     if (b != builtins.end()) {
       out = b->second;
@@ -144,6 +178,27 @@ public:
 private:
   std::map<std::string, const Node *> aliases_;
 };
+
+// A parameter's type as written, for the report.
+std::string spelling(const Node *t) {
+  if (t && t->kind == NodeKind::TypeName)
+    return t->text;
+  if (t && t->kind == NodeKind::RangeType && t->kids.size() == 2)
+    return "int{" + t->kids[0]->text + ".." + t->kids[1]->text + "}";
+  return "?";
+}
+
+// The conjuncts of `e`, each checked or left out on its own: `conclusion`
+// joins a function's ensures into one.
+void split(const Node &e, std::vector<const Node *> &out) {
+  if (e.kind == NodeKind::Apply && e.kids.size() == 3 &&
+      e.kids[0]->kind == NodeKind::Name && e.kids[0]->text == "and") {
+    split(*e.kids[1], out);
+    split(*e.kids[2], out);
+    return;
+  }
+  out.push_back(&e);
+}
 
 // `p = v` for each parameter p in a requires, after expansion: `eq p v`.
 void pins(const Node &e, std::map<std::string, const Node *> &out) {
@@ -177,17 +232,6 @@ bool cLiteral(const Node &v, const CType &t, std::string &out) {
   return true;
 }
 
-const Node *externSymbol(const Node &fn) {
-  if (fn.kids.empty())
-    return nullptr;
-  const Node &body = *fn.kids.back();
-  if (body.kind == NodeKind::Apply && body.kids.size() == 2 &&
-      body.kids[0]->kind == NodeKind::Name && body.kids[0]->text == "extern" &&
-      body.kids[1]->kind == NodeKind::StringLit)
-    return body.kids[1].get();
-  return nullptr;
-}
-
 // An ensures after expansion, as a C expression. Integers are __int128,
 // and arithmetic goes through the harness's checked helpers, so a contract
 // read over unbounded integers gives the same answer in code unless a value
@@ -195,7 +239,7 @@ const Node *externSymbol(const Node &fn) {
 // verdict. Booleans are C's. Returns false, with the reason, for anything
 // with no meaning in code.
 bool toC(const Node &e, const std::map<std::string, std::string> &vars,
-         std::string &out, std::string &why) {
+         std::string &out, std::string &why, const Types *types) {
   switch (e.kind) {
   case NodeKind::IntLit: {
     __int128 v;
@@ -220,7 +264,7 @@ bool toC(const Node &e, const std::map<std::string, std::string> &vars,
   }
   case NodeKind::Neg: {
     std::string a;
-    if (e.kids.size() != 1 || !toC(*e.kids[0], vars, a, why))
+    if (e.kids.size() != 1 || !toC(*e.kids[0], vars, a, why, types))
       return false;
     out = "pia_sub((__int128)0, " + a + ")";
     return true;
@@ -229,10 +273,21 @@ bool toC(const Node &e, const std::map<std::string, std::string> &vars,
     if (e.kids.empty() || e.kids[0]->kind != NodeKind::Name)
       break;
     const std::string &f = e.kids[0]->text;
+    // `max u8`, `min i16`: the type's bounds.
+    if ((f == "max" || f == "min") && e.kids.size() == 2 && types) {
+      __int128 lo, hi;
+      if (types->bounds(e.kids[1].get(), lo, hi)) {
+        out = "((__int128)" + text128(f == "max" ? hi : lo) +
+              (f == "max" ? "ULL" : "LL") + ")";
+        if (f == "min" && lo == -(static_cast<__int128>(1) << 63))
+          out = "((__int128)(-9223372036854775807LL - 1))";
+        return true;
+      }
+    }
     std::vector<std::string> args;
     for (size_t i = 1; i < e.kids.size(); ++i) {
       std::string a;
-      if (!toC(*e.kids[i], vars, a, why))
+      if (!toC(*e.kids[i], vars, a, why, types))
         return false;
       args.push_back(a);
     }
@@ -260,6 +315,25 @@ bool toC(const Node &e, const std::map<std::string, std::string> &vars,
         out = "(!(" + args[0] + ") || " + args[1] + ")";
         return true;
       }
+    }
+    // Bits, over the values' two's complement, as the contract reads them
+    // on unbounded integers.
+    static const std::map<std::string, std::string> bits = {
+        {"shl", "pia_shl"},
+        {"shr", "pia_shr"},
+        {"band", "pia_band"},
+        {"bor", "pia_bor"},
+        {"bxor", "pia_bxor"}};
+    if (args.size() == 2) {
+      auto b = bits.find(f);
+      if (b != bits.end()) {
+        out = b->second + "(" + args[0] + ", " + args[1] + ")";
+        return true;
+      }
+    }
+    if (args.size() == 1 && f == "popcount") {
+      out = "pia_popcount(" + args[0] + ")";
+      return true;
     }
     if (args.size() == 1 && f == "not") {
       out = "(!" + args[0] + ")";
@@ -296,11 +370,8 @@ void applyTestItems(Node &program, bool testMode) {
   program.kids = std::move(kept);
 }
 
-std::vector<RunCase> runCases(const Node &program, syntax::Diagnostics &diags) {
-  std::map<std::string, const Node *> functions;
-  for (const NodePtr &item : program.kids)
-    if (item->kind == NodeKind::LetItem)
-      functions[item->text] = item.get();
+std::vector<RunCase> runCases(const Node &program, syntax::Diagnostics &diags,
+                              bool runProved) {
   Types types(program);
   std::vector<RunCase> cases;
   for (const NodePtr &item : program.kids) {
@@ -309,92 +380,161 @@ std::vector<RunCase> runCases(const Node &program, syntax::Diagnostics &diags) {
       continue;
     RunCase c;
     c.loc = item->loc;
+    c.kind = a->kids[0]->text;
     c.function = a->kids[1]->text;
+    if (c.kind == "compiled" && !runProved)
+      continue;
     __int128 k;
     if (!literal(*a->kids[2], k)) {
-      diags.error(a->loc, "@case(run, f, k) needs the case's number");
+      diags.error(a->loc,
+                  "@case(" + c.kind + ", f, k) needs the case's number");
       continue;
     }
     c.number = static_cast<int>(k);
-    auto f = functions.find(c.function);
-    const Node *sym = f == functions.end() ? nullptr : externSymbol(*f->second);
-    if (!sym) {
-      diags.error(a->loc, "a run case calls an extern, and '" + c.function +
-                              "' is not one");
+    std::string what =
+        c.label() + " " + std::to_string(c.number) + " of '" + c.function + "'";
+    // The lemma states the call: f's parameters with their types, then
+    // f's result, and a requires that pins each parameter to its input.
+    const Node &lps = *item->kids[0];
+    if (lps.kids.empty()) {
+      diags.error(a->loc, what + " has no parameter for f's result");
       continue;
     }
-    c.symbol = sym->text.substr(1, sym->text.size() - 2);
-    const Node &fn = *f->second;
     std::map<std::string, const Node *> pinned;
     const Node &contracts = *item->kids[2];
     for (const NodePtr &cl : contracts.kids)
       if (cl->kind == NodeKind::Requires && !cl->kids.empty())
         pins(*cl->kids[0], pinned);
     bool ok = true;
-    for (const NodePtr &p : fn.kids[0]->kids) {
+    for (size_t i = 0; i + 1 < lps.kids.size(); ++i) {
+      const Node &p = *lps.kids[i];
       CType t;
-      if (!types.scalar(typeOf(*p), t)) {
-        diags.error(a->loc, "case " + std::to_string(c.number) + " of '" +
-                                c.function + "' cannot be run: the type of '" +
-                                p->text +
-                                "' is not an integer or a bool, which is all "
-                                "a run case passes yet");
-        ok = false;
+      if (!types.scalar(typeOf(p), t)) {
+        c.unrunnable = "the type of '" + p.text +
+                       "' is not an integer or a bool, which is all a run "
+                       "case passes yet";
         break;
       }
-      auto v = pinned.find(p->text);
+      auto v = pinned.find(p.text);
       std::string lit;
       if (v == pinned.end() || !cLiteral(*v->second, t, lit)) {
-        diags.error(a->loc, "case " + std::to_string(c.number) + " of '" +
-                                c.function + "' does not pin '" + p->text +
-                                "' to a value");
+        diags.error(a->loc, what + " does not pin '" + p.text + "' to a value");
         ok = false;
         break;
       }
-      c.params.push_back(p->text);
+      t.pia = spelling(typeOf(p));
+      c.params.push_back(p.text);
       c.paramTypes.push_back(t);
       c.inputs.push_back(lit);
     }
     if (!ok)
       continue;
-    const Node *ret = nullptr;
-    if (fn.kids.size() > 1 && fn.kids[1]->kind == NodeKind::RetAnnot &&
-        !fn.kids[1]->kids.empty() &&
-        fn.kids[1]->kids[0]->kind == NodeKind::Annot &&
-        fn.kids[1]->kids[0]->kids.size() >= 2)
-      ret = fn.kids[1]->kids[0]->kids[1].get();
-    if (!types.scalar(ret, c.result)) {
-      diags.error(a->loc, "case " + std::to_string(c.number) + " of '" +
-                              c.function +
-                              "' cannot be run: its result is not an integer "
-                              "or a bool, which is all a run case reads yet");
+    if (c.unrunnable.empty() &&
+        !types.scalar(typeOf(*lps.kids.back()), c.result))
+      c.unrunnable = "its result is not an integer or a bool, which is all a "
+                     "run case reads yet";
+    if (!c.unrunnable.empty()) {
+      cases.push_back(std::move(c));
       continue;
     }
     // The ensures, with f's parameters and its result (the lemma's last
-    // parameter) as the harness's locals.
+    // parameter) as the harness's locals. A clause with no meaning in code
+    // is left out, and the report says so; a case with none left is not
+    // run.
     std::map<std::string, std::string> vars;
     for (const std::string &p : c.params)
       vars[p] = "((__int128)v_" + p + ")";
-    const Node &lps = *item->kids[0];
-    if (!lps.kids.empty())
-      vars[lps.kids.back()->text] = "((__int128)v_result)";
+    vars[lps.kids.back()->text] = "((__int128)v_result)";
     std::vector<std::string> clauses;
-    for (const NodePtr &cl : contracts.kids) {
-      if (cl->kind != NodeKind::Ensures || cl->kids.empty())
-        continue;
-      std::string e;
-      if (!toC(*cl->kids[0], vars, e, c.unrunnable))
-        break;
-      clauses.push_back(e);
+    std::string why;
+    std::vector<const Node *> conjuncts;
+    for (const NodePtr &cl : contracts.kids)
+      if (cl->kind == NodeKind::Ensures && !cl->kids.empty())
+        split(*cl->kids[0], conjuncts);
+    for (const Node *cl : conjuncts) {
+      std::string e, reason;
+      if (toC(*cl, vars, e, reason, &types))
+        clauses.push_back(e);
+      else if (why.empty())
+        why = reason;
     }
-    if (c.unrunnable.empty()) {
-      c.check = clauses.empty() ? "true" : clauses[0];
-      for (size_t i = 1; i < clauses.size(); ++i)
-        c.check = "(" + c.check + " && " + clauses[i] + ")";
+    if (clauses.empty()) {
+      c.unrunnable = why.empty() ? "it has no ensures" : why;
+    } else {
+      c.partial = why;
+      c.checks = std::move(clauses);
     }
+    // An example's ensures is `f_result = v`: the value it expects.
+    for (const NodePtr &cl : contracts.kids)
+      if (c.kind == "example" && cl->kind == NodeKind::Ensures &&
+          !cl->kids.empty()) {
+        const Node &e = *cl->kids[0];
+        if (e.kind == NodeKind::Apply && e.kids.size() == 3)
+          c.expected =
+              e.kids[2]->kind == NodeKind::Neg && !e.kids[2]->kids.empty()
+                  ? "-" + e.kids[2]->kids[0]->text
+                  : e.kids[2]->text;
+      }
+    c.lemma = item.get();
     cases.push_back(std::move(c));
   }
+  // Two overloads of f share f's name and their cases' numbers, so each
+  // case names its parameters' types too.
+  std::map<std::string, std::set<std::string>> shapes;
+  auto shape = [](const RunCase &c) {
+    std::string s;
+    for (const CType &t : c.paramTypes)
+      s += (s.empty() ? "" : ", ") + t.pia;
+    return s;
+  };
+  for (const RunCase &c : cases)
+    shapes[c.function].insert(shape(c));
+  for (size_t i = 0; i < cases.size(); ++i) {
+    RunCase &c = cases[i];
+    c.caller = "pia_test_case_" + std::to_string(i + 1);
+    if (shapes[c.function].size() > 1)
+      c.overload = shape(c);
+  }
   return cases;
+}
+
+void addCallers(Node &program, const std::vector<RunCase> &cases) {
+  for (const RunCase &c : cases) {
+    if (!c.unrunnable.empty() || !c.lemma)
+      continue;
+    const Node &lemma = *c.lemma;
+    auto fn = syntax::makeNode(NodeKind::LetItem, lemma.loc, c.caller);
+    auto params = syntax::makeNode(NodeKind::Params, lemma.loc);
+    const Node &lps = *lemma.kids[0];
+    for (size_t i = 0; i + 1 < lps.kids.size(); ++i)
+      params->add(syntax::clone(*lps.kids[i]));
+    fn->add(std::move(params));
+    auto ret = syntax::makeNode(NodeKind::RetAnnot, lemma.loc);
+    ret->add(syntax::clone(*lps.kids.back()->kids[0]));
+    ret->add(syntax::makeNode(NodeKind::Attrs, lemma.loc));
+    fn->add(std::move(ret));
+    auto contracts = syntax::makeNode(NodeKind::Contracts, lemma.loc);
+    for (const NodePtr &cl : lemma.kids[2]->kids)
+      if (cl->kind == NodeKind::Requires)
+        contracts->add(syntax::clone(*cl));
+    fn->add(std::move(contracts));
+    auto call = syntax::makeNode(NodeKind::Apply, lemma.loc);
+    call->add(syntax::makeNode(NodeKind::Name, lemma.loc, c.function));
+    for (const std::string &p : c.params)
+      call->add(syntax::makeNode(NodeKind::Name, lemma.loc, p));
+    if (c.params.empty())
+      call->add(syntax::makeNode(NodeKind::Unit, lemma.loc));
+    fn->add(std::move(call));
+    program.kids.push_back(std::move(fn));
+  }
+}
+
+std::vector<std::string> callers(const std::vector<RunCase> &cases) {
+  std::vector<std::string> out;
+  for (const RunCase &c : cases)
+    if (c.unrunnable.empty())
+      out.push_back(c.caller);
+  return out;
 }
 
 size_t dropRunCases(Node &program) {
@@ -410,8 +550,11 @@ size_t dropRunCases(Node &program) {
 std::string harness(const std::vector<RunCase> &cases) {
   std::ostringstream os;
   os << "/* Generated by piac --test (ADR 0093): calls each run case's\n"
-        "   extern, checks its ensures over 128-bit integers, and prints\n"
-        "   `f k pass|fail|overflow result`. */\n"
+        "   function through its caller in the test file's object, checks\n"
+        "   its ensures over 128-bit integers, and prints `i pass|fail|\n"
+        "   overflow|pass-overflow result f case|example k` for the i-th\n"
+        "   case, where a clause that overflowed is not checked. It exits 1\n"
+        "   when a case failed. */\n"
         "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
         "static bool pia_ovf;\n"
         "static __int128 pia_add(__int128 a, __int128 b) {\n"
@@ -428,54 +571,85 @@ std::string harness(const std::vector<RunCase> &cases) {
         "static __int128 pia_div(__int128 a, __int128 b) {\n"
         "  if (b == 0) { pia_ovf = true; return 0; }\n  return a / b;\n}\n"
         "static __int128 pia_rem(__int128 a, __int128 b) {\n"
-        "  if (b == 0) { pia_ovf = true; return 0; }\n  return a % b;\n}\n\n";
-  std::map<std::string, bool> declared;
+        "  if (b == 0) { pia_ovf = true; return 0; }\n  return a % b;\n}\n"
+        "/* Shifts and bits on unbounded two's complement integers: a << b\n"
+        "   is a * 2^b and a >> b rounds down, so a value that leaves 128\n"
+        "   bits is an overflow. */\n"
+        "static __int128 pia_shl(__int128 a, __int128 b) {\n"
+        "  if (b < 0 || b > 126) { if (a != 0) pia_ovf = true; return 0; }\n"
+        "  return pia_mul(a, (__int128)1 << b);\n}\n"
+        "static __int128 pia_shr(__int128 a, __int128 b) {\n"
+        "  if (b < 0) { pia_ovf = true; return 0; }\n"
+        "  if (b > 126) return a < 0 ? -1 : 0;\n  return a >> b;\n}\n"
+        "static __int128 pia_band(__int128 a, __int128 b) { return a & b; }\n"
+        "static __int128 pia_bor(__int128 a, __int128 b) { return a | b; }\n"
+        "static __int128 pia_bxor(__int128 a, __int128 b) { return a ^ b; }\n"
+        "static __int128 pia_popcount(__int128 a) {\n"
+        "  if (a < 0) { pia_ovf = true; return 0; }\n"
+        "  unsigned __int128 u = (unsigned __int128)a;\n"
+        "  return __builtin_popcountll((unsigned long long)u) +\n"
+        "         __builtin_popcountll((unsigned long long)(u >> 64));\n}\n\n";
   for (const RunCase &c : cases) {
-    if (!c.unrunnable.empty() || declared[c.symbol])
+    if (!c.unrunnable.empty())
       continue;
-    declared[c.symbol] = true;
-    os << c.result.name << " " << c.symbol << "(";
+    os << c.result.name << " " << c.caller << "(";
     for (size_t i = 0; i < c.paramTypes.size(); ++i)
       os << (i ? ", " : "") << c.paramTypes[i].name;
     if (c.paramTypes.empty())
       os << "void";
     os << ");\n";
   }
-  os << "\nint main(void) {\n";
-  for (const RunCase &c : cases) {
+  os << "\nint main(void) {\n  int failed = 0;\n";
+  for (size_t n = 0; n < cases.size(); ++n) {
+    const RunCase &c = cases[n];
     if (!c.unrunnable.empty())
       continue;
-    os << "  {\n";
+    os << "  { /* " << c.label() << " " << c.number << " of " << c.function
+       << (c.overload.empty() ? "" : " (" + c.overload + ")") << " */\n";
     for (size_t i = 0; i < c.params.size(); ++i)
       os << "    " << c.paramTypes[i].name << " v_" << c.params[i] << " = "
          << c.inputs[i] << ";\n";
-    os << "    " << c.result.name << " v_result = " << c.symbol << "(";
+    os << "    " << c.result.name << " v_result = " << c.caller << "(";
     for (size_t i = 0; i < c.params.size(); ++i)
       os << (i ? ", " : "") << "v_" << c.params[i];
-    os << ");\n    pia_ovf = false;\n    bool ok = " << c.check << ";\n";
-    os << "    printf(\"" << c.function << " " << c.number << " %s "
-       << (c.result.isSigned ? "%lld" : "%llu")
-       << "\\n\", pia_ovf ? \"overflow\" : ok ? \"pass\" : \"fail\", ("
+    os << ");\n";
+    // Each clause on its own: one that overflows decides nothing, and the
+    // rest still do.
+    os << "    bool bad = false, over = false, all_over = true;\n";
+    for (const std::string &check : c.checks)
+      os << "    pia_ovf = false;\n    { bool ok = " << check
+         << ";\n      if (pia_ovf) over = true;\n"
+            "      else { all_over = false; if (!ok) bad = true; } }\n";
+    os << "    failed |= bad;\n";
+    os << "    printf(\"" << n + 1 << " %s "
+       << (c.result.isSigned ? "%lld" : "%llu") << " " << c.function << " "
+       << c.label() << " " << c.number
+       << "\\n\", bad ? \"fail\" : all_over ? \"overflow\" : over ? "
+          "\"pass-overflow\" : \"pass\", ("
        << (c.result.isSigned ? "long long" : "unsigned long long")
        << ")v_result);\n    fflush(stdout);\n  }\n";
   }
-  os << "  return 0;\n}\n";
+  os << "  return failed;\n}\n";
   return os.str();
 }
 
 size_t readVerdicts(std::vector<RunCase> &cases, const std::string &output) {
-  std::map<std::pair<std::string, int>, std::pair<std::string, std::string>>
-      seen;
+  std::map<size_t, std::pair<std::string, std::string>> seen;
   std::istringstream in(output);
-  std::string f, verdict, value;
-  int k;
-  while (in >> f >> k >> verdict >> value)
-    seen[{f, k}] = {verdict, value};
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream fields(line);
+    std::string verdict, value;
+    size_t n;
+    if (fields >> n >> verdict >> value)
+      seen[n] = {verdict, value};
+  }
   size_t missing = 0;
-  for (RunCase &c : cases) {
+  for (size_t i = 0; i < cases.size(); ++i) {
+    RunCase &c = cases[i];
     if (!c.unrunnable.empty())
       continue;
-    auto v = seen.find({c.function, c.number});
+    auto v = seen.find(i + 1);
     if (v == seen.end()) {
       ++missing;
       continue;
