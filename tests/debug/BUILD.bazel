@@ -1,0 +1,15 @@
+load("//tests/lit:lit.bzl", "lit_tests")
+
+# `piac -g` (#658). The lit tests check the debug info in the LLVM IR on any
+# host. debugger_test.sh, which needs gdb or lldb, is run by CI after the
+# tests, on the piac they built.
+lit_tests(
+    name = "debug_tests",
+    srcs = ["lines.pia"],
+    tools = ["//tools/piac"],
+)
+
+exports_files([
+    "debugger_test.sh",
+    "lines_main.c",
+])
