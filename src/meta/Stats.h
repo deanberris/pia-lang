@@ -41,6 +41,8 @@ struct MetaStats {
   // Wall time of every run from start to end, and the steps of all runs.
   uint64_t runNs = 0;
   uint64_t steps = 0;
+  // The part of runNs spent in compile-time calls, compiling or running.
+  uint64_t compiledInRunsNs = 0;
 
   // Prints one `meta-stats:` line with the totals, then one
   // `meta-stats-meta:` line per metaprogram, most steps first, as

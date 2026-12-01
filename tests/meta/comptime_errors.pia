@@ -1,0 +1,77 @@
+(* What a compile-time call refuses (ADR 0097): arguments outside the
+   parameters' types or the precondition, functions that loop or recurse
+   without a cost bound, a bound past the step budget, unproved code, an
+   extern, and types that do not cross yet.
+// RUN: not piac --dump-expanded %s 2>&1 | FileCheck %s
+*)
+
+let square (x : u16) : u32 = x * x
+
+let half (n : u8) : u8
+  requires n < 100
+= n / 2
+
+let sum (k : u8) : u32 =
+  let s : mutable u32 = 0 in
+  for i in 0 .. k do s <- s + i done;
+  s
+
+let depth (d : u8) : u8
+  decreases d
+= if d = 0 then 0 else depth (d - 1)
+
+let spin (b : u32) : u32
+  costs iterations <= b
+  costs calls <= 0
+= let y : mutable u32 = b in
+  while y <> 0
+    invariant spent iterations + y <= b && spent calls = 0
+    decreases y
+  do
+    y <- y - 1
+  done;
+  y
+
+let wrong (x : u8) : u8 = x + 1
+
+let foreign (x : u8) : u8 = extern "abs"
+
+let calls_foreign (x : u8) : u8 = foreign x
+
+let first (xs : [u8]) : u8
+  requires len xs > 0
+= xs.[0]
+
+let meta constant (v : int) : item = `( let c : i64 = $v )
+
+(* CHECK: [[@LINE+2]]:1: error: the metaprogram 'constant' failed: 'square' takes x : u16, which 70000 is not
+*)
+constant (square 70000)
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'half' is called with n = 150, where its precondition at line 11 does not hold
+*)
+constant (half 150)
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'sum' is called at compile time, and it loops, so it needs a proved bound 'costs iterations <= e'
+*)
+constant (sum 4)
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'depth' is called at compile time, and it recurses, so it needs a proved bound 'costs calls <= e'
+*)
+constant (depth 4)
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}the call of 'spin' at b = 2000000, by its cost bound, may take more than the 1000000 steps an expansion may take
+*)
+constant (spin 2000000)
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'wrong' is called at compile time, but it is not proved: {{.*}}'+' does not overflow u8; a compile-time call runs only proved code
+*)
+constant (wrong 3)
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'calls_foreign' is called at compile time, but it reaches 'foreign', which is an extern
+*)
+constant (calls_foreign 3)
+
+(* CHECK: [[@LINE+2]]:1: error: {{.*}}'first' takes xs : {{.*}}, and only integers and bool cross between a metaprogram and compiled code so far
+*)
+constant (first [1; 2])

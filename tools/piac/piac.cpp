@@ -147,6 +147,7 @@
 #include "cert/Certificate.h"
 #include "codegen/Codegen.h"
 #include "codegen/Lowerings.h"
+#include "comptime/Comptime.h"
 #include "dialect/PiaDialect.h"
 #include "gpu/Place.h"
 #include "gpu/Spirv.h"
@@ -1825,6 +1826,20 @@ int main(int argc, char **argv) {
       meta.target = [&cg](const std::string &name) {
         return pia::irgen::targetModelValue(cg.triple, name);
       };
+#endif
+#ifndef PIA_NO_MLIR
+      // A metaprogram may call a proved, ordinary function, which runs
+      // compiled (ADR 0097). It is proved first, as the program will be.
+      pia::comptime::Options ct;
+      ct.file = file;
+      ct.source = source;
+      ct.verify.timeoutMs = solverTimeoutMs;
+      ct.verify.rlimit = solverRlimit;
+      ct.verify.jobs = jobs;
+      ct.verify.intBlast = intBlast;
+      ct.verify.cacheDir = proofCache;
+      ct.meta = meta;
+      meta.comptime = pia::comptime::makeHost(std::move(ct));
 #endif
       pia::testmode::applyTestItems(*tree, test.enabled);
       if (metaStats)

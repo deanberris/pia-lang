@@ -483,6 +483,24 @@ An item that is a call of a metaprogram, such as `make_byte ()` in column 1, run
 
 A module exports a metaprogram by listing it in an interface with its result type, as `let meta define : item` ([ADR 0039](adr/0039-module-and-interface-syntax.md)). The interface artifact carries its definition, and an importer runs it by its qualified name, as `R.define "milli" (R.si "milli")`. The names its quotes use are the defining module's: an importer's own `ratio` does not capture `Pia.Core.Ratio.ratio`. The module must define every metaprogram its interfaces list (tests/modules/metaprograms.pia). An exported metaprogram names another module's items in full, as `Pia.Core.Ratio.num` in `Pia.Time`: an alias is the defining module's own, and its importers need not share it. They do import that module's interface. `Pia.Core.Ratio` is built this way.
 
+## Compile-time calls
+
+A metaprogram may call an ordinary function of the program, a `let` with parameters that is not `let meta` ([ADR 0097](adr/0097-metaprograms-call-proved-library-code.md)). The name of such a function is its item, as syntax, as it always was for a generator that reads `params f`; applied to arguments, it runs compiled. The first call of a function takes the items it reaches from the program as the pass sees it, without the top-level calls, expands and generates them on their own, proves every goal, and compiles them for the host into an ORC JIT engine, the engine the REPL runs cells in (`src/comptime/Jit.cpp`). Later calls in the same expansion reuse it. `src/comptime/Comptime.cpp` is the host; the interpreter only sees `ComptimeHost`, so the meta engine keeps no LLVM dependency.
+
+The function is refused, with the reason, unless:
+
+- everything it reaches is defined in the program: no `extern`, and no imported function yet (step 3);
+- nothing it reaches uses `assume`, and every goal of what it reaches proves. A lowering is never used: the proved Pia body runs, as with `--lower=off`;
+- its parameters and result are integers or `bool`, which cross by value. Slices, arrays and records are step 3.
+
+At each call, before anything runs:
+
+1. Each argument must lie in its parameter's type: `square 70000` for a `u16` is an error.
+2. Each `requires` is evaluated at the arguments, over mathematical integers in 128 bits (`src/meta/Pure.cpp`). It may call ordinary functions, which run compiled too; a quantifier, a spec function or anything else with no value is an error that says so.
+3. The call is charged `1 + iterations + calls` steps, its `costs iterations` and `costs calls` bounds at the arguments. A function whose code loops needs `costs iterations`, one that recurses needs `costs calls`, and one that loops and calls needs both; with neither loops nor recursion, the charge is 1 plus the calls its body makes, counted along every path. The bounds are proved, so the charge is an upper bound on the work, and a call that would exceed the budget fails at the call with the bound, before it runs.
+
+`--meta-stats` counts compile-time calls, the time spent running them (`compiled_ms`) and compiling them (`compile_ms`), on the metaprogram that made them, or `(top level)` for an argument of a top-level call. A build without MLIR (`-DPIA_NO_MLIR`, as the language server is built) has no host, and a compile-time call is an error there that says it needs piac built with MLIR.
+
 ## The expansion loop
 
 Expansion runs in passes, to a fixed point (design.md, "Stages"). Each pass looks only at the items that existed when it started:
@@ -515,6 +533,7 @@ The loop stops when a pass changes nothing. A metaprogram still waiting then is 
 | `waiting.pia` | a derive waiting for a type that is never defined |
 | `cycles.pia` | `--meta-cycles` and its default |
 | `meta_stats.pia` | `--meta-stats`: runs, calls and steps per metaprogram, and a run that ran out of steps |
+| `comptime.pia`, `comptime_errors.pia` | compile-time calls of proved functions: loops and recursion with cost bounds, a `requires` that calls a function, and what is refused |
 | `shadowing.pia`, `builtin_name.pia` | the no-shadowing rule, and that quote binders never trip it |
 | `comments.pia` | where comments attach, and that quotes, splices, derives and operators keep them |
 | `doc_lint.pia` | a metaprogram that walks `listing ()` and insists on doc comments |

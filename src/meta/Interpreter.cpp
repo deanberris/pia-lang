@@ -20,9 +20,7 @@ using K = Value::Kind;
 
 namespace {
 
-// Steps one expansion may take before it is stopped (design.md,
-// "Termination").
-constexpr uint64_t kFuel = 1'000'000;
+constexpr uint64_t kFuel = Interpreter::kStepBudget;
 
 ValuePtr make(Value v) { return std::make_shared<const Value>(std::move(v)); }
 
@@ -36,6 +34,36 @@ uint64_t nowNs() {
 }
 
 }  // namespace
+
+bool parseIntLiteral(const std::string &text, MetaInt &v) {
+  std::string_view t = text;
+  unsigned radix = 10;
+  if (t.size() > 2 && t[0] == '0' &&
+      (t[1] == 'x' || t[1] == 'X' || t[1] == 'o' || t[1] == 'b')) {
+    radix = t[1] == 'o' ? 8 : t[1] == 'b' ? 2 : 16;
+    t.remove_prefix(2);
+  }
+  v = 0;
+  for (char c : t) {
+    if (syntax::isDigitSeparator(c))
+      continue;
+    unsigned d;
+    if (c >= '0' && c <= '9')
+      d = static_cast<unsigned>(c - '0');
+    else if (radix == 16 && c >= 'a' && c <= 'f')
+      d = static_cast<unsigned>(c - 'a' + 10);
+    else if (radix == 16 && c >= 'A' && c <= 'F')
+      d = static_cast<unsigned>(c - 'A' + 10);
+    else
+      break;
+    if (d >= radix)
+      break;
+    if (__builtin_mul_overflow(v, static_cast<MetaInt>(radix), &v) ||
+        __builtin_add_overflow(v, static_cast<MetaInt>(d), &v))
+      return false;
+  }
+  return true;
+}
 
 std::string decimal(MetaInt v) {
   if (v == 0) return "0";
@@ -54,20 +82,6 @@ std::string decimal(MetaInt v) {
 }
 
 namespace {
-
-ValuePtr intValue(MetaInt i) {
-  Value v;
-  v.kind = K::Int;
-  v.i = i;
-  return make(std::move(v));
-}
-
-ValuePtr boolValue(bool b) {
-  Value v;
-  v.kind = K::Bool;
-  v.b = b;
-  return make(std::move(v));
-}
 
 ValuePtr strValue(std::string s) {
   Value v;
@@ -250,6 +264,20 @@ bool Interpreter::isCoreBuiltin(const std::string &name) {
   return names.count(name);
 }
 
+ValuePtr Interpreter::intValue(MetaInt i) {
+  Value v;
+  v.kind = K::Int;
+  v.i = i;
+  return make(std::move(v));
+}
+
+ValuePtr Interpreter::boolValue(bool b) {
+  Value v;
+  v.kind = K::Bool;
+  v.b = b;
+  return make(std::move(v));
+}
+
 ValuePtr Interpreter::syntaxValue(NodePtr node) {
   Value v;
   v.kind = K::Syntax;
@@ -312,6 +340,53 @@ void Interpreter::tick(const Node &) {
   if (++fuel_ > kFuel)
     throw MetaError{site_, "the metaprogram ran out of fuel after " +
                                std::to_string(kFuel) + " steps"};
+}
+
+bool Interpreter::isOrdinaryFunction(const Node &item) {
+  return item.kind == NodeKind::LetItem &&
+         item.flags.find("meta") == std::string::npos && !item.kids.empty() &&
+         item.kids[0]->kind == NodeKind::Params && !item.kids[0]->kids.empty();
+}
+
+void Interpreter::charge(uint64_t steps, const std::string &what) {
+  if (steps > kFuel)
+    throw MetaError{site_, what + " may take more than the " +
+                               std::to_string(kFuel) +
+                               " steps an expansion may take"};
+  if (steps > stepsLeft())
+    throw MetaError{site_, what + " may take " + std::to_string(steps) +
+                               " steps, but only " +
+                               std::to_string(stepsLeft()) + " of the " +
+                               std::to_string(kFuel) +
+                               " this expansion may take are left"};
+  fuel_ += steps;
+  if (stats_) {
+    stats_->steps += steps;
+    if (!frames_.empty())
+      frames_.back().entry->steps += steps;
+  }
+}
+
+ValuePtr Interpreter::compiledCall(const Node &fn,
+                                   const std::vector<ValuePtr> &args) {
+  if (!comptime_.call)
+    throw MetaError{site_, "'" + fn.text +
+                               "' is an ordinary function, and a metaprogram "
+                               "that calls one runs it compiled (ADR 0097), "
+                               "which needs piac built with MLIR"};
+  uint64_t start = nowNs(), compileNs = 0;
+  ValuePtr out = comptime_.call(*this, fn, args, compileNs);
+  if (stats_) {
+    MetaStats::Entry &e = frames_.empty() ? stats_->entries["(top level)"]
+                                          : *frames_.back().entry;
+    uint64_t total = nowNs() - start;
+    ++e.compiledCalls;
+    if (!frames_.empty())
+      stats_->compiledInRunsNs += total;
+    e.compileNs += compileNs;
+    e.compiledNs += total > compileNs ? total - compileNs : 0;
+  }
+  return out;
 }
 
 void Interpreter::enter(const std::string &name) {
@@ -457,28 +532,10 @@ ValuePtr Interpreter::eval(const Node &n, const EnvPtr &env) {
     case NodeKind::IntLit: {
       // Decimal, or 0x, 0o or 0b, with `_` or `'` between digits; a suffix such
       // as u8 ends the digits.
-      std::string_view t = n.text;
-      unsigned radix = 10;
-      if (t.size() > 2 && t[0] == '0' &&
-          (t[1] == 'x' || t[1] == 'X' || t[1] == 'o' || t[1] == 'b')) {
-        radix = t[1] == 'o' ? 8 : t[1] == 'b' ? 2 : 16;
-        t.remove_prefix(2);
-      }
       MetaInt v = 0;
-      for (char c : t) {
-        if (syntax::isDigitSeparator(c))
-          continue;
-        unsigned d;
-        if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
-        else if (radix == 16 && c >= 'a' && c <= 'f') d = static_cast<unsigned>(c - 'a' + 10);
-        else if (radix == 16 && c >= 'A' && c <= 'F') d = static_cast<unsigned>(c - 'A' + 10);
-        else break;
-        if (d >= radix) break;
-        if (__builtin_mul_overflow(v, static_cast<MetaInt>(radix), &v) ||
-            __builtin_add_overflow(v, static_cast<MetaInt>(d), &v))
-          throw MetaError{site_, "the integer " + n.text +
-                                     " is too large for a metaprogram"};
-      }
+      if (!parseIntLiteral(n.text, v))
+        throw MetaError{site_, "the integer " + n.text +
+                                   " is too large for a metaprogram"};
       return intValue(v);
     }
     case NodeKind::BoolLit:
@@ -788,6 +845,22 @@ ValuePtr Interpreter::apply(const ValuePtr &fnIn, std::vector<ValuePtr> args) {
   ValuePtr fn = fnIn;
   size_t next = 0;
   while (next < args.size()) {
+    // The name of an ordinary function is its item, as syntax; applied, it
+    // is a compile-time call (ADR 0097).
+    if (fn->kind == K::Syntax && fn->syntax &&
+        isOrdinaryFunction(*fn->syntax)) {
+      size_t arity = fn->syntax->kids[0]->kids.size();
+      std::vector<ValuePtr> bound = fn->list;
+      while (bound.size() < arity && next < args.size())
+        bound.push_back(args[next++]);
+      if (bound.size() < arity) {
+        Value partial = *fn;
+        partial.list = std::move(bound);
+        return make(std::move(partial));
+      }
+      fn = compiledCall(*fn->syntax, bound);
+      continue;
+    }
     if (fn->kind != K::Closure && fn->kind != K::Builtin)
       throw MetaError{site_, std::string("cannot apply ") + kindName(fn->kind) +
                                  " to arguments"};

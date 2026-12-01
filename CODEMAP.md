@@ -60,6 +60,7 @@ Design: [docs/design.md](docs/design.md) covers the language and [docs/architect
 | facts the optimiser may use: only proved ones (ADR 0098) | the verifier's `pia.goal` ids and `pia.proved` marks (end of `verifyModule` in `src/verify/Verifier.cpp`); IRGen's `pia.apart_name` and `pia.apart_of` | `resolveFacts` in `src/codegen/Codegen.cpp` (the `pia.fact` op attribute and the module's `pia.resolved_facts` list, for debug info), called by piac and the REPL before `eraseContracts`; test `tests/codegen/facts.pia` |
 | atomics: cells, orders, overflow modes (ADR 0052) | `genAtomic` in `src/irgen/IRGen.cpp`, the `pia.atomic.*` ops in `src/dialect/Pia.td` | the `Atomic*Lowering` patterns in `src/codegen/Codegen.cpp`; tests in `tests/verify/atomics.pia`, `tests/irgen/atomic_errors.pia`, `tests/codegen/atomics.pia` |
 | a metaprogram builtin or expansion | `src/meta/Interpreter.cpp`, `Expand.cpp` | `docs/meta.md`; tests in `tests/meta` |
+| a compile-time call of an ordinary function (ADR 0097) | `compiledCall` and `charge` in `src/meta/Interpreter.cpp`, the host in `src/comptime/Comptime.cpp`, contracts at the arguments in `src/meta/Pure.cpp` | `docs/meta.md` ("Compile-time calls"); tests in `tests/meta/comptime.pia`, `comptime_errors.pia` |
 | type checking, overloads, concepts, deduction | `src/sema/Sema.{h,cpp}` | `IRGen.cpp`: `genCall`, `genGenericCall`, `--explain-overloads` |
 | a new kind of expression or statement | `IRGen.cpp`: `genExprOf` dispatches | `tests/irgen`, then `tests/verify` |
 | a new proof goal, or why a goal fails | `IRGen.cpp`, where the `pia_contract.obligation` op is created | `src/verify/Verifier.cpp` (the `Encoder` class); `tests/verify` |
@@ -104,6 +105,7 @@ Line counts are as of 2026-11-23. For a file over 1,500 lines, run `outline.py` 
 ### src/meta: metaprograms
 
 - `src/meta/Interpreter.{h,cpp}` is the tree-walking evaluator for `let meta`: quotes, splices and builtins (`listing`, `doc`, `concat`, `fold` and others).
+- `src/meta/Pure.{h,cpp}` evaluates a callee's `requires` and `costs` bounds at a compile-time call's arguments (ADR 0097), over 128-bit integers, calling ordinary functions through the host.
 - `src/meta/Stats.{h,cpp}` is `piac --meta-stats` (ADR 0097, section 7): runs, calls, steps and time per metaprogram, counted by the interpreter's `enter` and `leave`.
 - `src/meta/Expand.{h,cpp}` is the expansion loop to a fixed point, with hygiene (ADR 0022) and the `--meta-cycles` limit.
 - `src/meta/Totality.{h,cpp}` proves that type-level metaprograms terminate (ADR 0035).
@@ -149,6 +151,11 @@ Line counts are as of 2026-11-23. For a file over 1,500 lines, run `outline.py` 
 - `src/cert/Advisory.{h,cpp}` reads advisories (`security/advisories/*.toml`, a small TOML subset), orders piac and solver versions, and says whether a certificate matches one; `src/cert/embed_advisories.sh` compiles the files into it (docs/advisories.md, ADR 0073).
 - `security/advisories/` holds the advisories: piac or solver versions whose proofs may be wrong, which `pia-cert check` refuses.
 - `src/version/Version.{h,cpp}` is piac's version, `dev` unless a `--config=release` build stamps it: `src/version/workspace_status.sh` computes it from MODULE.bazel and git, and `src/version/stamp.sh` writes it into the header Version.cpp includes (ADR 0073).
+
+### src/comptime: compile-time calls
+
+- `src/comptime/Comptime.{h,cpp}` is the host for compile-time calls (ADR 0097): the first call of a function expands, generates and proves what it reaches, refuses externs, imports, `assume` and functions with loops or recursion and no `costs` bound, and compiles the rest into a JIT engine; each call checks the arguments' types and the `requires`, charges the bound to the step budget and runs the code. piac sets it in `meta::Options::comptime`, and so does the REPL for each cell.
+- `src/comptime/Jit.{h,cpp}` makes the ORC engine (through MLIR's ExecutionEngine) that compile-time calls and the REPL's cells run in.
 
 ### src/repl, src/lsp: tools on top of the pipeline
 

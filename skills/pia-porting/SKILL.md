@@ -127,7 +127,7 @@ Pia's syntax is OCaml's, so the differences are easy to miss:
 
 Zig is the nearest in spirit: explicit allocators, `defer`, error sets, no shadowing and types as values.
 
-- `comptime` code becomes `let meta` metaprograms; `comptime T: type` becomes `(t : type)`, deduced at calls.
+- `comptime` code becomes `let meta` metaprograms; `comptime T: type` becomes `(t : type)`, deduced at calls. A `comptime` call of an ordinary function stays an ordinary call inside a metaprogram: Pia proves the function and runs it compiled (integers and `bool` so far), as C++'s `constexpr` functions run at compile time, once it has `costs` bounds for its loops.
 - Error unions (`!T`) become `result t e`, `try` becomes `?`, and `catch` becomes a `handle` block. `errdefer` has no separate form: a `defer` already runs before an error leaves.
 - `+%` becomes `@overflow(wrap)` on the function, `+|` is the same operator, and safety-checked illegal behaviour becomes a compile-time goal, so `ReleaseFast` loses nothing.
 - Allocators are passed explicitly in both, and every Pia allocation returns a `result`.
