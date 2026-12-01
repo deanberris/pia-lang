@@ -983,6 +983,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
                  const pia::verify::Options &verifyOptions, bool lower,
                  const std::vector<pia::verify::Outcome> &outcomes,
                  const pia::verify::Stats &stats) {
+  // Only facts whose goals were proved reach LLVM (ADR 0098).
+  pia::codegen::resolveFacts(module);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -1066,9 +1068,14 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
     if (std::optional<int64_t> bits =
             pia::irgen::targetModelValue(options.triple, "vector_bits"))
       vectorBits = unsigned(*bits);
+  unsigned maskedBits = 0;
+  if (vectorBits)
+    if (std::optional<int64_t> bits =
+            pia::irgen::targetModelValue(options.triple, "masked_bits"))
+      maskedBits = unsigned(*bits);
   if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
                                              options.optLevel, vectorBits,
-                                             options.debugInfo)))
+                                             maskedBits, options.debugInfo)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;
@@ -1154,7 +1161,6 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     std::cerr << "piac: warning: " << obligations(allowed)
               << " not proved, accepted by --allow-unproved; see "
                  "piac --verify\n";
-    pia::codegen::markUnprovedAccepted(module);
   }
 
   return generateCode(module, mode, output, std::move(options), verifyOptions,
@@ -1882,6 +1888,7 @@ int main(int argc, char **argv) {
       irgenOptions.triple = cg.triple;
       irgenOptions.embeds = embedOptions;
       irgenOptions.resolvedEmbeds = &cg.embeds;
+      irgenOptions.debugNames = cg.debugInfo;
       if (test.enabled)
         irgenOptions.entryPoints = pia::testmode::callers(runCases);
       std::vector<pia::syntax::Diagnostic> explanations;

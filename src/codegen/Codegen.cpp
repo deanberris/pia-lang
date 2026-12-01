@@ -5,6 +5,7 @@
 #include "codegen/DebugInfo.h"
 #include "codegen/Lowerings.h"
 #include "codegen/Phases.h"
+#include "codegen/Raise.h"
 #include "codegen/SliceBuffers.h"
 #include "codegen/Vectorize.h"
 #include "gpu/Place.h"
@@ -686,14 +687,9 @@ struct ConstantLowering : mlir::OpConversionPattern<ConstantOp> {
   }
 };
 
-constexpr llvm::StringLiteral kUnprovedAccepted = "pia.unproved_accepted";
-
-// Whether codegen may rely on the goals of `op`'s module: every one was
-// proved, none accepted by `--allow-unproved` (#644).
-static bool provedFacts(mlir::Operation *op) {
-  auto m = op->getParentOfType<mlir::ModuleOp>();
-  return m && !m->hasAttr(kUnprovedAccepted);
-}
+// A fact `resolveFacts` kept (ADR 0098): codegen may tell LLVM what it
+// says. Nothing else decides whether a goal was proved.
+constexpr llvm::StringLiteral kFact = "pia.fact";
 
 template <typename OpTy, Arith kind>
 struct ArithLowering : mlir::OpConversionPattern<OpTy> {
@@ -762,7 +758,7 @@ struct ArithLowering : mlir::OpConversionPattern<OpTy> {
     if (mode == OverflowMode::proof &&
         (kind == Arith::Add || kind == Arith::Sub || kind == Arith::Mul ||
          kind == Arith::Shl) &&
-        provedFacts(op))
+        op->hasAttr(kFact))
       if (auto f = mlir::dyn_cast_or_null<
               mlir::arith::ArithIntegerOverflowFlagsInterface>(
               r.getDefiningOp()))
@@ -3914,8 +3910,121 @@ static LogicalResult optimiseBeforeLLVM(mlir::ModuleOp module) {
   return second.run(module);
 }
 
-void markUnprovedAccepted(mlir::ModuleOp module) {
-  module->setAttr(kUnprovedAccepted, mlir::UnitAttr::get(module.getContext()));
+namespace {
+
+// What `resolveFacts` knows about the goals of one module (ADR 0098).
+struct Goals {
+  mlir::MLIRContext *ctx;
+
+  // A goal's stable id, "function/index" (ADR 0079, section 5).
+  mlir::Attribute id(mlir::Operation *op) const {
+    auto fn = op->getParentOfType<mlir::func::FuncOp>();
+    auto i = op->getAttrOfType<mlir::IntegerAttr>("pia.goal");
+    return mlir::StringAttr::get(
+        ctx, (fn ? fn.getSymName().str() : std::string("?")) + "/" +
+                 std::to_string(i.getInt()));
+  }
+
+  // Whether the goals `op` raised were proved. An op that raised none
+  // (the verifier's own instance of a generic proof, or one made by a
+  // lowering) rests on no goal of its own.
+  static bool proved(mlir::Operation *op) {
+    return !op->hasAttr("pia.goal") || op->hasAttr("pia.proved");
+  }
+};
+
+// The name a function's argument has in the source, from its location.
+std::string argName(mlir::func::FuncOp f, unsigned i) {
+  if (auto n = mlir::dyn_cast<mlir::NameLoc>(f.getArgument(i).getLoc()))
+    return n.getName().str();
+  return "";
+}
+
+} // namespace
+
+void resolveFacts(mlir::ModuleOp module) {
+  mlir::MLIRContext *ctx = module.getContext();
+  Goals goals{ctx};
+  mlir::Builder b(ctx);
+  llvm::SmallVector<mlir::Attribute> resolved;
+  auto record = [&](llvm::StringRef kind, bool kept,
+                    llvm::ArrayRef<mlir::Attribute> ids, Location loc,
+                    mlir::func::FuncOp fn, std::optional<unsigned> arg) {
+    llvm::SmallVector<mlir::NamedAttribute> e{
+        b.getNamedAttr("kind", b.getStringAttr(kind)),
+        b.getNamedAttr("class", b.getStringAttr(kept ? "proved" : "unproved")),
+        b.getNamedAttr("goals", b.getArrayAttr(ids)),
+        b.getNamedAttr("loc", loc),
+        b.getNamedAttr("function", b.getStringAttr(fn.getSymName()))};
+    if (arg) {
+      e.push_back(b.getNamedAttr("arg", b.getI64IntegerAttr(*arg)));
+      e.push_back(b.getNamedAttr("name", b.getStringAttr(argName(fn, *arg))));
+    }
+    resolved.push_back(b.getDictionaryAttr(e));
+  };
+
+  // The overlap goals each function's `pia.apart` rests on, at every call
+  // of it in the module, by the name IRGen gave both.
+  llvm::StringMap<llvm::SmallVector<mlir::Operation *>> overlaps;
+  module.walk([&](contract::ObligationOp o) {
+    if (auto of = o->getAttrOfType<mlir::StringAttr>("pia.apart_of"))
+      overlaps[of.getValue()].push_back(o);
+  });
+
+  for (auto fn : module.getOps<mlir::func::FuncOp>()) {
+    if (fn.isExternal())
+      continue;
+    // `nowrap`: an arithmetic op proved to fit its type cannot wrap.
+    fn.walk([&](mlir::Operation *op) {
+      OverflowMode mode;
+      if (auto a = mlir::dyn_cast<AddOp>(op))
+        mode = a.getOverflow();
+      else if (auto a = mlir::dyn_cast<SubOp>(op))
+        mode = a.getOverflow();
+      else if (auto a = mlir::dyn_cast<MulOp>(op))
+        mode = a.getOverflow();
+      else if (auto a = mlir::dyn_cast<ShlOp>(op))
+        mode = a.getOverflow();
+      else
+        return;
+      if (mode != OverflowMode::proof)
+        return;
+      llvm::SmallVector<mlir::Attribute> ids;
+      if (op->hasAttr("pia.goal"))
+        ids.push_back(goals.id(op));
+      bool kept = Goals::proved(op);
+      if (kept)
+        op->setAttr(kFact,
+                    b.getDictionaryAttr(
+                        {b.getNamedAttr("kind", b.getStringAttr("nowrap")),
+                         b.getNamedAttr("goals", b.getArrayAttr(ids))}));
+      record("nowrap", kept, ids, op->getLoc(), fn, std::nullopt);
+    });
+    // `apart`: every call proved the marked buffers apart.
+    auto marks = fn->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart");
+    auto name = fn->getAttrOfType<mlir::StringAttr>("pia.apart_name");
+    if (!marks)
+      continue;
+    llvm::SmallVector<mlir::Attribute> ids;
+    bool kept = static_cast<bool>(name);
+    if (name)
+      for (mlir::Operation *o : overlaps.lookup(name.getValue())) {
+        if (o->hasAttr("pia.goal"))
+          ids.push_back(goals.id(o));
+        kept &= Goals::proved(o);
+      }
+    llvm::ArrayRef<int64_t> m = marks.asArrayRef();
+    for (int64_t i : m.drop_front())
+      if (i >= 0 && i < int64_t(fn.getNumArguments()))
+        record("apart", kept, ids, fn.getArgument(i).getLoc(), fn, unsigned(i));
+    if (!kept)
+      fn->removeAttr("pia.apart");
+    fn->removeAttr("pia.apart_name");
+  }
+  // A module with no facts carries no list, so its core IR says nothing
+  // of facts.
+  if (!resolved.empty())
+    module->setAttr("pia.resolved_facts", b.getArrayAttr(resolved));
 }
 
 // `noalias` on the pointers of each buffer argument IRGen marked
@@ -3959,7 +4068,7 @@ std::string hostCpu() {
 
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
                           unsigned optLevel, unsigned vectorBits,
-                          bool debugInfo) {
+                          unsigned maskedBits, bool debugInfo) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
   // A caller that did not apply the lowerings, such as the REPL's JIT,
@@ -3968,6 +4077,13 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     return mlir::failure();
   lowerLibCalls(module);
   bool lowered = takeLoweredMark(module);
+  // Loops that are elementwise maps become linalg ops (#676), which the
+  // lowerings' vectoriser then takes, before the marks it reads are gone.
+  if (optLevel > 0 && vectorBits > 0) {
+    loadLoweringDialects(*ctx);
+    if (raiseLoops(module) > 0)
+      lowered = true;
+  }
 
   std::vector<Entry> entries;
   struct Apart {
@@ -4042,8 +4158,11 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
         for (int64_t i : m.drop_front())
           if (mlir::isa<mlir::MemRefType>(f.getArgumentTypes()[i]))
             marked.push_back(unsigned(i));
-      if (!marked.empty() && !f.isExternal())
+      // Only once `resolveFacts` has checked that the overlap goals were
+      // proved, which removes `pia.apart_name` (ADR 0098).
+      if (!marked.empty() && !f.isExternal() && !f->hasAttr("pia.apart_name"))
         apart.push_back({f, f.getFunctionType(), std::move(marked)});
+      f->removeAttr("pia.apart_name");
       f->removeAttr("pia.apart");
     }
     // Pia's own attributes have no meaning in LLVM IR. A C declaration's
@@ -4107,7 +4226,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   // What a lowering's MLIR uses beyond the core dialects goes down to them
   // first (ADR 0065).
   if (lowered) {
-    vectorizeLinalg(module, vectorBits);
+    vectorizeLinalg(module, vectorBits, maskedBits);
     addLoweringPasses(pm);
   }
   pm.addPass(mlir::createSCFToControlFlowPass());
@@ -4125,9 +4244,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     apartByName.push_back({a.f.getSymName().str(), std::move(a)});
   apart.clear();
   if (mlir::failed(pm.run(module))) return mlir::failure();
-  if (!module->hasAttr(kUnprovedAccepted))
-    markNoAlias(module, apartByName);
-  module->removeAttr(kUnprovedAccepted);
+  markNoAlias(module, apartByName);
   defineBoxDescriptors(module);
 
   std::map<std::string, std::string> cNames;
@@ -4370,6 +4487,9 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
                                         std::string &error, bool optimise) {
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm) return nullptr;
+  // The facts' list was for debug info (ADR 0098, section 6); LLVM IR has
+  // no meaning for it.
+  module->removeAttr("pia.resolved_facts");
   std::unique_ptr<llvm::Module> m = mlir::translateModuleToLLVMIR(module, llvmCtx);
   if (!m) {
     error = "translation to LLVM IR failed";

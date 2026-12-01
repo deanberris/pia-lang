@@ -874,9 +874,44 @@ class Gen {
     return out;
   }
 
-  static void setValues(const std::vector<BindingPtr> &bs,
-                        mlir::ValueRange vs) {
-    for (size_t i = 0; i < bs.size(); ++i) bs[i]->value = vs[i];
+  void setValues(const std::vector<BindingPtr> &bs, mlir::ValueRange vs) {
+    for (size_t i = 0; i < bs.size(); ++i) {
+      bs[i]->value = vs[i];
+      debugName(vs[i], bs[i]->name, bs[i]->type);
+    }
+  }
+
+  // `piac -g` (#658): marks the value of local `name` for the debugger.
+  // The location of the op that computes it, or of the block argument that
+  // carries it into a loop, becomes `NameLoc(name, FusedLoc<{type, name}>
+  // ([where]))`: the local's name, then its Pia type and the type's text as
+  // the fused location's metadata. Lowering keeps locations, so codegen
+  // finds the name and the type on the LLVM op that computes the value
+  // (src/codegen/DebugInfo.cpp). Contracts and spec values are erased, and
+  // a value that already holds another local's keeps its first name.
+  void debugName(Value v, llvm::StringRef name, Type t) {
+    if (!options_.debugNames || contract_ || ghost_ || !v || !t ||
+        name.empty() || name.starts_with("__") ||
+        name.find_first_of("#$ ") != llvm::StringRef::npos)
+      return;
+    auto named = [&](Location at) -> Location {
+      if (at->findInstanceOf<mlir::NameLoc>())
+        return at;
+      mlir::Attribute meta = b_.getDictionaryAttr(
+          {b_.getNamedAttr("type", mlir::TypeAttr::get(t)),
+           b_.getNamedAttr("name", b_.getStringAttr(sema::typeName(t)))});
+      return mlir::NameLoc::get(b_.getStringAttr(name),
+                                mlir::FusedLoc::get(&ctx_, {at}, meta));
+    };
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      arg.setLoc(named(arg.getLoc()));
+      return;
+    }
+    // A loop's or a branch's result has no one op that computes it once
+    // lowered, so it stays unnamed.
+    mlir::Operation *op = v.getDefiningOp();
+    if (op && op->getNumResults() == 1 && op->getNumRegions() == 0)
+      op->setLoc(named(op->getLoc()));
   }
 
   // --- functions ------------------------------------------------------
@@ -1271,10 +1306,15 @@ class Gen {
     pushScope();
     for (size_t i = 0; i < sig.params.size(); ++i) {
       const sema::Param &p = sig.params[i];
-      // The verifier names counterexample values after the parameters.
-      entry->getArgument(i).setLoc(mlir::NameLoc::get(
-          b_.getStringAttr(p.name),
-          mlir::FileLineColLoc::get(file_, p.loc.line, p.loc.column)));
+      // The verifier names counterexample values after the parameters, and
+      // with `piac -g` the debugger shows them (`debugName`).
+      entry->getArgument(i).setLoc(
+          mlir::FileLineColLoc::get(file_, p.loc.line, p.loc.column));
+      debugName(entry->getArgument(i), p.name, p.type);
+      if (!mlir::isa<mlir::NameLoc>(entry->getArgument(i).getLoc()))
+        entry->getArgument(i).setLoc(mlir::NameLoc::get(
+            b_.getStringAttr(p.name),
+            mlir::FileLineColLoc::get(file_, p.loc.line, p.loc.column)));
       checkFresh(p.name, p.loc);
       BindingPtr b = bind(p.name, entry->getArgument(i), p.type,
                           sema::hasModifier(p.modifiers, "mutable"));
@@ -2684,6 +2724,9 @@ class Gen {
       at.column = f.getColumn();
     } else if (auto n = mlir::dyn_cast<mlir::NameLoc>(l)) {
       return sourceLoc(n.getChildLoc());
+    } else if (auto f = mlir::dyn_cast<mlir::FusedLoc>(l);
+               f && !f.getLocations().empty()) {
+      return sourceLoc(f.getLocations().front());
     }
     return at;
   }
@@ -6000,8 +6043,11 @@ class Gen {
       if (alone)
         marked.push_back(int64_t(i));
     }
-    if (marked.size() > 1)
+    if (marked.size() > 1) {
       fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+      // The name the overlap goals at its calls give it (pia.apart_of).
+      fn->setAttr("pia.apart_name", b_.getStringAttr(sig.name));
+    }
   }
 
   bool isScalar(Type t) {
@@ -6223,6 +6269,8 @@ class Gen {
             l, contract::ObligationKind::requires_,
             create<mlir::arith::OrIOp>(l, apart, empty));
         o->setAttr("pia.claim", b_.getStringAttr(what + " do not overlap"));
+        // The callee's `noalias` rests on this goal (ADR 0098).
+        o->setAttr("pia.apart_of", b_.getStringAttr(sig.name));
       }
     }
     return true;
@@ -10561,11 +10609,21 @@ class Gen {
       if (hasFlag(*it->second.item, "lemma") &&
           promised_.count(llvm::StringRef(k).split('.').first.str()))
         continue;
-      if (module_.lookupSymbol<mlir::func::FuncOp>(k)) continue;
+      if (module_.lookupSymbol<mlir::func::FuncOp>(k))
+        continue;
       size_t errors = diags_.count();
       genFunction(k);
       made.push_back(k);
       if (diags_.count() != errors) return dropProof(generic, made, errors);
+      // Another generic at the stand-ins is that generic's own proof over
+      // sorts with the sorts renamed: the verifier takes it as proved by
+      // that proof when there is one, and does not prove its body again
+      // in each generic that calls it, nor in every importer when the
+      // generic is imported (#714).
+      if (auto f = module_.lookupSymbol<mlir::func::FuncOp>(k))
+        if (!f->hasAttr("pia.proved_by"))
+          f->setAttr("pia.stand_in_of",
+                     b_.getStringAttr(llvm::StringRef(k).split('<').first));
     }
     // Each requirement: an uninterpreted function of the concept's theory,
     // `Ord<t>.less`, and its contract as that theory's axiom.
@@ -12147,6 +12205,7 @@ class Gen {
       // assignment's own: an array a call made in a loop lives in storage
       // the next iteration's call reuses, and the local outlives it.
       b->value = contract_ || ghost_ ? c->value : ownArrays(loc(n), c->value);
+      debugName(b->value, b->name, b->type);
       addLenders(b->lenders, lendersOf(valueNode));
       moved_.erase(b);  // a moved local holds a value again
       return unit();
@@ -12732,6 +12791,12 @@ class Gen {
                                  std::to_string(attr.loc.column)));
     if (!trusted_ && !importedDefinition)
       fn->setAttr("pia.lower_proved", b_.getUnitAttr());
+    // The function's `@fp` licence covers the float ops of its lowering as
+    // it covers those of its body (ADR 0012): codegen puts it on them, and
+    // the vectoriser reads it to decide whether a contraction may fuse.
+    if (fpFlags_ != mlir::arith::FastMathFlags::none)
+      fn->setAttr("pia.lower_fp", mlir::arith::FastMathFlagsAttr::get(
+                                      b_.getContext(), fpFlags_));
     for (size_t i = 0; i < sig.params.size(); ++i) {
       fn.setArgAttr(i, "pia.lower_name", b_.getStringAttr(sig.params[i].name));
       if (mlir::DictionaryAttr access = loweringAccess(sig.params[i]))
@@ -13952,6 +14017,7 @@ class Gen {
         return std::nullopt;
       }
       bind(pattern.text, i, t, false);
+      debugName(i, pattern.text, t);
       bool ok = genLoopAnnots(annots);
       if (ok)
         countIteration(l);
@@ -14422,6 +14488,7 @@ class Gen {
         return std::nullopt;
       }
       bind(pattern.text, i, t, false);
+      debugName(i, pattern.text, t);
       sc.iv = i;
       // The iteration starts with its own cells as they were before the
       // loop: no other iteration writes them (ADR 0060).
@@ -16858,6 +16925,7 @@ class Gen {
     pushScope();
     BindingPtr b =
         bind(n.text, v->value, v->type, sema::hasModifier(modifiers, "mutable"));
+    debugName(v->value, n.text, v->type);
     // `| Some f -> f y` on an `option (u8 -> u8)`: the payload is a
     // reference of no contract, called through the bare arrow.
     if (auto ft = mlir::dyn_cast<mlir::FunctionType>(v->type);

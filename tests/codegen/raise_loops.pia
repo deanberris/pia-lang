@@ -1,0 +1,97 @@
+(* Plain loops raised to linalg.generic and vectorised in MLIR (#676). A
+   loop of step 1 that reads and writes buffers only at its index, writes
+   each at most once, and otherwise only computes is an elementwise map:
+   codegen raises it to a `linalg.generic` over views of the range, and
+   the vectoriser tiles it to whole vectors, peels the last tile off, and
+   leaves that remainder a masked vector (AVX2, 32-bit lanes) or a scalar
+   loop marked not to be vectorised again. A conditional whose arms only
+   compute becomes a select. Every buffer it writes must be proved apart
+   from the others (#644). Anything else stays a loop for LLVM, such as
+   the shifted read in `diff` and the reduction in `total`.
+   raise_loops_test.c runs every function against C, bit for bit, at every
+   length up to 70.
+// RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
+// RUN: piac --emit=llvm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
+// RUN: piac -O0 --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=SCALAR
+*)
+module RaiseLoops : Kernels
+
+(* What raise_loops_test.c calls, by its C names. *)
+interface Kernels @abi(c) = sig
+  let scale : (xs : [f32]) -> (k : f32) -> (dst : out mutable [f32]) -> unit
+    requires len xs = len dst
+  let relu_add : (xs : [f32]) -> (dst : inout mutable [f32]) -> unit
+    requires len xs = len dst
+  let window : (xs : [i32]) -> (lo : usize) -> (hi : usize) -> (dst : out mutable [i32]) -> unit
+    requires len xs = len dst && lo <= hi && hi <= len xs
+  let diff : (xs : [i32]) -> (dst : out mutable [i32]) -> unit
+    requires len xs = len dst + 1
+  let total : (xs : [i32]) -> i32
+end
+
+(* An elementwise map with a loop-invariant scalar. *)
+let scale (xs : [f32]) (k : f32) (dst : out mutable [f32]) : unit
+= for i in 0 .. len xs do
+    dst.[i] <- xs.[i] * k
+  done
+
+(* Reads the buffer it writes, and a conditional becomes a select. *)
+let relu_add (xs : [f32]) (dst : inout mutable [f32]) : unit
+= for i in 0 .. len xs do
+    let x = xs.[i] in
+    let r : f32 = if x < 0.0 then 0.0 else x in
+    dst.[i] <- dst.[i] + r
+  done
+
+(* A range that starts past 0: the views start at lo. *)
+let window (xs : [i32]) (lo : usize) (hi : usize) (dst : out mutable [i32]) : unit @overflow(wrap)
+= for i in lo .. hi do
+    dst.[i] <- xs.[i] * 3 + 1
+  done
+
+(* Reads at i + 1: not a map, left to LLVM. *)
+let diff (xs : [i32]) (dst : out mutable [i32]) : unit @overflow(wrap)
+= for i in 0 .. len dst do
+    dst.[i] <- xs.[i + 1] - xs.[i]
+  done
+
+(* A reduction: not a map, left to LLVM. *)
+let total (xs : [i32]) : i32 @overflow(wrap)
+= let s : mutable i32 = 0 in
+  for i in 0 .. len xs do
+    s <- s + xs.[i]
+  done;
+  s
+
+(*
+// The MLIR vector loop's loads are plain; LLVM's loop vectoriser names
+// its own `wide.load`, so a raised loop has none.
+// NEON-LABEL: define void @"__pia$RaiseLoops$scale"(
+// NEON-NOT: wide.load
+// NEON: fmul <4 x float>
+// NEON: !llvm.loop
+// NEON-LABEL: define void @"__pia$RaiseLoops$relu_add"(
+// NEON-NOT: wide.load
+// NEON: select <4 x i1>
+// NEON: fadd <4 x float>
+// NEON-LABEL: define void @"__pia$RaiseLoops$window"(
+// NEON-NOT: wide.load
+// NEON: mul <4 x i32>
+// NEON-LABEL: define void @"__pia$RaiseLoops$diff"(
+// NEON: wide.load
+// NEON-LABEL: define i32 @"__pia$RaiseLoops$total"(
+// NEON: wide.load
+
+// AVX-LABEL: define void @"__pia$RaiseLoops$scale"(
+// AVX-NOT: wide.load
+// AVX: fmul <8 x float>
+// AVX: @llvm.masked.load.v8f32
+// AVX: @llvm.masked.store.v8f32
+// AVX-LABEL: define void @"__pia$RaiseLoops$window"(
+// AVX: mul <8 x i32>
+// AVX: @llvm.masked.store.v8i32
+
+// SCALAR-LABEL: define void @"__pia$RaiseLoops$scale"(
+// SCALAR-NOT: x float>
+// SCALAR: ret void
+*)

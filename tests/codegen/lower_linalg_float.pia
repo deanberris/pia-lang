@@ -1,0 +1,114 @@
+(* Float linalg ops vectorised in MLIR under ADR 0012's licences (#673).
+   A tile of a float linalg op does in each lane what one iteration of the
+   scalar loop does, in the same order, so an unlicensed op vectorises with
+   its multiply and add kept apart and gives the same bits as C. Under
+   `@fp(contract)` a contraction's tile fuses them into one FMA, and the
+   function's licence reaches the ops of its lowering as it reaches those
+   of its body. A reduction along the contiguous dimension (a dot product)
+   stays loops for LLVM, with the licence on them, so that only under
+   `@fp(reassoc)` does LLVM keep partial sums in a vector.
+   lower_linalg_float_test.c runs every function here against C.
+// RUN: piac --emit=core %s | FileCheck %s --check-prefix=CORE
+// RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=LL
+// RUN: piac --emit=asm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
+// RUN: piac --emit=asm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
+*)
+module LinalgFloat @trusted : Exported
+
+(* What lower_linalg_float_test.c calls, by its C names. *)
+interface Exported @abi(c) = sig
+  let matmul : (a : [f32; 16]) -> (b : [f32; 16]) -> (c : out mutable [f32; 16]) -> unit
+  let matmul_fused : (a : [f32; 16]) -> (b : [f32; 16]) -> (c : out mutable [f32; 16]) -> unit
+  let scale_add : (s : f32) -> (a : [f32; 16]) -> (b : [f32; 16]) -> (c : out mutable [f32; 16]) -> unit
+  let dot : (a : [f32; 64]) -> (b : [f32; 64]) -> (c : out mutable [f32; 1]) -> unit
+end
+
+(* C = A B for row-major 4 x 4 matrices, each sum in order, rounded at
+   every multiply and every add. *)
+let matmul (a : [f32; 16]) (b : [f32; 16]) (c : out mutable [f32; 16]) : unit
+  @lower("%a = memref.expand_shape $a [[0, 1]] output_shape [4, 4] : $a.type into memref<4x4xf32>  %b = memref.expand_shape $b [[0, 1]] output_shape [4, 4] : $b.type into memref<4x4xf32>  %c = memref.expand_shape $c [[0, 1]] output_shape [4, 4] : $c.type into memref<4x4xf32>  %zero = arith.constant 0.0 : f32  linalg.fill ins(%zero : f32) outs(%c : memref<4x4xf32>)  linalg.matmul ins(%a, %b : memref<4x4xf32>, memref<4x4xf32>) outs(%c : memref<4x4xf32>)")
+= for i in 0 .. 4 do
+    for j in 0 .. 4 do
+      c.[i * 4 + j] <- 0.0 + a.[i * 4] * b.[j] + a.[i * 4 + 1] * b.[4 + j]
+        + a.[i * 4 + 2] * b.[8 + j] + a.[i * 4 + 3] * b.[12 + j]
+    done
+  done
+
+(* The same, licensed to fuse each multiply into its add. *)
+let matmul_fused (a : [f32; 16]) (b : [f32; 16]) (c : out mutable [f32; 16]) : unit @fp(contract) @allow(generic_candidate)
+  @lower("%a = memref.expand_shape $a [[0, 1]] output_shape [4, 4] : $a.type into memref<4x4xf32>  %b = memref.expand_shape $b [[0, 1]] output_shape [4, 4] : $b.type into memref<4x4xf32>  %c = memref.expand_shape $c [[0, 1]] output_shape [4, 4] : $c.type into memref<4x4xf32>  %zero = arith.constant 0.0 : f32  linalg.fill ins(%zero : f32) outs(%c : memref<4x4xf32>)  linalg.matmul ins(%a, %b : memref<4x4xf32>, memref<4x4xf32>) outs(%c : memref<4x4xf32>)")
+= for i in 0 .. 4 do
+    for j in 0 .. 4 do
+      c.[i * 4 + j] <- 0.0 + a.[i * 4] * b.[j] + a.[i * 4 + 1] * b.[4 + j]
+        + a.[i * 4 + 2] * b.[8 + j] + a.[i * 4 + 3] * b.[12 + j]
+    done
+  done
+
+(* c = s a + b, elementwise: a multiply and then an add in every lane. *)
+let scale_add (s : f32) (a : [f32; 16]) (b : [f32; 16]) (c : out mutable [f32; 16]) : unit
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = [\"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: f32, %y: f32, %o: f32): %m = arith.mulf $s, %x : f32  %r = arith.addf %m, %y : f32  linalg.yield %r : f32 }")
+= for i in 0 .. 16 do
+    c.[i] <- s * a.[i] + b.[i]
+  done
+
+(* The sum of a b's products, which reassociating lets LLVM split. *)
+let dot (a : [f32; 64]) (b : [f32; 64]) (c : out mutable [f32; 1]) : unit @fp(reassoc, contract)
+  @lower("%zero = arith.constant 0.0 : f32  %c = memref.collapse_shape $c [] : $c.type into memref<f32>  linalg.fill ins(%zero : f32) outs(%c : memref<f32>)  linalg.dot ins($a, $b : $a.type, $b.type) outs(%c : memref<f32>)")
+= let s : mutable f32 = 0.0 in
+  for i in 0 .. 64 do
+    s <- s + a.[i] * b.[i]
+  done;
+  c.[0] <- s
+
+(*
+// The licence reaches the lowering's ops, and its linalg op.
+// CORE-LABEL: func.func @matmul(
+// CORE-NOT: pia.fp
+// CORE: linalg.matmul
+// CORE-LABEL: func.func @matmul_fused(
+// CORE: linalg.matmul {pia.fp = #arith.fastmath<contract>}
+// CORE-LABEL: func.func @scale_add(
+// CORE-NOT: fastmath
+// CORE: linalg.generic
+// CORE-LABEL: func.func @dot(
+// CORE: linalg.dot {pia.fp = #arith.fastmath<reassoc,contract>}
+
+// LL-LABEL: define void @matmul(
+// LL-NOT: fma
+// LL: fmul <4 x float>
+// LL-NOT: fma
+// LL: fadd <4 x float>
+// LL-LABEL: define void @matmul_fused(
+// LL: @llvm.fmuladd.v4f32
+// LL-LABEL: define void @scale_add(
+// LL-NOT: fma
+// LL: fmul <4 x float>
+// LL: fadd <4 x float>
+// LL-LABEL: define void @dot(
+// LL: fmul reassoc contract <4 x float>
+// LL: fadd reassoc contract <4 x float>
+
+// NEON-LABEL: {{^}}_matmul:
+// NEON-NOT: fmla
+// NEON: fmul.4s
+// NEON: fadd.4s
+// NEON-LABEL: {{^}}_matmul_fused:
+// NEON: fmla.4s
+// NEON-LABEL: {{^}}_scale_add:
+// NEON-NOT: fmla
+// NEON: fmul.4s
+// NEON-LABEL: {{^}}_dot:
+// NEON: fmla.4s
+
+// AVX-LABEL: {{^}}matmul:
+// AVX-NOT: vfmadd
+// AVX: vmulps
+// AVX: vaddps
+// AVX-LABEL: {{^}}matmul_fused:
+// AVX: vfmadd{{[0-9]+}}ps
+// AVX-LABEL: {{^}}scale_add:
+// AVX-NOT: vfmadd
+// AVX: vmulps
+// AVX-LABEL: {{^}}dot:
+// AVX: vfmadd{{[0-9]+}}ps
+*)
