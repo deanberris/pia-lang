@@ -179,13 +179,20 @@ def build_pia(args, config, modules, deps, work, tag):
         row["warm_s"] = median_of(args.runs, warm)
         verify = ([args.piac, "--verify", "--verify-stats"] + iface_args + allow +
                   PIAC_LIMITS + ["--jobs=%d" % args.jobs, "--proof-cache=" + warm_cache, src])
-        row["front_end_s"] = median_of(args.runs, lambda: timed(verify))
         # Encoding the goals for Z3 is sequential and happens whether or not
         # a goal's proof is cached; --verify-stats says how long it took.
-        stats = subprocess.run(verify, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, check=False).stdout
-        match = re.search(r"encode_ms=(\d+)", stats)
-        row["encode_s"] = int(match.group(1)) / 1000.0 if match else 0.0
+        encodes = []
+
+        def front_end():
+            start = time.perf_counter()
+            out = subprocess.run(verify, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, check=False).stdout
+            elapsed = time.perf_counter() - start
+            match = re.search(r"encode_ms=(\d+)", out)
+            encodes.append(int(match.group(1)) / 1000.0 if match else 0.0)
+            return elapsed
+        row["front_end_s"] = median_of(args.runs, front_end)
+        row["encode_s"] = statistics.median(encodes)
         row["prove_s"] = max(0.0, row["cold_s"] - row["warm_s"])
         row["codegen_s"] = max(0.0, row["warm_s"] - row["front_end_s"])
         row["object"], row["bitcode"] = obj, bc
@@ -414,6 +421,15 @@ def summary(report):
     return "\n".join(lines)
 
 
+def save(args, report):
+    """Writes the report so far, so that a long run that is stopped keeps
+    what it measured."""
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--piac", required=True)
@@ -473,6 +489,7 @@ def main():
                 except RuntimeError as e:
                     print("%s: %s" % (name, e), file=sys.stderr)
                     failed = True
+                save(args, report)
         if not args.no_codegen:
             for name, problem in config["codegen"].items():
                 if args.only and name not in args.only:
@@ -484,11 +501,9 @@ def main():
                 except RuntimeError as e:
                     print("%s: %s" % (name, e), file=sys.stderr)
                     failed = True
+                save(args, report)
 
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-            f.write("\n")
+    save(args, report)
     text = summary(report)
     if args.summary:
         with open(args.summary, "w", encoding="utf-8") as f:
