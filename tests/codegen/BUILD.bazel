@@ -777,6 +777,29 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# lower_linalg_float.pia, float linalg ops vectorised under @fp licences
+# (#673), against C: bit for bit unlicensed and fused, within a bound when
+# reassociated.
+genrule(
+    name = "lower_linalg_float_obj",
+    srcs = ["lower_linalg_float.pia"],
+    outs = ["lower_linalg_float.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_linalg_float_run_test",
+    srcs = [
+        "lower_linalg_float_test.c",
+        ":lower_linalg_float_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
 genrule(
     name = "lower_linalg_body_obj",
     srcs = ["lower_linalg.pia"],

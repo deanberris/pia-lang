@@ -12,15 +12,24 @@
 #define PIA_CODEGEN_VECTORIZE_H
 
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/StringRef.h"
 
 namespace pia::codegen {
 
+// The `@fp` licence (ADR 0012) of the function a linalg op's lowering came
+// from, as `#arith.fastmath<...>` flags on the op.
+constexpr llvm::StringLiteral kLinalgLicence = "pia.fp";
+
 // Vectorises each `linalg` op in `module` whose shapes are static and whose
-// operands are buffers of integers, at `vectorBits` bits a vector (the
-// `Target` model's `vector_bits`). A reduction dimension is never split, so
-// every sum is added in the op's own order. An op that does not fit is left
-// as it is, for `convert-linalg-to-loops`. Returns how many ops were
-// vectorised.
+// operands are buffers of integers or floats, at `vectorBits` bits a vector
+// (the `Target` model's `vector_bits`). A reduction dimension is never
+// split, so every sum is added in the op's own order. A float contraction
+// fuses its multiply and add only under `@fp(contract)`; without it each
+// lane rounds the product and then the sum, as the scalar loop does, so
+// the result is the same bit for bit. An op that does not fit is left as
+// it is, for `convert-linalg-to-loops`, with its licence on its body's ops
+// for LLVM (which is how a reduction along the contiguous dimension is
+// split, under `@fp(reassoc)`). Returns how many ops were vectorised.
 unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits);
 
 } // namespace pia::codegen

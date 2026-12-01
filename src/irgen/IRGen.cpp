@@ -12732,6 +12732,12 @@ class Gen {
                                  std::to_string(attr.loc.column)));
     if (!trusted_ && !importedDefinition)
       fn->setAttr("pia.lower_proved", b_.getUnitAttr());
+    // The function's `@fp` licence covers the float ops of its lowering as
+    // it covers those of its body (ADR 0012): codegen puts it on them, and
+    // the vectoriser reads it to decide whether a contraction may fuse.
+    if (fpFlags_ != mlir::arith::FastMathFlags::none)
+      fn->setAttr("pia.lower_fp", mlir::arith::FastMathFlagsAttr::get(
+                                      b_.getContext(), fpFlags_));
     for (size_t i = 0; i < sig.params.size(); ++i) {
       fn.setArgAttr(i, "pia.lower_name", b_.getStringAttr(sig.params[i].name));
       if (mlir::DictionaryAttr access = loweringAccess(sig.params[i]))
