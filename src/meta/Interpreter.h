@@ -135,29 +135,25 @@ struct ComptimeHost {
 
 class Interpreter {
  public:
-   // The steps one expansion may take before it is stopped (design.md,
-   // "Termination").
-   static constexpr uint64_t kStepBudget = 1000000;
+  // `isTypeDefined` says whether a type name resolves now: a builtin type or
+  // a type item in the program.
+  explicit Interpreter(std::function<bool(const std::string &)> isTypeDefined)
+      : isTypeDefined_(std::move(isTypeDefined)) {}
 
-   // `isTypeDefined` says whether a type name resolves now: a builtin type or
-   // a type item in the program.
-   explicit Interpreter(std::function<bool(const std::string &)> isTypeDefined)
-       : isTypeDefined_(std::move(isTypeDefined)) {}
+  // Makes a top-level `let meta` item callable by name.
+  void define(const syntax::Node &item);
 
-   // Makes a top-level `let meta` item callable by name.
-   void define(const syntax::Node &item);
-
-   bool isMeta(const std::string &name) const { return globals_.count(name); }
-   // The metaprograms imported from other modules whose own name is
-   // `name`, as `Pia.Text.Json.Derive.derive_json` for `derive_json`.
-   std::vector<std::string> importedMetas(const std::string &name) const {
-     std::vector<std::string> out;
-     for (const auto &[g, item] : globals_)
-       if (g.size() > name.size() + 1 &&
-           g.compare(g.size() - name.size(), name.size(), name) == 0 &&
-           g[g.size() - name.size() - 1] == '.')
-         out.push_back(g);
-     return out;
+  bool isMeta(const std::string &name) const { return globals_.count(name); }
+  // The metaprograms imported from other modules whose own name is
+  // `name`, as `Pia.Text.Json.Derive.derive_json` for `derive_json`.
+  std::vector<std::string> importedMetas(const std::string &name) const {
+    std::vector<std::string> out;
+    for (const auto &[g, item] : globals_)
+      if (g.size() > name.size() + 1 &&
+          g.compare(g.size() - name.size(), name.size(), name) == 0 &&
+          g[g.size() - name.size() - 1] == '.')
+        out.push_back(g);
+    return out;
   }
 
   // Evaluates an expression with no local bindings.
@@ -235,6 +231,10 @@ class Interpreter {
 
   // Lets metaprograms call ordinary functions, run compiled (ADR 0097).
   void setComptime(ComptimeHost host) { comptime_ = std::move(host); }
+
+  // The steps one expansion may take before it is stopped (design.md,
+  // "Termination").
+  static constexpr uint64_t kStepBudget = 1000000;
 
   // For a ComptimeHost: the items the current pass sees, where the
   // expansion is, and the step budget, which a compile-time call is
