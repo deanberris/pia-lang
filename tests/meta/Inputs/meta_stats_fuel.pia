@@ -1,0 +1,7 @@
+(* A metaprogram that never stops, for tests/meta/meta_stats.pia: the
+   step budget stops it, and --meta-stats still counts the run. *)
+let meta spin (n : int) : int = spin (n + 1)
+
+let meta konst (v : int) : item = `( let never : u8 = $v )
+
+konst (spin 0)

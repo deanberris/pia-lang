@@ -1,6 +1,7 @@
 #include "meta/Interpreter.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <set>
@@ -25,6 +26,13 @@ constexpr uint64_t kFuel = 1'000'000;
 ValuePtr make(Value v) { return std::make_shared<const Value>(std::move(v)); }
 
 ValuePtr unitValue() { return make({}); }
+
+uint64_t nowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 
 }  // namespace
 
@@ -294,9 +302,34 @@ size_t Interpreter::arity(const std::string &name) const {
 }
 
 void Interpreter::tick(const Node &) {
+  if (stats_) {
+    ++stats_->steps;
+    if (!frames_.empty()) ++frames_.back().entry->steps;
+  }
   if (++fuel_ > kFuel)
     throw MetaError{site_, "the metaprogram ran out of fuel after " +
                                std::to_string(kFuel) + " steps"};
+}
+
+void Interpreter::enter(const std::string &name) {
+  MetaStats::Entry *e = &stats_->entries[name];
+  ++e->calls;
+  if (frames_.empty()) ++e->runs;
+  ++depth_[e];
+  frames_.push_back({e, nowNs(), fuel_});
+}
+
+void Interpreter::leave() {
+  Frame f = frames_.back();
+  frames_.pop_back();
+  uint64_t now = nowNs();
+  // Only the outermost frame of a recursive metaprogram counts its time.
+  if (--depth_[f.entry] == 0) f.entry->ns += now - f.start;
+  if (frames_.empty()) {
+    stats_->runNs += now - f.start;
+    uint64_t used = fuel_ >= f.runFuel ? fuel_ - f.runFuel : fuel_;
+    f.entry->maxRunSteps = std::max(f.entry->maxRunSteps, used);
+  }
 }
 
 ValuePtr Interpreter::eval(const Node &expr) {
@@ -762,6 +795,17 @@ ValuePtr Interpreter::apply(const ValuePtr &fnIn, std::vector<ValuePtr> args) {
       env = e;
     }
     if (!fn->name.empty()) ran_.push_back(fn->name);
+    if (!stats_ || fn->name.empty()) {
+      fn = eval(*fn->body, env);
+      continue;
+    }
+    // Leave the frame on the way out of an error too, so a run that
+    // fails (or waits for a type) is still counted.
+    enter(fn->name);
+    struct Leave {
+      Interpreter &in;
+      ~Leave() { in.leave(); }
+    } leaveFrame{*this};
     fn = eval(*fn->body, env);
   }
   return fn;

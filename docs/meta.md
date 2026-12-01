@@ -65,6 +65,17 @@ Values are integers (128-bit, so every bound of every Pia integer type fits, `u6
 
 Each expansion has a fuel budget of a million steps. Running out is an error.
 
+### What metaprograms cost
+
+`piac --meta-stats` prints what each metaprogram spent during expansion to stderr ([ADR 0097](adr/0097-metaprograms-call-proved-library-code.md), section 7), first a line of totals and then a line per metaprogram, the one with the most steps first:
+
+```
+meta-stats: metaprograms=3 runs=4 steps=171 max_run_steps=88 interp_ms=0.041 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: count runs=1 calls=12 steps=120 max_run_steps=30 ms=0.025 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+```
+
+`runs` counts the expansions a metaprogram started (a derive, a top-level call, a theory builder, a lowering or a tactic), and `calls` every time it was applied, from an expansion or from another metaprogram. `steps` are those of its own body, not of the metaprograms it called, and `max_run_steps` is the most any one of its runs took, every metaprogram in it included: how close it came to the budget of a million. `ms` is the time from entering it to leaving it, counted once however deeply it recurses. The totals line's `interp_ms` is the time of all runs. The `compiled_` and `compile_` fields count the calls a metaprogram makes of proved library code, which ADR 0097's later steps add. The lines are printed even when expansion fails, so a metaprogram that ran out of steps shows `max_run_steps=1000001`. `tests/meta/meta_stats.pia` checks the counts.
+
 ## Type-level metaprograms
 
 A `let meta` whose parameters are types, or types and `usize` values, and that returns a `type`, a `bool` or a `usize` is type-level ([ADR 0035](adr/0035-substitution-failure-and-total-constraints.md)). It stays in the program after expansion, because types and `where` predicates call it while the compiler checks types ([irgen.md](irgen.md#functions)):
@@ -464,6 +475,7 @@ The loop stops when a pass changes nothing. A metaprogram still waiting then is 
 | `errors.pia` | undeclared operators, unknown derives, failing metaprograms, operators for a type |
 | `waiting.pia` | a derive waiting for a type that is never defined |
 | `cycles.pia` | `--meta-cycles` and its default |
+| `meta_stats.pia` | `--meta-stats`: runs, calls and steps per metaprogram, and a run that ran out of steps |
 | `shadowing.pia`, `builtin_name.pia` | the no-shadowing rule, and that quote binders never trip it |
 | `comments.pia` | where comments attach, and that quotes, splices, derives and operators keep them |
 | `doc_lint.pia` | a metaprogram that walks `listing ()` and insists on doc comments |

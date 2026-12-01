@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "meta/Stats.h"
 #include "syntax/Embeds.h"
 #include "syntax/Syntax.h"
 
@@ -192,6 +193,10 @@ class Interpreter {
   // The names of the metaprograms that ran since the last call.
   std::vector<std::string> takeRan();
 
+  // Counts runs, steps and time per metaprogram into `stats`
+  // (`piac --meta-stats`, ADR 0097); null, the default, counts nothing.
+  void setStats(MetaStats *stats) { stats_ = stats; }
+
  private:
   ValuePtr eval(const syntax::Node &n, const EnvPtr &env);
   ValuePtr lookup(const syntax::Node &n, const EnvPtr &env);
@@ -214,6 +219,9 @@ class Interpreter {
   // `range_of t`: the bounds of an integer type, as `[lo; hi]`.
   ValuePtr rangeOf(const ValuePtr &t);
   void tick(const syntax::Node &n);
+  // Brackets the body of the named metaprogram `name` for --meta-stats.
+  void enter(const std::string &name);
+  void leave();
 
   std::function<bool(const std::string &)> isTypeDefined_;
   std::map<std::string, const syntax::Node *> globals_;
@@ -229,6 +237,16 @@ class Interpreter {
   uint64_t fuel_ = 0;
   unsigned fresh_ = 0;
   std::vector<std::string> ran_;
+  // --meta-stats: the named metaprograms being run, innermost last, and
+  // how deeply each is in that stack, so recursion counts its time once.
+  struct Frame {
+    MetaStats::Entry *entry;
+    uint64_t start;      // steady clock, ns
+    uint64_t runFuel;    // fuel_ when its run began, for the outermost
+  };
+  MetaStats *stats_ = nullptr;
+  std::vector<Frame> frames_;
+  std::map<MetaStats::Entry *, unsigned> depth_;
   friend class QuoteBuilder;
 };
 
