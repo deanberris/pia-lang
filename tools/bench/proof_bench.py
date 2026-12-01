@@ -35,7 +35,10 @@ instead of comparing, keeping the other files' entries; `--merge=FILE`
 CI's shards, without running piac. Either drops entries for files no
 longer in the corpus.
 Exit status: 0 if within the thresholds, 1 on a regression or a
-nondeterministic result, 2 on a usage error.
+nondeterministic result, 2 on a usage error. With --report-only, a
+regression is reported but only a nondeterministic result fails: CI's
+tools/bench/gate.py then gates the shards together (ADR 0099), and a PR can
+accept a regression there with a `perf-accept:` line.
 """
 import argparse
 import glob
@@ -83,6 +86,7 @@ def run(piac, rel, jobs):
         sys.exit("proof_bench: no stats from %s (exit %d):\n%s"
                  % (rel, p.returncode, p.stderr))
     stats = {k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())}
+    stats["exit"] = p.returncode
     return stats, wall_ms, p.stdout
 
 
@@ -140,7 +144,12 @@ def measure(piac, files, cores, passes):
             "cost": one["cost"],
             "wall_ms_n": round(walln, 1),
             "solve_ms_n": many["solve_ms"],
+            "encode_ms_n": many.get("encode_ms", 0),
         }
+        # piac exits non-zero when a goal fails; tools/bench/goal.py's
+        # guardrail reads this.
+        if many["exit"]:
+            result[rel]["exit"] = many["exit"]
         if wall1 is not None:
             result[rel]["wall_ms_1"] = round(wall1, 1)
             result[rel]["solve_ms_1"] = one["solve_ms"]
@@ -194,6 +203,11 @@ def main():
     ap.add_argument("--shard", help="K/N: measure only the Kth of N shards")
     ap.add_argument("--only", action="append", default=[],
                     help="measure only this corpus file (repeatable)")
+    ap.add_argument("--report-only", action="store_true",
+                    help="exit 0 on a cost or wall-time regression, leaving "
+                    "the decision to tools/bench/gate.py, which reads the "
+                    "PR's perf-accept lines (a nondeterministic result "
+                    "still fails)")
     ap.add_argument("--merge", action="append", default=[],
                     help="with --write-baseline: take the numbers from this "
                     "--out file instead of running piac (repeatable)")
@@ -227,7 +241,8 @@ def main():
     finally:
         shutil.rmtree(IFACE_DIR, ignore_errors=True)
     run_data = {"host": args.host, "cores": cores, "passes": args.passes,
-                "shard": args.shard, "files": files, "total": totals(files)}
+                "shard": args.shard, "files": files, "total": totals(files),
+                "nondeterministic": nondeterministic}
     if args.out:
         with open(args.out, "w") as f:
             json.dump(run_data, f, indent=2, sort_keys=True)
@@ -295,6 +310,8 @@ def main():
             f.write(text)
     for f in failures:
         print("proof_bench: regression: " + f, file=sys.stderr)
+    if args.report_only:
+        return 1 if nondeterministic else 0
     return 1 if failures else 0
 
 
