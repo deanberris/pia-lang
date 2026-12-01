@@ -1960,10 +1960,15 @@ int main(int argc, char **argv) {
       pia::testmode::applyTestItems(*tree, test.enabled);
       if (metaStats)
         meta.stats = &metaStatsSink;
+      std::vector<pia::syntax::Diagnostic> notes;
+      meta.notes = &notes;
       {
         pia::piac::stats::Phase phase("expand");
         pia::meta::expand(*tree, diags, meta);
       }
+      meta.notes = nullptr;
+      for (const pia::syntax::Diagnostic &n : notes)
+        pia::syntax::printDiagnostic(std::cerr, n, "note", file, source);
       // Printed even when expansion failed: a run out of steps is when the
       // numbers matter most.
       if (metaStats)

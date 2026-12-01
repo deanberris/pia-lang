@@ -17,6 +17,12 @@ struct Diagnostic {
   std::string message;
 };
 
+// Prints "file:line:col: <severity>: message", the source line, and a
+// caret, for an error or for a note a metaprogram makes.
+void printDiagnostic(std::ostream &os, const Diagnostic &d,
+                     std::string_view severity, std::string_view filename,
+                     std::string_view source);
+
 class Diagnostics {
  public:
   void error(SourceLoc loc, std::string message) {
