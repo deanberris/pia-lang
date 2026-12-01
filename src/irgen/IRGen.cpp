@@ -1175,8 +1175,10 @@ class Gen {
     // Pia functions, which name concrete types.
     if (!sig.typeArgs.empty()) fn.setPrivate();
     // An instance at concrete types, which the verifier counts against its
-    // generic's proof (ADR 0043).
-    if (!sig.typeArgs.empty() && !hasFlag(item, "lemma") && !checking_) {
+    // generic's proof (ADR 0043). A lemma's instance is one too, so that a
+    // generic function that calls a generic lemma is still an instance of
+    // its own proof at each instance.
+    if (!sig.typeArgs.empty() && !checking_) {
       bool concrete = true;
       for (auto &[n, t] : sig.typeArgs) concrete &= !standIns_.contains(t);
       if (concrete)
