@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Accepted (Dean, 2026-12-01).
+Status: Accepted (Dean, 2026-12-01). As built in step 1, `@keeps` is checked structurally in IRGen rather than by a verifier goal (section 2): a buffer can only move by being replaced, and every way to replace one is rejected.
 
 Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee is the default), [ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md) (loans end at their last use) and [ADR 0092](0092-maps-and-sets.md) (maps and sets, whose dense tables move their entries).
 
@@ -48,7 +48,7 @@ This is the strongest guarantee, so it is the default (ADR 0004).
 
 An `inout` parameter marked `@keeps` promises that every loan taken from the argument before the call is still valid after it: `(@keeps m : inout mutable hash_map k v r)`. A lent value may be passed to such a parameter.
 
-The promise is proved, not trusted. For each borrowed buffer that the parameter's type holds, at any depth (a slice field, or a region field such as `vs : borrowed(r) mutable [v]`), IRGen adds a postcondition that the buffer's storage is unchanged: the same address and the same length. The verifier models a buffer's address as a ghost value, `addr`, that only an assignment of a new buffer changes. So a callee that writes elements in place proves `@keeps` with no annotations, and one that reallocates or swaps in a new buffer fails with a goal that names the field.
+The promise is checked, not trusted. A buffer moves only when something replaces it: an assignment to a field that holds one, an assignment to the whole value, or passing the value to a parameter that may do either, an `out` one or an `inout` one that is not `@keeps`. A slice cannot be assigned whole. So IRGen rejects each of these when its target is a `@keeps` parameter, or a part of one, and holds a buffer at any depth (a slice field, or a region field such as `vs : borrowed(r) mutable [v]`). Writing elements in place, and assigning fields that hold no buffer, stay allowed. A callee that only writes in place passes with no annotations, and one that reallocates or swaps in a new buffer is an error that names the field. The rule is checked when the function is built, so the storage it keeps costs no goal.
 
 An interface carries `@keeps` with the function, so a caller in another module relies on the proof made in the module that defines it ([ADR 0039](0039-module-and-interface-syntax.md)).
 
@@ -74,18 +74,18 @@ So a view taken by `find` stays usable across `update` and is rejected across `i
 
 ### 5. Migration
 
-Source that passes a lent value `inout` is rejected after this change. A migration rule ([ADR 0073](0073-prover-identity-abi-version-and-advisories.md)) adds `@keeps` to the `inout` parameter of each callee such a call names, in the module that defines it. That callee is then proved to keep its loans, or the proof fails and shows where the old program was unsound.
+Source that passes a lent value `inout` is rejected after this change. A migration rule, `keeps-loans` ([ADR 0073](0073-prover-identity-abi-version-and-advisories.md)), adds `@keeps` to each `inout` parameter that its function's result or another of its parameters borrows from, as in `take (p : inout mutable pool) : borrowed(p) ticket` or `push (v : borrowed(m) inout mutable vec) (m : inout mutable bump)`. That is the callee its callers pass a lender to while a loan is live. piac then checks that it keeps its loans, or rejects it and shows where the old program was unsound. A call the rule does not cover is reported by piac, naming the parameter to mark.
 
 ## Steps
 
-1. The default and `@keeps`, with the storage postcondition and the `addr` ghost (IRGen, Verifier), tests in `tests/irgen/borrow_keeps_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule.
+1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. Views read through to their lender (section 3).
 3. `find` and `update` in `Pia.Mem.HashMap`, with the table above in docs/library.md.
 
 ## Consequences
 
 - A loan's validity across a call is proved, so no program can read through a view after its storage moved.
-- A callee that only writes in place pays one storage goal per buffer, which intervals discharge without Z3.
+- A callee that only writes in place pays nothing at proof time: the check is structural, made when the function is built.
 - The attribute is one more thing to learn. It appears only on functions that are called while their argument is lent. Allocators lend through regions, not through the allocator itself, so they need none; step 1 counts the rest across the library and tests.
 
 ## Dean's answer (2026-12-01)

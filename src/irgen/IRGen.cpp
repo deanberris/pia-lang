@@ -122,6 +122,9 @@ struct Binding {
   // A `let spec` local or a spec parameter (ADR 0058): code may write it,
   // and only contracts, invariants, asserts and lemma calls may read it.
   bool spec = false;
+  // `(@keeps m : inout mutable t)`: no buffer it holds may be replaced, so
+  // its caller's loans from it survive the call (ADR 0103).
+  bool keeps = false;
   // `(xs : [t; r])`: the range parameter whose positions index it, so
   // `xs.[k]` is its cell `k - r.lo` (ADR 0086).
   std::shared_ptr<Binding> over;
@@ -1333,6 +1336,7 @@ class Gen {
       b->modifiers = p.modifiers;
       b->isParam = true;
       b->spec = p.spec;
+      b->keeps = p.keeps;
       b->entry = entry->getArgument(i);
       for (const std::string &r : p.regions) b->lenders.push_back(regionBinding(r));
       // A parameter of a type with regions, which names none, has one of
@@ -6464,15 +6468,27 @@ class Gen {
       if (!emptyBox(*args[i], c->type, sig, sig.params[i]) ||
           !fullForGeneric(*args[i], *c, sig, i))
         return std::nullopt;
-      // `inout` may update a lender, as `alloc` updates its allocator:
-      // what the callee's contract promises keeps the loans valid. `out`
-      // makes it anew, which would end them.
-      if (sema::hasModifier(sig.params[i].modifiers, "out") &&
+      // A write ends the lender's loans (ADR 0103): `out` makes it anew,
+      // and `inout` may replace the buffers its loans view, unless the
+      // parameter is `@keeps`, which the callee proves it does not.
+      const sema::Param &param = sig.params[i];
+      bool isOut = sema::hasModifier(param.modifiers, "out");
+      bool isInout = !isOut && sema::hasModifier(param.modifiers, "inout");
+      if ((isOut || (isInout && !param.keeps)) && !param.spec &&
           args[i]->kind == NodeKind::Name && args[i]->flags.empty())
         if (BindingPtr b = lookup(args[i]->text))
-          if (!notLent(b, *args[i], "passed to '" + sig.params[i].name +
-                                        "', which makes it anew,"))
+          if (!notLent(
+                  b, *args[i],
+                  isOut ? "passed to '" + param.name + "', which makes it anew,"
+                        : "passed to '" + sig.name + "', whose '" + param.name +
+                              "' is not '@keeps' and so "
+                              "may move what it lent,"))
             return std::nullopt;
+      if ((isOut || (isInout && !param.keeps)) && !param.spec &&
+          !keepsStorage(*args[i], c->type,
+                        "it cannot be passed to '" + sig.name + "', whose '" +
+                            param.name + "' is not '@keeps'"))
+        return std::nullopt;
       operands.push_back(c->value);
     }
     Lenders lenders;
@@ -10399,6 +10415,10 @@ class Gen {
       // (ADR 0058).
       if ((dom.flags == "spec") != (p->flags == "spec"))
         return false;
+      // So must they on `@keeps`, which callers rely on (ADR 0103).
+      if (llvm::StringRef(dom.flags).starts_with("keeps") !=
+          llvm::StringRef(p->flags).starts_with("keeps"))
+        return false;
       if (dom.text != p->text || dom.kids.size() < 2 || annot.kids.size() < 2 ||
           !sameTree(*dom.kids[0], *annot.kids[0]) ||
           !sameTree(*dom.kids[1], *annot.kids[1]))
@@ -12251,6 +12271,10 @@ class Gen {
                          "as 'let " + obj.text + " : mutable T = ...'");
       if (!notLent(b, obj, "assigned")) return std::nullopt;
       std::optional<unsigned> i = rt.fieldIndex(place.text);
+      if (i && !rt.isSpecField(*i) &&
+          !keepsStorage(place, rt.getFieldTypes()[*i],
+                        "its field '" + place.text + "' cannot be replaced"))
+        return std::nullopt;
       struct AddLenders {
         Gen &g;
         BindingPtr b;
@@ -12339,6 +12363,8 @@ class Gen {
         return unit();
       }
       if (!notLent(b, place, "assigned")) return std::nullopt;
+      if (!keepsStorage(place, b->type, "it cannot be assigned"))
+        return std::nullopt;
       R v = genExpr(valueNode, b->type);
       if (!v) return v;
       R c = coerce(*v, b->type, valueNode);
@@ -13817,6 +13843,22 @@ class Gen {
 
   // `b` is about to change: not while something that borrows from it is
   // used later.
+  // `place`, of type `t`, is about to be replaced. When it is, or is part
+  // of, a `@keeps` parameter and holds a buffer, that is an error: the
+  // caller's loans from the parameter view those buffers (ADR 0103). Its
+  // elements may still be written in place.
+  bool keepsStorage(const Node &place, Type t, const std::string &how) {
+    if (contract_ || ghost_ || !t || !holdsSlice(t))
+      return true;
+    BindingPtr r = rootOf(place);
+    if (!r || !r->keeps)
+      return true;
+    fail(place, "'" + r->name + "' is '@keeps', so " + how + ": that may " +
+                    "move a buffer its caller's loans view; write the " +
+                    "buffer's elements instead (ADR 0103)");
+    return false;
+  }
+
   bool notLent(const BindingPtr &b, const Node &at, const std::string &how) {
     if (contract_ || ghost_) return true;
     auto [x, use] = borrowerOf(b, at);

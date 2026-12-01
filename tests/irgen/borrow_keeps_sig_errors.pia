@@ -1,0 +1,10 @@
+(* `@keeps` promises that the caller's loans survive a write, so it is
+   only for an `inout` parameter (ADR 0103).
+// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+*)
+
+let pool = type { cap : u8 }
+
+(* CHECK: borrow_keeps_sig_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: '@keeps' is for an 'inout' parameter, whose loans it promises survive the call; 'p' is not 'inout' (ADR 0103)
+*)
+let reads (@keeps p : borrowed pool) : u8 = p.cap
