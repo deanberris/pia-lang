@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed. Dean answered questions 2 and 3 on 2026-12-01; the answers are recorded at the end.
+Status: Proposed. Dean answered all three questions on 2026-12-01; the answers are recorded at the end.
 
 Builds on [ADR 0025](0025-sanitizers.md) (sanitizers at the edges of the proof), [ADR 0032](0032-parallel-sliced-cached-proving.md) (proof build time as a tracked benchmark), [ADR 0067](0067-release-0-1-0-a-proved-small-llm.md) (the llama2.c target), [ADR 0075](0075-codegen-benchmarks-against-c-cpp-rust-zig.md) (codegen against C, C++, Rust and Zig) and the agent fast loop of PR #722 (`tools/precheck.sh`, `tools/ci/checks.py`, the `pia-locator` and `pia-prover` agents).
 
@@ -97,7 +97,7 @@ Every metric is in exactly one tier.
 - **Chaotic proofs.** Z3's cost is deterministic but sensitive to names and order (#719). For goals costing over 10M units, the nightly run also solves with three `smt.random_seed` values and records the median, and the per-file gate uses that median where it exists. A PR whose corpus total moves less than 1% while files move both ways is labelled a reshuffle in the summary, so an agent can tell a search-order change from a slower encoding. Costly goals still get fixed, on principle, by splitting them (the `costly_goal` lint).
 - **Baselines track main, and improvements ratchet.** Baselines stay checked in, so a change to one is reviewed. A nightly job compares main's records with them; when any metric has moved more than half its threshold, in either direction, it opens a PR that refreshes those baselines and lists what moved. An improvement is then locked in, and a later PR is measured against what main does now, not against what it did a week ago.
 - **History.** CI appends every main run's records to an orphan branch, `bench-data`, one file a day. `tools/bench/history.py <metric> [--since 30d]` prints a series in a terminal. The trend check is nightly: the median of the last 7 runs against the 14 before them, flagged when a Mann-Whitney test gives p < 0.01 and the change is over 5%. A flag opens an issue labelled `perf-trend` with the commits in the range.
-- **Runners.** Wall clocks come from GitHub's hosted runners with the CPU model in the record, compared only within one model. Apple Silicon wall times come from the nightly macOS runner as a trend. The M3 runs only the numbers published as a comparison, by hand, with Dean's say-so (Dean, 2026-11-27). Question 1 asks whether to add a dedicated machine for wall-clock gates.
+- **Runners.** Wall clocks come from GitHub's hosted runners with the CPU model in the record, compared only within one model. The quiet machine is Dean's iMac M3, nightly (question 1): `tools/bench/nightly_m3.sh`, run by a launchd job at 02:00 Sydney time, downloads the binaries CI built for main's head (no Bazel build on the iMac), and runs the wall-clock suites through the build queue (`bazelq --exec`, `--jobs=6` at most): the codegen problems and kernels, `stories15M` and `stories260K` against `run.c` with `bench_stories.sh`, the proof corpus's wall times, and `build_times.py`. It pushes its records to `bench-data` with host `imac-m3`, where they are the trend series that the change detector watches most closely, since one quiet machine gives far tighter wall times than shared runners. It skips a night when the queue is busy or the GPU demos are running, and records the skip. These numbers trend; they do not gate a PR, because they arrive after the merge.
 
 ### 5. Correctness signals
 
@@ -167,5 +167,6 @@ Every metric is in exactly one tier.
 
 ## Answers to the open questions
 
+1. **Use the iMac nightly** (Dean, 2026-12-01). The iMac M3 runs the wall-clock suites each night from CI's prebuilt binaries, through its build queue, as section 4 describes. This amends the rule of 2026-11-26 that the iMac runs only the GPU demos: it now also runs this nightly job, and still never builds or tests for a PR. CLAUDE.md's iMac line changes with this ADR's acceptance.
 2. **The agent, with a `perf-accept:` line** (Dean, 2026-12-01). An agent may accept a regression past a gate by writing `perf-accept: <suite>/<name>/<metric> <why>` in the PR description. The history marks the commit, and an accepted regression over twice its threshold opens an issue to win it back.
 3. **Weekly, up to three issues** (Dean, 2026-12-01). The scout runs once a week and files at most three issues, each with its evidence and a proposed approach. It opens no PRs.
