@@ -123,7 +123,7 @@ void find(const Rule &rule, const Node &program, std::string_view source,
 
 Rule keepsLoans() {
   return {"keeps-loans",
-          "0.0.0+880",
+          "0.0.0+883",
           "a write to a lender ends its loans; a lent value may be passed "
           "`inout` only to a `@keeps` parameter",
           "ADR 0103",

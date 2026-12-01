@@ -1,4 +1,4 @@
-(* Migration rule keeps-loans (ADR 0103, piac 0.0.0+880): before it, a
+(* Migration rule keeps-loans (ADR 0103, piac 0.0.0+883): before it, a
    lent value could be passed `inout` and nothing checked that the callee
    kept the loan valid; since, only a `@keeps` parameter may take it. A
    function that lends from its own `inout` parameter, as `take` does, is
@@ -11,7 +11,7 @@
 // RUN: piac migrate %t/old.pia
 // RUN: piac migrate --check %t/old.pia | FileCheck %s --allow-empty --check-prefix=NONE
 // RUN: piac --verify --no-lint %t/old.pia | FileCheck %s --check-prefix=PROVED
-// RUN: piac migrate --from=0.0.0+880 --check %s | FileCheck %s --allow-empty --check-prefix=NONE
+// RUN: piac migrate --from=0.0.0+883 --check %s | FileCheck %s --allow-empty --check-prefix=NONE
 *)
 
 let pool = type { next : u8; mem : [u8] }
