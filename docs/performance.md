@@ -16,12 +16,16 @@ Wall times are still recorded, and compared only between runs on the same kind o
 | Check | What it measures | Fails the pull request when |
 | --- | --- | --- |
 | `bazel test` on Linux x86_64 and macOS arm64 | builds the compiler, the library and every test, and proves every library module and example | anything fails |
-| `proof benchmark (Linux)` | Z3's resource count and the wall times for every file in the proof corpus, in three shards, when the change can move them | a file's cost grows by more than 10%, or one thread and many disagree |
+| `proof benchmark (Linux)` | Z3's resource count and the wall times for every file in the proof corpus, in three shards, when the change can move them | a file's cost grows by more than 10%, the corpus's total by more than 2%, or one thread and many disagree. The shards report and one quality gate decides, so a pull request can accept a regression it means, with a `perf-accept:` line in its description that names the metric and says why |
 | codegen benchmark | instructions and wall time for each benchmark program in Pia, C, C++, Rust and Zig | a program prints the wrong answer (the instruction counts are reported, not gated, until the first set of problems is ported) |
 | `git clang-format` | the format of the C++ lines the change touched | a changed line is not formatted |
 | docs, skills, codemap, migrations | that every keyword, flag and feature is taught, every example proves, and every breaking change ships a migration | any of them is missing |
 
 The proof benchmark also runs nightly on main, on Linux and macOS, with one solver thread as well as many.
+
+## Hill-climbing one benchmark
+
+A benchmark can also be a target. `tools/bench/goal.py` measures one metric, such as a codegen benchmark's instructions or a proved file's solver cost, against a target, and checks that nothing was cheated to reach it: no proof got weaker, every program prints the same answer, no other benchmark got worse, and the compiler change does not name the benchmark, because a speed-up has to help every program of that shape. An agent session given that check as its goal climbs toward the target one measured change at a time, and logs every try, kept or not, in `bench/goals/`.
 
 ## Designed, not built yet
 

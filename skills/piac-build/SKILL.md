@@ -150,3 +150,4 @@ When you change piac itself so that old source breaks, add the rule in the same 
 
 - `--explain-overloads=f.pia:L` prints, for each overloaded or generic call on line L, the candidates, why each was removed, and which one won.
 - `--dump-expanded` shows the program after metaprograms run: the place to look when a `@derive` or an operator does something surprising.
+- `--meta-stats` prints, to stderr, each metaprogram's runs, calls, steps (of the million-step budget per expansion) and time, most steps first: the place to look when expansion is slow or runs out of steps.

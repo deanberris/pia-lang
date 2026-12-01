@@ -167,6 +167,7 @@ class Expander {
                  t.find('.') != std::string::npos;
         }) {
     interp_.setLive(options.live);
+    interp_.setStats(options.stats);
     interp_.setEmbedOptions(&options_.embeds);
     if (options_.target) {
       TypeHost host;
