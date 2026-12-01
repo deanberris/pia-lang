@@ -41,9 +41,9 @@ let halves (xs : inout mutable [i32]) : unit
    CHECK-LABEL: define internal void @scale(ptr noalias
 
    LIST: pia.resolved_facts = [
-   LIST-SAME: {class = "proved", function = "inc", goals = ["inc/0"], kind = "nowrap", loc = #loc{{[0-9]*}}}
-   LIST-SAME: {arg = 0 : i64, class = "proved", function = "scale", goals = ["halves/{{[0-9]+}}"], kind = "apart", loc = #loc{{[0-9]*}}, name = "src"}
-   LIST-SAME: {arg = 1 : i64, class = "proved", function = "scale", goals = ["halves/{{[0-9]+}}"], kind = "apart", loc = #loc{{[0-9]*}}, name = "dst"}
-   LIST-SAME: {class = "unproved", function = "drain", goals = ["drain/{{[0-9]+}}", "drain/{{[0-9]+}}"], kind = "ends", loc = #loc{{[0-9]*}}}
-   LIST-SAME: {class = "proved", function = "inc", goals = ["inc/0"], kind = "ends", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {class = "proved", function = "inc", goals = ["inc/0"], kept = true, kind = "nowrap", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {arg = 0 : i64, class = "proved", function = "scale", goals = ["halves/{{[0-9]+}}"], kept = true, kind = "apart", loc = #loc{{[0-9]*}}, name = "src"}
+   LIST-SAME: {arg = 1 : i64, class = "proved", function = "scale", goals = ["halves/{{[0-9]+}}"], kept = true, kind = "apart", loc = #loc{{[0-9]*}}, name = "dst"}
+   LIST-SAME: {class = "unproved", function = "drain", goals = ["drain/{{[0-9]+}}", "drain/{{[0-9]+}}"], kept = false, kind = "ends", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {class = "proved", function = "inc", goals = ["inc/0"], kept = true, kind = "ends", loc = #loc{{[0-9]*}}}
 *)

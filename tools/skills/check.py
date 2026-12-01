@@ -13,6 +13,8 @@ request in seconds (.github/workflows/skills.yml):
 2. Every skill is wired in everywhere it must be: the skills_test list in
    tests/docs/BUILD.bazel, the tables in skills/README.md and
    docs/agents.md, and a .claude/skills/<name> link to ../../skills/<name>.
+   A real directory in .claude/skills (not a link) is a skill for working
+   on this repository rather than for users, and needs only front matter.
 3. The Claude Code plugin and marketplace manifests (.claude-plugin/) parse
    and agree with each other, and the language server and MCP server they
    start are the repository's own tools.
@@ -133,8 +135,20 @@ def main():
         if os.readlink(link) != f"../../skills/{s}" if os.path.islink(link) else True:
             problems.append(f"{link}: should be a link to ../../skills/{s}")
     for d in os.listdir(os.path.join(".claude", "skills")):
-        if d not in skills:
-            problems.append(f".claude/skills/{d}: links to no skill")
+        path = os.path.join(".claude", "skills", d)
+        if d in skills:
+            continue
+        # A real directory, not a link, is a skill for working on this
+        # repository (such as pia-hill-climb, ADR 0099), not part of the
+        # user plugin; it needs only valid front matter.
+        if os.path.isdir(path) and not os.path.islink(path):
+            fm = front_matter(read(os.path.join(path, "SKILL.md"))
+                              if os.path.exists(os.path.join(path, "SKILL.md")) else "")
+            if fm is None or fm.get("name") != d or "Use when" not in fm.get("description", ""):
+                problems.append(f"{path}/SKILL.md: needs front matter with name {d!r} "
+                                "and a description that says 'Use when ...'")
+            continue
+        problems.append(f".claude/skills/{d}: links to no skill")
 
     # 3. Manifests.
     try:

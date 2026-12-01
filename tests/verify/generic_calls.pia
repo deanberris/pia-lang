@@ -1,0 +1,47 @@
+(* A generic that calls another generic of its module does not prove the
+   callee's body again: the callee's copy at the caller's stand-ins is the
+   callee's own proof over sorts with the sorts renamed, so it is proved
+   once, at its definition, and the caller's proof holds only if that one
+   does (#714). A recursive callee is the exception: its termination goal
+   is at the call it makes of itself, which only its copy makes, so the
+   copy is still proved inside the caller's proof.
+// RUN: piac --verify %s | FileCheck %s
+*)
+let meta Ord (t : type) : concept = sig
+  let less : (a : t) -> (b : t) -> bool
+end
+
+let less (a : u8) (b : u8) : bool = a < b
+
+(* lesser's postcondition is proved once, not again in least's proof.
+// CHECK: generic_calls.pia:[[@LINE+3]]:3: proved: the postcondition holds [generic]
+// CHECK-NOT: generic_calls.pia:[[@LINE+2]]:3: proved *)
+let lesser (t : type where Ord t) (a : t) (b : t) : t
+  ensures result = (if less b a then b else a)
+= if less b a then b else a
+
+(*
+// CHECK: generic_calls.pia:[[@LINE+3]]:3: proved: the postcondition holds [generic]
+*)
+let least (k : type where Ord k) (a : k) (b : k) (c : k) : k
+  ensures result = lesser (lesser a b) c
+= lesser (lesser a b) c
+
+(* countdown's copy in thrice's proof still proves its measure.
+// CHECK: generic_calls.pia:[[@LINE+4]]:24: proved: the measure of 'countdown<t>' decreases [generic]
+*)
+let countdown (t : type) (a : t) (n : u8) : t
+  decreases n
+= if n = 0 then a else countdown a (n - 1)
+
+let thrice (t : type) (a : t) : t = countdown a 3
+
+let use (x : u8) : u8 = least x x (thrice x)
+
+(*
+// CHECK: 'least<u8>' is an instance of the generic proof of 'least' [generic]
+// CHECK: 'thrice<u8>' is an instance of the generic proof of 'thrice' [generic]
+// CHECK: 'lesser<u8>' is an instance of the generic proof of 'lesser' [generic]
+// CHECK: 'countdown<u8>' is an instance of the generic proof of 'countdown' [generic]
+// CHECK: 9 proved, 0 failed, 0 skipped
+*)

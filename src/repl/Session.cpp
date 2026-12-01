@@ -1366,6 +1366,9 @@ struct Session::Impl {
     auto verifyBegin = std::chrono::steady_clock::now();
     std::vector<verify::Outcome> outcomes =
         verify::verifyModule(*module, vo, &vst);
+    // Which facts rest on trusted items, so the JIT leaves them out as
+    // piac does by default (ADR 0098, section 2).
+    verify::classifyTrust(*module, outcomes);
     r.stats.verified = true;
     r.stats.verifyMs = msSince(verifyBegin);
     r.stats.solveMs = vst.solveMs;

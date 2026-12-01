@@ -605,6 +605,7 @@ jobs:
           --passes "$PASSES"
           --out bench-${{ matrix.shard }}.json
           --summary "$GITHUB_STEP_SUMMARY"
+          --report-only
 
       - name: Upload the benchmark
         if: always()
@@ -619,7 +620,8 @@ jobs:
   # runs, but get one unexpanded name when it is skipped, so neither name
   # can be required. Skipped shards (nothing a gated cost depends on
   # changed) pass; a failed or cancelled shard, or a failed Linux job when
-  # the benchmark was needed, fails it.
+  # the benchmark was needed, fails it, and so does the quality gate
+  # (tools/bench/gate.py) on the shards' records.
   bench-gate:
     name: proof benchmark (Linux)
     if: always()
@@ -636,6 +638,48 @@ jobs:
           echo "benchmark needed: $NEEDED; Linux job: $LINUX; shards: $SHARDS"
           if [ "$NEEDED" != true ]; then exit 0; fi
           test "$SHARDS" = success
+
+      # The shards report and leave the decision here (ADR 0099): every
+      # shard's records against the baselines and tools/bench/gates.toml,
+      # with the PR description's perf-accept lines. tools/ci/checks.py
+      # prints its `gate:` lines; gate.json is kept as an artifact.
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.bench == 'true'
+
+      - name: Download the shards
+        if: needs.changes.outputs.bench == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: proof-bench-linux-*
+          path: shards
+          merge-multiple: true
+
+      - name: Download the codegen benchmark
+        if: needs.changes.outputs.bench == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: codegen-bench-linux
+          path: codegen
+
+      - name: Quality gate
+        if: needs.changes.outputs.bench == 'true'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -- $(ls shards/bench-*.json | sed 's/^/--proof /')
+          if [ -f codegen/codegen-bench.json ]; then
+            set -- "$@" --codegen codegen/codegen-bench.json
+          fi
+          python3 tools/bench/gate.py "$@" --out gate.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the gate
+        if: always() && needs.changes.outputs.bench == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-gate
+          path: gate.json
+          if-no-files-found: ignore
 
   # The nightly arm64 cost check: the corpus in three shards on macos-15,
   # as the Linux bench job splits it, in one parallel pass, against the same
