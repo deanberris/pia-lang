@@ -6,6 +6,7 @@
 #include <set>
 #include <sstream>
 
+#include "meta/Reflect.h"
 #include "syntax/Comments.h"
 
 namespace pia::meta {
@@ -112,6 +113,8 @@ const std::map<std::string, size_t> &metaBuiltins() {
       // Signatures and substitution, for generators (ADR 0056).
       {"param_types", 1}, {"return_type", 1}, {"range_of", 1},
       {"constructors", 1}, {"subst", 3},
+      // Theories and concepts, for generators over them (ADR 0093).
+      {"members", 1}, {"member_kind", 1}, {"signature", 1}, {"models", 1},
       // Type items, for derives (ADR 0045, step 3).
       {"field_type", 2}, {"variants", 1}, {"attrs", 1},
       {"field_attrs", 2}, {"ctor_attrs", 2}, {"bytes", 1}, {"value", 1},
@@ -363,6 +366,11 @@ ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
   // type and its constructors as arguments: `machine conn_state Closed`
   // (ADR 0036, theory-building metaprograms).
   for (const Node *item : listing_) {
+    // A theory or a model, for a generator that reads it (ADR 0093). A
+    // theory a metaprogram builds (`flags` "call") is not one yet.
+    if ((item->kind == NodeKind::Theory || item->kind == NodeKind::Model) &&
+        item->text == n.text && item->flags != "call")
+      return syntaxValue(clone(*item));
     if (item->kind != NodeKind::LetItem) continue;
     if (item->text == n.text && item->flags.find("meta") == std::string::npos) {
       if (const Node *embedAttr = syntax::findEmbedAttr(*item)) {
@@ -1246,14 +1254,20 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     const Value &v = *args[0];
     if (v.kind == K::Str) return args[0];
     if (v.kind == K::Type) return strValue(v.s);
-    if (v.kind == K::Syntax && v.syntax &&
-        (v.syntax->kind == NodeKind::LetItem ||
-         v.syntax->kind == NodeKind::Name ||
-         v.syntax->kind == NodeKind::TypeName))
-      return strValue(v.syntax->text);
-    throw MetaError{site_, std::string("'name' needs an item or a name, found ") +
-                               kindName(v.kind)};
+    // A concept, as an argument, is its metaprogram (ADR 0093).
+    if (v.kind == K::Closure && !v.name.empty())
+      return strValue(v.name);
+    if (v.kind == K::Syntax && v.syntax)
+      if (std::optional<std::string> n = nodeName(*v.syntax))
+        return strValue(*n);
+    throw MetaError{site_,
+                    std::string("'name' needs an item or a name, found ") +
+                        (v.kind == K::Syntax && v.syntax
+                             ? syntax::nodeKindName(v.syntax->kind)
+                             : kindName(v.kind))};
   }
+  if (isReflectBuiltin(name))
+    return reflect(name, args, listing_, site_);
   if (name == "concat") {
     const Value &a = *args[0], &b = *args[1];
     if (a.kind == K::List && b.kind == K::List) {

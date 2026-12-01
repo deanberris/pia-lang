@@ -8,11 +8,13 @@ cc_library(
     srcs = [
         "Expand.cpp",
         "Interpreter.cpp",
+        "Reflect.cpp",
         "Totality.cpp",
     ],
     hdrs = [
         "Expand.h",
         "Interpreter.h",
+        "Reflect.h",
         "Totality.h",
     ],
     copts = PIA_COPTS,
