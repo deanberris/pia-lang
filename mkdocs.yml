@@ -217,3 +217,5 @@ nav:
       - adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
       - adr/0097-metaprograms-call-proved-library-code.md
       - adr/0098-optimising-from-proved-facts.md
+      - adr/0101-property-based-tests.md
+      - adr/0102-theories-and-models-are-checked-not-trusted.md
