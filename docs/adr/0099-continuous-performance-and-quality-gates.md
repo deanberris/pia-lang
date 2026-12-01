@@ -1,4 +1,4 @@
-# 98. Every pull request measures the compiler: deterministic counters gate, wall clocks trend, and agents read one report
+# 99. Every pull request measures the compiler: deterministic counters gate, wall clocks trend, and agents read one report
 
 Date: 2026-12-01
 

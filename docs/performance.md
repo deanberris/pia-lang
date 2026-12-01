@@ -1,6 +1,6 @@
 # How the compiler is measured
 
-Pia's compiler is held to the same standard as the programs it proves: it should be fast, frugal with memory, and correct, and every change should show what it did to each of those. This page says what is measured on every pull request today, what is measured nightly, and what is designed but not built yet. The design is [ADR 0098](adr/0098-continuous-performance-and-quality-gates.md).
+Pia's compiler is held to the same standard as the programs it proves: it should be fast, frugal with memory, and correct, and every change should show what it did to each of those. This page says what is measured on every pull request today, what is measured nightly, and what is designed but not built yet. The design is [ADR 0099](adr/0099-continuous-performance-and-quality-gates.md).
 
 ## Counters gate, clocks trend
 
@@ -25,7 +25,7 @@ The proof benchmark also runs nightly on main, on Linux and macOS, with one solv
 
 ## Designed, not built yet
 
-ADR 0098 adds, in steps:
+ADR 0099 adds, in steps:
 
 - **The compiler's own cost.** `piac --stats` writes each phase's time, the IR each phase makes, and peak memory. A compiler benchmark counts instructions per phase on stress inputs (thousands of statements, deep nesting, heavy metaprograms), and gates them, with piac's startup, size and peak memory.
 - **Micro and end-to-end benchmarks.** Library kernels (matrix-vector products, softmax, RMSNorm, `exp`, sort, inflate) counted alone and against plain C loops, and the small llama2.c model counted end to end on Linux.
