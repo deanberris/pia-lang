@@ -10244,7 +10244,8 @@ class Gen {
     auto unproved = [&](const std::string &why) {
       diags_.error(at, "the interface's contract of '" + req.text +
                            "' is not its definition's, and cannot be proved "
-                           "from it over its type parameters, since " + why +
+                           "from it over its type parameters, since " +
+                           why +
                            "; state the definition's contract in the "
                            "interface exactly");
     };
@@ -10253,7 +10254,8 @@ class Gen {
     std::string what =
         overloadSet(req.text).size() > 1 ? generic.name : req.text;
     std::string symbol = key + "." + what + ".contract";
-    if (sigs_.count(symbol)) return;
+    if (sigs_.count(symbol))
+      return;
     auto call = syntax::makeNode(NodeKind::Apply, at);
     call->add(syntax::makeNode(NodeKind::Name, at, req.text));
     for (const syntax::NodePtr &p : def.kids[0]->kids)
@@ -10264,7 +10266,8 @@ class Gen {
     });
     bool lemma = !costs && !writesParam(*req.kids[0]->kids[1]);
     auto item = syntax::makeNode(NodeKind::LetItem, at, symbol);
-    if (lemma) item->flags = "lemma";
+    if (lemma)
+      item->flags = "lemma";
     item->add(syntax::clone(*def.kids[0]));
     if (lemma) {
       Node *ret = item->add(syntax::makeNode(NodeKind::RetAnnot, at));
@@ -10286,12 +10289,13 @@ class Gen {
     item->add(std::move(contracts));
     // A call proves the definition's preconditions where it is made; the
     // lemma, which has none, asserts them instead.
-    NodePtr body = lemma ? syntax::makeNode(NodeKind::Unit, at)
-                         : syntax::clone(*call);
+    NodePtr body =
+        lemma ? syntax::makeNode(NodeKind::Unit, at) : syntax::clone(*call);
     if (lemma)
       for (size_t i = def.kids[2]->kids.size(); i-- > 0;) {
         const Node &c = *def.kids[2]->kids[i];
-        if (c.kind != NodeKind::Requires) continue;
+        if (c.kind != NodeKind::Requires)
+          continue;
         auto seq = syntax::makeNode(NodeKind::Sequence, at);
         Node *a = seq->add(syntax::makeNode(NodeKind::Assert, c.loc));
         a->add(syntax::clone(*c.kids[0]));
@@ -10309,7 +10313,8 @@ class Gen {
     sig.name = symbol;
     sig.item = item.get();
     for (const NodePtr &q : item->kids[0]->kids)
-      if (sema::isTypeParam(*q)) sig.typeParams.push_back(q->text);
+      if (sema::isTypeParam(*q))
+        sig.typeParams.push_back(q->text);
     synthesized_.push_back(std::move(item));
     sigs_.emplace(symbol, std::move(sig));
     size_t errors = diags_.count(), notes = notParametric_.size();
