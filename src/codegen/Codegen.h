@@ -56,6 +56,10 @@ struct Options {
   // the code, so it is added after the MLIR passes and LLVM's see the same
   // instructions either way.
   bool debugInfo = false;
+  // `piac --optimise-from=trusted` (ADR 0098): codegen also uses facts
+  // whose proofs may rest on a trusted item, and the trust report lists
+  // each one. By default only proved facts reach LLVM.
+  bool trustedFacts = false;
   // Witness symbols (docs/abi.md, Layer 1): one byte each, defined for
   // every interface the module provides and referenced for every interface
   // it imports, so a link or load against a module whose interface hash
@@ -134,15 +138,18 @@ bool emitObject(llvm::Module &module, const Options &options,
                 bool assembly = false);
 
 // Decides, after verification and before contracts are erased, which
-// facts codegen may give LLVM (ADR 0098): only those whose goals were all
-// proved. A kept `nowrap` op gets `pia.fact`; a `pia.apart` whose goals
-// were not all proved is removed. Every fact, kept or not, is listed in
-// the module's `pia.resolved_facts`, for debug info (#658): its kind,
-// class, goal ids ("function/index"), location, function and, for a
-// parameter, its index and source name. Goal ids and statuses come from
-// the verifier's `pia.goal` and `pia.proved`, so a module that was not
+// facts codegen may give LLVM (ADR 0098): those whose goals were all
+// proved, and, when `trusted` (`--optimise-from=trusted`), those whose
+// proofs may rest on a trusted item too. A kept `nowrap` op gets
+// `pia.fact`; a `pia.apart` not kept is removed. Every fact, kept or not,
+// is listed in the module's `pia.resolved_facts`, for the trust report
+// and debug info (#658): its kind, class (proved, trusted or unproved),
+// whether it was kept, the trusted items it rests on, goal ids
+// ("function/index"), location, function and, for a parameter, its index
+// and source name. Classes come from the verifier's `pia.goal`,
+// `pia.proved` and `pia.trusted` (classifyTrust), so a module that was not
 // verified keeps only facts that rest on no goal.
-void resolveFacts(mlir::ModuleOp module);
+void resolveFacts(mlir::ModuleOp module, bool trusted = false);
 
 }  // namespace pia::codegen
 

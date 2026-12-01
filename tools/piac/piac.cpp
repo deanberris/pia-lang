@@ -31,6 +31,12 @@
 //                                   obligations:
 //                                   all of them in function SPEC, or the ones
 //                                   at SPEC = file:line or file:line:col
+//   piac --optimise-from=trusted    let codegen also use facts whose
+//                                   proofs rest on a trusted item (an
+//                                   extern's contract, an `assume`, an
+//                                   unmodelled axiom), each listed in the
+//                                   trust report; =proved, the default,
+//                                   uses only proved facts (ADR 0098)
 //   piac --solver-timeout=MS ...    give Z3 MS milliseconds per obligation
 //                                   (default 600000, a safety net only)
 //   piac --solver-rlimit=N ...      give Z3 a deterministic resource limit
@@ -200,7 +206,8 @@ int usage() {
          "[--cpu=<name>] [-O<n>] [-g] <module.bc>...\n"
          "       piac --emit=(obj|asm|llvm|core|msl) [-o <out>] "
          "[--target=<triple>] [--cpu=<name>] [-O<n>] [-g] [--lower=on|off]\n"
-         "             [--allow-unproved=<function>|<file:line[:col]>]... "
+         "             [--optimise-from=proved|trusted] "
+         "[--allow-unproved=<function>|<file:line[:col]>]... "
          "[--report=<file>] [--bitcode=<out.bc>] <file.pia>\n"
          "       Every mode but --emit=interface takes "
          "[--iface-path=<dir>]... [--embed-path=<dir>]... "
@@ -678,7 +685,7 @@ void printTrustReport(
     mlir::ModuleOp module, const pia::verify::Stats &stats,
     const std::vector<pia::verify::Outcome> &outcomes,
     const std::map<std::string, pia::verify::Options::LeanProof> &leanProofs,
-    bool why, bool lower, std::ostream &os) {
+    bool why, bool lower, bool trustedFacts, std::ostream &os) {
   // Each trusted theory's consistency check.
   std::map<std::string, const pia::verify::TheoryCheck *> checks;
   for (const pia::verify::TheoryCheck &c : stats.theories) {
@@ -868,6 +875,39 @@ void printTrustReport(
     ++n;
   }
   os << n << (n == 1 ? " trusted item\n" : " trusted items\n");
+  // The facts the optimiser could use whose goals rest on a trusted item,
+  // which only --optimise-from=trusted lets it use (ADR 0098, section 2).
+  // They are worked out on a copy, since codegen resolves them again.
+  {
+    mlir::OwningOpRef<mlir::ModuleOp> copy(module.clone());
+    pia::verify::classifyTrust(*copy, outcomes);
+    pia::codegen::resolveFacts(*copy, trustedFacts);
+    unsigned facts = 0;
+    if (auto list =
+            (*copy)->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts"))
+      for (auto e : list.getAsRange<mlir::DictionaryAttr>()) {
+        auto cls = e.getAs<mlir::StringAttr>("class");
+        if (!cls || cls.getValue() != "trusted")
+          continue;
+        os << pia::verify::formatLoc(mlir::cast<mlir::Location>(e.get("loc")))
+           << ": trusted fact: '"
+           << e.getAs<mlir::StringAttr>("kind").getValue().str() << "'";
+        if (auto name = e.getAs<mlir::StringAttr>("name"))
+          os << " of '" << name.getValue().str() << "'";
+        os << " in '" << e.getAs<mlir::StringAttr>("function").getValue().str()
+           << "' rests on ";
+        auto items = e.getAs<mlir::ArrayAttr>("trusted");
+        for (size_t i = 0; items && i < items.size(); ++i)
+          os << (i ? ", " : "")
+             << mlir::cast<mlir::StringAttr>(items[i]).getValue().str();
+        os << (trustedFacts ? "; used, by --optimise-from=trusted\n"
+                            : "; not used without --optimise-from=trusted\n");
+        ++facts;
+      }
+    if (facts)
+      os << facts << (facts == 1 ? " fact rests" : " facts rest")
+         << " on a trusted item\n";
+  }
   for (auto [f, p] : leanFacts) {
     os << pia::verify::formatLoc(f.getLoc()) << ": lean: '"
        << f->getAttrOfType<mlir::StringAttr>("pia.lean_lemma").getValue().str()
@@ -981,8 +1021,10 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
                  const pia::verify::Options &verifyOptions, bool lower,
                  const std::vector<pia::verify::Outcome> &outcomes,
                  const pia::verify::Stats &stats) {
-  // Only facts whose goals were proved reach LLVM (ADR 0098).
-  pia::codegen::resolveFacts(module);
+  // Only facts whose goals were proved reach LLVM, and with
+  // --optimise-from=trusted those that rest on a trusted item (ADR 0098).
+  pia::verify::classifyTrust(module, outcomes);
+  pia::codegen::resolveFacts(module, options.trustedFacts);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -1485,6 +1527,10 @@ int main(int argc, char **argv) {
       cg.optLevel = arg[2] - '0';
     else if (arg == "-g")
       cg.debugInfo = true;
+    else if (arg == "--optimise-from=proved")
+      cg.trustedFacts = false;
+    else if (arg == "--optimise-from=trusted")
+      cg.trustedFacts = true;
 #endif
     else if (arg.rfind("--allow-unproved=", 0) == 0) {
       if (arg.size() == 17) return usage();
@@ -2089,7 +2135,7 @@ int main(int argc, char **argv) {
         }
         if (trustReport)
           printTrustReport(*module, stats, outcomes, options.leanProofs,
-                           trustWhy, lower, std::cout);
+                           trustWhy, lower, cg.trustedFacts, std::cout);
         if (checkVacuity && stats.vacuityUnknown)
           std::cerr << "piac: note: --check-vacuity could not decide "
                     << stats.vacuityUnknown << " of " << stats.vacuityChecks

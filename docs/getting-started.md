@@ -196,6 +196,7 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --verify f.pia` | prove every goal and print a report |
 | `piac --emit=obj -o f.o f.pia` | prove, then compile to an object file |
 | `piac --emit=asm f.pia` | prove, then print assembly (also `llvm`, `core`) |
+| `piac --emit=obj --optimise-from=trusted -o f.o f.pia` | also optimise from facts whose proofs rest on a trusted item, such as an `extern`'s contract; by default (`proved`) only facts that rest on proofs alone reach LLVM ([codegen](codegen.md#arithmetic)) |
 | `piac --emit=obj --report=f.goals -o f.o f.pia` | the same, also writing the goal report `--verify` prints to `f.goals`; `pia_library` keeps it as `<name>.goals`, so a test can check what the build proved without proving it again |
 | `piac --emit=obj --bitcode=f.bc -o f.o f.pia` | the same, also writing the module's unoptimised LLVM bitcode, for `--link` |
 | `piac --link -o prog.o a.bc b.bc` | link a program's modules' bitcode and optimise it as one unit, so calls inline across modules ([codegen](codegen.md#stages)) |
