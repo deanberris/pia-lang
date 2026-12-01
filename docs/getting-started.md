@@ -207,7 +207,7 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --dump-tokens f.pia` | print the token stream |
 | `piac --dump-ast f.pia` | print the syntax tree |
 | `piac --dump-expanded f.pia` | print the syntax tree after metaprograms run |
-| `piac --test --test-link=f.c f.pia` | `--verify` with the file's `@test` items, then run the cases `Pia.Test.Gen` wrote for each `extern` in a C harness built with `$CC` and the `--test-link` files, checking each `ensures` at run time ([meta.md](meta.md#running-an-externs-cases)); `--harness=h.c` only writes the harness, and `--dump-cases` lists the cases and their inputs |
+| `piac --test --test-link=f.c f.pia` | `--verify` with the file's `@test` items, then compile the file with a caller for each run case `Pia.Test.Gen` wrote (an `extern`'s rows, an imported function's rows, each example) and run them in a C harness built with `$CC`, the file's object and the `--test-link` files, checking each `ensures` at run time ([meta.md](meta.md#run-cases)); `--run-proved` also runs the rows of the file's proved functions, `--harness=h.c --test-object=t.o` only writes the harness and the object (the `pia_test` Bazel rule links and runs them), and `--dump-cases` lists the cases and their inputs |
 | `piac --check f.pia` | parse only |
 | `piac --check --fragment=contracts f.pia` | parse a file of contract clauses alone |
 

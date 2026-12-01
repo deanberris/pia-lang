@@ -16,13 +16,17 @@
 //                                   test can read the proof a build did
 //                                   instead of proving the module again
 //   piac --test file.pia            --verify with the file's @test items,
-//                                   then run each extern's generated run
-//                                   cases and check their ensures at run
-//                                   time (ADR 0093): the C harness is built
+//                                   then compile the file with a caller
+//                                   for each generated run case (an
+//                                   extern's rows, G.examples, and with
+//                                   --run-proved a proved function's rows)
+//                                   and check their ensures at run time
+//                                   (ADR 0093): the C harness is built
 //                                   with $CC and the --test-link=FILE
 //                                   sources or objects, or only written to
-//                                   --harness=FILE; --dump-cases lists the
-//                                   cases and their inputs
+//                                   --harness=FILE with the object to
+//                                   --test-object=FILE; --dump-cases lists
+//                                   the cases and their inputs
 //   piac --allow-unproved=SPEC ...  let --verify and codegen accept unproved
 //                                   obligations:
 //                                   all of them in function SPEC, or the ones
@@ -123,6 +127,7 @@
 #include <vector>
 
 #include "TestMode.h"
+#include "TestRun.h"
 #include "meta/Expand.h"
 #include "migrate/Migrate.h"
 #include "syntax/Embeds.h"
@@ -182,9 +187,10 @@ int usage() {
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
          "[--lean-receipt=<file>]...\n"
          "             [--report=<file>] <file.pia>\n"
-         "       piac --test [--dump-cases] [--harness=<out.c>] "
-         "[--test-link=<file.c|file.o>]... <file.pia>, with --verify's "
-         "options\n"
+         "       piac --test [--run-proved] [--dump-cases] "
+         "[--harness=<out.c> --test-object=<out.o>]\n"
+         "             [--test-link=<file.c|file.o>]... <file.pia>, with "
+         "--verify's options\n"
          "       piac --version [--advisories=<dir>]...\n"
          "       piac migrate [--from=<version>] [--check] <file>...\n"
          "       piac --emit=interface -o <dir> <file.pia>\n"
@@ -968,61 +974,15 @@ proofEngines(const std::vector<pia::verify::Outcome> &outcomes,
 using Refiner = std::function<bool(mlir::ModuleOp, pia::verify::Stats &,
                                    std::vector<pia::verify::Outcome> &)>;
 
-int compile(mlir::ModuleOp module, const std::string &mode,
-            const std::string &output, pia::codegen::Options options,
-            const std::vector<std::string> &allowUnproved,
-            const pia::verify::Options &verifyOptions, bool verifyStats,
-            bool lower, const std::string &reportPath, const Refiner &refine) {
-  using pia::verify::Outcome;
-  using pia::verify::Status;
-  pia::verify::Stats stats;
-  if (!chooseOverloads(module, verifyOptions)) {
-    std::cerr << "piac: internal error: cannot choose between overloads\n";
-    return 1;
-  }
-  // A lowering's MLIR is checked before anything is proved (ADR 0065).
-  if (mlir::failed(pia::codegen::checkLowerings(module)))
-    return 1;
-  std::vector<Outcome> outcomes =
-      pia::verify::verifyModule(module, verifyOptions, &stats);
-  if (!refine(module, stats, outcomes))
-    return 1;
-  if (verifyStats) {
-    printStats(stats);
-    printGoalAxioms(outcomes);
-  }
-  // Written before any failure returns, so a failed build still says why.
-  if (!reportPath.empty() && !writeReport(reportPath, outcomes, stats))
-    return 2;
-  bool failed = false;
-  for (const Outcome &o : outcomes) failed |= o.status == Status::Failed;
-  if (failed) {
-    report(outcomes, std::cerr, false, &stats);
-    return 1;
-  }
-  size_t allowed = 0;
-  std::vector<const Outcome *> unproved =
-      unaccepted(outcomes, allowUnproved, allowed);
-  if (!unproved.empty()) {
-    for (const Outcome *o : unproved)
-      std::cerr << o->where << ": unproved: " << o->claim << " ["
-                << o->method << "] in '" << o->function << "'\n";
-    std::cerr << "piac: error: " << obligations(unproved.size())
-              << " not proved, so no code was generated\n"
-              << "piac: note: prove "
-              << (unproved.size() == 1 ? "it" : "them")
-              << ", or accept specific ones with "
-                 "--allow-unproved=<function> or "
-                 "--allow-unproved=<file:line[:col]>\n";
-    return 1;
-  }
-  if (allowed > 0) {
-    std::cerr << "piac: warning: " << obligations(allowed)
-              << " not proved, accepted by --allow-unproved; see "
-                 "piac --verify\n";
-    pia::codegen::markUnprovedAccepted(module);
-  }
-
+// Compiles a proved module to `mode`'s output, `output`. `outcomes` and
+// `stats` are its proof's, which the certificate records.
+int generateCode(mlir::ModuleOp module, const std::string &mode,
+                 const std::string &output, pia::codegen::Options options,
+                 const pia::verify::Options &verifyOptions, bool lower,
+                 const std::vector<pia::verify::Outcome> &outcomes,
+                 const pia::verify::Stats &stats) {
+  // Only facts whose goals were proved reach LLVM (ADR 0098).
+  pia::codegen::resolveFacts(module);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -1106,9 +1066,14 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     if (std::optional<int64_t> bits =
             pia::irgen::targetModelValue(options.triple, "vector_bits"))
       vectorBits = unsigned(*bits);
+  unsigned maskedBits = 0;
+  if (vectorBits)
+    if (std::optional<int64_t> bits =
+            pia::irgen::targetModelValue(options.triple, "masked_bits"))
+      maskedBits = unsigned(*bits);
   if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
                                              options.optLevel, vectorBits,
-                                             options.debugInfo)))
+                                             maskedBits, options.debugInfo)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;
@@ -1140,6 +1105,64 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     return 1;
   }
   return 0;
+}
+
+int compile(mlir::ModuleOp module, const std::string &mode,
+            const std::string &output, pia::codegen::Options options,
+            const std::vector<std::string> &allowUnproved,
+            const pia::verify::Options &verifyOptions, bool verifyStats,
+            bool lower, const std::string &reportPath, const Refiner &refine) {
+  using pia::verify::Outcome;
+  using pia::verify::Status;
+  pia::verify::Stats stats;
+  if (!chooseOverloads(module, verifyOptions)) {
+    std::cerr << "piac: internal error: cannot choose between overloads\n";
+    return 1;
+  }
+  // A lowering's MLIR is checked before anything is proved (ADR 0065).
+  if (mlir::failed(pia::codegen::checkLowerings(module)))
+    return 1;
+  std::vector<Outcome> outcomes =
+      pia::verify::verifyModule(module, verifyOptions, &stats);
+  if (!refine(module, stats, outcomes))
+    return 1;
+  if (verifyStats) {
+    printStats(stats);
+    printGoalAxioms(outcomes);
+  }
+  // Written before any failure returns, so a failed build still says why.
+  if (!reportPath.empty() && !writeReport(reportPath, outcomes, stats))
+    return 2;
+  bool failed = false;
+  for (const Outcome &o : outcomes)
+    failed |= o.status == Status::Failed;
+  if (failed) {
+    report(outcomes, std::cerr, false, &stats);
+    return 1;
+  }
+  size_t allowed = 0;
+  std::vector<const Outcome *> unproved =
+      unaccepted(outcomes, allowUnproved, allowed);
+  if (!unproved.empty()) {
+    for (const Outcome *o : unproved)
+      std::cerr << o->where << ": unproved: " << o->claim << " [" << o->method
+                << "] in '" << o->function << "'\n";
+    std::cerr << "piac: error: " << obligations(unproved.size())
+              << " not proved, so no code was generated\n"
+              << "piac: note: prove " << (unproved.size() == 1 ? "it" : "them")
+              << ", or accept specific ones with "
+                 "--allow-unproved=<function> or "
+                 "--allow-unproved=<file:line[:col]>\n";
+    return 1;
+  }
+  if (allowed > 0) {
+    std::cerr << "piac: warning: " << obligations(allowed)
+              << " not proved, accepted by --allow-unproved; see "
+                 "piac --verify\n";
+  }
+
+  return generateCode(module, mode, output, std::move(options), verifyOptions,
+                      lower, outcomes, stats);
 }
 #endif
 
@@ -1306,112 +1329,6 @@ int migrateMain(int argc, char **argv) {
 }
 
 #ifndef PIA_NO_MLIR
-// The run stage of `piac --test` (ADR 0093): the harness checks each run
-// case's ensures at run time. With --harness=FILE it is only written, for a
-// build system to compile, link and run; its output is then the verdict.
-// Otherwise piac compiles it with $CC (or cc) and the --test-link files, runs
-// it, and reports each case. Returns the exit status.
-int runTests(std::vector<pia::testmode::RunCase> &cases,
-             const std::string &harnessPath,
-             const std::vector<std::string> &links, bool dumpCases,
-             const std::string &file) {
-  namespace tm = pia::testmode;
-  std::string text = tm::harness(cases);
-  auto where = [&](const tm::RunCase &c) {
-    return file + ":" + std::to_string(c.loc.line) + ":" +
-           std::to_string(c.loc.column) + ": ";
-  };
-  if (dumpCases)
-    for (const tm::RunCase &c : cases)
-      std::cout << where(c) << "case " << c.number << " of '" << c.function
-                << "': run at " << tm::describe(c) << "\n";
-  if (!harnessPath.empty()) {
-    std::ofstream out(harnessPath, std::ios::binary);
-    out << text;
-    if (!out) {
-      std::cerr << "piac: cannot write " << harnessPath << "\n";
-      return 2;
-    }
-    return 0;
-  }
-  size_t runnable = 0;
-  for (const tm::RunCase &c : cases)
-    runnable += c.unrunnable.empty();
-  std::string output;
-  if (runnable) {
-    llvm::SmallString<128> dir;
-    if (llvm::sys::fs::createUniqueDirectory("piac-test", dir)) {
-      std::cerr << "piac: cannot make a directory for the test harness\n";
-      return 2;
-    }
-    std::string src = (dir + "/harness.c").str();
-    std::string exe = (dir + "/harness").str();
-    {
-      std::ofstream out(src, std::ios::binary);
-      out << text;
-    }
-    const char *ccEnv = std::getenv("CC");
-    std::string cc = ccEnv && *ccEnv ? ccEnv : "cc";
-    auto quote = [](const std::string &a) {
-      std::string q = "'";
-      for (char ch : a)
-        q += ch == '\'' ? std::string("'\\''") : std::string(1, ch);
-      return q + "'";
-    };
-    std::string cmd = cc + " -o " + quote(exe) + " " + quote(src);
-    for (const std::string &l : links)
-      cmd += " " + quote(l);
-    if (std::system(cmd.c_str()) != 0) {
-      std::cerr << "piac: error: the test harness did not build: " << cmd
-                << "\n";
-      llvm::sys::fs::remove_directories(dir);
-      return 1;
-    }
-    if (FILE *p = popen(quote(exe).c_str(), "r")) {
-      char buf[4096];
-      size_t n;
-      while ((n = fread(buf, 1, sizeof buf, p)) > 0)
-        output.append(buf, n);
-      pclose(p);
-    }
-    llvm::sys::fs::remove_directories(dir);
-  }
-  size_t missing = tm::readVerdicts(cases, output);
-  size_t passed = 0, failedRuns = 0, notRun = 0;
-  for (const tm::RunCase &c : cases) {
-    std::string k =
-        "case " + std::to_string(c.number) + ": '" + c.function + "'";
-    if (!c.unrunnable.empty()) {
-      ++notRun;
-      std::cout << where(c) << "skipped: " << k
-                << " cannot be checked at run time: " << c.unrunnable << "\n";
-    } else if (c.verdict.empty()) {
-      ++failedRuns;
-      std::cout << where(c) << "failed: " << k << " did not return at "
-                << tm::describe(c) << ": the run stopped before it\n";
-    } else if (c.verdict == "pass") {
-      ++passed;
-      std::cout << where(c) << "passed: " << k << " meets its ensures at run "
-                << "time [returned " << c.observed << " at " << tm::describe(c)
-                << "]\n";
-    } else if (c.verdict == "overflow") {
-      ++failedRuns;
-      std::cout << where(c) << "failed: " << k << " returned " << c.observed
-                << " at " << tm::describe(c)
-                << ", and checking its ensures overflowed 128 bits or "
-                   "divided by zero\n";
-    } else {
-      ++failedRuns;
-      std::cout << where(c) << "failed: " << k << " returned " << c.observed
-                << " at " << tm::describe(c) << ", which breaks its ensures\n";
-    }
-  }
-  (void)missing;
-  std::cout << cases.size() << " run cases: " << passed << " passed, "
-            << failedRuns << " failed, " << notRun << " not run\n";
-  return failedRuns ? 1 : 0;
-}
-
 // `piac --link -o <out.o> <a.bc> <b.bc> ...`: links the bitcode that
 // `--emit=obj --bitcode=` wrote for each of a program's Pia modules, and
 // optimises and compiles it as one unit (ADR 0076, step 6). It proves
@@ -1508,13 +1425,9 @@ int main(int argc, char **argv) {
   bool goalTimes = false;
   unsigned jobs = 0;  // 0: one per core
   std::vector<std::string> verifyOnly;
-  // Test mode (ADR 0093): `@test` items kept, an extern's run cases checked
-  // by a C harness, built from `testLinks` with $CC, or written to
-  // `harnessPath` for a build system to compile and run.
-  bool testMode = false;
-  bool dumpCases = false;
-  std::string harnessPath;
-  std::vector<std::string> testLinks;
+  // Test mode (ADR 0093): `@test` items kept, and run cases checked by a C
+  // harness that calls them through the file's object (TestRun.h).
+  pia::testmode::RunOptions test;
   std::vector<pia::testmode::RunCase> runCases;
   std::vector<std::string> leanReceipts;
   std::string proofCache;
@@ -1674,14 +1587,8 @@ int main(int argc, char **argv) {
       verify = solverCost = true;
     else if (arg == "--goal-times")
       verify = goalTimes = true;
-    else if (arg == "--test")
-      testMode = verify = true;
-    else if (arg == "--dump-cases")
-      dumpCases = true;
-    else if (arg.rfind("--harness=", 0) == 0)
-      harnessPath = arg.substr(10);
-    else if (arg.rfind("--test-link=", 0) == 0)
-      testLinks.push_back(arg.substr(12));
+    else if (pia::testmode::parseFlag(arg, test))
+      verify |= test.enabled;
     else if (arg == "--verify")
       verify = true;
     else if (arg == "--dump-smt")
@@ -1913,7 +1820,7 @@ int main(int argc, char **argv) {
         return pia::irgen::targetModelValue(cg.triple, name);
       };
 #endif
-      pia::testmode::applyTestItems(*tree, testMode);
+      pia::testmode::applyTestItems(*tree, test.enabled);
       pia::meta::expand(*tree, diags, meta);
       // A definition that states no contract takes its interface's (ADR
       // 0077) before the Lean statements are made from it. IRGen does the
@@ -1926,8 +1833,11 @@ int main(int argc, char **argv) {
       pia::syntax::dump(std::cout, *tree, showComments);
     // Run cases are checked by running, never proved (ADR 0093), so only
     // test mode reads them, and nothing past here sees them.
-    if (!diags.hasErrors() && testMode)
-      runCases = pia::testmode::runCases(*tree, diags);
+    if (!diags.hasErrors() && test.enabled) {
+      runCases = pia::testmode::runCases(*tree, diags, test.runProved);
+      if (mode != "--dump-expanded" && mode != "--dump-ast")
+        pia::testmode::addCallers(*tree, runCases);
+    }
     if (!diags.hasErrors() && mode != "--dump-expanded" && mode != "--dump-ast")
       pia::testmode::dropRunCases(*tree);
 #ifndef PIA_NO_MLIR
@@ -1965,6 +1875,8 @@ int main(int argc, char **argv) {
       irgenOptions.triple = cg.triple;
       irgenOptions.embeds = embedOptions;
       irgenOptions.resolvedEmbeds = &cg.embeds;
+      if (test.enabled)
+        irgenOptions.entryPoints = pia::testmode::callers(runCases);
       std::vector<pia::syntax::Diagnostic> explanations;
       auto sameFile = [&](const std::string &a, const std::string &b) {
         auto base = [](const std::string &p) {
@@ -2212,8 +2124,17 @@ int main(int argc, char **argv) {
                        "--allow-unproved=<function> or "
                        "--allow-unproved=<file:line[:col]>\n";
         if (failed || unproved > 0) return 1;
-        if (testMode)
-          return runTests(runCases, harnessPath, testLinks, dumpCases, file);
+        if (test.enabled) {
+          // The goal report went to std::cout; the run's report follows it.
+          std::cout.flush();
+          return pia::testmode::run(
+              runCases, test, file,
+              [&](const std::string &path) {
+                return generateCode(*module, "--emit=obj", path, cg, options,
+                                    lower, outcomes, stats);
+              },
+              llvm::outs(), llvm::errs());
+        }
       } else if (module) {
         if (mlir::failed(pia::codegen::checkLowerings(*module)))
           return 1;

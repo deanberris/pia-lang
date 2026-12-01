@@ -52,5 +52,5 @@ let use (b : [u32]) : bool
 // CHECK-NEXT: hint: 'nb' is opaque here; 'with nb' may prove it (ADR 0063)
 // CHECK: opaque_generic.pia:44:15: proved: the assertion holds [smt]
 // CHECK: opaque_generic.pia:24:1: proved: 'first_pair<u32>' is an instance of the generic proof of 'first_pair' [generic]
-// CHECK: 21 proved, 1 failed, 0 skipped
+// CHECK: 18 proved, 1 failed, 0 skipped
 *)

@@ -1,0 +1,35 @@
+(* Pia.Core.Int's run cases (ADR 0093), run by the pia_test int_cases with
+   --run-proved: each function's generated cases at the edges of every
+   type, checked against its ensures on what its compiled code returns,
+   and the values C++ gives (or, where C++ is undefined, what the contract
+   says). quot_rem returns a record, which a run case cannot read yet, so
+   its cases are proved and not run. *)
+import Pia.Core.Int.Ops
+import Pia.Core.Int.Div
+import Pia.Test.Gen.Gen as G
+
+@test G.cases Pia.Core.Int.gcd
+@test G.cases Pia.Core.Int.midpoint
+@test G.cases Pia.Core.Int.mul_sat
+@test G.cases Pia.Core.Int.div_sat
+@test G.cases Pia.Core.Int.abs
+@test G.cases Pia.Core.Int.saturate_cast_u8
+@test G.cases Pia.Core.Int.saturate_cast_i8
+@test G.cases Pia.Core.Int.saturate_cast_u16
+@test G.cases Pia.Core.Int.saturate_cast_i16
+@test G.cases Pia.Core.Int.saturate_cast_u32
+@test G.cases Pia.Core.Int.saturate_cast_i32
+@test G.cases Pia.Core.Int.saturate_cast_u64
+@test G.cases Pia.Core.Int.saturate_cast_i64
+@test G.cases Pia.Core.Int.quot_rem
+
+@test G.examples Pia.Core.Int.gcd [[12; 18; 6]; [-2147483648; -1; 1]]
+@test G.examples Pia.Core.Int.abs [[-2147483648; 2147483648]]
+@test G.examples Pia.Core.Int.midpoint [[12; 18; 15]; [-7; 2; -3]; [2; -7; -2]]
+@test G.examples_at [u64; u64] Pia.Core.Int.mul_sat
+  [[18446744073709551615; 18446744073709551615; 18446744073709551615]]
+@test G.examples_at [i16; i16] Pia.Core.Int.mul_sat [[300; 300; 32767]]
+@test G.examples_at [i32; i32] Pia.Core.Int.div_sat [[-2147483648; -1; 2147483647]]
+@test G.examples Pia.Core.Int.div_sat [[-7; 2; -3]]
+@test G.examples Pia.Core.Int.saturate_cast_i8 [[-129; -128]]
+@test G.examples Pia.Core.Int.saturate_cast_u8 [[18446744073709551615; 255]]

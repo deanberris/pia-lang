@@ -23,7 +23,7 @@ exports_files([
 ])
 
 # <bit>: tests/std/bit.pia checks its goals; tests/std/bit_edges.pia and
-# :bit_run test it through its interface.
+# tests/std:bit_cases test it through its interface.
 pia_library(
     name = "bit",
     src = "Bit.pia",
@@ -32,7 +32,8 @@ pia_library(
 
 # <numeric>'s gcd and midpoint, <cstdlib>'s abs and div, and C++26's
 # saturating arithmetic: tests/std/int.pia checks its goals;
-# tests/std/int_edges.pia and :int_run test it through its interface.
+# tests/std/int_edges.pia and tests/std:int_cases test it through its
+# interface.
 pia_library(
     name = "int",
     src = "Int.pia",

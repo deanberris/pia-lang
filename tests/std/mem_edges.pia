@@ -61,7 +61,24 @@ let empty (mem : borrowed mutable [u8]) : bool =
   | Ok _ -> false
   | Err _ -> true
 
+(* Vec's cost bounds through its interface (ADR 0062): `with_capacity`
+   and each push into room count one call of their own and one of the
+   allocator's, and no iteration, so `n` pushes into a vector made with
+   room for `n` cost the loop's `n` iterations and nothing more. *)
+let fill (mem : borrowed mutable [u16]) (n : usize) : result unit Pia.Mem.Alloc.oom
+  costs calls <= 2 * n + 2
+  costs iterations <= n
+= let m : Pia.Mem.Alloc.bump u16 = { mem = mem; used = 0 } in
+  let v : mutable Pia.Mem.Vec.vec u16 (Pia.Mem.Alloc.bump u16) = Pia.Mem.Vec.with_capacity<u16> m n? in
+  for i in 0 .. n
+    invariant v.len = i && len v.buf = n
+    invariant spent iterations <= i && spent calls <= 2 * i + 2
+  do
+    (match Pia.Mem.Vec.push v 7 with | Ok () -> () | Err _ -> ())
+  done;
+  Ok ()
+
 (*
 // CHECK-NOT: failed
-// CHECK: 89 proved, 0 failed, 0 skipped
+// CHECK: 111 proved, 0 failed, 0 skipped
 *)

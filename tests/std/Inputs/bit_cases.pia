@@ -1,0 +1,25 @@
+(* Pia.Core.Bit's run cases (ADR 0093), run by the pia_test bit_cases with
+   --run-proved: each function's generated cases at the edges of every
+   width, checked against its ensures on what its compiled code returns,
+   and the values C++'s <bit> gives, which the contracts allow but need not
+   imply. *)
+import Pia.Core.Bit.Bits
+import Pia.Test.Gen.Gen as G
+
+@test G.cases Pia.Core.Bit.has_single_bit
+@test G.cases Pia.Core.Bit.bit_width
+@test G.cases Pia.Core.Bit.bit_floor
+@test G.cases Pia.Core.Bit.bit_ceil
+@test G.cases Pia.Core.Bit.countl_one
+@test G.cases Pia.Core.Bit.countr_one
+
+@test G.examples Pia.Core.Bit.bit_width
+  [[0; 0]; [1000; 10]; [4611686018427387905; 63]]
+@test G.examples Pia.Core.Bit.bit_floor
+  [[1000; 512]; [4611686018427387905; 4611686018427387904]]
+@test G.examples Pia.Core.Bit.bit_ceil
+  [[0; 1]; [1000; 1024]; [2147483648; 2147483648]]
+@test G.examples_at [u32] Pia.Core.Bit.countl_one [[4294967295; 32]; [2147483648; 1]]
+@test G.examples Pia.Core.Bit.countr_one [[4611686018427387905; 1]]
+@test G.examples Pia.Core.Bit.has_single_bit
+  [[4294967295; false]; [2147483648; true]]
