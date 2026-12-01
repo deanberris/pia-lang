@@ -40,6 +40,10 @@ struct Options {
   // If non-null, populated with every resolved `@embed` blob in source order
   // so codegen can emit them directly as LLVM ConstantDataArrays.
   std::vector<syntax::EmbeddedBlob> *resolvedEmbeds = nullptr;
+  // `piac -g` (#658): name the op or block argument that holds each
+  // local's value, with its Pia type, for codegen's debug info. See
+  // `debugName` in IRGen.cpp for the location's shape.
+  bool debugNames = false;
 };
 
 mlir::OwningOpRef<mlir::ModuleOp> generate(const syntax::Node &program,
