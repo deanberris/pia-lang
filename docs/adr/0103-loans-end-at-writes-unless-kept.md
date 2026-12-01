@@ -74,7 +74,7 @@ So a view taken by `find` stays usable across `update` and is rejected across `i
 
 ### 5. Migration
 
-Source that passes a lent value `inout` is rejected after this change. A migration rule ([ADR 0073](0073-prover-advisories-and-migrations.md)) adds `@keeps` to the `inout` parameter of each callee such a call names, in the module that defines it. That callee is then proved to keep its loans, or the proof fails and shows where the old program was unsound.
+Source that passes a lent value `inout` is rejected after this change. A migration rule ([ADR 0073](0073-prover-identity-abi-version-and-advisories.md)) adds `@keeps` to the `inout` parameter of each callee such a call names, in the module that defines it. That callee is then proved to keep its loans, or the proof fails and shows where the old program was unsound.
 
 ## Steps
 
