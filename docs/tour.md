@@ -315,7 +315,7 @@ let fold_halves (xs : inout mutable [u8]) : unit
 = add_into xs.[0 .. 4] xs.[4 .. 8]
 ```
 
-A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`).
+A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`). A record's own borrowed buffers are apart: a record literal or a field assignment that would put one buffer in two fields is an error, so a call may pass two different buffer fields of one record, one to be written, as `Pia.Mem.HashMap` passes its keys, values and tags to one kernel (`tests/irgen/record_buffers_apart.pia`).
 
 ## Records
 
@@ -592,7 +592,7 @@ let max (t : type where Ord t) (a : t) (b : t) : t =
 let biggest (a : u8) (b : u8) : u8 = max a b
 ```
 
-A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet.
+A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. In scope are this module's functions, the concept's module's, and those of the module that defines each record the concept is checked at, so an importer's `flat_hash_map` meets `Pia.Mem.Map`'s `Map` through `Pia.Mem.HashMap`'s functions, there and in every instance of a generic over it (`tests/std/hash_map_edges.pia`). Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet.
 
 An adapter supplies a concept's requirements for a type that does not meet it, or meets it in a way a caller does not want. Its functions are reached only through it, never by their own names:
 
