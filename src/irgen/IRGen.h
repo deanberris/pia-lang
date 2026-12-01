@@ -40,6 +40,9 @@ struct Options {
   // If non-null, populated with every resolved `@embed` blob in source order
   // so codegen can emit them directly as LLVM ConstantDataArrays.
   std::vector<syntax::EmbeddedBlob> *resolvedEmbeds = nullptr;
+  // Functions that get a C entry point under their own name, as `main`
+  // does: the callers of `piac --test`'s run cases (ADR 0093).
+  std::vector<std::string> entryPoints;
 };
 
 mlir::OwningOpRef<mlir::ModuleOp> generate(const syntax::Node &program,
