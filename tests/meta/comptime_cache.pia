@@ -1,0 +1,43 @@
+(* The compiled-code cache (ADR 0097, section 4). With `--proof-cache`,
+   a function compiled for a compile-time call is stored beside the
+   proofs, keyed by its code, the compiler and the host, and a later run
+   loads it instead of compiling it again. Changing the function changes
+   its key.
+// RUN: piac --proof-cache=%t/cache --meta-stats --dump-expanded %s 2>&1 | FileCheck %s --check-prefix=COLD
+// RUN: piac --proof-cache=%t/cache --meta-stats --dump-expanded %s 2>&1 | FileCheck %s --check-prefix=WARM
+// RUN: sed 's/x \* x/x * x + 1/' %s > %t/changed.pia
+// RUN: piac --proof-cache=%t/cache --meta-stats --dump-expanded %t/changed.pia 2>&1 | FileCheck %s --check-prefix=CHANGED
+*)
+
+let square (x : u16) : u32 = x * x
+
+let total (xs : [u8]) : u32
+  requires len xs <= 1000
+  costs iterations <= len xs
+  costs calls <= 0
+= let s : mutable u32 = 0 in
+  for i in 0 .. len xs
+    invariant s <= 255 * i
+    invariant spent iterations = i && spent calls = 0
+  do s <- s + xs.[i] done;
+  s
+
+let meta constant (name : string) (v : int) : item = `( let $name : i64 = $v )
+
+constant "s" (square 300)
+constant "t" (total "abc")
+
+(* COLD: compiled_functions=2 cached=0
+   COLD: LetItem "s"
+   COLD: IntLit "90000"
+   COLD: LetItem "t"
+   COLD: IntLit "294"
+
+   WARM: compiled_functions=2 cached=2
+   WARM: IntLit "90000"
+   WARM: IntLit "294"
+
+   CHANGED: compiled_functions=2 cached=1
+   CHANGED: IntLit "90001"
+   CHANGED: IntLit "294"
+*)

@@ -78,7 +78,8 @@ Allocators, boxes, vectors, maps and sets, with no garbage collector and every a
 | [`Pia.Mem.Pool`](../lib/Pia/Mem/Pool.pia) | A freeing allocator ([ADR 0100](adr/0100-freeing-allocators.md)): `pool t r`, blocks of `size` elements over a caller's buffer, with its free list as side metadata, 8 bytes a block; `reset`, `take`, which hands out a block that was not live or `OutOfMemory` with nothing changed, and `give`, which takes it back; and `lease t r`, the `@linear` block every freeing allocator hands out, whose slice cannot be used once it is given back |
 | [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) | A freeing allocator of blocks of 1 to 64 slots by size class ([ADR 0100](adr/0100-freeing-allocators.md)), for sparse hash groups: `slab t r` over `n` spans of 64 slots, each given a class on first use; `reset`, `take p k`, a lease of at least `k` slots rounded up to a power of two, and `give`, both O(1); `apart` proves two live blocks' slots disjoint |
 | [`Pia.Mem.Vec`](../lib/Pia/Mem/Vec.pia) | `vec t a r`, a growable vector that holds its allocator, C++'s `std::vector` with every growth fallible. Each operation has proved worst-case cost bounds ([tour](tour.md#cost-bounds)): `with_capacity` calls `alloc` once, `push` copies `v.len` elements when the vector is full and none when it has room, calls `alloc` at most once, and fails only when full; `get`, `set` and `pop` make no calls and run no loop |
-| [`Pia.Mem.Map`](../lib/Pia/Mem/Map.pia) | Maps and sets ([ADR 0092](adr/0092-maps-and-sets.md)): the concepts `Map c k v` and `Set c k`, stated over a model, `holds m x`; `flat_map k v ka va r` and `flat_set k ka r`, C++'s `std::flat_map` and `std::flat_set`, sorted keys searched by binary search, each buffer from its own allocator; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, and `from_entries`, `from_keys` and `from_sorted` to build one from a slice. Every key stays across an insert and every other key across an erase, a failed allocation leaves the container as it was, and the kernels under them are proved once for every ordered key type. The B-tree `map` and the hash containers follow |
+| [`Pia.Mem.Map`](../lib/Pia/Mem/Map.pia) | Maps and sets ([ADR 0092](adr/0092-maps-and-sets.md)): the concepts `Map c k v` and `Set c k`, stated over a model, `holds m x`; `flat_map k v ka va r` and `flat_set k ka r`, C++'s `std::flat_map` and `std::flat_set`, sorted keys searched by binary search, each buffer from its own allocator; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, and `from_entries`, `from_keys` and `from_sorted` to build one from a slice. Every key stays across an insert and every other key across an erase, a failed allocation leaves the container as it was, and the kernels under them are proved once for every ordered key type. The B-tree `map` follows |
+| [`Pia.Mem.HashMap`](../lib/Pia/Mem/HashMap.pia) | Unordered maps and sets over `Hash` ([ADR 0092](adr/0092-maps-and-sets.md), step 4): `flat_hash_map k v ka va ga r` and `flat_hash_set k ka ga r`, C++'s `std::unordered_map` and `std::unordered_set` laid out as Abseil's flat tables, with keys (and values) inline in a linearly probed table and a byte of each key's hash per slot; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, `from_entries` and `from_keys`. A search is proved to find a key exactly when the table holds one, an erase shifts keys back so no tombstone is left, and the table grows at three quarters' load. The kernels are proved once for every `Hash` key type. The node and sparse tables follow |
 
 A flat map holds its keys and its values in two buffers, each from an allocator of its element type, and every growth returns `result _ oom`. Its contracts are stated over its keys with `has`, so a caller proves what it holds with no lemma of its own: after three inserts and an erase, the keys that stayed are there and the erased one is not. A key is compared by equivalence under `Ord`, as `std::map` does.
 
@@ -127,6 +128,41 @@ let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : resul
 ```
 
 Code generic over any map takes `(c : type where Pia.Mem.Map.Map c k v)` and calls `insert`, `contains` and `erase` through the concept, so it runs on every container that meets it.
+
+A flat hash map is used the same way, with a third allocator for its tags, a byte per slot. Its model is `stored`, a key in a full slot `same` as the one asked for, under `Hash`'s `Eq`, whose law makes equal keys hash alike; that law is what lets a search that meets an empty slot prove the key is absent. Its importer also builds `Pia.Core.Hash`'s interface and its own:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Hash.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/HashMap.pia
+```
+
+<!-- example: hashes.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+let hashes (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (gmem : borrowed mutable [u8]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let gm : Pia.Mem.Alloc.bump u8 = { mem = gmem; used = 0 } in
+  let m : mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8) = Pia.Mem.HashMap.with_capacity<u16, u8> km vm gm 4? in
+  let a = Pia.Mem.HashMap.insert m 20 2? in
+  let b = Pia.Mem.HashMap.insert m 10 1? in
+  let c = Pia.Mem.HashMap.insert m 20 9? in
+  assert a && b && c = false && Pia.Mem.HashMap.size m = 2;
+  assert Pia.Mem.HashMap.contains m 10 && Pia.Mem.HashMap.contains m 20 && Pia.Mem.HashMap.contains m 15 = false;
+  let d = Pia.Mem.HashMap.erase m 10 in
+  assert d && Pia.Mem.HashMap.size m = 1 && Pia.Mem.HashMap.contains m 10 = false && Pia.Mem.HashMap.contains m 20;
+  Ok ()
+```
 
 ## Text and data formats
 

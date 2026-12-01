@@ -14,6 +14,7 @@ exports_files([
     "Alloc.pia",
     "Blocks.pia",
     "Box.pia",
+    "HashMap.pia",
     "Map.pia",
     "Pool.pia",
     "Slab.pia",
@@ -99,4 +100,21 @@ pia_library(
     src = "Blocks.pia",
     lean_receipts = [":blocks_proof"],
     target_compatible_with = PIA_TARGETS,
+)
+
+# The unordered maps and sets, flat_hash_map and flat_hash_set, and the
+# linear-probing kernels under them: tests/std/hash_map.pia checks its
+# goals; tests/std/hash_map_edges.pia and :hash_map_run test it through
+# its interface.
+pia_library(
+    name = "hash_map",
+    src = "HashMap.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":map",
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
 )

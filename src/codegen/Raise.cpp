@@ -15,22 +15,6 @@
 namespace pia::codegen {
 namespace {
 
-// The parameters of `f` that every call proved apart from its other
-// buffers (#644), read before codegen erases the mark.
-llvm::SmallPtrSet<mlir::Value, 4> apartArguments(mlir::func::FuncOp f) {
-  llvm::SmallPtrSet<mlir::Value, 4> out;
-  auto marks = f->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart");
-  if (!marks || f.isExternal())
-    return out;
-  llvm::ArrayRef<int64_t> m = marks.asArrayRef();
-  // The count first: if it changed, the indices may name other values.
-  if (m.empty() || m[0] != int64_t(f.getNumArguments()))
-    return out;
-  for (int64_t i : m.drop_front())
-    out.insert(f.getArgument(unsigned(i)));
-  return out;
-}
-
 bool isRankOneBuffer(mlir::Value v) {
   auto t = mlir::dyn_cast<mlir::MemRefType>(v.getType());
   return t && t.getRank() == 1;
@@ -271,6 +255,20 @@ bool raise(mlir::scf::ForOp loop, const Map &m, mlir::RewriterBase &rewriter) {
 }
 
 } // namespace
+
+llvm::SmallPtrSet<mlir::Value, 4> apartArguments(mlir::func::FuncOp f) {
+  llvm::SmallPtrSet<mlir::Value, 4> out;
+  auto marks = f->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart");
+  if (!marks || f.isExternal())
+    return out;
+  llvm::ArrayRef<int64_t> m = marks.asArrayRef();
+  // The count first: if it changed, the indices may name other values.
+  if (m.empty() || m[0] != int64_t(f.getNumArguments()))
+    return out;
+  for (int64_t i : m.drop_front())
+    out.insert(f.getArgument(unsigned(i)));
+  return out;
+}
 
 unsigned raiseLoops(mlir::ModuleOp module) {
   mlir::MLIRContext *ctx = module.getContext();
