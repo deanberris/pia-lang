@@ -24,7 +24,7 @@
    LL: fadd reassoc contract <4 x float>
    LL-LABEL: define float @strict_dot(
    LL-NOT: fadd {{.*}}<4 x float>
-   LL-LABEL: define void @axpy_rows(
+   LL-LABEL: define void @"__pia$FpLicence$axpy_rows"(
    LL: fmul contract <{{[0-9]+}} x double>
 
    NEON-LABEL: {{^}}_dot:
