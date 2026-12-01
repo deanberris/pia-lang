@@ -6000,8 +6000,11 @@ class Gen {
       if (alone)
         marked.push_back(int64_t(i));
     }
-    if (marked.size() > 1)
+    if (marked.size() > 1) {
       fn->setAttr("pia.apart", b_.getDenseI64ArrayAttr(marked));
+      // The name the overlap goals at its calls give it (pia.apart_of).
+      fn->setAttr("pia.apart_name", b_.getStringAttr(sig.name));
+    }
   }
 
   bool isScalar(Type t) {
@@ -6223,6 +6226,8 @@ class Gen {
             l, contract::ObligationKind::requires_,
             create<mlir::arith::OrIOp>(l, apart, empty));
         o->setAttr("pia.claim", b_.getStringAttr(what + " do not overlap"));
+        // The callee's `noalias` rests on this goal (ADR 0098).
+        o->setAttr("pia.apart_of", b_.getStringAttr(sig.name));
       }
     }
     return true;

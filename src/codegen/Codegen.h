@@ -133,10 +133,16 @@ bool emitObject(llvm::Module &module, const Options &options,
                 llvm::raw_pwrite_stream &os, std::string &error,
                 bool assembly = false);
 
-// Records that the build accepted unproved goals (`--allow-unproved`), so
-// codegen tells LLVM nothing that rests on a goal: no `nsw` or `nuw`, no
-// `noalias` (#644).
-void markUnprovedAccepted(mlir::ModuleOp module);
+// Decides, after verification and before contracts are erased, which
+// facts codegen may give LLVM (ADR 0098): only those whose goals were all
+// proved. A kept `nowrap` op gets `pia.fact`; a `pia.apart` whose goals
+// were not all proved is removed. Every fact, kept or not, is listed in
+// the module's `pia.resolved_facts`, for debug info (#658): its kind,
+// class, goal ids ("function/index"), location, function and, for a
+// parameter, its index and source name. Goal ids and statuses come from
+// the verifier's `pia.goal` and `pia.proved`, so a module that was not
+// verified keeps only facts that rest on no goal.
+void resolveFacts(mlir::ModuleOp module);
 
 }  // namespace pia::codegen
 

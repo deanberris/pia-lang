@@ -1,17 +1,18 @@
 (* With --emit=mlir, the report goes to stderr and the IR marks the ops
-   whose goals all hold.
+   whose goals all hold, and gives each op that raised a goal its id in
+   its function (ADR 0098).
 // RUN: not piac --verify --emit=mlir %s 2>/dev/null | FileCheck %s
 // RUN: not piac --verify --emit=mlir %s 2>&1 >/dev/null | FileCheck %s --check-prefix=REPORT
 *)
 
 (*
 // CHECK-LABEL: func.func @good
-// CHECK: pia.add %{{.*}}, %{{.*}} {pia.proved = "intervals"}
+// CHECK: pia.add %{{.*}}, %{{.*}} {pia.goal = 0 : i64, pia.proved = "intervals"}
 // CHECK-LABEL: func.func @checked
-// CHECK: pia.add %{{.*}}, %{{.*}} {pia.proved = "smt"}
-// CHECK: pia_contract.ensures %{{.*}} {pia.proved = "smt"}
+// CHECK: pia.add %{{.*}}, %{{.*}} {pia.goal = 0 : i64, pia.proved = "smt"}
+// CHECK: pia_contract.ensures %{{.*}} {pia.goal = 1 : i64, pia.proved = "smt"}
 // CHECK-LABEL: func.func @bad
-// CHECK: pia.add
+// CHECK: pia.add %{{.*}}, %{{.*}} {pia.goal = 0 : i64}
 // CHECK-NOT: pia.proved
 // CHECK: return
 // REPORT: 3 proved, 1 failed, 0 skipped

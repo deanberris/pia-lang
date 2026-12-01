@@ -68,7 +68,7 @@ Each `pia.add`, `sub`, `mul`, `div` and `rem` is computed at one width. That wid
 
 | Mode | Lowering |
 | --- | --- |
-| `proof` | nothing: the verifier proved the value fits, so the result is truncated. An `add`, `sub`, `mul` or `shl` is marked `nsw` at a signed width and `nuw` at an unsigned one, since the proof says it cannot wrap there, which lets LLVM widen induction variables and fold address arithmetic (#644). A build that accepts unproved goals with `--allow-unproved` gets neither flag, and no `noalias`, since the accepted goal may be the one the flag rests on |
+| `proof` | nothing: the verifier proved the value fits, so the result is truncated. An `add`, `sub`, `mul` or `shl` is marked `nsw` at a signed width and `nuw` at an unsigned one, since the proof says it cannot wrap there, which lets LLVM widen induction variables and fold address arithmetic (#644). Each flag, and each `noalias`, is a fact that names the goals it rests on, and it reaches LLVM only if every one of them was proved ([ADR 0098](adr/0098-optimising-from-proved-facts.md)): a goal accepted with `--allow-unproved` drops the facts that rest on it, and no others (`tests/codegen/facts.pia`) |
 | `saturate` | clamp to `[lo, hi]` with `max` and `min`, then truncate |
 | `wrap` | truncate when the type covers a whole machine integer, as `u8` and `i32` do. Otherwise `lo + ((x - lo) mod size)` |
 | `trap` | `llvm.intr.trap` if the value is outside `[lo, hi]` |
