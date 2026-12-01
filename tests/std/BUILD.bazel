@@ -1,7 +1,7 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
-load("//tools/piac:pia.bzl", "pia_binary", "pia_library")
+load("//tools/piac:pia.bzl", "pia_binary", "pia_library", "pia_test", "pia_test_harness")
 load("//tools/piac:targets.bzl", "PIAC_TARGET_FLAGS", "PIA_TARGETS")
 
 # The goal reports of the library modules, written by the build that
@@ -197,34 +197,28 @@ lit_tests(
     tools = ["//tools/piac"],
 )
 
-pia_binary(
-    name = "bit_run",
-    src = "Inputs/bit_run.pia",
+# Pia.Core.Bit's and Pia.Core.Int's generated cases and examples, run on
+# their compiled code (ADR 0093).
+pia_test(
+    name = "bit_cases",
+    src = "Inputs/bit_cases.pia",
+    run_proved = True,
     target_compatible_with = PIA_TARGETS,
-    deps = ["//lib/Pia/Core:bit"],
+    deps = [
+        "//lib/Pia/Core:bit",
+        "//lib/Pia/Test:gen",
+    ],
 )
 
-sh_test(
-    name = "bit_run_test",
-    srcs = ["bit_run_test.sh"],
-    args = ["$(rootpath :bit_run)"],
-    data = [":bit_run"],
+pia_test(
+    name = "int_cases",
+    src = "Inputs/int_cases.pia",
+    run_proved = True,
     target_compatible_with = PIA_TARGETS,
-)
-
-pia_binary(
-    name = "int_run",
-    src = "Inputs/int_run.pia",
-    target_compatible_with = PIA_TARGETS,
-    deps = ["//lib/Pia/Core:int"],
-)
-
-sh_test(
-    name = "int_run_test",
-    srcs = ["int_run_test.sh"],
-    args = ["$(rootpath :int_run)"],
-    data = [":int_run"],
-    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:int",
+        "//lib/Pia/Test:gen",
+    ],
 )
 
 pia_binary(
@@ -1288,21 +1282,14 @@ cc_test(
 )
 
 # Run cases (ADR 0093): piac --test writes the C harness for
-# test_gen_run.pia's externs, which is linked with their C definitions and
-# run. The pia_test rule (#689) will make this one target.
-genrule(
+# test_gen_run.pia's externs and the file's object, which are linked with
+# the externs' C definitions and run. bad_max's cases fail on purpose, so
+# this is a binary that test_gen_run_cases_test reads, not a pia_test.
+pia_test_harness(
     name = "test_gen_run_harness",
-    srcs = [
-        "test_gen_run.pia",
-        "//lib/Pia/Test:Gen.pia",
-    ],
-    outs = ["test_gen_run_harness.c"],
-    cmd = "mkdir -p $(@D)/test_gen_run_iface && " +
-          "$(location //tools/piac) --emit=interface -o $(@D)/test_gen_run_iface " +
-          "$(location //lib/Pia/Test:Gen.pia) && " +
-          "$(location //tools/piac) --test --harness=$@ " +
-          "--iface-path=$(@D)/test_gen_run_iface $(location test_gen_run.pia)",
-    tools = ["//tools/piac"],
+    src = "test_gen_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = ["//lib/Pia/Test:gen"],
 )
 
 cc_binary(
@@ -1311,6 +1298,7 @@ cc_binary(
         "Inputs/test_gen_run.c",
         ":test_gen_run_harness",
     ],
+    target_compatible_with = PIA_TARGETS,
 )
 
 sh_test(
@@ -1318,4 +1306,5 @@ sh_test(
     srcs = ["test_gen_run_cases_test.sh"],
     args = ["$(rootpath :test_gen_run_cases)"],
     data = [":test_gen_run_cases"],
+    target_compatible_with = PIA_TARGETS,
 )
