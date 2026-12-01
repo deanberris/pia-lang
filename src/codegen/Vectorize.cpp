@@ -4,6 +4,7 @@
 
 #include "mlir/Conversion/VectorToSCF/VectorToSCF.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Hoisting.h"
@@ -42,21 +43,39 @@ int64_t largestDividing(int64_t n, int64_t most) {
   return t;
 }
 
+// The `@fp` licence on `op` (ADR 0012), none if it has no licence.
+mlir::arith::FastMathFlags licenceOf(mlir::linalg::LinalgOp op) {
+  auto fp = op->getAttrOfType<mlir::arith::FastMathFlagsAttr>(kLinalgLicence);
+  return fp ? fp.getValue() : mlir::arith::FastMathFlags::none;
+}
+
+// Whether `op` computes on floats, so that how its terms are rounded and
+// ordered is part of what it means.
+bool onFloats(mlir::linalg::LinalgOp op) {
+  return llvm::any_of(op->getOpOperands(), [](mlir::OpOperand &o) {
+    return mlir::isa<mlir::FloatType>(
+        mlir::getElementTypeOrSelf(o.get().getType()));
+  });
+}
+
 // The tile sizes that make `op`'s tiles one vector wide along its output's
 // last dimension and up to four rows deep along the one before, or nothing
 // if it should stay scalar. Every other dimension, reductions included, is
 // a loop of tiles of one: splitting a reduction would add its terms in
 // another order, which the proof of the op does not cover once its type is
-// a float, and changes nothing that matters for an integer.
+// a float, and changes nothing that matters for an integer. Each lane of a
+// tile then does what one iteration of the scalar loop does, in the same
+// order, so a float op needs no licence unless its tile is a contraction
+// that fuses (see `vectorizeLinalg`).
 std::optional<llvm::SmallVector<int64_t>> tileSizes(mlir::linalg::LinalgOp op,
                                                     unsigned vectorBits) {
   if (!op.hasPureBufferSemantics() || op.getNumDpsInits() != 1)
     return std::nullopt;
-  // Floats wait for ADR 0038's licences: the vector form of a contraction
-  // fuses its multiply and add, which strict IEEE code may not.
-  for (mlir::OpOperand &o : op->getOpOperands())
-    if (!mlir::getElementTypeOrSelf(o.get().getType()).isSignlessInteger())
+  for (mlir::OpOperand &o : op->getOpOperands()) {
+    mlir::Type t = mlir::getElementTypeOrSelf(o.get().getType());
+    if (!t.isSignlessInteger() && !mlir::isa<mlir::FloatType>(t))
       return std::nullopt;
+  }
   llvm::SmallVector<int64_t> ranges = op.getStaticLoopRanges();
   if (ranges.empty() || llvm::any_of(ranges, mlir::ShapedType::isDynamic))
     return std::nullopt;
@@ -122,6 +141,14 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
     std::optional<llvm::SmallVector<int64_t>> sizes = tileSizes(op, vectorBits);
     if (!sizes)
       continue;
+    // A contraction becomes `vector.contract`, then outer products, whose
+    // multiply and add are one `vector.fma`. That rounds once where the
+    // op rounds twice, so a float op takes it only under `@fp(contract)`;
+    // otherwise its tile is a multiply and then an add, each lane in the
+    // scalar loop's order.
+    bool fuses = !onFloats(op) ||
+                 mlir::arith::bitEnumContainsAll(
+                     licenceOf(op), mlir::arith::FastMathFlags::contract);
     auto tileable = mlir::dyn_cast<mlir::TilingInterface>(op.getOperation());
     if (!tileable)
       continue;
@@ -148,7 +175,7 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
                                 /*vectorizeNDExtract=*/false,
                                 /*flatten1DDepthwiseConv=*/false,
                                 /*assumeDynamicDimsMatchVecSizes=*/false,
-                                /*createNamedContraction=*/true);
+                                /*createNamedContraction=*/fuses);
     // A tile the vectoriser does not take stays a linalg op, and becomes
     // loops like any other.
     if (mlir::failed(vectorized))
@@ -163,6 +190,19 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
     // because a buffer the op writes shares no storage with the buffers it
     // reads (#644).
     mlir::linalg::hoistRedundantVectorTransfers(func);
+    // An unfused float contraction's tile is a multiply over [rows, lanes,
+    // 1] and a sum over the last, unit, dimension. The sum of one term is
+    // an add, and without the unit dimension the multiply is a row of
+    // lanes, rather than one lane at a time.
+    {
+      mlir::RewritePatternSet tidy(ctx);
+      mlir::vector::MultiDimReductionOp::getCanonicalizationPatterns(tidy, ctx);
+      mlir::vector::populateDropUnitDimWithShapeCastPatterns(tidy);
+      mlir::vector::populateVectorTransferDropUnitDimsPatterns(tidy);
+      mlir::vector::ShapeCastOp::getCanonicalizationPatterns(tidy, ctx);
+      mlir::vector::BroadcastOp::getCanonicalizationPatterns(tidy, ctx);
+      (void)mlir::applyPatternsGreedily(func, std::move(tidy));
+    }
     // Then the vector ops go down to what ConvertVectorToLLVM takes:
     // contractions as outer products (a broadcast and a multiply-add a
     // row), and transfers of more than one dimension as one a row.
