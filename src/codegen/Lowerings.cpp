@@ -35,9 +35,11 @@
 #include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/Transforms/SubsetOpInterfaceImpl.h"
 #include "mlir/Dialect/Transform/IR/TransformDialect.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Parser/Parser.h"
@@ -881,6 +883,43 @@ static bool substitutable(mlir::func::FuncOp f) {
     return mlir::WalkResult::advance();
   });
   return !r.wasInterrupted();
+}
+
+// Whether a lowering's MLIR ends by its shape alone: no `scf.while`, no
+// branch between blocks, no call and no inline assembly, and every
+// `scf.for` steps by a positive constant. Linalg, vector, affine and
+// arithmetic ops always end.
+static bool endsByShape(mlir::func::FuncOp f) {
+  mlir::WalkResult r = f.getBody().walk([](mlir::Operation *op) {
+    if (op->getNumSuccessors() > 0 ||
+        mlir::isa<mlir::scf::WhileOp, mlir::CallOpInterface>(op) ||
+        op->getName().getStringRef() == "llvm.inline_asm")
+      return mlir::WalkResult::interrupt();
+    if (auto loop = mlir::dyn_cast<mlir::scf::ForOp>(op)) {
+      std::optional<int64_t> step = mlir::getConstantIntValue(loop.getStep());
+      if (!step || *step <= 0)
+        return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return !r.wasInterrupted();
+}
+
+void markLoweringsThatMayNotEnd(mlir::ModuleOp module) {
+  llvm::DenseSet<mlir::StringAttr> open;
+  mlir::UnitAttr mark = mlir::UnitAttr::get(module.getContext());
+  for (auto f : module.getOps<mlir::func::FuncOp>())
+    if (f->hasAttr(kRule) && !f.isExternal() && !endsByShape(f)) {
+      open.insert(f.getSymNameAttr());
+      f->setAttr(kMayNotEnd, mark);
+    }
+  if (open.empty())
+    return;
+  module.walk([&](lib::CallOp call) {
+    if (open.contains(call.getCalleeAttr().getAttr()))
+      if (auto f = call->getParentOfType<mlir::func::FuncOp>())
+        f->setAttr(kMayNotEnd, mark);
+  });
 }
 
 void lowerLibCalls(mlir::ModuleOp module) {

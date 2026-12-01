@@ -83,6 +83,24 @@ LLVM recognises the widen-clamp-truncate pattern, so `add_px` on `u8` with `@ove
 
 Pia relies on LLVM's loop vectoriser (ADR 0013) and gives it loops with nothing in the way: the proof has already removed every bounds and overflow check, so a proved loop body is plain arithmetic on loads and stores, and a buffer a function may write shares no storage with any other buffer argument, which every call proves (#644). Codegen marks each such parameter of scalars `noalias`, so LLVM vectorises the loop with no run-time check that the buffers overlap (`tests/codegen/noalias.pia`). An elementwise loop therefore vectorises as written and stays strict IEEE, because each element is still rounded once: clamp-and-scale in `tests/codegen/vectorise.pia` becomes `fcmgt.4s`, `bsl.16b` and `fmul.4s` on an M1 and `vminps` and `vmulps` on `ymm` registers on x86-64-v3, and its `u8` version `umin.16b` and `vpminub`. `vectorise_test.c` checks both against C bit for bit at lengths around every vector width. A float reduction, such as a dot product, is the exception: its sum must be reordered to use lanes, which strict IEEE forbids, so it vectorises only under `@fp(reassoc)` (`tests/codegen/fp_licence.pia`, above).
 
+### What LLVM may assume about a call
+
+Codegen tells LLVM what the proof knows about each function's effects, so that it can delete, hoist and merge calls (#683). Every Pia function is `nounwind`, and so is each foreign declaration, since neither Pia nor C unwinds; clang assumes the same when it compiles C. A function is `willreturn` when the proof shows its own loops and recursion end (every `while` has a `decreases` measure, a `for` loop always ends, [termination](verifier.md#termination)) and every function it calls returns by the same rule. LLVM cannot see that a `while` loop ends, so without `willreturn` it keeps a call of `find` below whose result is never used, and cannot move one out of a loop:
+
+```ocaml
+let find (xs : [i32]) (x : i32) : usize =
+  let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> x
+    invariant i <= len xs
+    decreases len xs - i
+  do
+    i <- i + 1
+  done;
+  i
+```
+
+What keeps `willreturn` off a function is anything the proof does not cover: a call of a foreign function or through a function reference, an `abort`, inline assembly, a compare-and-swap (whose retry loop ends only when no other thread wins the race), a lowering's MLIR unless it ends by its shape (no `scf.while`, branch or call), and a build that accepts an unproved goal with `--allow-unproved` (or `:allow` in the REPL), since that goal may be the one that shows a loop ends. A function's own mark, `pia-ends` in the object's IR, is kept in the bitcode `piac --link` reads, so in a program linked as one unit a call into another Pia module returns when its callee does. LLVM works out `memory`, `nofree` and the rest from each body itself (`tests/codegen/effects.pia`, `tests/codegen/effects_unproved.pia`).
+
 A lowering's `linalg` ops are vectorised earlier, in MLIR, at the target's width, so LLVM gets vector code for them instead of loops to rebuild it from ([Lowerings written in Pia](#lowerings-written-in-pia)).
 
 ## Atomics

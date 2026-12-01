@@ -62,9 +62,13 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
@@ -686,6 +690,10 @@ struct ConstantLowering : mlir::OpConversionPattern<ConstantOp> {
 };
 
 constexpr llvm::StringLiteral kUnprovedAccepted = "pia.unproved_accepted";
+
+// The LLVM function attribute that says the proof shows a function's own
+// loops and recursion end (markEnds); markEffects reads it.
+constexpr llvm::StringLiteral kEnds = "pia-ends";
 
 // Whether codegen may rely on the goals of `op`'s module: every one was
 // proved, none accepted by `--allow-unproved` (#644).
@@ -3949,6 +3957,28 @@ static void markNoAlias(mlir::ModuleOp module,
   }
 }
 
+// Marks `pia-ends` each function defined here whose loops and recursion
+// the proof shows end: every `while` loop has a `decreases` measure, every
+// recursive call is proved smaller (docs/verifier.md, "Termination"), and a
+// `for` loop always ends. A lowering's MLIR is not covered by the proof
+// unless it ends by its shape (`mayNotEnd`). What it calls is for
+// markEffects, which follows calls across modules when a program is linked
+// as one unit, so the mark is kept in bitcode.
+static void markEnds(mlir::ModuleOp module,
+                     const llvm::StringSet<> &mayNotEnd) {
+  mlir::MLIRContext *ctx = module.getContext();
+  auto mark = mlir::StringAttr::get(ctx, kEnds);
+  for (auto f : module.getOps<mlir::LLVM::LLVMFuncOp>()) {
+    if (f.isExternal() || mayNotEnd.contains(f.getSymName()))
+      continue;
+    llvm::SmallVector<mlir::Attribute> through;
+    if (mlir::ArrayAttr old = f.getPassthroughAttr())
+      through.append(old.begin(), old.end());
+    through.push_back(mark);
+    f.setPassthroughAttr(mlir::ArrayAttr::get(ctx, through));
+  }
+}
+
 std::string hostCpu() {
   llvm::StringRef name = llvm::sys::getHostCPUName();
   if (name.empty() || name == "generic")
@@ -3964,6 +3994,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   // compiles every body (ADR 0065).
   if (mlir::failed(applyLowerings(module, /*enabled=*/false)))
     return mlir::failure();
+  markLoweringsThatMayNotEnd(module);
   lowerLibCalls(module);
   bool lowered = takeLoweredMark(module);
 
@@ -4122,8 +4153,15 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   for (Apart &a : apart)
     apartByName.push_back({a.f.getSymName().str(), std::move(a)});
   apart.clear();
+  // The functions a lowering may keep from ending, by the names they now
+  // have.
+  llvm::StringSet<> mayNotEnd;
+  for (auto f : module.getOps<mlir::func::FuncOp>())
+    if (f->removeAttr(kMayNotEnd))
+      mayNotEnd.insert(f.getSymName());
   if (mlir::failed(pm.run(module))) return mlir::failure();
-  if (!module->hasAttr(kUnprovedAccepted))
+  bool proved = !module->hasAttr(kUnprovedAccepted);
+  if (proved)
     markNoAlias(module, apartByName);
   module->removeAttr(kUnprovedAccepted);
   defineBoxDescriptors(module);
@@ -4157,6 +4195,8 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     internal.setLinkage(mlir::LLVM::Linkage::Internal);
     internal.setSymVisibility(std::nullopt);
   }
+  if (proved)
+    markEnds(module, mayNotEnd);
   return mlir::success();
 }
 
@@ -4323,6 +4363,63 @@ void addEmbeds(llvm::Module &m, const Options &options) {
 
 } // namespace
 
+// What LLVM may assume about every function of a Pia module, before it
+// optimises:
+//
+// - `nounwind`. Pia has no exceptions, and its foreign functions are C
+//   functions, which do not unwind either, as clang assumes when it
+//   compiles C.
+// - `willreturn`, for a function marked `pia-ends` whose calls all return:
+//   each callee is marked `pia-ends` and returns by the same rule, or LLVM
+//   knows it returns, as it knows an intrinsic such as `llvm.memcpy` does.
+//   A call through a function reference, an extern, an `abort` (a trap),
+//   inline assembly, or a compare-and-swap, whose retry loop ends only
+//   when no other thread wins the race, keeps it off. LLVM may then delete
+//   a call whose result is unused and hoist one out of a loop, which it
+//   cannot for a function with a loop, since it cannot prove the loop ends.
+//
+// LLVM works out `memory`, `nofree` and the rest from each body itself.
+// When a program is linked as one unit, every Pia callee is defined, so
+// `willreturn` follows calls across modules (#683).
+static void markEffects(llvm::Module &m) {
+  llvm::SmallPtrSet<llvm::Function *, 32> ends;
+  for (llvm::Function &f : m) {
+    if (f.isIntrinsic())
+      continue;
+    f.setDoesNotThrow();
+    if (!f.isDeclaration() && f.hasFnAttribute(kEnds))
+      ends.insert(&f);
+  }
+  auto returns = [&](llvm::Function &f) {
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      if (llvm::isa<llvm::AtomicCmpXchgInst>(i))
+        return false;
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&i);
+      if (!call)
+        continue;
+      llvm::Function *callee = call->getCalledFunction();
+      if (call->isInlineAsm() || !callee)
+        return false;
+      if (!ends.contains(callee) && !callee->willReturn())
+        return false;
+    }
+    return true;
+  };
+  // The largest set whose members return: remove each function that calls
+  // one outside it until none does.
+  for (bool changed = true; changed;) {
+    changed = false;
+    llvm::SmallVector<llvm::Function *> out;
+    for (llvm::Function *f : ends)
+      if (!returns(*f))
+        out.push_back(f);
+    for (llvm::Function *f : out)
+      changed |= ends.erase(f);
+  }
+  for (llvm::Function *f : ends)
+    f->setWillReturn();
+}
+
 // LLVM's per-module pipeline at `optLevel`, with every loop and SLP
 // transform on. `inlineThreshold`, when positive, replaces the level's
 // inlining threshold.
@@ -4379,6 +4476,7 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   }
   m->setTargetTriple(tm->getTargetTriple());
   m->setDataLayout(tm->createDataLayout());
+  markEffects(*m);
   if (optimise)
     runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
   addWitnesses(*m, options);
@@ -4432,6 +4530,7 @@ std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
   for (llvm::GlobalValue &g : unit->global_values())
     if (!g.isDeclaration() && g.getName().starts_with("__pia$"))
       g.setLinkage(llvm::GlobalValue::InternalLinkage);
+  markEffects(*unit);
   runPipeline(*unit, tm.get(), options.optLevel, kUnitInlineThreshold);
   return unit;
 }
