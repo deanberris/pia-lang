@@ -1,0 +1,37 @@
+(* `with f, g` reveals both before either unfolds (ADR 0063): a call of g
+   in f's body, under f's quantifier, is unfolded too. A precondition that
+   calls g under a quantifier is stated as an opaque function of its own,
+   revealed with g.
+   Here `inside` and `found` say the same thing as two opaque functions,
+   and `subset`, opaque too, calls `inside` in a quantifier, as the model
+   of Pia.Mem.Map does: the lemmas need `inside` unfolded where `subset`
+   calls it.
+// RUN: piac --verify --no-lint %s | FileCheck %s
+*)
+
+(* x is one of ks.[0 .. n]. *)
+let spec inside (ks : [u32]) (n : usize) (x : u32) : bool @opaque
+  requires n <= len ks
+= exists (i in 0 .. n). ks.[i] = x
+
+(* The same, as the model a caller sees. *)
+let spec found (ks : [u32]) (n : usize) (x : u32) : bool @opaque
+  requires n <= len ks
+= exists (i in 0 .. n). ks.[i] = x
+
+(* Every key of a.[0 .. na] is one of b.[0 .. mb]. *)
+let spec subset (a : [u32]) (na : usize) (b : [u32]) (mb : usize) : bool @opaque
+  requires na <= len a && mb <= len b
+= forall (i in 0 .. na). inside b mb a.[i]
+
+(* subset is revealed first, and its body's inside with it. *)
+let lemma sub_all (a : [u32]) (na : usize) (b : [u32]) (mb : usize) : unit
+  requires na <= len a && mb <= len b && subset a na b mb
+  ensures forall (z : u32). found a na z ==> found b mb z
+  with subset, inside, found
+= ()
+
+(*
+// CHECK-NOT: failed
+// CHECK: 2 proved, 0 failed, 0 skipped
+*)

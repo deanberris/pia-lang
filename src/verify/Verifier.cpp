@@ -1868,14 +1868,32 @@ class Encoder {
         }
         return true;
       }
-      revealed_.push_back(name);
+      // `with f, g` reveals both before either unfolds, so that a call
+      // of g inside f's body, under a quantifier there, is unfolded too:
+      // only calls outside every quantifier wait for a later reveal.
+      if (skipReveals_.erase(op))
+        return true;
+      llvm::SmallVector<llvm::StringRef> names{name};
+      for (Operation *next = op->getNextNode(); next;
+           next = next->getNextNode()) {
+        auto more = mlir::dyn_cast<contract::RevealOp>(next);
+        if (!more || more->hasAttr("pia.end"))
+          break;
+        names.push_back(more.getCallee());
+        skipReveals_.insert(next);
+      }
       if (blockReveals_.empty())
         blockReveals_.push_back(0);
-      ++blockReveals_.back();
+      for (llvm::StringRef n : names) {
+        revealed_.push_back(n);
+        ++blockReveals_.back();
+      }
       std::vector<Hidden> hidden = std::move(hiddenCalls_);
       hiddenCalls_.clear();
       for (Hidden &h : hidden) {
-        if (!reveals(name, h.callee.getSymName())) {
+        if (!llvm::any_of(names, [&](llvm::StringRef n) {
+              return reveals(n, h.callee.getSymName());
+            })) {
           hiddenCalls_.push_back(std::move(h));
           continue;
         }
@@ -5982,6 +6000,8 @@ class Encoder {
   // function kept out (for a later reveal), and the opaque functions a
   // query used without their definition, for the hint.
   llvm::SmallVector<llvm::StringRef> revealed_;
+  // The reveals of a `with f, g` met with its first one, and so done.
+  llvm::SmallPtrSet<Operation *, 4> skipReveals_;
   llvm::SmallVector<unsigned> blockReveals_;
   struct Hidden {
     mlir::func::FuncOp callee;

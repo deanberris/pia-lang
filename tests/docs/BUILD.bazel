@@ -106,6 +106,25 @@ py_test(
     main = "doc_examples_test.py",
 )
 
+# The library page (docs/library.md): its flat map example imports
+# Pia.Mem.Map, so the modules it names are data, which the page builds
+# interfaces from as `lib/...` (ADR 0092).
+py_test(
+    name = "library_docs_test",
+    size = "large",
+    srcs = ["doc_examples_test.py"],
+    args = ["$(rootpath //tools/piac)", "$(rootpath //docs:library.md)"],
+    data = [
+        "//docs:library.md",
+        "//lib/Pia/Core:Option.pia",
+        "//lib/Pia/Core:Order.pia",
+        "//lib/Pia/Mem:Alloc.pia",
+        "//lib/Pia/Mem:Map.pia",
+        "//tools/piac",
+    ],
+    main = "doc_examples_test.py",
+)
+
 # The JSON page (docs/json.md): its examples import the library, so the
 # library's sources are data, which the page builds interfaces from as
 # `lib/...` (ADR 0045).

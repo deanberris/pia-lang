@@ -9,7 +9,7 @@ Pia looks like OCaml, and every program is proved before it compiles. Most of th
 
 ## Before writing anything
 
-1. **Copy from a proved example.** `tests/verify/<feature>.pia` has a proved file for nearly every feature, such as `handlers.pia`, `defer.pia`, `concepts.pia`, `lambda_captures.pia`, `models.pia`, `vec_generic.pia` and `ffi.pia`. The `lib/Pia` modules show what a finished library module looks like. `CODEMAP.md` lists them all.
+1. **Copy from a proved example.** `tests/verify/<feature>.pia` has a proved file for nearly every feature, such as `handlers.pia`, `defer.pia`, `concepts.pia`, `lambda_captures.pia`, `models.pia`, `vec_generic.pia` and `ffi.pia`. The `lib/Pia` modules show what a finished library module looks like; `lib/Pia/Mem/Map.pia` shows a container whose model is stated with opaque spec functions (`has`, `subset`) and lemmas, so callers prove what it holds with no lemma of their own. `CODEMAP.md` lists them all.
 2. **Check that the feature exists.** [docs/status.md](../../docs/status.md) lists what compiles. `dyn`, `vec<T, k>` and refinement types are designed but not built yet, and piac says "not supported yet". Recursive `let rec` types are proved and compiled, and a `spread` runs on the GPU under `@place(gpu)`. [docs/features.md](../../docs/features.md) lists every built feature with its proved example. Porting from another language: `pia-porting` has the feature map.
 3. **Prove one function at a time.** Write it without contracts, run `piac --verify`, and let the failed goals tell you what is missing.
 
