@@ -183,7 +183,7 @@ let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
 
 A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. A loop keeps a running vector in a small array, as `tests/std/Inputs/simd_kernels.pia`'s dot product does: each step loads the `[f32; 4]` of partial sums, `fma`s it and stores it back, and LLVM keeps it in one register, because the verifier cannot yet carry a `simd` value round a loop. Each float op also bounds its lanes' error against real arithmetic, so a kernel's accuracy proof builds on them: a lane of `V.plus a b` is `V.rounded (to_real r) (to_real x + to_real y) (eps t) (tiny t)`, within `eps t * |e| + tiny t` of the exact sum, when it and its operands are finite, and a lane of `V.fma` is `V.fused`, the bound that one rounding and two both meet. These bounds are the same on every target. Integer lanes have the lane ops and arithmetic that wraps to the lane's width, as a machine vector's does: `V.wrap_plus`, `V.wrap_minus` and `V.wrap_times`, whose contracts name each lane as `V.wrapping_add`, `V.wrapping_sub` or `V.wrapping_mul` of the operands' lanes. Checked integer lane arithmetic, with an overflow goal a lane, comes later.
 
-The same holds for many vectors at once. [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is a tiled matrix multiply written by a metaprogram, whose 16 accumulators are one `[f32; 64]` that each step loads from and stores to at a constant offset: a 4 by 16 tile whose inner loop on arm64 is 16 `fmla.4s`, equal bit for bit to the chain of `fmaf` calls it spells out. The same metaprogram makes the `i32` tile from `wrap_plus` and `wrap_times`, 16 `mla.4s` a step, and that tile is proved equal to the naive triple loop: every cell of `c` is the wrapping sum of its row of `a` times its column of `b` ([design](design.md#tiled-matrix-multiply-as-a-metaprogram) has how the proof is kept cheap). It puts each `load`, `fma` and `store` in a small function of its own, which keeps `store`'s quantified postconditions out of each other's proofs.
+The same holds for many vectors at once. [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is a tiled matrix multiply written by a metaprogram, whose 16 accumulators are one `[f32; 64]` that each step loads from and stores to at a constant offset: a 4 by 16 tile whose inner loop on arm64 is 16 `fmla.4s`, equal bit for bit to the chain of `fmaf` calls it spells out, and proved to leave every cell finite and within a rounding bound of the exact sum. Its twin makes the `i32` tile from `wrap_plus` and `wrap_times`, 16 `mla.4s` a step, and that tile is proved equal to the naive triple loop: every cell of `c` is the wrapping sum of its row of `a` times its column of `b` ([design](design.md#tiled-matrix-multiply-as-a-metaprogram) has how the proof is kept cheap). It puts each `load`, `fma` and `store` in a small function of its own, which keeps `store`'s quantified postconditions out of each other's proofs.
 
 ```ocaml
 let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
@@ -851,6 +851,8 @@ let first_big (xs : [u8]) : usize
 = find_first xs big
 ```
 
+An interface can state a bound as it states an `ensures`, and an importer counts the call by it without the definition. A definition that states no contract takes the interface's; one that states its own bound proves it is no larger. A concept's requirement can promise one too, as `costs calls <= 0` on a cheap `less`, and each instance's `less` proves it. `Pia.Math.Log` has the logarithms such bounds are written in, so `Pia.Core.Algo.BinarySearch`'s `lower_bound` promises C++'s "at most log2(n) + 1 comparisons" as `costs less <= Pia.Math.Log.bits (len xs)`.
+
 ## Function values
 
 A nameless `let` is a function literal, a lambda: there is no `fun` keyword. A parameter with a function type, `(p : u8 -> bool)`, takes a lambda or the name of a top-level function. Each call compiles to its own copy of the function with the argument called directly, so a lambda costs what writing its body in the loop would ([ADR 0044](adr/0044-function-values-and-lambdas.md)).
@@ -1274,7 +1276,7 @@ let totals (a : borrowed inout mutable [u32]) (res : borrowed inout mutable [u64
   done
 ```
 
-`add_all`'s precondition is proved because `a.[i]`, after `exchange a`, is the same expression in every iteration, so the gathered array is `a` itself; without the `exchange` it is a failed goal. `Pia.Par.Sums` has the same exact sum, `total`, over its spec fold `sum_upto`, and [pull_spread.pia.md](pull_spread.pia.md) adds up what leaves the map inside its spread this way.
+`add_all`'s precondition is proved because `a.[i]`, after `exchange a`, is the same expression in every iteration, so the gathered array is `a` itself; without the `exchange` it is a failed goal. `Pia.Par.sum` has the same exact contract, over its spec fold `sum_upto`, and [pull_spread.pia.md](pull_spread.pia.md) adds up what leaves the map inside its spread this way.
 
 ## Metaprograms
 
@@ -1370,4 +1372,4 @@ let sediment_step (grid : borrowed in mutable tiled<cell, 256, 256, halo = 1>) :
   record_outflow grid (all_reduce add (map outflow_of grid))
 ```
 
-**More floats and SIMD vectors.** `f16`, `@finite` to prove no NaN or infinity appears, the other two ways to allow reassociation (a `fast f32` type and a tolerance in `ensures`, ADR 0012), and float kernels proved against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.
+**More floats.** `f16`, and `@finite` to prove no NaN or infinity appears. (The licensed `fast f32` type, the tolerance `a ~= e within b` and float kernels proved against real arithmetic, [ADR 0038](adr/0038-float-kernels-against-real-theories.md), are built: see [Floats](#floats).) **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.

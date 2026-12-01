@@ -25,7 +25,7 @@ The vocabulary types, concepts and algorithms that everything else is built from
 | [`Pia.Core.Digits`](../lib/Pia/Core/Digits.pia) | The facts about digit strings that formatting and parsing proofs need, as lemmas |
 | [`Pia.Fn`](../lib/Pia/Fn.pia) | Laws of function arguments, such as `strict_weak_order` and `sorted`, that a higher-order function states as preconditions ([ADR 0044](adr/0044-function-values-and-lambdas.md)) |
 | [`Pia.Simd`](../lib/Pia/Simd.pia) | `simd t k`, a vector of `k` lanes whose widths depend on the target (`supports t k`, `natural t`), and its ops `splat`, `lane`, `with_lane`, `load`, `store`, `plus`, `minus`, `times`, `over`, `fma`, `min`, `max` and `sum`, and on integer lanes `wrap_plus`, `wrap_minus` and `wrap_times`, each proved on its lanes, with each float lane's rounding error against real arithmetic (`rounded`, `fused`), and lowered to MLIR `vector` by a trusted `@lower` ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md)) |
-| [`Pia.Math.Log`](../lib/Pia/Math/Log.pia) | `bits`, `log2` and `clog2` over `usize`, the binary logarithms cost bounds are written with, and their laws as lemmas: halving takes a digit off, and `bits` is monotone ([ADR 0062](adr/0062-cost-bounds-in-contracts.md)) |
+| [`Pia.Math.Log`](../lib/Pia/Math/Log.pia) | `bits`, `log2` and `clog2` over `usize`, the binary logarithms cost bounds are written with, and their laws as lemmas: halving takes a digit off, and `bits` is monotone; `bits` is opaque, so a goal uses the lemmas ([ADR 0062](adr/0062-cost-bounds-in-contracts.md)) |
 | [`Pia.Math`](../lib/Pia/Math.pia) | `sqrt` on `f32` and `f64`, proved correctly rounded over its bits and compiled to the hardware instruction by `@lower` ([ADR 0078](adr/0078-pia-lib-ops-with-proved-substitutions.md)) |
 | [`Pia.Time`](../lib/Pia/Time.pia) | C++'s `<chrono>` durations, as types a metaprogram makes over a ratio |
 | [`Pia.Test.Gen`](../lib/Pia/Test/Gen.pia) | Tests generated from a function's contract: boundary values, pairwise rows, and a specification check and an oracle per case ([ADR 0056](adr/0056-tests-generated-from-contracts-and-theories.md), [meta](meta.md#tests-from-contracts)) |
@@ -38,10 +38,12 @@ The vocabulary types, concepts and algorithms that everything else is built from
 | [`Pia.Float.Exp`](../lib/Pia/Float/Exp.pia) | `exp` for `f32` on `x <= 0`, for softmax and SiLU, proved within 1e-7 relative of the real exp (Mathlib's `Real.exp`, through a theory modelled in Lean), and finite, in `[0, 1]` and at least 0.25 near 0; its interface exports the theory `RealExp`, modelled, and states the error against `RealExp.rexp`, so callers prove from it; within 5.95e-8 of libm's, measured ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 | [`Pia.Float.Trig`](../lib/Pia/Float/Trig.pia) | `sin` and `cos` for `f32` on `|x| <= 65536`, for RoPE, proved within 1e-7 of the real functions (Mathlib's `Real.sin` and `Real.cos`, through `RealTrig` modelled in Lean) and finite in `[-1, 1]`; its interface exports `RealTrig`, modelled, with bounds and the Pythagorean identity ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#proved-sin-and-cos)) |
 | [`Pia.Float.Nn`](../lib/Pia/Float/Nn.pia) | A transformer's activations: `softmax` with every output in `[0, 1]` and their sum within 5γₙ of 1, `sigmoid` in `[0, 1]`, `silu` no larger than its input, and `rmsnorm`'s outputs finite and bounded ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Scalar`](../lib/Pia/Scalar.pia) | The scalar theory tiles and layers are written over ([ADR 0091](adr/0091-models-as-pipelines-of-layers-over-tile-theories.md), step 1): `Fold`, a fold of steps `fold c a b lo hi` that a dot product, a matmul cell and a reduction share, stated by the axioms `fold_nil` and `fold_step`. Models for `i32` with wrapping (`wrap32`), `i8` products into `i32` (`widen8`) and `f32` (`float32`, the accumulator as its bits, so equal is the same float). `fold_split`, the k-split of a tiled matmul, is proved once over the theory, so it holds in every model; `step_error` bounds one `f32` step by its two roundings |
+| [`Pia.Wrap`](../lib/Pia/Wrap.pia) | The ring laws of `i32` wrapping arithmetic ([ADR 0091](adr/0091-models-as-pipelines-of-layers-over-tile-theories.md), step 1): `wadd`, `wmul` and `wneg` with `add_assoc`, `add_comm`, `add_zero`, `add_neg`, `mul_assoc`, `mul_comm`, `mul_one` and `distrib`, each proved in Lean against Mathlib ([ADR 0061](adr/0061-lean-proved-facts.md)), since Z3 cannot prove distributivity of wrapping arithmetic. Call a law where a proof reorders a sum, such as a tree reduction or split-k partial sums |
 | [`Pia.Linalg`](../lib/Pia/Linalg.pia) | Shape-generic linear algebra, proved once for every shape ([ADR 0090](adr/0090-shape-generic-linalg-through-theories-and-metaprograms.md), step 2): `matmul` of an `m x k` and a `k x n` row-major matrix of `i8` with `i32` sums, `plus` and `fill`, with the extents as arguments. Cell `(i, j)` of a product is `cell a b 0i32 i j k m k n`. The index `at2`, the element count `size` and `fits` are opaque, so a caller's goals never multiply symbolic extents; `size_of` turns the caller's own product into them |
 | [`Pia.Float.Matvec`](../lib/Pia/Float/Matvec.pia) | A matrix-vector product over a row-major `f32` matrix, each output proved finite and within `dot`'s bound of its row's exact dot product, as the opaque `row_ok` ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 | [`Pia.Float.MatvecGpu`](../lib/Pia/Float/MatvecGpu.pia) | `Pia.Float.Matvec`'s product on the GPU, one thread per output row, as a `result unit gpu_error` ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md), step 6). On `Ok` each output is proved finite and within `gamma n` of its row's magnitudes plus `1.01² n flush (bw + bx + 6)` of the exact dot product, the opaque `row_ok`: the bound is proved from the GPU's float model, which may read a subnormal as zero ([verifier](verifier.md#floats-as-reals)). On a target with no Metal it evaluates to `Err Gpu_unavailable`. Each thread sums its row in order through `madd`, one step as a function of three floats, so the row's 84 goals take 20 seconds. `matvec2` and `matvec3` fuse two or three products of one shape against the same vector into one dispatch, thread `r` computing row `r` of each, with `matvec`'s bound on every output. An importer gets the `gpu_error` type with the interface. `Pia.Float.Error` has the step lemmas, `dot_step_device` and `dot_mag_device`, and `flush`, the smallest normal `f32`. |
-| [`Pia.Float.Attention`](../lib/Pia/Float/Attention.pia) | Rotary position embeddings (`rope_freq`, `rope_vec`, `rope`), KV cache storage (`kv_store`), and grouped-query attention (`gqa_attention`) over a KV cache, proved finite and bounded independent of sequence length ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.Attention`](../lib/Pia/Float/Attention.pia) | Rotary position embeddings (`rope_freq`, `rope_vec`, `rope`, and `rope_t`, which computes each angle's cosine and sine once for every head), KV cache storage (`kv_store`, time-major, and `kv_store_t`, coordinate-major, which Pia.Llm uses for both caches so that scores and weighted sums run over contiguous memory), and grouped-query attention (`gqa_attention`) over a KV cache, proved finite and bounded independent of sequence length ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
 
 ### Algorithms
 
@@ -66,13 +68,62 @@ C++'s `<algorithm>` and `<numeric>` on slices. Each takes its comparison or oper
 
 ## Memory
 
-Allocators, boxes and vectors, with no garbage collector and every allocation fallible ([ADR 0026](adr/0026-memory-manager.md), [ADR 0041](adr/0041-allocator-semantics-as-a-theory.md), [ADR 0042](adr/0042-lifetimes-liveness-and-escape-analysis.md)).
+Allocators, boxes, vectors, maps and sets, with no garbage collector and every allocation fallible ([ADR 0026](adr/0026-memory-manager.md), [ADR 0041](adr/0041-allocator-semantics-as-a-theory.md), [ADR 0042](adr/0042-lifetimes-liveness-and-escape-analysis.md)).
 
 | Module | What it gives |
 | --- | --- |
 | [`Pia.Mem.Alloc`](../lib/Pia/Mem/Alloc.pia) | `oom`, the one way an allocation fails; the concept `Allocator a t r`, an allocator of `t`s lent from the region `r`; the bump allocator `bump t r`; and `heap`, the process's heap over malloc and free, which a box over a concept leases an object too large for its line from (`make Heap v`) |
 | [`Pia.Mem.Box`](../lib/Pia/Mem/Box.pia) | `box t r`, an owning box of one `t`, whose fullness is spec-only state, so a use after `release` is a failed goal; its type parameter is `@unsized`, so it may be a concept, and `box Shape` holds any type that meets `Shape` ([tour](tour.md#boxes-over-concepts), [ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)) |
 | [`Pia.Mem.Vec`](../lib/Pia/Mem/Vec.pia) | `vec t a r`, a growable vector that holds its allocator, C++'s `std::vector` with every growth fallible |
+| [`Pia.Mem.Map`](../lib/Pia/Mem/Map.pia) | Maps and sets ([ADR 0092](adr/0092-maps-and-sets.md)): the concepts `Map c k v` and `Set c k`, stated over a model, `holds m x`; `flat_map k v ka va r` and `flat_set k ka r`, C++'s `std::flat_map` and `std::flat_set`, sorted keys searched by binary search, each buffer from its own allocator; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, and `from_entries`, `from_keys` and `from_sorted` to build one from a slice. Every key stays across an insert and every other key across an erase, a failed allocation leaves the container as it was, and the kernels under them are proved once for every ordered key type. The B-tree `map` and the hash containers follow |
+
+A flat map holds its keys and its values in two buffers, each from an allocator of its element type, and every growth returns `result _ oom`. Its contracts are stated over its keys with `has`, so a caller proves what it holds with no lemma of its own: after three inserts and an erase, the keys that stayed are there and the erased one is not. A key is compared by equivalence under `Ord`, as `std::map` does.
+
+Its importer builds the interfaces it names first:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Order.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Option.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Alloc.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Map.pia
+```
+
+<!-- example: grows.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+
+let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let m : mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) = Pia.Mem.Map.with_capacity<u16, u8> km vm 1? in
+  let a = Pia.Mem.Map.insert m 20 2? in
+  assert a && Pia.Mem.Map.size m = 1;
+  let b = Pia.Mem.Map.insert m 10 1? in
+  assert b && Pia.Mem.Map.size m = 2;
+  let c = Pia.Mem.Map.insert m 30 3? in
+  assert c && Pia.Mem.Map.size m = 3;
+  assert Pia.Mem.Map.contains m 10 && Pia.Mem.Map.contains m 20 && Pia.Mem.Map.contains m 30;
+  assert Pia.Mem.Map.contains m 15 = false;
+  let d = Pia.Mem.Map.erase m 10 in
+  assert d && Pia.Mem.Map.size m = 2;
+  assert Pia.Mem.Map.contains m 10 = false && Pia.Mem.Map.contains m 20 && Pia.Mem.Map.contains m 30;
+  Ok ()
+```
+
+Code generic over any map takes `(c : type where Pia.Mem.Map.Map c k v)` and calls `insert`, `contains` and `erase` through the concept, so it runs on every container that meets it.
 
 ## Text and data formats
 
@@ -119,7 +170,7 @@ The codecs are proved total and safe on every input, and allocate nothing: the c
 | [`Pia.Sys.Fs`](../lib/Pia/Sys/Fs.pia) | Files over `Pia.Sys.Posix`, written once for both targets: a `@linear` `file` that must be closed exactly once, `open_read`, `create`, `read_some`, `write_all` and `close`, each failing with a decoded `errno` |
 | [`Pia.Sys.Gen.arm64_macos`](../lib/Pia/Sys/Gen/arm64_macos.pia) | The bindings for arm64 macOS, generated from the system headers by `tools/bindings/gen.py`, which CI checks are current |
 | [`Pia.Sys.Gen.x86_64_linux`](../lib/Pia/Sys/Gen/x86_64_linux.pia) | The same for x86_64 Linux |
-| [`Pia.Par`](../lib/Pia/Par.pia) | The collectives a `spread` body calls, each a proved `@collective` function over every iteration's argument: `sum`, `least`, `most`, `any`, `every` and the barrier `exchange`; the interface `Sums` adds `total`, the exact sum over the spec fold `sum_upto` ([ADR 0086](adr/0086-spread-collectives.md), [Collectives](tour.md#collectives)) |
+| [`Pia.Par`](../lib/Pia/Par.pia) | The collectives a `spread` body calls, each a proved `@collective` function over every iteration's argument: `sum`, `least`, `most`, `any`, `every` and the barrier `exchange`; `sum`'s contract is the exact sum, over the spec fold `sum_upto` ([ADR 0086](adr/0086-spread-collectives.md), [Collectives](tour.md#collectives)) |
 | [`Pia.Gpu`](../lib/Pia/Gpu.pia) | Devices, buffers and kernels on the GPU through a Metal host shim, which `--trust-report` lists as trusted ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)) |
 
 A spread marked `@place(gpu)` runs on the GPU without calling `Pia.Gpu` itself: [the GPU demo](placed.pia.md) shows one.

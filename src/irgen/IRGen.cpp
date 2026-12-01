@@ -2053,17 +2053,24 @@ class Gen {
 
   // Whether `name` is a function of this module that code calls, or a
   // requirement of a concept the function being made constrains its types
-  // by, whose calls a cost clause can count (ADR 0062, section 2).
+  // by, whose calls a cost clause can count (ADR 0062, section 2). In an
+  // instance, the requirement is the function `name` calls resolve to,
+  // which may be another module's, as Pia.Core.Order's `less` at i32.
   bool isCountedFunction(const std::string &name) {
     auto code = [&](const Node *item) {
-      return item && item->text == name && !hasFlag(*item, "spec") &&
-             !hasFlag(*item, "lemma");
+      return item && !hasFlag(*item, "spec") && !hasFlag(*item, "lemma");
     };
     for (const auto &[symbol, sig] : sigs_)
-      if (code(sig.item))
+      if (sig.item && sig.item->text == name && code(sig.item))
         return true;
     for (const sema::FuncSig &r : promisedSigs_)
-      if (code(r.item))
+      if (r.item && r.item->text == name && code(r.item))
+        return true;
+    auto made = sigs_.find(costSymbol_);
+    if (made == sigs_.end() || made->second.typeArgs.empty())
+      return false;
+    for (const sema::FuncSig *f : overloadSet(name))
+      if (code(f->item))
         return true;
     return false;
   }
@@ -2272,7 +2279,10 @@ class Gen {
         c->setAttr("pia.cost_caller", b_.getStringAttr(costSymbol_));
         costSites_[c] = n.loc;
       }
-      if (isEvent(sig, k.name))
+      // The proof that a function honours a requirement's bound calls it
+      // once, and that call is the requirement's, not an event of its own.
+      if (isEvent(sig, k.name) &&
+          !llvm::StringRef(costSymbol_).ends_with(".contract"))
         part = addCost(l, part, counterConst(l, 1));
       k.spent->value = addCost(l, k.spent->value, part);
     }
@@ -2447,11 +2457,16 @@ class Gen {
       }
       if (!reported.insert({caller, g, counter}).second)
         return;
+      // The proof of a requirement's bound names what states it.
+      std::string whose =
+          llvm::StringRef(caller).ends_with(".contract")
+              ? "the bound its interface or concept states on " + counter
+              : "the cost of '" + sourceName(caller) + "' on " + counter;
       diags_.error(costSites_[c.getOperation()],
                    "'" + sourceName(g) + "' has no bound on " + counter +
-                       ", so the cost of '" + sourceName(caller) + "' on " +
-                       counter + " cannot be proved; add 'costs " + counter +
-                       " <= ...' to '" + sourceName(g) + "', which " + why);
+                       ", so " + whose + " cannot be proved; add 'costs " +
+                       counter + " <= ...' to '" + sourceName(g) + "', which " +
+                       why);
     });
     costSites_.clear();
   }
@@ -7836,6 +7851,11 @@ class Gen {
         if (!via) return std::nullopt;
         objects[p.text] = {g->type, *via};
         counted[p.text] = "apply";
+        // A stand-in's `apply` is the parameter of the function proved
+        // over any argument: the body here cannot name it, and what it
+        // calls is that function's cost, not this one's.
+        if (standIns_.contains(g->type))
+          lambdaGiven.insert(p.text);
         symbols.push_back(tname);
         rest.push_back(args[i]);
         continue;
@@ -7854,6 +7874,7 @@ class Gen {
           if (!via) return std::nullopt;
           objects[p.text] = {c->type, *via};
           counted[p.text] = "apply";
+          lambdaGiven.insert(p.text);
           symbols.push_back("lambda@" + placeOf(a));
           if (effectful(*caps)) {
             if (!effectfulArrow(arrow))
@@ -7885,6 +7906,10 @@ class Gen {
       } else if (a.kind == NodeKind::Name && a.flags.empty() &&
                  !overloadSet(a.text).empty()) {
         symbol = functionArgument(a, arrow, what);
+        // A lambda passed on by the specialisation it was given to: only
+        // the parameter reaches it, as when it was given.
+        if (symbol && llvm::StringRef(*symbol).starts_with("lambda@"))
+          lambdaGiven.insert(p.text);
       } else if (a.kind == NodeKind::Name && a.flags.empty() &&
                  hofs_.count(a.text)) {
         return fail(a, "'" + a.text + "' is a higher-order function, and "
@@ -7949,6 +7974,10 @@ class Gen {
       // writes through it, which the proof does not cover, or a cost
       // clause counts a function the body may call besides through the
       // parameter, or that calls itself: the proof counts applications.
+      // A lambda, a closure or a stand-in is reached only through the
+      // parameter, since the body cannot name it, and it cannot call
+      // itself; a named function or another object's `apply` may do
+      // either.
       bool countsMore = false;
       if (hof.item->kids.size() > 2 &&
           hof.item->kids[2]->kind == NodeKind::Contracts)
@@ -8085,6 +8114,19 @@ class Gen {
                       const std::vector<sema::FuncSig *> &set,
                       const Node *targs, const std::vector<const Node *> &args,
                       Type expected) {
+    // A lemma's arguments are spec, `spent c` included, when every
+    // candidate is a lemma, as they are once one is chosen.
+    bool lemmas = llvm::all_of(set, [](const sema::FuncSig *s) {
+      return s->item && hasFlag(*s->item, "lemma");
+    });
+    struct Restore {
+      bool &flag, value;
+      ~Restore() { flag = value; }
+    } restoreGhost{ghost_, ghost_}, restoreSpent{spentOk_, spentOk_};
+    if (lemmas) {
+      ghost_ = true;
+      spentOk_ = true;
+    }
     std::vector<std::optional<TV>> early(args.size());
     // A function's name or a lambda where some candidate takes a borrowed
     // reference is matched by its parameter and result types, and made
@@ -8103,6 +8145,10 @@ class Gen {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
+    }
+    if (lemmas) {
+      ghost_ = restoreGhost.value;
+      spentOk_ = restoreSpent.value;
     }
     // A borrowed parameter's argument is made by genBorrowedArgument.
     auto unmade = [&](const sema::FuncSig &callee) {
@@ -9657,7 +9703,16 @@ class Gen {
                           const sema::FuncSig &found,
                           const std::map<std::string, Type> &scope,
                           const AdapterInfo *via) {
-    if (writesParam(*req.kids[0]->kids[1])) {
+    // A cost bound is honoured when a call of the function, under the
+    // requirement's precondition, spends within it: the call adds the
+    // function's own bound, so this is ADR 0062's refinement goal. Only
+    // code has a cost, so the proof is a function, not a lemma.
+    bool costs = req.kids.size() > 2 &&
+                 req.kids[2]->kind == NodeKind::Contracts &&
+                 llvm::any_of(req.kids[2]->kids, [](const NodePtr &c) {
+                   return c->kind == NodeKind::Costs;
+                 });
+    if (writesParam(*req.kids[0]->kids[1]) || costs) {
       queueContractCall(req, key, names, found, scope, via);
       return;
     }
@@ -10538,7 +10593,18 @@ class Gen {
         ensures |= c->kind == NodeKind::Ensures;
       if (!ensures || sigs_.count(axiom)) continue;
       size_t errors = diags_.count();
-      if (!queueRequirementAxiom(r, axiom, bound)) {
+      // The requirement's types name the concept's own parameters, `t` in
+      // `Ord (t : type)`, which an imported concept's syntax still spells:
+      // bind them to the concept's arguments beside the generic's (#714).
+      std::map<std::string, Type> scope = bound;
+      if (auto pa = promisedArgs_.find(theory); pa != promisedArgs_.end())
+        if (auto c = concepts_.find(pa->second.first); c != concepts_.end()) {
+          size_t i = 0;
+          for (const syntax::NodePtr &p : c->second->kids[0]->kids)
+            if (sema::isTypeParam(*p) && i < pa->second.second.size())
+              scope[p->text] = pa->second.second[i++];
+        }
+      if (!queueRequirementAxiom(r, axiom, scope)) {
         made.push_back(axiom);
         return dropProof(generic, made, errors);
       }

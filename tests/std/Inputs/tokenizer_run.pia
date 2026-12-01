@@ -11,7 +11,8 @@ import Pia.Llm.Tokenizer.Tokenizer as T
 interface Run @abi(c) = sig
   let tokenizer_load_checks : (s : [u8]) -> (ps : borrowed inout mutable [T.piece])
     -> (dst : borrowed inout mutable [u8]) -> i32
-  let tokenizer_case : (s : [u8]) -> (ps : borrowed inout mutable [T.piece]) -> (text : [u8]) -> (want : [u32])
+  let tokenizer_case : (s : [u8]) -> (ps : borrowed inout mutable [T.piece])
+    -> (table : borrowed inout mutable [u32]) -> (text : [u8]) -> (want : [u32])
     -> (toks : borrowed inout mutable [u32]) -> (at : borrowed inout mutable [usize])
     -> (dst : borrowed inout mutable [u8]) -> i32
 end
@@ -55,7 +56,7 @@ let tokenizer_load_checks (s : [u8]) (ps : borrowed inout mutable [T.piece])
             else 0)
 
 (* 0 when text encodes, with <s>, to want, and decodes back to text. *)
-let tokenizer_case (s : [u8]) (ps : borrowed inout mutable [T.piece]) (text : [u8]) (want : [u32])
+let tokenizer_case (s : [u8]) (ps : borrowed inout mutable [T.piece]) (table : borrowed inout mutable [u32]) (text : [u8]) (want : [u32])
     (toks : borrowed inout mutable [u32]) (at : borrowed inout mutable [usize])
     (dst : borrowed inout mutable [u8]) : i32
 = match T.load s ps 512 with
@@ -64,7 +65,8 @@ let tokenizer_case (s : [u8]) (ps : borrowed inout mutable [T.piece]) (text : [u
       if len text > 1'000'000 then 2
       else if len toks < len text + 3 || len at < len text + 4 || len dst < len text then 3
       else (
-        let n = T.encode s ps v text true false toks at in
+        T.index s ps v table;
+        let n = T.encode s ps v table text true false toks at in
         if n <> len want then 4
         else (
           let same : mutable bool = true in
@@ -73,7 +75,7 @@ let tokenizer_case (s : [u8]) (ps : borrowed inout mutable [T.piece]) (text : [u
           done;
           if same = false then 5
           else (
-            let m = T.round_trip s ps v text toks at dst in
+            let m = T.round_trip s ps v table text toks at dst in
             let back : mutable bool = m = len text in
             for k in 0 .. len text do
               if dst.[k] <> text.[k] then back <- false else ()

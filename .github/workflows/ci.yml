@@ -14,7 +14,8 @@
 # night on main whatever changed. Running the workflow by hand runs it too.
 # It gates on Linux, in the `bench` job's three shards, with one parallel
 # pass on pull requests and pushes (about 10 minutes a shard), and both
-# passes and their determinism check at night. At night `bench-macos` also
+# passes and their determinism check at night (a manual run, such as a
+# release, takes the one pass). At night `bench-macos` also
 # proves the corpus in three macOS shards, to check that arm64 costs the
 # same; pull requests do not, since macOS runners are slower and scarcer.
 #
@@ -37,6 +38,14 @@ on:
     # 16:00 UTC is 2 or 3 in the morning in Sydney.
     - cron: "0 16 * * *"
   workflow_dispatch:
+    inputs:
+      release:
+        description: >-
+          Cut this run as a release, for example 0.1.0 (ADR 0080, section 1):
+          MODULE.bazel must say that version and docs/releases/<version>.md
+          must exist. Empty for an ordinary run.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -448,6 +457,16 @@ jobs:
           cat bazel-bin/src/version/Stamp.inc
           grep -q '^#define PIA_PROVER_VERSION "[0-9][0-9.]*+[0-9]*\.[0-9a-f]*"$' bazel-bin/src/version/Stamp.inc
 
+      # Nothing GPL in what the released binaries are built from (ADR 0080,
+      # section 1): every external repository they are built from, in this
+      # configuration, must have a licence in tools/release/licences.json.
+      - name: Licence audit
+        if: steps.build.outcome == 'success'
+        run: |
+          env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel cquery --config=ci \
+            --notool_deps 'deps(//tools/piac + //tools/pia + //tools/pia-lsp)' --output=label \
+            | python3 tools/release/licence_audit.py
+
       - name: Package binaries
         if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
@@ -529,14 +548,15 @@ jobs:
   # job's piac. The rlimit cost of a query is the same on Linux as on the
   # iMac and on macOS, so this gates on the one baseline; wall times are
   # reported, not gated, since the baseline was recorded on another host.
-  # Pull requests and pushes prove each file once, in parallel; the nightly
-  # and manual runs prove it on one thread too, and check that both agree.
+  # Pull requests, pushes and manual runs prove each file once, in
+  # parallel, as the gate a release is cut on; the nightly run proves it on
+  # one thread too, and checks that both agree.
   bench:
     name: proof benchmark (Linux, shard ${{ matrix.shard }}/3)
     if: needs.changes.outputs.bench == 'true' && needs.linux.result == 'success'
     needs: [changes, linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -554,12 +574,13 @@ jobs:
         run: tar -xzf "${{ runner.temp }}/bench-piac.tar.gz" -C "${{ runner.temp }}"
 
       - name: Proof build-time benchmark
-        # A shard takes about 10 minutes in one pass and 25 in two. The gate
+        # A shard takes about 10 minutes in one pass and, as the corpus
+        # grows, up to an hour in two. The gate
         # is the solver cost, not the wall time, so the limit only stops a
         # hang.
-        timeout-minutes: 50
+        timeout-minutes: 90
         env:
-          PASSES: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'both' || 'parallel' }}
+          PASSES: ${{ github.event_name == 'schedule' && 'both' || 'parallel' }}
         run: >-
           python3 tools/bench/proof_bench.py
           --piac "${{ runner.temp }}/piac"
@@ -773,3 +794,65 @@ jobs:
             dist/pia-macos-arm64.tar.gz \
             dist/SHA256SUMS.txt \
             --clobber
+
+  # Cuts a release (ADR 0080, section 1) from a manual run with `release`
+  # set, once both platforms' tests, the licence audit and the proof
+  # benchmark pass on main: it checks that MODULE.bazel and the Linux piac
+  # say that version, then tags the commit v<release> and publishes
+  # both tarballs with docs/releases/<release>.md as the notes.
+  publish-release:
+    name: publish release
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.release != '' &&
+      github.ref == 'refs/heads/main' &&
+      needs.test.result == 'success' &&
+      needs.linux.result == 'success' &&
+      needs.bench-gate.result == 'success'
+    needs: [test, linux, bench-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: pia-linux-x86_64
+          path: dist
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: pia-macos-arm64
+          path: dist
+
+      - name: Check the version
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          grep -qx "module(name = \"pia\", version = \"$RELEASE\")" MODULE.bazel
+          test -f "docs/releases/$RELEASE.md"
+          mkdir -p linux && tar -xzf dist/pia-linux-x86_64.tar.gz -C linux
+          # A release's piac keeps its commit count, `0.1.0+900.<commit>`,
+          # so advisories order it among the builds on main (ADR 0073).
+          linux/piac --version | head -1 | grep -q "^piac $RELEASE+[0-9]*\.[0-9a-f]*$"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
+          gh release create "v$RELEASE" \
+            --target "${GITHUB_SHA}" \
+            --title "Pia $RELEASE" \
+            --notes-file "docs/releases/$RELEASE.md" \
+            dist/pia-linux-x86_64.tar.gz \
+            dist/pia-macos-arm64.tar.gz \
+            dist/SHA256SUMS.txt

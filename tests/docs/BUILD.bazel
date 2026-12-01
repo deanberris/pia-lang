@@ -106,6 +106,25 @@ py_test(
     main = "doc_examples_test.py",
 )
 
+# The library page (docs/library.md): its flat map example imports
+# Pia.Mem.Map, so the modules it names are data, which the page builds
+# interfaces from as `lib/...` (ADR 0092).
+py_test(
+    name = "library_docs_test",
+    size = "large",
+    srcs = ["doc_examples_test.py"],
+    args = ["$(rootpath //tools/piac)", "$(rootpath //docs:library.md)"],
+    data = [
+        "//docs:library.md",
+        "//lib/Pia/Core:Option.pia",
+        "//lib/Pia/Core:Order.pia",
+        "//lib/Pia/Mem:Alloc.pia",
+        "//lib/Pia/Mem:Map.pia",
+        "//tools/piac",
+    ],
+    main = "doc_examples_test.py",
+)
+
 # The JSON page (docs/json.md): its examples import the library, so the
 # library's sources are data, which the page builds interfaces from as
 # `lib/...` (ADR 0045).
@@ -124,6 +143,25 @@ py_test(
         "//lib/Pia/Text/Json:Shape.pia",
         "//lib/Pia/Text/Json:Spec.pia",
         "//lib/Pia/Text/Json:Write.pia",
+        "//tools/piac",
+    ],
+    main = "doc_examples_test.py",
+)
+
+# The model's walkthrough (docs/llm.pia.md, ADR 0067, E5): its examples
+# import the float kernels, so their sources are data, which the page builds
+# interfaces from as `lib/...`.
+py_test(
+    name = "llm_docs_test",
+    size = "large",
+    srcs = ["doc_examples_test.py"],
+    args = ["$(rootpath //tools/piac)", "$(rootpath //docs:llm.pia.md)"],
+    data = [
+        "//docs:llm.pia.md",
+        "//lib/Pia/Float:Error.pia",
+        "//lib/Pia/Float:Exp.pia",
+        "//lib/Pia/Float:Matvec.pia",
+        "//lib/Pia/Float:Nn.pia",
         "//tools/piac",
     ],
     main = "doc_examples_test.py",

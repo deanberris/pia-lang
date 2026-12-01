@@ -21,7 +21,9 @@
    `minus`, `times` and `over` is `rounded`: within `eps t * |e| + tiny t`
    of the exact result `e` when it and its operands are finite. A lane of
    `fma` is `fused`, a bound that one rounding (the lowering) and two (the
-   body) both meet. The bounds hold on every target, since IEEE rounds
+   body) both meet, and is finite when its operands are and the exact
+   product and sum are at most 1.0e38 in size, below every float type's
+   largest value. The bounds hold on every target, since IEEE rounds
    correctly everywhere and Pia keeps subnormals. `sum` adds the lanes in
    order, lane 0 first. Integer lanes have the lane ops (`splat`, `lane`, `with_lane`,
    `load`, `store`); their arithmetic, with Pia's overflow goals, comes
@@ -126,6 +128,7 @@ interface Vectors = sig
     ensures forall (j in 0 .. k). identical result.lanes.[j] (a.lanes.[j] / b.lanes.[j])
     ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && to_real b.lanes.[j] <> 0.0 && finite result.lanes.[j] ==> rounded (to_real result.lanes.[j]) (to_real a.lanes.[j] / to_real b.lanes.[j]) (eps t) (tiny t)
   let fma : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> (c : simd t k) -> simd t k
+    ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && rabs (to_real a.lanes.[j] * to_real b.lanes.[j]) <= 1.0e38 && rabs (to_real a.lanes.[j] * to_real b.lanes.[j] + to_real c.lanes.[j]) <= 1.0e38 ==> finite result.lanes.[j]
     ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && finite (a.lanes.[j] * b.lanes.[j]) && finite result.lanes.[j] ==> fused (to_real result.lanes.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (to_real c.lanes.[j]) (eps t) (tiny t)
   let min : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
   let max : (t : type where Float t) -> (a : simd t k) -> (b : simd t k) -> simd t k
@@ -337,12 +340,18 @@ let over (t : type where Float t) (a : simd t k) (b : simd t k) : simd t k
     product and then the sum, as strict IEEE code does, and the contract
     is the bound both meet (`fused`): one rounding, as the lowering does,
     or two, as the body does, so a lane is within it on every target and
-    with `--lower=off`. *)
+    with `--lower=off`. `fused` speaks of a finite result, so the contract
+    also says when a lane is finite: its operands are, and the exact
+    product and sum are at most 1.0e38 in size, which neither rounding can
+    carry past an `f32`'s largest value. A sum's proof gets each partial
+    sum's finiteness from that and not from an assumption. *)
 let fma (t : type where Float t) (a : simd t k) (b : simd t k) (c : simd t k) : simd t k
   @lower("$result = math.fma $a, $b, $c : $result.type")
+  ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && rabs (to_real a.lanes.[j] * to_real b.lanes.[j]) <= 1.0e38 && rabs (to_real a.lanes.[j] * to_real b.lanes.[j] + to_real c.lanes.[j]) <= 1.0e38 ==> finite result.lanes.[j]
   ensures forall (j in 0 .. k). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && finite (a.lanes.[j] * b.lanes.[j]) && finite result.lanes.[j] ==> fused (to_real result.lanes.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (to_real c.lanes.[j]) (eps t) (tiny t)
 = let l : mutable [t; k] = c.lanes in
   for i in 0 .. k
+    invariant forall (j in 0 .. i). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && rabs (to_real a.lanes.[j] * to_real b.lanes.[j]) <= 1.0e38 && rabs (to_real a.lanes.[j] * to_real b.lanes.[j] + to_real c.lanes.[j]) <= 1.0e38 ==> finite l.[j]
     invariant forall (j in 0 .. i). finite a.lanes.[j] && finite b.lanes.[j] && finite c.lanes.[j] && finite (a.lanes.[j] * b.lanes.[j]) && finite l.[j] ==> fused (to_real l.[j]) (to_real a.lanes.[j] * to_real b.lanes.[j]) (to_real c.lanes.[j]) (eps t) (tiny t)
   do l.[i] <- a.lanes.[i] * b.lanes.[i] + c.lanes.[i] done;
   { lanes = l }

@@ -15,8 +15,10 @@
    - f_case_k, the oracle: f's `ensures`, with the call in place of
      `result`. It is read as every contract is, over unbounded integers,
      so `result + 1 = d` on an `int{-3..1}` result does not overflow.
-     An `extern` has only the specification check, since its oracle can
-     only be decided by running it (ADR 0056, step 3).
+     An `extern`'s oracle can only be decided by running it, so it gets
+     f_run_k instead, a run case (ADR 0093): `piac --test` calls the
+     extern at the case's inputs and checks its ensures on the result at
+     run time. An ordinary `piac --verify` leaves run cases out.
 
    Each lemma takes f's parameters with their own types, and its
    `requires` pins them to the case's values, so a failed case prints
@@ -207,7 +209,20 @@ let meta one_case (f : syntax) (k : int) (row : list) : list =
                        requires $pre
                        ensures $(subst (conclusion f) "result" call)
                      = () ) in
-     if is_extern f then [spec] else [spec; oracle])
+     (* An extern's oracle is decided by running it (ADR 0093): `piac
+        --test` calls it at the row's inputs and checks its ensures, with
+        f_result bound to what it returned, at run time. Only a row whose
+        requires the constants decide is run, since the harness calls f
+        with no proof of its precondition. *)
+     let rn = concat (concat fname "_run_") k in
+     let ps2 = concat ps [param res ret] in
+     let run = `( let lemma $rn $ps2 : unit @case(run, $fname, $k)
+                    requires $pins
+                    ensures $(subst (conclusion f) "result" res)
+                  = () ) in
+     if is_extern f then
+       (if length known = 1 then [spec; run] else [spec])
+     else [spec; oracle])
 let meta cases (f : syntax) : list =
   let rows = combine (edges f) 64 in
   fold (let (acc) (k) => concat acc (one_case f (k + 1) (nth rows k))) [] (range (length rows))

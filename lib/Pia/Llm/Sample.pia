@@ -108,13 +108,17 @@ let next_f32 (r : borrowed inout mutable rng) : f32
   let x = f32 q / 16777216.0 in
   if x < 0.0 then 0.0 else if x >= 1.0 then 0.99999994 else x
 
+(* The best value is kept beside its index, as run.c's max_p is, so each
+   step compares against a register rather than reloading xs.[best]. *)
 let argmax (xs : [f32]) : usize
 = let best : mutable usize = 0 in
+  let bv : mutable f32 = xs.[0] in
   for i in 1..len xs
-    invariant best < i
+    invariant best < i && bv = xs.[best]
     invariant forall (k in 0..i). to_real xs.[k] <= to_real xs.[best]
   do
-    if xs.[i] > xs.[best] then best <- i else ()
+    let v = xs.[i] in
+    if v > bv then (best <- i; bv <- v) else ()
   done;
   best
 

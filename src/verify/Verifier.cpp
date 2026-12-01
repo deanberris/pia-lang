@@ -39,6 +39,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -84,6 +85,91 @@ constexpr llvm::StringLiteral kRecPrefix = "rec.";
 constexpr llvm::StringLiteral kInterpreted[] = {
     "+", "-", "*", "/", "<", "<=", ">", ">=", "to_real", "bv2int"};
 
+// Marks the declaration of a module's spec function in a query.
+constexpr llvm::StringLiteral kSpecFunAttr = "pia.spec_fun";
+
+// Every spec function of the module is declared for every query, but one
+// the query never applies is dropped before export. Z3's search depends on
+// what a query declares, so a function a library adds must not change the
+// cost of a proof that never uses it.
+void dropUnusedSpecFuns(mlir::Block &block) {
+  llvm::SmallVector<Operation *> dead;
+  for (Operation &op : block)
+    if (op.hasAttr(kSpecFunAttr) && op.use_empty())
+      dead.push_back(&op);
+  for (Operation *op : dead)
+    op->erase();
+}
+
+// The symbols of `text`, an SMT-LIB script: what lies between whitespace
+// and parentheses, with a `|quoted|` symbol taken whole.
+static void addSymbols(llvm::StringRef text, llvm::StringSet<> &out) {
+  size_t i = 0;
+  while (i < text.size()) {
+    char c = text[i];
+    if (c == '(' || c == ')' || llvm::isSpace(c)) {
+      ++i;
+      continue;
+    }
+    size_t start = i;
+    if (c == '|') {
+      size_t close = text.find('|', i + 1);
+      i = close == llvm::StringRef::npos ? text.size() : close + 1;
+    } else {
+      while (i < text.size() && text[i] != '(' && text[i] != ')' &&
+             !llvm::isSpace(text[i]))
+        ++i;
+    }
+    out.insert(text.slice(start, i));
+  }
+}
+
+// `script` without the declarations of Real-valued functions and constants
+// it never uses. The encoder declares every spec function of a module that
+// uses a theory, and the constants of facts a slice left out, and an unused
+// symbol of sort Real still makes Z3 treat a bit-vector goal as one over
+// reals: `real (c + 1) = real c + 1.0` on a usize cost 33.7M rlimit in
+// Pia.Float.Attention, which imports Pia.Float.Exp's theory, and 3k
+// without them.
+static std::string withoutUnusedSymbols(const std::string &script) {
+  static constexpr llvm::StringLiteral kDecls[] = {"(declare-fun ",
+                                                   "(declare-const "};
+  auto declPrefix = [](llvm::StringRef line) -> size_t {
+    for (llvm::StringRef d : kDecls)
+      if (line.starts_with(d))
+        return d.size();
+    return 0;
+  };
+  llvm::StringSet<> used;
+  llvm::SmallVector<llvm::StringRef> lines;
+  llvm::StringRef(script).split(lines, '\n');
+  for (llvm::StringRef line : lines)
+    if (!declPrefix(line))
+      addSymbols(line, used);
+  std::string out;
+  out.reserve(script.size());
+  for (size_t k = 0; k < lines.size(); ++k) {
+    llvm::StringRef line = lines[k];
+    if (size_t at = declPrefix(line)) {
+      llvm::StringRef rest = line.drop_front(at);
+      llvm::StringRef name = rest.starts_with("|")
+                                 ? rest.take_front(rest.find('|', 1) + 1)
+                                 : rest.take_until([](char c) {
+                                     return c == ' ' || c == '(' || c == ')';
+                                   });
+      // Only the Real ones: dropping an unused bit-vector or array
+      // declaration changes nothing they decide but Z3's search, which
+      // made Pia.Compress.Huffman 79% costlier.
+      if (!name.empty() && !used.count(name) && rest.contains(kRealSort))
+        continue;
+    }
+    out.append(line.begin(), line.end());
+    if (k + 1 < lines.size())
+      out.push_back('\n');
+  }
+  return out;
+}
+
 // The exported query with the declarations of interpreted functions and of
 // the Real sort removed, so that Z3 reads them as SMT-LIB's own.
 std::string interpretedSMTLIB(const std::string &smtlib) {
@@ -106,7 +192,7 @@ std::string interpretedSMTLIB(const std::string &smtlib) {
     if (drop) continue;
     out.append(line.begin(), line.end()).push_back('\n');
   }
-  return out;
+  return withoutUnusedSymbols(out);
 }
 
 APInt bound(const APInt &v, unsigned width) { return v.sextOrTrunc(width); }
@@ -1169,6 +1255,17 @@ class Encoder {
     return andOf(cmp(P::sle, bv(ty.getLo()), t), cmp(P::sle, t, bv(ty.getHi())));
   }
 
+  // A spec function's SMT name comes from its own symbol, `spec.M.f`, not
+  // the query's counter. Z3's search depends on the names in a query, so a
+  // counter would rename every later term whenever a module or an import
+  // gained a function, and change the cost of proofs that never use it.
+  std::string specSymbol(mlir::func::FuncOp f, size_t result) {
+    std::string name = "spec." + smtSymbol(f.getSymName());
+    if (result > 0)
+      name += "!" + std::to_string(result);
+    return name;
+  }
+
   Value declare(Type sort, const std::string &display, bool record = true) {
     std::string name = "pia_" + std::to_string(nextName_++);
     Value v = create<mlir::smt::DeclareFunOp>(sort, b_.getStringAttr(name));
@@ -1712,6 +1809,14 @@ class Encoder {
 
   Value term(Value v) { return env_.lookup(v); }
 
+  // Whether `with name` reveals the function `sym`: the function itself,
+  // or an instance of it, `name<k>` in a generic proof or `name<u32>` at a
+  // type, since `with` names the generic and a body calls its instances.
+  static bool reveals(llvm::StringRef name, llvm::StringRef sym) {
+    return sym == name || (sym.starts_with(name) && sym.size() > name.size() &&
+                           sym[name.size()] == '<');
+  }
+
   // Encodes the ops of `block` in order. Returns false once the target
   // goal has been reached. `yields` receives an scf.yield's operands.
   bool walkBlock(mlir::Block &block, llvm::SmallVectorImpl<Value> *yields) {
@@ -1763,14 +1868,32 @@ class Encoder {
         }
         return true;
       }
-      revealed_.push_back(name);
+      // `with f, g` reveals both before either unfolds, so that a call
+      // of g inside f's body, under a quantifier there, is unfolded too:
+      // only calls outside every quantifier wait for a later reveal.
+      if (skipReveals_.erase(op))
+        return true;
+      llvm::SmallVector<llvm::StringRef> names{name};
+      for (Operation *next = op->getNextNode(); next;
+           next = next->getNextNode()) {
+        auto more = mlir::dyn_cast<contract::RevealOp>(next);
+        if (!more || more->hasAttr("pia.end"))
+          break;
+        names.push_back(more.getCallee());
+        skipReveals_.insert(next);
+      }
       if (blockReveals_.empty())
         blockReveals_.push_back(0);
-      ++blockReveals_.back();
+      for (llvm::StringRef n : names) {
+        revealed_.push_back(n);
+        ++blockReveals_.back();
+      }
       std::vector<Hidden> hidden = std::move(hiddenCalls_);
       hiddenCalls_.clear();
       for (Hidden &h : hidden) {
-        if (h.callee.getSymName() != name) {
+        if (!llvm::any_of(names, [&](llvm::StringRef n) {
+              return reveals(n, h.callee.getSymName());
+            })) {
           hiddenCalls_.push_back(std::move(h));
           continue;
         }
@@ -2914,6 +3037,54 @@ class Encoder {
     return r;
   }
 
+  // The value of a float made from bits (`from_bits u`) whose fraction is
+  // zero: a power of two, by its exponent field, so that code which builds
+  // 2^k from its exponent can prove what it built (#650). One fact per
+  // normal exponent, each a constant; other floats from bits keep the
+  // uninterpreted value with floatToReal's range facts.
+  void powerOfTwoFacts(Value x, unsigned w) {
+    if (quantifierDepth_ != 0)
+      return;
+    unsigned p = floatPrecision(w);
+    unsigned eb = w - p;
+    auto bvT = [&](unsigned n) {
+      return mlir::smt::BitVectorType::get(ctx_, n);
+    };
+    auto bvC = [&](unsigned n, uint64_t v) {
+      return create<mlir::smt::BVConstantOp>(APInt(n, v));
+    };
+    Value rv = floatToReal(x, w);
+    Value frac = create<mlir::smt::ExtractOp>(bvT(p - 1), 0u, x);
+    Value expo = create<mlir::smt::ExtractOp>(bvT(eb), p - 1, x);
+    Value sign = create<mlir::smt::ExtractOp>(bvT(1), w - 1, x);
+    Value fracZero = eq(frac, bvC(p - 1, 0));
+    Value negative = eq(sign, bvC(1, 1));
+    Value zero = realConst("0");
+    // 2^(E - bias) for a normal exponent field E: start from 2^-bias and
+    // multiply by 2^(2^i) for each set bit i. Each step is a fresh real,
+    // a constant times the last one, so the facts stay linear, and there
+    // are eb of them rather than one per exponent.
+    Value maxExp = bvC(eb, (uint64_t(1) << eb) - 1);
+    Value normal = andOf(notOf(eq(expo, bvC(eb, 0))), notOf(eq(expo, maxExp)));
+    auto pow2 = [](unsigned k) {
+      return llvm::toString(APInt::getOneBitSet(k + 1, k), 10, false);
+    };
+    Value v = realConst("1/" + pow2(floatBias(w)));
+    for (unsigned i = 0; i < eb; ++i) {
+      Value bit = create<mlir::smt::ExtractOp>(bvT(1), i, expo);
+      std::string q = pow2(1u << i);
+      // Named pia_pow2_*, so canIntBlast can keep the goal off
+      // int-blasting.
+      Value next = create<mlir::smt::DeclareFunOp>(
+          realType(),
+          b_.getStringAttr("pia_pow2_" + std::to_string(nextName_++)));
+      define(eq(next, ite(eq(bit, bvC(1, 1)), realMul(realConst(q), v), v)));
+      v = next;
+    }
+    define(implies(andOf(fracZero, normal),
+                   eq(rv, ite(negative, realSub(zero, v), v))));
+  }
+
   // A correctly rounded result `r` of the exact real `e`, given `pre`,
   // which says the operands are finite: within the error bound when `r`
   // is finite, and finite when `|e|` is below the overflow threshold.
@@ -3029,6 +3200,10 @@ class Encoder {
   void floatFacts(Operation *op, llvm::ArrayRef<Value> in, Value r) {
     if (!floatReals_)
       return;
+    if (mlir::isa<FromBitsOp>(op)) {
+      powerOfTwoFacts(r, op->getResult(0).getType().getIntOrFloatBitWidth());
+      return;
+    }
     if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp,
                   mlir::arith::DivFOp>(op)) {
       unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
@@ -3686,9 +3861,14 @@ class Encoder {
                           ? std::pair{calleeArray(v), lengths_.lookup(v)}
                           : std::pair{Value(), Value()});
     };
+    // A statement `if` guards what its branches do; an `if` that yields a
+    // value is an expression, whose calls are terms on every path.
+    unsigned statement = ifOp.getNumResults() == 0 ? 1 : 0;
+    statementGuards_ += statement;
     pc_.push_back(c);
     bool ok = walkBlock(ifOp.getThenRegion().front(), &thenYields);
     pc_.pop_back();
+    statementGuards_ -= statement;
     if (!ok) return false;
     buffers(ifOp.getThenRegion(), thenBufs);
     auto thenArrays = arrays_;
@@ -3696,9 +3876,11 @@ class Encoder {
     arrays_ = before;
     innerLengths_ = innerBefore;
     if (!ifOp.getElseRegion().empty()) {
+      statementGuards_ += statement;
       pc_.push_back(notOf(c));
       ok = walkBlock(ifOp.getElseRegion().front(), &elseYields);
       pc_.pop_back();
+      statementGuards_ -= statement;
       if (!ok) return false;
       buffers(ifOp.getElseRegion(), elseBufs);
     }
@@ -4028,6 +4210,7 @@ class Encoder {
       iteration = andOf(iteration,
                         eq(bvBin("srem", bvBin("sub", i, lb), st), bv(0)));
     pc_.push_back(iteration);
+    ++statementGuards_;
     env_[forOp.getInductionVar()] = i;
     for (Value arg : forOp.getRegionIterArgs())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
@@ -4130,6 +4313,7 @@ class Encoder {
       }
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: `i` has passed `ub` by less than one step, or the
@@ -4219,6 +4403,7 @@ class Encoder {
     auto beforeArrays = arrays_;
     auto written = writtenBuffers(w);
     pc_.push_back(declare(boolType(), "", false));
+    ++statementGuards_;
     for (Value arg : before.getArguments())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
     havocBuffers(written);
@@ -4230,6 +4415,7 @@ class Encoder {
       llvm::SmallVector<Value> nows;
       for (auto m : measures) nows.push_back(term(m.getMeasure()));
       pc_.push_back(c);
+      ++statementGuards_;
       for (auto [k, arg] : llvm::enumerate(after.getArguments())) {
         Value v = k + 1 < passed.size() ? passed[k + 1] : Value();
         if (v)
@@ -4259,8 +4445,10 @@ class Encoder {
                   "it has no 'decreases' measure");
       }
       pc_.pop_back();
+      --statementGuards_;
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: the invariant holds and the condition is false, for
@@ -4510,8 +4698,18 @@ class Encoder {
         // A fixed array result is its fresh array (ADR 0088, section 5).
         if (mlir::isa<ArrayType>(call.getResult(k).getType()))
           r = arrays_.lookup(call.getResult(k));
-        if (app && r && app.getType() == r.getType())
-          assume(eq(r, app));
+        // Under `if`s that yield values only, on every path: the result is
+        // a fresh value only code on the call's path reads, and the
+        // application has its range everywhere. Guarded, a goal that adds
+        // up calls under `if`s would split cases over every guard before
+        // it saw that two such sums are the same terms. Under a statement
+        // `if` or a loop it stays guarded, as the branch's other facts are.
+        if (app && r && app.getType() == r.getType()) {
+          if (statementGuards_ == 0)
+            assertTerm(eq(r, app));
+          else
+            assume(eq(r, app));
+        }
       }
     } else if (hasBody && !call->hasAttr("pia.unsafe") &&
                isPureFunction(callee)) {
@@ -4838,7 +5036,8 @@ class Encoder {
         Type ft = domain.empty()
                       ? sort
                       : mlir::smt::SMTFuncType::get(ctx_, domain, sort);
-        funs.push_back(declare(ft, "", false));
+        funs.push_back(create<mlir::smt::DeclareFunOp>(
+            ft, b_.getStringAttr(specSymbol(callee, funs.size()))));
       }
       if (funs.empty())
         return false;
@@ -5048,7 +5247,9 @@ class Encoder {
           funs.push_back(create<mlir::smt::DeclareFunOp>(
               ft, b_.getStringAttr(smtSymbol(f.getSymName()))));
         else
-          funs.push_back(declare(ft, "", false));
+          funs.push_back(create<mlir::smt::DeclareFunOp>(
+              ft, b_.getStringAttr(specSymbol(f, funs.size()))));
+        funs.back().getDefiningOp()->setAttr(kSpecFunAttr, b_.getUnitAttr());
       }
       if (ok && !funs.empty()) specFuns_[f.getOperation()] = std::move(funs);
     }
@@ -5261,7 +5462,9 @@ class Encoder {
     // An @opaque function's definition is a fact only where a `reveal`
     // asks for it (ADR 0063). A call met before the reveal gets it then.
     if (callee->hasAttr("pia.opaque") &&
-        !llvm::is_contained(revealed_, callee.getSymName())) {
+        !llvm::any_of(revealed_, [&](llvm::StringRef r) {
+          return reveals(r, callee.getSymName());
+        })) {
       opaqueHidden_.insert(callee.getSymName().str());
       if (quantifierDepth_ == 0)
         hiddenCalls_.push_back({callee, k, args, app});
@@ -5767,6 +5970,9 @@ class Encoder {
   // result, the definitions being unfolded, and definitions made inside a
   // quantifier, which it takes as hypotheses.
   llvm::DenseMap<Operation *, llvm::SmallVector<Value>> specFuns_;
+  // How many of pc_'s guards come from something other than an `if` that
+  // yields a value: a statement `if`, a loop or an iteration.
+  unsigned statementGuards_ = 0;
   struct FirstPureCall {
     Demand args;
     llvm::SmallVector<Value> results;
@@ -5794,6 +6000,8 @@ class Encoder {
   // function kept out (for a later reveal), and the opaque functions a
   // query used without their definition, for the hint.
   llvm::SmallVector<llvm::StringRef> revealed_;
+  // The reveals of a `with f, g` met with its first one, and so done.
+  llvm::SmallPtrSet<Operation *, 4> skipReveals_;
   llvm::SmallVector<unsigned> blockReveals_;
   struct Hidden {
     mlir::func::FuncOp callee;
@@ -6081,6 +6289,7 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
@@ -6138,6 +6347,7 @@ Query buildTheoryQuery(mlir::ModuleOp module, mlir::func::FuncOp axiom,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
@@ -6540,6 +6750,14 @@ bool canIntBlast(const std::string &script) {
   // finish in two minutes under bit-blasting and is immediate int-blasted.
   // Quantified ones stay with the bit-blaster here too: int-blasting
   // tests/verify/spec_locals.pia's made it 14 times slower.
+  //
+  // A goal that uses the value of a power of two built by `from_bits`
+  // (the verifier's pia_pow2_ steps) is left to the bit-blaster: those
+  // facts read the exponent field bit by bit, int-blasting turns each bit
+  // into a division and a remainder, and it spent 33 s of its budget on
+  // Pia.Float.Exp's pow2neg, which the bit-blaster proves in 0.2 s (#650).
+  if (script.find("pia_pow2_") != std::string::npos)
+    return false;
   bool converts = script.find("(bv2int ") != std::string::npos;
   if (converts && (script.find(".to_real") != std::string::npos ||
                    script.find("Real") == std::string::npos))
@@ -6878,6 +7096,8 @@ void solve(const Job &job, const Options &options, Outcome &out,
   if (!answer->opaque.empty()) {
     // The source name: a symbol may carry its module or overload.
     std::string f = *answer->opaque.begin();
+    // `with` names the generic, not the instance a goal called.
+    f = f.substr(0, f.find('<'));
     out.hint =
         "'" + f + "' is opaque here; 'with " + f + "' may prove it (ADR 0063)";
   } else if (answer->truncated)

@@ -5,11 +5,13 @@
    exactly the equivalent elements.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Fn.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Math/Log.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Algo/BinarySearch.pia
 // RUN: piac --verify --iface-path=%t %s | FileCheck %s
 *)
 import Pia.Fn.Laws
 import Pia.Core.Order.Ops
+import Pia.Math.Log.Bits
 import Pia.Core.Algo.BinarySearch.BinarySearch as B
 
 let first_at_least (xs : [u8]) (v : u8) : usize
@@ -50,5 +52,5 @@ let range_ord (xs : [i32]) (v : i32) : usize
 (* Every goal is proved.
 // CHECK-NOT: failed
 // CHECK-DAG: 'Pia.Core.Algo.BinarySearch.lower_bound#line{{[0-9]+}}[lambda@binary_search_edges.pia:{{[0-9:]+}}]<u8>' is an instance of the generic proof of 'Pia.Core.Algo.BinarySearch.lower_bound#line{{[0-9]+}}#proof' [generic]
-// CHECK: 51 proved, 0 failed, 0 skipped
+// CHECK: 54 proved, 0 failed, 0 skipped
 *)

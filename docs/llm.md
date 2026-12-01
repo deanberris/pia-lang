@@ -162,11 +162,73 @@ the flag set, on a Mac:
 bazel test //examples/llm:llama_gpu_diff_test
 ```
 
+## Speed against llama2.c
+
+`tools/llm/bench_stories.sh` measures the `stories` command against
+llama2.c's `run.c`. It fetches `run.c` at a pinned commit and builds it with
+`-O3 -ffast-math`. Both programs run greedily from "Once upon a time" for
+256 steps. The script checks that they generate the same text, and reports
+each one's best and median tokens per second, and Pia's over run.c's. The
+runs alternate between the two programs, so a change in the machine's load
+falls on both. `stories260K` gets ten times as many runs and `stories15M`
+three times, since one run, about 10 ms and 0.3 s, cannot resolve a few
+percent:
+
+```sh
+examples/llm/fetch_stories.sh data --15m
+bazel build -c opt //examples/llm:stories
+tools/llm/bench_stories.sh bazel-bin/examples/llm/stories data --gpu
+```
+
+Both rates count the same span. run.c starts its clock after the first
+token, so it leaves out reading the checkpoint and the first forward pass.
+`stories` times a one-step run first, which loads and checks the weights,
+encodes the prompt and computes the first token, and reports the tokens
+after the first over the time after it. It prints the whole run's time as
+well, loading and checking the weights included.
+
+The flags are not equal. `-ffast-math` lets the C compiler reorder and fuse
+any float operation, and assume no value is a NaN or an infinity. Pia's
+kernels may only reassociate the sums and fuse the products that their `@fp`
+licences name, and every activation is still checked against its proved
+bound.
+
+On Dean's Apple M3 (macOS 27, `--runs 5`, commit `cce9ba00`, best with
+the median in brackets), the text matches, and Pia's CPU path is within 3%
+of `run.c` by rate and end to end, process start to exit:
+
+| Model | `run.c -O3 -ffast-math` | Pia, CPU | Pia/run.c |
+| --- | --- | --- | --- |
+| stories15M | 870 (857) tokens/s | 852 (841) tokens/s | 0.98 (0.98) |
+| stories260K | 19,615 (18,214) tokens/s | 25,526 (25,198) tokens/s | 1.30 (1.38) |
+
+| Model, end to end | `run.c` | Pia, CPU | run.c/Pia |
+| --- | --- | --- | --- |
+| stories15M | 267.7 (272.2) ms | 274.1 (279.0) ms | 0.98 (0.98) |
+| stories260K | 15.9 (16.2) ms | 14.3 (14.6) ms | 1.11 (1.11) |
+
+`run.c`'s best on stories260K is a run its millisecond clock rounded down,
+so the median is the ratio to read. At stories15M's size the
+matrix-vector products are 93% of a token, and Pia's inner loop is the same
+as clang's. At stories260K's, attention, softmax and RoPE matter as much as
+the products, and Pia's kernels for them do less work than `run.c`'s.
+The script also times each whole run, process start to exit, and the
+gate holds for that too. [Matching llama2.c's speed](llm-speed.md#end-to-end)
+has those numbers. [Matching llama2.c's speed](llm-speed.md) also has how this
+was measured, each change from 0.53 and 0.71 to here, and where the
+differences come from.
+
+On the GPU path (`-g 1`), stories15M ran at 109 tokens/s and stories260K
+at 191 in an earlier round.
+
+The GPU path is slower than the CPU at both sizes. Each matrix-vector
+product is a dispatch, and a dispatch's round trip, about a third of a
+millisecond, costs more than the product. Keeping a whole token on the GPU
+is 0.2.0 work.
+
 ## What comes next
 
-These are the rest of release 0.1.0, and none of them is built yet:
-
-- **A CPU benchmark.** Tokens per second against llama2.c's `run.c` on the
-  same machine, with the vectorised kernels.
-- **A literate walkthrough** of the port, beside llama2.c's code, with the
-  proof report and the trust report.
+The [walkthrough](llm.pia.md) goes through the port beside
+llama2.c's code, with the proof report and the trust report. The rest of
+the GPU work, a whole token kept on the GPU and `linalg` lowered through
+SPIR-V, is in 0.2.0 ([roadmap](roadmap.md)).

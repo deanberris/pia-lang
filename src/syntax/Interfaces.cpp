@@ -229,13 +229,25 @@ void qualify(Node &root, const std::string &module,
       }
       params = &scopes.emplace_back(std::move(innerParams));
       typeParams = &scopes.emplace_back(std::move(innerTypes));
+    } else if (n.kind == N::Sig) {
+      // A concept's contracts name its own requirements, not the module's
+      // items of the same name: `valid m` in Map's `insert` is Map's
+      // `valid`, which each instance meets, not Pia.Mem.Map.valid.
+      std::set<std::string> inner = *params;
+      for (const NodePtr &k : n.kids)
+        if (k->kind == N::SigVal)
+          inner.insert(k->text);
+      params = &scopes.emplace_back(std::move(inner));
     } else {
       if (n.kind == N::Name && n.flags.empty() && members.count(n.text) &&
           !params->count(n.text))
         n.text = module + "." + n.text;
+      // An exported theory's sort, `T.s`, is the module's too, as
+      // `M.T.s` (ADR 0088), as its functions are in contracts.
+      std::string head = n.text.substr(0, n.text.find('.'));
       if ((n.kind == N::TypeName || n.kind == N::TypeInst ||
            n.kind == N::SigInclude) &&
-          members.count(n.text) && !typeParams->count(n.text))
+          members.count(head) && !typeParams->count(head))
         n.text = module + "." + n.text;
     }
     for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)

@@ -1,0 +1,25 @@
+(* An importer counts an imported function's cost by the bound its
+   interface states (ADR 0062, step 3), as it uses its ensures: the
+   definition is not needed.
+// RUN: piac --emit=interface -o %t %S/Inputs/cost_find.pia
+// RUN: FileCheck --check-prefix=PIAI %s < %t/Cost.Find.Find.piai
+// RUN: not piac --verify --iface-path=%t %s | FileCheck %s
+*)
+import Cost.Find.Find as F
+
+(* One search costs what Find promises. *)
+let has (xs : [u32]) (v : u32) : bool
+  costs iterations <= len xs
+= F.find xs v < len xs
+
+(* Wrong: two searches cost twice that. *)
+let both (xs : [u32]) (a : u32) (b : u32) : bool
+  costs iterations <= len xs
+= F.find xs a < len xs && F.find xs b < len xs
+
+(*
+// PIAI: costs iterations <= len xs
+// CHECK-DAG: cost_import.pia:12:3: proved: the cost on iterations is within its bound
+// CHECK-DAG: cost_import.pia:17:3: failed: the cost on iterations is within its bound
+// CHECK: 1 proved, 1 failed, 0 skipped
+*)

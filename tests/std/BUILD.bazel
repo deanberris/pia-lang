@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
 load("//tools/piac:pia.bzl", "pia_binary", "pia_library")
@@ -62,6 +62,7 @@ filegroup(
         "//lib/Pia/Llm:tokenizer",
         "//lib/Pia/Mem:alloc",
         "//lib/Pia/Mem:box",
+        "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:vec",
         "//lib/Pia/Sys:fs",
         "//lib/Pia/Text/Json:dom",
@@ -74,6 +75,8 @@ filegroup(
         "//lib/Pia:linalg",
         "//lib/Pia:math",
         "//lib/Pia:par",
+        "//lib/Pia:scalar",
+        "//lib/Pia:wrap",
         "//lib/Pia/Math:log",
     ],
     output_group = "report",
@@ -134,6 +137,8 @@ lit_tests(
         "//lib/Pia/Core/Algo:SetUnion.pia",
         "//lib/Pia:Fn.pia",
         "//lib/Pia:Linalg.pia",
+        "//lib/Pia:Scalar.pia",
+        "//lib/Pia:Wrap.pia",
         "//lib/Pia:Math.pia",
         "//lib/Pia:Simd.pia",
         "//lib/Pia/Math:Log.pia",
@@ -157,6 +162,7 @@ lit_tests(
         "//lib/Pia/Llm:Tokenizer.pia",
         "//lib/Pia/Mem:Alloc.pia",
         "//lib/Pia/Mem:Box.pia",
+        "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Vec.pia",
         "//lib/Pia/Sys:Fs.pia",
         "//lib/Pia/Sys/Gen:arm64_macos.pia",
@@ -500,6 +506,7 @@ pia_binary(
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
         "//lib/Pia/Core/Algo:binary_search",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -585,6 +592,7 @@ pia_binary(
         "//lib/Pia/Core/Algo:set",
         "//lib/Pia/Core/Algo:set_symmetric",
         "//lib/Pia/Core/Algo:set_union",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -893,6 +901,26 @@ sh_test(
     srcs = ["mem_run_test.sh"],
     args = ["$(rootpath :mem_run)"],
     data = [":mem_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "map_run",
+    src = "Inputs/map_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:map",
+    ],
+)
+
+sh_test(
+    name = "map_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :map_run)"],
+    data = [":map_run"],
     target_compatible_with = PIA_TARGETS,
 )
 
@@ -1253,4 +1281,37 @@ cc_test(
     ],
     linkopts = ["-lm"],
     target_compatible_with = PIA_TARGETS,
+)
+
+# Run cases (ADR 0093): piac --test writes the C harness for
+# test_gen_run.pia's externs, which is linked with their C definitions and
+# run. The pia_test rule (#689) will make this one target.
+genrule(
+    name = "test_gen_run_harness",
+    srcs = [
+        "test_gen_run.pia",
+        "//lib/Pia/Test:Gen.pia",
+    ],
+    outs = ["test_gen_run_harness.c"],
+    cmd = "mkdir -p $(@D)/test_gen_run_iface && " +
+          "$(location //tools/piac) --emit=interface -o $(@D)/test_gen_run_iface " +
+          "$(location //lib/Pia/Test:Gen.pia) && " +
+          "$(location //tools/piac) --test --harness=$@ " +
+          "--iface-path=$(@D)/test_gen_run_iface $(location test_gen_run.pia)",
+    tools = ["//tools/piac"],
+)
+
+cc_binary(
+    name = "test_gen_run_cases",
+    srcs = [
+        "Inputs/test_gen_run.c",
+        ":test_gen_run_harness",
+    ],
+)
+
+sh_test(
+    name = "test_gen_run_cases_test",
+    srcs = ["test_gen_run_cases_test.sh"],
+    args = ["$(rootpath :test_gen_run_cases)"],
+    data = [":test_gen_run_cases"],
 )

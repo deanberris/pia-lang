@@ -14,6 +14,8 @@ int32_t pia_rope(float *q, uint64_t q_len, float *k, uint64_t k_len,
                  uint64_t pos, uint64_t head_size);
 int32_t pia_kv_store(float *cache, uint64_t cache_len, const float *vec,
                      uint64_t vec_len, uint64_t pos, uint64_t seq_len);
+int32_t pia_kv_store_t(float *cache, uint64_t cache_len, const float *vec,
+                       uint64_t vec_len, uint64_t pos, uint64_t seq_len);
 int32_t pia_gqa_attention(float *dst, uint64_t dst_len, float *scores,
                           uint64_t scores_len, float *probs, uint64_t probs_len,
                           float *exp_buf, uint64_t exp_len, const float *q,
@@ -161,10 +163,12 @@ static int test_geometry(const char *name, int n_heads, int n_kv_heads,
       }
     }
 
-    if (pia_kv_store(kcache_pia, (uint64_t)cache_len, k_pia, (uint64_t)kv_dim,
-                     (uint64_t)pos, (uint64_t)seq_len) != 0 ||
-        pia_kv_store(vcache_pia, (uint64_t)cache_len, v_vec, (uint64_t)kv_dim,
-                     (uint64_t)pos, (uint64_t)seq_len) != 0) {
+    // Both caches are coordinate-major (kv_store_t).
+    if (pia_kv_store_t(kcache_pia, (uint64_t)cache_len, k_pia,
+                       (uint64_t)kv_dim, (uint64_t)pos,
+                       (uint64_t)seq_len) != 0 ||
+        pia_kv_store_t(vcache_pia, (uint64_t)cache_len, v_vec, (uint64_t)kv_dim,
+                       (uint64_t)pos, (uint64_t)seq_len) != 0) {
       printf("%s pos=%d: pia_kv_store returned error\n", name, pos);
       fails++;
     }

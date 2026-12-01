@@ -1,0 +1,56 @@
+(* `with f` reveals an opaque spec function that is generic, in a generic
+   proof and at each instance (ADR 0063, ADR 0043). The body calls `nb<k>`
+   or `nb<u32>`, and `with nb` names the generic, so a reveal covers its
+   instances. Opaque neighbour facts are how a sorted run's order is
+   stated without matching loops: a quantifier over `nb b j` never
+   chases `b.[j + 1]` to `b.[j + 2]` and on.
+// RUN: not piac --verify --no-lint %s | FileCheck %s
+*)
+
+let meta Less (t : type) : concept = sig
+  let less : (a : t) -> (b : t) -> bool
+end
+
+let less (x : u32) (y : u32) : bool
+  ensures result <==> x < y
+= x < y
+
+(* b.[j] is less than the key after it. *)
+let spec nb (k : type where Less k) (b : [k]) (j : usize) : bool @opaque
+  requires j + 1 < len b
+= less b.[j] b.[j + 1]
+
+(* Revealed in an expression: the definition holds at that call. *)
+let first_pair (k : type where Less k) (b : [k]) : bool
+  requires len b >= 2 && nb b 0
+  ensures result
+= with nb in less b.[0] b.[1]
+
+(* Revealed in the whole body. *)
+let lemma pair (k : type where Less k) (b : [k]) (j : usize) : unit
+  requires j + 1 < len b && nb b j
+  ensures less b.[j] b.[j + 1]
+  with nb
+= ()
+
+(* Wrong: without a reveal, nb says nothing about the keys. *)
+let hidden (k : type where Less k) (b : [k]) : bool
+  requires len b >= 2 && nb b 0
+  ensures result
+= less b.[0] b.[1]
+
+let use (b : [u32]) : bool
+  requires len b = 2 && b.[0] = 1 && b.[1] = 2
+= (with nb in assert (nb b 0));
+  first_pair b
+
+(* Expected report, in order.
+// CHECK: opaque_generic.pia:26:3: proved: the postcondition holds [generic]
+// CHECK: opaque_generic.pia:32:3: proved: the postcondition holds [generic]
+// CHECK: opaque_generic.pia:39:3: failed: the postcondition holds [generic]
+// CHECK-NEXT: counterexample: len b = {{[0-9]+}}
+// CHECK-NEXT: hint: 'nb' is opaque here; 'with nb' may prove it (ADR 0063)
+// CHECK: opaque_generic.pia:44:15: proved: the assertion holds [smt]
+// CHECK: opaque_generic.pia:24:1: proved: 'first_pair<u32>' is an instance of the generic proof of 'first_pair' [generic]
+// CHECK: 21 proved, 1 failed, 0 skipped
+*)

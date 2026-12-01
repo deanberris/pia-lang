@@ -360,8 +360,9 @@ theory_member: LET SORT IDENT (EQ type)?                      -> sort_decl
 model_item: LET MODEL IDENT COLON IDENT EQ STRUCT model_member* END
 model_member: LET SORT IDENT EQ type                          -> model_sort
             | let_item
-// `@trusted` on a line of its own marks the file (ADR 0036).
-file_attr: ATTR
+// `@trusted` on a line of its own marks the file (ADR 0036). `@test item`
+// keeps the item only in test mode (ADR 0093).
+file_attr: ATTR item?
 
 // `let adapter name : C t = struct ... end` (ADR 0034).
 adapter_item: LET ADAPTER IDENT COLON type EQ STRUCT struct_body END
