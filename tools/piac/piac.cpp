@@ -81,6 +81,8 @@
 //                                   count is N or more (default 10% of the
 //                                   rlimit); 0 turns the warning off
 //   piac --target=<triple> --cpu=<name> -O<n>   code generation options
+//   piac -g ...                     DWARF debug info: a line for each
+//                                   instruction (#658, docs/codegen.md)
 //   piac --version                  print piac's version, the Pia ABI
 //                                   version and the solver's (ADR 0073)
 //   piac migrate [--from=V] [--check] file...
@@ -191,9 +193,9 @@ int usage() {
          "       piac --emit=lean [-o <Statements.lean>] <file.pia>\n"
          "       piac --emit=spirv -o <out.spv> <file.mlir>\n"
          "       piac --link [--emit=asm] -o <out.o> [--target=<triple>] "
-         "[--cpu=<name>] [-O<n>] <module.bc>...\n"
+         "[--cpu=<name>] [-O<n>] [-g] <module.bc>...\n"
          "       piac --emit=(obj|asm|llvm|core|msl) [-o <out>] "
-         "[--target=<triple>] [--cpu=<name>] [-O<n>] [--lower=on|off]\n"
+         "[--target=<triple>] [--cpu=<name>] [-O<n>] [-g] [--lower=on|off]\n"
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
          "[--report=<file>] [--bitcode=<out.bc>] <file.pia>\n"
          "       Every mode but --emit=interface takes "
@@ -1107,7 +1109,8 @@ int compile(mlir::ModuleOp module, const std::string &mode,
             pia::irgen::targetModelValue(options.triple, "vector_bits"))
       vectorBits = unsigned(*bits);
   if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
-                                             options.optLevel, vectorBits)))
+                                             options.optLevel, vectorBits,
+                                             options.debugInfo)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;
@@ -1423,7 +1426,8 @@ int linkMain(int argc, char **argv) {
   bool assembly = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-    if (arg == "--link")
+    // Each module's bitcode carries its own debug info from `piac -g`.
+    if (arg == "--link" || arg == "-g")
       continue;
     if (arg == "-o" && i + 1 < argc)
       output = argv[++i];
@@ -1575,6 +1579,8 @@ int main(int argc, char **argv) {
     } else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
                arg[2] <= '3')
       cg.optLevel = arg[2] - '0';
+    else if (arg == "-g")
+      cg.debugInfo = true;
 #endif
     else if (arg.rfind("--allow-unproved=", 0) == 0) {
       if (arg.size() == 17) return usage();

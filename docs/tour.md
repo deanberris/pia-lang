@@ -315,6 +315,8 @@ let fold_halves (xs : inout mutable [u8]) : unit
 = add_into xs.[0 .. 4] xs.[4 .. 8]
 ```
 
+A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`).
+
 ## Records
 
 Types are values in Pia, so a record type is bound with `let` like anything else. Records are values too: they can be built, passed, returned and copied.
