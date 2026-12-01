@@ -21,6 +21,7 @@ cc_binary(
     deps = [
         "//src/cert",
         "//src/codegen",
+        "//src/comptime",
         "//src/dialect",
         "//src/gpu",
         "//src/irgen",

@@ -70,15 +70,15 @@ Each expansion has a fuel budget of a million steps. Running out is an error.
 `piac --meta-stats` prints what each metaprogram spent during expansion to stderr ([ADR 0097](adr/0097-metaprograms-call-proved-library-code.md), section 7), first a line of totals and then a line per metaprogram, the one with the most steps first:
 
 ```
-meta-stats: metaprograms=3 runs=4 steps=135 max_run_steps=90 interp_ms=0.125 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
-meta-stats-meta: count runs=1 calls=12 steps=114 max_run_steps=44 ms=0.093 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
-meta-stats-meta: twice runs=1 calls=1 steps=7 max_run_steps=89 ms=0.048 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
-meta-stats-meta: konst runs=2 calls=2 steps=2 max_run_steps=90 ms=0.026 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats: metaprograms=3 runs=4 steps=135 max_run_steps=90 interp_ms=0.143 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000 compiled_functions=0 cached=0
+meta-stats-meta: count runs=1 calls=12 steps=114 max_run_steps=44 ms=0.103 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: twice runs=1 calls=1 steps=7 max_run_steps=89 ms=0.051 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: konst runs=2 calls=2 steps=2 max_run_steps=90 ms=0.032 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
 ```
 
 That is `tests/meta/meta_stats.pia`, where `count` recurses, `twice` calls it twice and `konst` makes an item of the result.
 
-`runs` counts the expansions a metaprogram started (a derive, a top-level call, a theory builder, a lowering or a tactic), and `calls` every time it was applied, from an expansion or from another metaprogram. `steps` are those of its own body, not of the metaprograms it called, and `max_run_steps` is the most steps its expansion had taken when one of its runs ended, every metaprogram and argument in it included: how close it came to the budget of a million. A metaprogram only ever called by others shows 0 there. `ms` is the time from entering it to leaving it, counted once however deeply it recurses. The totals line's `interp_ms` is the time of all runs. A step takes about half a microsecond, so a run that uses the whole budget takes about half a second. Lists are the only collection, so membership is a linear `fold`: removing duplicates from `range 600` that way takes 908,115 steps, most of the budget. The `compiled_` and `compile_` fields count the calls a metaprogram makes of proved library code, which ADR 0097's later steps add. The lines are printed even when expansion fails, so a metaprogram that ran out of steps shows `max_run_steps=1000001`. `tests/meta/meta_stats.pia` checks the counts.
+`runs` counts the expansions a metaprogram started (a derive, a top-level call, a theory builder, a lowering or a tactic), and `calls` every time it was applied, from an expansion or from another metaprogram. `steps` are those of its own body, not of the metaprograms it called, and `max_run_steps` is the most steps its expansion had taken when one of its runs ended, every metaprogram and argument in it included: how close it came to the budget of a million. A metaprogram only ever called by others shows 0 there. `ms` is the time from entering it to leaving it, counted once however deeply it recurses. The totals line's `interp_ms` is the time of all runs. A step takes about half a microsecond, so a run that uses the whole budget takes about half a second. Lists are the only collection, so membership is a linear `fold`: removing duplicates from `range 600` that way takes 908,115 steps, most of the budget. The `compiled_` and `compile_` fields count the calls a metaprogram makes of proved functions ([Compile-time calls](#compile-time-calls)), and the totals line's `compiled_functions` and `cached` the functions compiled for them and how many of those the compiled-code cache had. The lines are printed even when expansion fails, so a metaprogram that ran out of steps shows `max_run_steps=1000001`. `tests/meta/meta_stats.pia` checks the counts.
 
 ## Type-level metaprograms
 
@@ -483,6 +483,35 @@ An item that is a call of a metaprogram, such as `make_byte ()` in column 1, run
 
 A module exports a metaprogram by listing it in an interface with its result type, as `let meta define : item` ([ADR 0039](adr/0039-module-and-interface-syntax.md)). The interface artifact carries its definition, and an importer runs it by its qualified name, as `R.define "milli" (R.si "milli")`. The names its quotes use are the defining module's: an importer's own `ratio` does not capture `Pia.Core.Ratio.ratio`. The module must define every metaprogram its interfaces list (tests/modules/metaprograms.pia). An exported metaprogram names another module's items in full, as `Pia.Core.Ratio.num` in `Pia.Time`: an alias is the defining module's own, and its importers need not share it. They do import that module's interface. `Pia.Core.Ratio` is built this way.
 
+## Compile-time calls
+
+A metaprogram may call an ordinary function of the program, a `let` with parameters that is not `let meta` ([ADR 0097](adr/0097-metaprograms-call-proved-library-code.md)). The name of such a function is its item, as syntax, as it always was for a generator that reads `params f`; applied to arguments, it runs compiled. The first call of a function takes the items it reaches from the program as the pass sees it, without the top-level calls, expands and generates them on their own, proves every goal, and compiles them for the host into an ORC JIT engine, the engine the REPL runs cells in (`src/comptime/Jit.cpp`). Later calls in the same expansion reuse it. `src/comptime/Comptime.cpp` is the host; the interpreter only sees `ComptimeHost`, so the meta engine keeps no LLVM dependency.
+
+The function is refused, with the reason, unless:
+
+- everything it reaches has a body to compile: no `extern`, and of imported code only what its interface shows the body of, such as `Pia.Mem.Vec`'s generic functions. An imported function its interface shows only the signature of would be linked from the library's objects, which is not built yet;
+- nothing it reaches uses `assume`, and every goal of what it reaches proves. A lowering is never used: the proved Pia body runs, as with `--lower=off`;
+- its parameters and result cross, as the C entry point takes them ([codegen.md](codegen.md)):
+
+| Pia | From a metaprogram | Back |
+| --- | --- | --- |
+| an integer, `bool` | an integer, a bool | the same |
+| `[t]`, `[t; n]` of integers or `bool` | a list, or a string as its bytes | not yet |
+| a record of those | a list of its fields, in order | a list of its fields |
+| `borrowed mutable [t]`, `inout mutable [t]` | `arena` only | |
+
+A mutable slice is memory the function may write, so a metaprogram passes `arena`: memory mapped fresh for that call and unmapped after it, `--meta-memory` MiB (default 256) long, so `len` is that size over the element's. The pages are reserved, not committed, so only what the call touches costs memory. That is what lets library code that allocates run, `Pia.Mem`'s bump allocator over the arena and the `vec`s it lends. A variant, `option` or `result`, does not cross yet.
+
+At each call, before anything runs:
+
+1. Each argument must lie in its parameter's type: `square 70000` for a `u16` is an error.
+2. Each `requires` is evaluated at the arguments, over mathematical integers in 128 bits (`src/meta/Pure.cpp`). It may call ordinary functions, which run compiled too; a quantifier, a spec function or anything else with no value is an error that says so.
+3. The call is charged `1 + iterations + calls` steps, its `costs iterations` and `costs calls` bounds at the arguments. A function whose code loops needs `costs iterations`, one that recurses needs `costs calls`, and one that loops and calls needs both; with neither loops nor recursion, the charge is 1 plus the calls its body makes, counted along every path. The bounds are proved, so the charge is an upper bound on the work, and a call that would exceed the budget fails at the call with the bound, before it runs.
+
+`--meta-stats` counts compile-time calls, the time spent running them (`compiled_ms`) and compiling them (`compile_ms`), on the metaprogram that made them, or `(top level)` for an argument of a top-level call.
+
+With `--proof-cache=<dir>`, the object code compiled for a compile-time call is cached too, in `<dir>/compiled`, keyed by a SHA-256 of the function's code as generated, its embeds, the compiler (a `dev` piac by its own file's size and time, since it carries no commit) and the host's triple and CPU. A later run still expands, generates and proves the function, its proofs from the proof cache, and then loads the object instead of optimising and compiling it again, which is most of the time: the six calls of `tests/meta/comptime_buffers.pia` compile in about 0.3 s instead of 0.9 s, and a call that reaches `Pia.Mem.Vec` in 0.7 s instead of 1.9 s. `compiled_functions` and `cached` say how many it compiled and loaded. A build without MLIR (`-DPIA_NO_MLIR`, as the language server is built) has no host, and a compile-time call is an error there that says it needs piac built with MLIR.
+
 ## The expansion loop
 
 Expansion runs in passes, to a fixed point (design.md, "Stages"). Each pass looks only at the items that existed when it started:
@@ -515,6 +544,7 @@ The loop stops when a pass changes nothing. A metaprogram still waiting then is 
 | `waiting.pia` | a derive waiting for a type that is never defined |
 | `cycles.pia` | `--meta-cycles` and its default |
 | `meta_stats.pia` | `--meta-stats`: runs, calls and steps per metaprogram, and a run that ran out of steps |
+| `comptime.pia`, `comptime_buffers.pia`, `comptime_cache.pia`, `comptime_errors.pia` | compile-time calls of proved functions: loops and recursion with cost bounds, a `requires` that calls a function, strings, lists, records and `arena`, the compiled-code cache, and what is refused |
 | `shadowing.pia`, `builtin_name.pia` | the no-shadowing rule, and that quote binders never trip it |
 | `comments.pia` | where comments attach, and that quotes, splices, derives and operators keep them |
 | `doc_lint.pia` | a metaprogram that walks `listing ()` and insists on doc comments |

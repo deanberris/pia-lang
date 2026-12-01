@@ -32,6 +32,11 @@ using MetaInt = __int128;
 // The decimal spelling of an integer, with a minus when negative.
 std::string decimal(MetaInt v);
 
+// The value of an integer literal: decimal, or 0x, 0o or 0b, with `_` or
+// `'` between digits; a suffix such as u8 ends the digits. False when it
+// does not fit a MetaInt.
+bool parseIntLiteral(const std::string &text, MetaInt &v);
+
 struct Value {
   enum class Kind {
     Unit,
@@ -43,7 +48,11 @@ struct Value {
     List,
     Closure,
     Builtin,
-    Type
+    Type,
+    // `arena`: the expansion's memory, passed for a mutable slice
+    // parameter of a compile-time call (ADR 0097, section 3). For a
+    // contract at the call, `i` is the slice's length in elements.
+    Arena
   };
   Kind kind = Kind::Unit;
   MetaInt i = 0;
@@ -109,6 +118,30 @@ struct TypeHost {
   // `Target` spec `name`, such as 128 for `vector_bits` on arm64
   // (ADR 0049, ADR 0087), or nothing when it gives none.
   std::function<std::optional<int64_t>(const std::string &)> target;
+};
+
+class Interpreter;
+
+// What compiling for a compile-time call cost: the time, and the functions
+// compiled, of which `cached` came from the compiled-code cache.
+struct CompileCost {
+  uint64_t ns = 0;
+  uint64_t built = 0;
+  uint64_t cached = 0;
+};
+
+// Compile-time calls (ADR 0097): a metaprogram that applies an ordinary
+// function of the program, `gcd 12 18`, runs it compiled. The host proves,
+// compiles and calls it (src/comptime). Without one, as in a build without
+// MLIR or the language server, such a call is an error.
+struct ComptimeHost {
+  // Calls the function `fn` (its item, as the listing holds it) on `args`,
+  // which match its parameters in number. It charges the call's cost bound
+  // to the interpreter (`charge`) before running anything, adds what it
+  // spent compiling to `cost`, and throws MetaError on failure.
+  std::function<ValuePtr(Interpreter &, const syntax::Node &fn,
+                         const std::vector<ValuePtr> &args, CompileCost &cost)>
+      call;
 };
 
 class Interpreter {
@@ -201,9 +234,33 @@ class Interpreter {
   static bool isCoreBuiltin(const std::string &name);
 
   static ValuePtr syntaxValue(syntax::NodePtr node);
+  static ValuePtr intValue(MetaInt i);
+  static ValuePtr boolValue(bool b);
 
   // The names of the metaprograms that ran since the last call.
   std::vector<std::string> takeRan();
+
+  // Lets metaprograms call ordinary functions, run compiled (ADR 0097).
+  void setComptime(ComptimeHost host) { comptime_ = std::move(host); }
+
+  // The steps one expansion may take before it is stopped (design.md,
+  // "Termination").
+  static constexpr uint64_t kStepBudget = 1000000;
+
+  // For a ComptimeHost: the items the current pass sees, where the
+  // expansion is, and the step budget, which a compile-time call is
+  // charged from by its cost bound before it runs.
+  const std::vector<const syntax::Node *> &listing() const { return listing_; }
+  syntax::SourceLoc site() const { return site_; }
+  uint64_t stepsLeft() const {
+    return fuel_ >= kStepBudget ? 0 : kStepBudget - fuel_;
+  }
+  // Takes `steps` from the budget, or throws, naming `what`, when that
+  // would exceed it.
+  void charge(uint64_t steps, const std::string &what);
+  // Whether `item` is an ordinary function a metaprogram may call: a `let`
+  // of the program with parameters that is not a metaprogram.
+  static bool isOrdinaryFunction(const syntax::Node &item);
 
   // Counts runs, steps and time per metaprogram into `stats`
   // (`piac --meta-stats`, ADR 0097); null, the default, counts nothing.
@@ -231,6 +288,9 @@ private:
   // `range_of t`: the bounds of an integer type, as `[lo; hi]`.
   ValuePtr rangeOf(const ValuePtr &t);
   void tick(const syntax::Node &n);
+  // A compile-time call of the ordinary function `fn` (ADR 0097).
+  ValuePtr compiledCall(const syntax::Node &fn,
+                        const std::vector<ValuePtr> &args);
   // Brackets the body of the named metaprogram `name` for --meta-stats.
   void enter(const std::string &name);
   void leave();
@@ -256,6 +316,7 @@ private:
     MetaStats::Entry *entry;
     uint64_t start; // steady clock, ns
   };
+  ComptimeHost comptime_;
   MetaStats *stats_ = nullptr;
   std::vector<Frame> frames_;
   std::map<MetaStats::Entry *, unsigned> depth_;
