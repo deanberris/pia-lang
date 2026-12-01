@@ -3,7 +3,8 @@
    not to overflow from the contract of the foreign function `small`,
    which nothing proves, so by default it loses its `nsw`; `plain`'s
    rests on its parameter's range alone and keeps it either way. The
-   trust report lists the fact with what it rests on.
+   trust report lists the fact with what it rests on, and so `next`'s
+   `ends` fact (#683), which rests on every goal in `next`.
 // RUN: piac -O0 --emit=llvm --no-lint %s | FileCheck %s
 // RUN: piac -O0 --emit=llvm --no-lint --optimise-from=trusted %s | FileCheck %s --check-prefix=TRUSTED
 // RUN: piac --verify --no-lint --trust-report %s | FileCheck %s --check-prefix=REPORT
@@ -37,8 +38,9 @@ let plain (x : int{0..100}) : i32 = x + 1
 
    REPORT: trusted: the contract of the foreign function 'small'
    REPORT: 1 trusted item
-   REPORT: trusted_facts.pia:24:36: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
-   REPORT-NEXT: 1 fact rests on a trusted item
+   REPORT: trusted_facts.pia:25:36: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT-NEXT: trusted_facts.pia:25:1: trusted fact: 'ends' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT-NEXT: 2 facts rest on a trusted item
 
    USED: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; used, by --optimise-from=trusted
 *)
