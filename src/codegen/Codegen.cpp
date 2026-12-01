@@ -3959,7 +3959,7 @@ std::string hostCpu() {
 
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
                           unsigned optLevel, unsigned vectorBits,
-                          bool debugInfo) {
+                          unsigned maskedBits, bool debugInfo) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
   // A caller that did not apply the lowerings, such as the REPL's JIT,
@@ -4107,7 +4107,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   // What a lowering's MLIR uses beyond the core dialects goes down to them
   // first (ADR 0065).
   if (lowered) {
-    vectorizeLinalg(module, vectorBits);
+    vectorizeLinalg(module, vectorBits, maskedBits);
     addLoweringPasses(pm);
   }
   pm.addPass(mlir::createSCFToControlFlowPass());

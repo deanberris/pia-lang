@@ -98,11 +98,14 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 //
 // `vectorBits`, the target's vector width (its `Target` model's
 // `vector_bits`), lets a lowering's linalg ops be vectorised in MLIR
-// (src/codegen/Vectorize.h); 0 leaves them to become loops. With
-// `debugInfo`, every function gets a DWARF subprogram and each op's Pia
-// location becomes its line (src/codegen/DebugInfo.h).
+// (src/codegen/Vectorize.h); 0 leaves them to become loops. `maskedBits`,
+// the model's `masked_bits`, lets a remainder narrower than a vector be
+// one masked vector. With `debugInfo`, every function gets a DWARF
+// subprogram and each op's Pia location becomes its line
+// (src/codegen/DebugInfo.h).
 mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly = false,
                                 unsigned optLevel = 3, unsigned vectorBits = 0,
+                                unsigned maskedBits = 0,
                                 bool debugInfo = false);
 
 // Translates to LLVM IR for the target and, with `optimise`, optimises

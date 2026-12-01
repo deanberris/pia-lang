@@ -58,23 +58,50 @@ bool onFloats(mlir::linalg::LinalgOp op) {
   });
 }
 
-// The tile sizes that make `op`'s tiles one vector wide along its output's
-// last dimension and up to four rows deep along the one before, or nothing
-// if it should stay scalar. Every other dimension, reductions included, is
-// a loop of tiles of one: splitting a reduction would add its terms in
+// How one linalg op is vectorised.
+struct Plan {
+  // The tile sizes: one vector wide along the output's last dimension,
+  // `inner`, up to four rows deep along the one before, and one along
+  // every other dimension.
+  llvm::SmallVector<int64_t> sizes;
+  unsigned inner = 0;
+  // Where to split the op along `inner` when no vector width divides it:
+  // the part before is whole vectors, and the part after, the remainder,
+  // is planned again on its own.
+  std::optional<int64_t> split;
+  // For a remainder narrower than a vector, on a target with masked
+  // vector loads and stores: the vector sizes, one full vector along
+  // `inner`, whose lanes past the end are masked off.
+  std::optional<llvm::SmallVector<int64_t>> masked;
+};
+
+// How `op` is vectorised, or nothing if it should stay scalar. Tiles are
+// one vector wide along the output's last dimension and up to four rows
+// deep along the one before. Every other dimension, reductions included,
+// is a loop of tiles of one: splitting a reduction would add its terms in
 // another order, which the proof of the op does not cover once its type is
 // a float, and changes nothing that matters for an integer. Each lane of a
 // tile then does what one iteration of the scalar loop does, in the same
 // order, so a float op needs no licence unless its tile is a contraction
 // that fuses (see `vectorizeLinalg`).
-std::optional<llvm::SmallVector<int64_t>> tileSizes(mlir::linalg::LinalgOp op,
-                                                    unsigned vectorBits) {
+//
+// An extent no vector width divides, such as 37, is split: whole vectors,
+// then the remainder (#674). A remainder is a narrower vector if a power
+// of two covers it exactly, a masked vector where the target masks loads
+// and stores of lanes that wide (`maskedBits`, AVX2's `vmaskmov` for 32
+// and 64 bits) and the op has no reduction, and otherwise the next power
+// of two down that divides it, or scalar loops.
+std::optional<Plan> plan(mlir::linalg::LinalgOp op, unsigned vectorBits,
+                         unsigned maskedBits) {
   if (!op.hasPureBufferSemantics() || op.getNumDpsInits() != 1)
     return std::nullopt;
+  unsigned narrowest = ~0u;
   for (mlir::OpOperand &o : op->getOpOperands()) {
     mlir::Type t = mlir::getElementTypeOrSelf(o.get().getType());
     if (!t.isSignlessInteger() && !mlir::isa<mlir::FloatType>(t))
       return std::nullopt;
+    if (mlir::isa<mlir::MemRefType>(o.get().getType()))
+      narrowest = std::min(narrowest, t.getIntOrFloatBitWidth());
   }
   llvm::SmallVector<int64_t> ranges = op.getStaticLoopRanges();
   if (ranges.empty() || llvm::any_of(ranges, mlir::ShapedType::isDynamic))
@@ -112,20 +139,40 @@ std::optional<llvm::SmallVector<int64_t>> tileSizes(mlir::linalg::LinalgOp op,
   unsigned bits =
       mlir::getElementTypeOrSelf(init->get().getType()).getIntOrFloatBitWidth();
   int64_t lanes = std::max<int64_t>(1, vectorBits / std::max(bits, 8u));
-  llvm::SmallVector<int64_t> sizes(ranges.size(), 1);
-  sizes[*inner] = largestDividing(ranges[*inner], lanes);
-  if (sizes[*inner] < 2)
-    return std::nullopt;
+  int64_t extent = ranges[*inner];
+  Plan p;
+  p.inner = *inner;
+  p.sizes.assign(ranges.size(), 1);
   if (out.getNumResults() >= 2)
     if (std::optional<unsigned> rows =
             parallelDim(out.getResults()[out.getNumResults() - 2]))
-      sizes[*rows] = largestDividing(ranges[*rows], 4);
-  return sizes;
+      p.sizes[*rows] = largestDividing(ranges[*rows], 4);
+  if (extent > lanes && extent % lanes != 0) {
+    p.sizes[*inner] = lanes;
+    p.split = extent - extent % lanes;
+    return p;
+  }
+  p.sizes[*inner] = largestDividing(extent, lanes);
+  if (p.sizes[*inner] == extent && extent >= 2)
+    return p;
+  bool reduces = llvm::any_of(iterators, [](mlir::utils::IteratorType t) {
+    return t == mlir::utils::IteratorType::reduction;
+  });
+  if (extent < lanes && maskedBits && narrowest >= maskedBits && !reduces) {
+    p.sizes[*inner] = extent;
+    p.masked = p.sizes;
+    (*p.masked)[*inner] = lanes;
+    return p;
+  }
+  if (p.sizes[*inner] < 2)
+    return std::nullopt;
+  return p;
 }
 
 } // namespace
 
-unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
+unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits,
+                         unsigned maskedBits) {
   if (vectorBits == 0)
     return 0;
   mlir::MLIRContext *ctx = module.getContext();
@@ -137,10 +184,28 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
   mlir::IRRewriter rewriter(ctx);
   llvm::SetVector<mlir::func::FuncOp> changed;
   unsigned count = 0;
-  for (mlir::linalg::LinalgOp op : ops) {
-    std::optional<llvm::SmallVector<int64_t>> sizes = tileSizes(op, vectorBits);
-    if (!sizes)
+  while (!ops.empty()) {
+    mlir::linalg::LinalgOp op = ops.pop_back_val();
+    std::optional<Plan> p = plan(op, vectorBits, maskedBits);
+    if (!p)
       continue;
+    auto tileable = mlir::dyn_cast<mlir::TilingInterface>(op.getOperation());
+    if (!tileable)
+      continue;
+    auto func = op->getParentOfType<mlir::func::FuncOp>();
+    if (p->split) {
+      // Whole vectors, then the remainder, which is planned again. On
+      // buffers the parts are the op on two views, and the op is erased.
+      rewriter.setInsertionPoint(op);
+      auto [whole, rest] = mlir::linalg::splitOp(
+          rewriter, tileable, p->inner, rewriter.getIndexAttr(*p->split));
+      if (!whole || !rest)
+        continue;
+      if (auto r = mlir::dyn_cast<mlir::linalg::LinalgOp>(rest.getOperation()))
+        ops.push_back(r);
+      tileable = whole;
+      op = mlir::cast<mlir::linalg::LinalgOp>(whole.getOperation());
+    }
     // A contraction becomes `vector.contract`, then outer products, whose
     // multiply and add are one `vector.fma`. That rounds once where the
     // op rounds twice, so a float op takes it only under `@fp(contract)`;
@@ -149,12 +214,9 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
     bool fuses = !onFloats(op) ||
                  mlir::arith::bitEnumContainsAll(
                      licenceOf(op), mlir::arith::FastMathFlags::contract);
-    auto tileable = mlir::dyn_cast<mlir::TilingInterface>(op.getOperation());
-    if (!tileable)
-      continue;
     mlir::scf::SCFTilingOptions options;
     llvm::SmallVector<mlir::OpFoldResult> tiles;
-    for (int64_t s : *sizes)
+    for (int64_t s : p->sizes)
       tiles.push_back(rewriter.getIndexAttr(s));
     options.setTileSizes(tiles);
     rewriter.setInsertionPoint(op);
@@ -162,16 +224,18 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
         mlir::scf::tileUsingSCF(rewriter, tileable, options);
     if (mlir::failed(tiled) || tiled->tiledOps.size() != 1)
       continue;
-    auto func = op->getParentOfType<mlir::func::FuncOp>();
     // On buffers the op has no results: its tiles now do its writes.
     rewriter.eraseOp(op);
     if (func)
       changed.insert(func);
     mlir::Operation *tile = tiled->tiledOps.front();
     rewriter.setInsertionPoint(tile);
+    llvm::SmallVector<int64_t> vectorSizes;
+    if (p->masked)
+      vectorSizes = *p->masked;
+    llvm::SmallVector<bool> scalable(vectorSizes.size(), false);
     mlir::FailureOr<mlir::linalg::VectorizationResult> vectorized =
-        mlir::linalg::vectorize(rewriter, tile, /*inputVectorSizes=*/{},
-                                /*inputScalableVecDims=*/{},
+        mlir::linalg::vectorize(rewriter, tile, vectorSizes, scalable,
                                 /*vectorizeNDExtract=*/false,
                                 /*flatten1DDepthwiseConv=*/false,
                                 /*assumeDynamicDimsMatchVecSizes=*/false,
@@ -219,6 +283,11 @@ unsigned vectorizeLinalg(mlir::ModuleOp module, unsigned vectorBits) {
     mlir::vector::populateVectorMultiReductionUnrollingPatterns(patterns,
                                                                 parallel);
     mlir::vector::populateVectorBroadcastLoweringPatterns(patterns);
+    // A masked remainder's reads and writes take their masks as operands,
+    // which become LLVM's masked loads and stores.
+    mlir::vector::populateVectorMaskLoweringPatternsForSideEffectingOps(
+        patterns);
+    mlir::vector::populateVectorMaskOpLoweringPatterns(patterns);
     mlir::populateVectorToSCFConversionPatterns(
         patterns, mlir::VectorTransferToSCFOptions().enableFullUnroll());
     (void)mlir::applyPatternsGreedily(func, std::move(patterns));

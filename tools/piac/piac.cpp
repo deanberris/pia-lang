@@ -1064,9 +1064,14 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
     if (std::optional<int64_t> bits =
             pia::irgen::targetModelValue(options.triple, "vector_bits"))
       vectorBits = unsigned(*bits);
+  unsigned maskedBits = 0;
+  if (vectorBits)
+    if (std::optional<int64_t> bits =
+            pia::irgen::targetModelValue(options.triple, "masked_bits"))
+      maskedBits = unsigned(*bits);
   if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
                                              options.optLevel, vectorBits,
-                                             options.debugInfo)))
+                                             maskedBits, options.debugInfo)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;
