@@ -885,33 +885,103 @@ class Gen {
   // The location of the op that computes it, or of the block argument that
   // carries it into a loop, becomes `NameLoc(name, FusedLoc<{type, name}>
   // ([where]))`: the local's name, then its Pia type and the type's text as
-  // the fused location's metadata. Lowering keeps locations, so codegen
-  // finds the name and the type on the LLVM op that computes the value
-  // (src/codegen/DebugInfo.cpp). Contracts and spec values are erased, and
-  // a value that already holds another local's keeps its first name.
+  // the fused location's metadata, and for a type holding variants, each
+  // variant's constructors in tag order as `cases`. Lowering keeps
+  // locations, so codegen finds the name and the type on the LLVM op that
+  // computes the value (src/codegen/DebugInfo.cpp). Contracts and spec
+  // values are erased.
+  //
+  // A record built here names each field's value as `q.x`, with the whole
+  // record's type, since ScalarizeRecords keeps the fields and drops the
+  // record; it names a record parameter's arguments the same way. An op
+  // may hold several locals, and gets each name; a block argument keeps its
+  // first, which the verifier and ScalarizeRecords read.
   void debugName(Value v, llvm::StringRef name, Type t) {
     if (!options_.debugNames || contract_ || ghost_ || !v || !t ||
         name.empty() || name.starts_with("__") ||
         name.find_first_of("#$ ") != llvm::StringRef::npos)
       return;
-    auto named = [&](Location at) -> Location {
-      if (at->findInstanceOf<mlir::NameLoc>())
-        return at;
-      mlir::Attribute meta = b_.getDictionaryAttr(
-          {b_.getNamedAttr("type", mlir::TypeAttr::get(t)),
-           b_.getNamedAttr("name", b_.getStringAttr(sema::typeName(t)))});
+    llvm::SmallVector<mlir::NamedAttribute> meta{
+        b_.getNamedAttr("type", mlir::TypeAttr::get(t)),
+        b_.getNamedAttr("name", b_.getStringAttr(sema::typeName(t)))};
+    llvm::SmallVector<mlir::NamedAttribute> cases;
+    debugCases(t, cases);
+    if (!cases.empty())
+      meta.push_back(b_.getNamedAttr("cases", b_.getDictionaryAttr(cases)));
+    debugPiece(v, name.str(), b_.getDictionaryAttr(meta), t);
+  }
+
+  // Each variant `t` holds, by name, with its constructors in tag order.
+  void debugCases(Type t, llvm::SmallVectorImpl<mlir::NamedAttribute> &out) {
+    if (auto a = mlir::dyn_cast<ArrayType>(t))
+      return debugCases(a.getElementType(), out);
+    if (auto s = mlir::dyn_cast<SliceType>(t))
+      return debugCases(s.getElementType(), out);
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt)
+      return;
+    std::string name = sema::typeName(rt);
+    if (types_.isVariant(rt) &&
+        llvm::none_of(out, [&](auto &n) { return n.getName() == name; })) {
+      std::vector<const sema::Ctor *> ctors = types_.ctorsOf(rt);
+      llvm::SmallVector<mlir::Attribute> names(ctors.size(),
+                                               b_.getStringAttr(""));
+      for (const sema::Ctor *c : ctors)
+        if (c->tag < names.size())
+          names[c->tag] = b_.getStringAttr(c->name);
+      out.push_back(b_.getNamedAttr(name, b_.getArrayAttr(names)));
+    }
+    for (Type f : rt.getFieldTypes())
+      debugCases(f, out);
+  }
+
+  void debugPiece(Value v, const std::string &name, mlir::DictionaryAttr meta,
+                  Type t) {
+    auto named = [&](Location at) {
       return mlir::NameLoc::get(b_.getStringAttr(name),
                                 mlir::FusedLoc::get(&ctx_, {at}, meta));
     };
+    auto rt = mlir::dyn_cast<RecordType>(t);
     if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
-      arg.setLoc(named(arg.getLoc()));
+      if (!arg.getLoc()->findInstanceOf<mlir::NameLoc>())
+        arg.setLoc(named(arg.getLoc()));
+      return;
+    }
+    mlir::Operation *op = v.getDefiningOp();
+    if (!op)
+      return;
+    if (auto record = mlir::dyn_cast<RecordOp>(op); record && rt) {
+      for (auto [i, field] : llvm::enumerate(record.getFields()))
+        if (!rt.isSpecField(i))
+          debugPiece(field, name + "." + rt.getFieldNames()[i].str(), meta,
+                     rt.getFieldTypes()[i]);
       return;
     }
     // A loop's or a branch's result has no one op that computes it once
     // lowered, so it stays unnamed.
-    mlir::Operation *op = v.getDefiningOp();
-    if (op && op->getNumResults() == 1 && op->getNumRegions() == 0)
-      op->setLoc(named(op->getLoc()));
+    if (op->getNumResults() != 1 || op->getNumRegions() != 0)
+      return;
+    Location at = op->getLoc();
+    bool named_ = false, has = false;
+    at->walk([&](mlir::Location l) {
+      if (auto n = mlir::dyn_cast<mlir::NameLoc>(l)) {
+        named_ = true;
+        has |= n.getName().getValue() == name;
+      }
+      return mlir::WalkResult::advance();
+    });
+    if (has)
+      return;
+    if (!named_) {
+      op->setLoc(named(at));
+      return;
+    }
+    // Translation merges a fused location's parts into one line, so the
+    // next name wraps the op's own line, which it already has.
+    Location line = at;
+    if (auto f = at->findInstanceOf<mlir::FileLineColLoc>())
+      line = f;
+    op->setLoc(mlir::FusedLoc::get(&ctx_, {at, named(line)}));
   }
 
   // --- functions ------------------------------------------------------
