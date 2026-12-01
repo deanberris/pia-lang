@@ -193,6 +193,16 @@ let halve (xs : [u32]) (dst : out mutable [u32]) : unit
 
 Each assume is a fact ([ADR 0098](adr/0098-optimising-from-proved-facts.md)), listed in `pia.resolved_facts`. An invariant's rests on its own goal. A `requires` rests on the goals that prove it at each call in the module, so one proved from a trusted item, such as an extern's contract, is a trusted fact, used only with `--optimise-from=trusted`. A C caller makes the same promise a Pia caller proves, as it does for [buffers that overlap](#c-abi): calling a Pia function, or a reference to one, outside its `requires` is undefined. An assume never reaches GPU code, and MLIR's loop fusion looks past it (`tests/codegen/assumes.pia`).
 
+### Ranges
+
+A range type narrower than its storage, such as `int{0..100}` in an `i8`, tells LLVM its bounds as `range` (#680): on an argument or result of that type, and as `!range` on each load of a buffer's element of it. An `ensures` that compares the result with constants, such as `ensures result <= 1000 && 3 <= result`, narrows a result's range the same way, taken over every return. LLVM then folds a comparison the range decides and narrows the arithmetic around the value, across a call it does not inline too:
+
+```ocaml
+let percent (x : u32) : int{0..100} = if x > 100 then 100 else x
+```
+
+`percent` returns `range(i8 0, 101) i8`. An argument's range rests on the goals at its calls in the module, as a `requires` does, and C makes the same promise. A result's and a load's rest on every goal of the function, any of which may be the one that keeps the value in range, so a function with an accepted goal gets neither; each is listed in `pia.resolved_facts`, as `range` or `load_range` (`tests/codegen/ranges.pia`).
+
 ## Foreign functions
 
 `let f (x : i32) : i32 ensures ... = extern "sym"` declares a C function (#55). IRGen makes `f` a private function whose whole body is `pia.foreign "sym"(...)`, marked `pia.extern`, so callers see its contract like any other function's: preconditions are proved at each call and postconditions are assumed. The verifier never proves the stub itself; the contract is trusted, and `piac --verify --trust-report` lists it.
