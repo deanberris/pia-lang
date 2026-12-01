@@ -161,7 +161,7 @@ A parameter, local or record field whose type is spec-only (`int`, `real` or a t
 
 ## What LLVM may assume about a call
 
-Codegen tells LLVM what the proof knows about each function's effects, so that it can delete, hoist and merge calls (#683). Every Pia function is `nounwind`, and so is each foreign declaration, since neither Pia nor C unwinds; clang assumes the same when it compiles C. A function is `willreturn` when the proof shows its own loops and recursion end (every `while` has a `decreases` measure, a `for` loop always ends, [termination](verifier.md#termination)) and every function it calls returns by the same rule. LLVM cannot see that a `while` loop ends, so without `willreturn` it keeps a call of `find` below whose result is never used, and cannot move one out of a loop:
+Codegen tells LLVM what the proof knows about each function's effects, so that it can delete, hoist and merge calls (#683). Every Pia function is `nounwind`, and so is each foreign declaration, since neither Pia nor C unwinds; clang assumes the same when it compiles C. A function is `willreturn` when the proof shows its own loops and recursion end (every `while` has a `decreases` measure, a `for` loop always ends, [termination](verifier.md#termination)) and every function it calls returns by the same rule. A function whose `ends` fact holds is also `mustprogress` (#681), so LLVM may delete a loop of it that has no effect, or rotate and widen one, without first proving that it ends. LLVM cannot see that a `while` loop ends, so without `willreturn` it keeps a call of `find` below whose result is never used, and cannot move one out of a loop:
 
 ```ocaml
 let find (xs : [i32]) (x : i32) : usize =
