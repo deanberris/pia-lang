@@ -1,0 +1,37 @@
+(* Theory reflection (ADR 0093, step 4) on the models that are not proved:
+   a theory with no model is trusted, which only a @trusted file may have,
+   and a model whose spec functions are `extern` is foreign.
+// RUN: piac --dump-expanded %s | FileCheck %s
+*)
+@trusted
+
+let theory Clock = sig
+  let sort tick
+  let spec count : (t : tick) -> u32
+  let axiom count_small (t : tick) ensures count t <= 9
+end
+
+let theory Wire = sig
+  let sort frame
+  let spec size : (f : frame) -> u8
+  let axiom size_small (f : frame) ensures size f <= 64
+end
+
+let model c_wire : Wire = struct
+  let sort frame = u8
+  let spec size (f : u8) : u8 = extern "wire_size"
+end
+
+let meta model_of (t : syntax) : list =
+  map (let (md) =>
+         let n = concat (concat (concat (name t) "_model_") (nth md 0))
+                        (concat "_" (nth md 2)) in
+         `( let $n () : bool = true ))
+      (models t)
+
+model_of Clock
+model_of Wire
+
+(* CHECK: (LetItem "Clock_model__trusted"
+   CHECK: (LetItem "Wire_model_c_wire_foreign"
+*)

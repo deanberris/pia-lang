@@ -10,13 +10,13 @@
    - `get` and `set` read and write an element below `len`.
    - `pop` takes the last element off.
 
-   Each has a proved worst-case cost bound (ADR 0062), so a caller,
-   including code run at compile time, bounds its own: `with_capacity`
-   and `push` call the allocator at most once, and `push` copies the
-   elements only when full, `v.len` iterations, and none when there is
-   room. `get`, `set` and `pop` make no calls and run no loop. An
-   amortised bound for `push`, constant over a run of pushes, is ADR
-   0062's step 4.
+   Each has a proved cost bound (ADR 0062), so a caller, including code
+   run at compile time, bounds its own: `with_capacity` and `push` call
+   the allocator at most once, and `get`, `set` and `pop` make no calls
+   and run no loop. `push` copies every element when full, which the
+   potential `phi`, `2 len - cap`, pays for: each push costs at most 2
+   iterations plus what it takes out of `phi` (ADR 0062, step 4), so `n`
+   pushes from empty cost at most `2n`, however often they grow.
 
    The elements stay where the allocator put them until a growth copies
    them, and the old buffer lasts as long as its region. A vector of
@@ -30,6 +30,11 @@ import Pia.Mem.Alloc.Allocators
 interface Vectors = sig
   (** A vector: its allocator, its buffer, and how many elements it holds. *)
   let vec = let (t : type) (a : type) (r : region) => type { alloc : a; buf : borrowed(r) mutable [t]; len : usize }
+  (** The potential of `n` elements in a buffer of `c`, which pays for
+      the copies: how far past half full it is, `2n - c`, or 0. *)
+  let spec phi : (n : usize) -> (c : usize) -> usize
+    ensures result <= n
+    ensures n = 0 ==> result = 0
   (** An empty vector with room for `n`, over `m`. *)
   let with_capacity : (t : type) -> (r : region) -> (a : type where Pia.Mem.Alloc.Allocator a t r) -> (m : a) -> (n : usize) -> result (vec t a r) Pia.Mem.Alloc.oom
     ensures (match result with | Ok v -> v.len = 0 && len v.buf = n | Err _ -> true)
@@ -46,9 +51,10 @@ interface Vectors = sig
              | Err _ -> v.len = old v.len && old v.len = old (len v.buf))
     ensures forall (i in 0 .. old v.len). v.buf.[i] = old (v.buf.[i])
     ensures old v.len < old (len v.buf) ==> len v.buf = old (len v.buf)
+    ensures phi v.len (len v.buf) <= phi (old v.len) (old (len v.buf)) + 2
     costs alloc <= 1
     costs calls <= 1
-    costs iterations <= (if v.len = len v.buf then v.len else 0)
+    costs iterations <= 2 + phi (old v.len) (old (len v.buf)) - phi v.len (len v.buf)
   (** Element `i`. *)
   let get : (t : type) -> (r : region) -> (a : type) -> (v : borrowed vec t a r) -> (i : usize) -> t
     requires v.len <= len v.buf && i < v.len
@@ -73,6 +79,11 @@ end
 
 let vec = let (t : type) (a : type) (r : region) => type { alloc : a; buf : borrowed(r) mutable [t]; len : usize }
 
+let spec phi (n : usize) (c : usize) : usize @opaque
+  ensures result <= n
+  ensures n = 0 ==> result = 0
+= if n <= c then (if c - n <= n then n - (c - n) else 0) else 0
+
 let with_capacity (t : type) (r : region) (a : type where Pia.Mem.Alloc.Allocator a t r) (m : a) (n : usize) : result (vec t a r) Pia.Mem.Alloc.oom
   ensures (match result with | Ok v -> v.len = 0 && len v.buf = n | Err _ -> true)
   costs alloc <= 1
@@ -90,9 +101,11 @@ let push (t : type) (r : region) (a : type where Pia.Mem.Alloc.Allocator a t r) 
            | Err _ -> v.len = old v.len && old v.len = old (len v.buf))
   ensures forall (i in 0 .. old v.len). v.buf.[i] = old (v.buf.[i])
   ensures old v.len < old (len v.buf) ==> len v.buf = old (len v.buf)
+  ensures phi v.len (len v.buf) <= phi (old v.len) (old (len v.buf)) + 2
   costs alloc <= 1
   costs calls <= 1
-  costs iterations <= (if v.len = len v.buf then v.len else 0)
+  costs iterations <= 2 + phi (old v.len) (old (len v.buf)) - phi v.len (len v.buf)
+  with phi
 = if v.len = len v.buf then
     (let cap = len v.buf in
      if cap > 1000000 then Err OutOfMemory
@@ -103,12 +116,15 @@ let push (t : type) (r : region) (a : type where Pia.Mem.Alloc.Allocator a t r) 
           invariant forall (j in 0 .. i). nb.[j] = old_buf.[j]
           invariant spent iterations <= i && spent alloc <= 1 && spent calls <= 1
         do nb.[i] <- old_buf.[i] done;
+        assert phi v.len cap = v.len;
+        assert phi (v.len + 1) (2 * cap + 1) = 1;
         nb.[v.len] <- x;
         v.buf <- nb;
         v.len <- v.len + 1;
         Ok ()))
   else
     (let b = v.buf in
+     assert phi (v.len + 1) (len b) <= phi v.len (len b) + 2;
      b.[v.len] <- x;
      v.len <- v.len + 1;
      Ok ())

@@ -130,6 +130,8 @@ C++ has its own entry only where CLBG's best C++ differs from its C (fannkuch-re
 
 Each run's report follows the project's report format: per problem, the input, Pia's instructions and wall time, each reference's, the ratio to the same-algorithm C, the proof cost and goal count of the Pia port, and for each port the list of changes the proof forced. The summary line is the geometric mean of Pia/C over wave 1. Any claim made from it names the suite (plb2, CLBG, hanabi1224, kostya) as the source of the problems and reference programs, and never uses CLBG's names to endorse Pia.
 
+Every report and every published comparison also gives each program's build time beside its run time, with its compiler's version and flags and the machine: for Pia, proving, the front end, code generation and link, clean and with proofs cached; for C, C++, Rust and Zig, the compile to an executable (ADR 0032, amendment of 2026-12-01; `tools/bench/build_times.py`, published on [build-times.md](../build-times.md)).
+
 ### 6. Steps
 
 1. This ADR.
