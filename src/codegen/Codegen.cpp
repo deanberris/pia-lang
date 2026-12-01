@@ -5,6 +5,7 @@
 #include "codegen/DebugInfo.h"
 #include "codegen/Lowerings.h"
 #include "codegen/Phases.h"
+#include "codegen/Raise.h"
 #include "codegen/SliceBuffers.h"
 #include "codegen/Vectorize.h"
 #include "gpu/Place.h"
@@ -4120,7 +4121,7 @@ std::string hostCpu() {
 
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
                           unsigned optLevel, unsigned vectorBits,
-                          bool debugInfo) {
+                          unsigned maskedBits, bool debugInfo) {
   mlir::MLIRContext *ctx = module.getContext();
   loadDialects(*ctx);
   // A caller that did not apply the lowerings, such as the REPL's JIT,
@@ -4130,6 +4131,13 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   markLoweringsThatMayNotEnd(module);
   lowerLibCalls(module);
   bool lowered = takeLoweredMark(module);
+  // Loops that are elementwise maps become linalg ops (#676), which the
+  // lowerings' vectoriser then takes, before the marks it reads are gone.
+  if (optLevel > 0 && vectorBits > 0) {
+    loadLoweringDialects(*ctx);
+    if (raiseLoops(module) > 0)
+      lowered = true;
+  }
 
   std::vector<Entry> entries;
   struct Apart {
@@ -4272,7 +4280,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   // What a lowering's MLIR uses beyond the core dialects goes down to them
   // first (ADR 0065).
   if (lowered) {
-    vectorizeLinalg(module, vectorBits);
+    vectorizeLinalg(module, vectorBits, maskedBits);
     addLoweringPasses(pm);
   }
   pm.addPass(mlir::createSCFToControlFlowPass());

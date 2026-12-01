@@ -1,0 +1,91 @@
+(* Linalg ops whose last dimension no vector width divides (#674): 7, 37
+   and 129 lanes. Each is split into whole vectors and a remainder. A
+   remainder is a narrower vector when a power of two covers it, one
+   masked vector where the target masks lanes that wide (the `Target`
+   model's `masked_bits`: 32 on x86-64-v3, whose `vmaskmov` takes 32- and
+   64-bit lanes, and 0 on arm64), and otherwise scalar loops. A
+   contraction's remainder is not masked: it stays a narrower vector or
+   scalar loops, as on arm64. lower_linalg_tails_test.c runs
+   every function here against C.
+// RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
+// RUN: piac --emit=llvm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
+// RUN: piac --emit=asm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVXASM
+*)
+module LinalgTails @trusted : Exported
+
+(* What lower_linalg_tails_test.c calls, by its C names. *)
+interface Exported @abi(c) = sig
+  let add7 : (a : [i32; 7]) -> (b : [i32; 7]) -> (c : out mutable [i32; 7]) -> unit
+  let scale37 : (s : f32) -> (a : [f32; 37]) -> (c : out mutable [f32; 37]) -> unit
+  let max129 : (a : [u8; 129]) -> (b : [u8; 129]) -> (c : out mutable [u8; 129]) -> unit
+  let matmul37 : (a : [i32; 16]) -> (b : [i32; 148]) -> (c : out mutable [i32; 148]) -> unit
+end
+
+(* c = a + b, wrapping, on 7 lanes. *)
+let add7 (a : [i32; 7]) (b : [i32; 7]) (c : out mutable [i32; 7]) : unit @overflow(wrap)
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = [\"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: i32, %y: i32, %o: i32): %s = arith.addi %x, %y : i32  linalg.yield %s : i32 }")
+= for i in 0 .. 7 do
+    c.[i] <- a.[i] + b.[i]
+  done
+
+(* c = s a, on 37 lanes. *)
+let scale37 (s : f32) (a : [f32; 37]) (c : out mutable [f32; 37]) : unit
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = [\"parallel\"]} ins($a : $a.type) outs($c : $c.type) { ^bb0(%x: f32, %o: f32): %m = arith.mulf $s, %x : f32  linalg.yield %m : f32 }")
+= for i in 0 .. 37 do
+    c.[i] <- s * a.[i]
+  done
+
+(* c = max a b, on 129 bytes. *)
+let max129 (a : [u8; 129]) (b : [u8; 129]) (c : out mutable [u8; 129]) : unit
+  @lower("linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = [\"parallel\"]} ins($a, $b : $a.type, $b.type) outs($c : $c.type) { ^bb0(%x: i8, %y: i8, %o: i8): %m = arith.maxui %x, %y : i8  linalg.yield %m : i8 }")
+= for i in 0 .. 129 do
+    c.[i] <- if a.[i] < b.[i] then b.[i] else a.[i]
+  done
+
+(* C = A B for a 4 x 4 A and a 4 x 37 B, wrapping. *)
+let matmul37 (a : [i32; 16]) (b : [i32; 148]) (c : out mutable [i32; 148]) : unit @overflow(wrap)
+  @lower("%a = memref.expand_shape $a [[0, 1]] output_shape [4, 4] : $a.type into memref<4x4xi32>  %b = memref.expand_shape $b [[0, 1]] output_shape [4, 37] : $b.type into memref<4x37xi32>  %c = memref.expand_shape $c [[0, 1]] output_shape [4, 37] : $c.type into memref<4x37xi32>  %zero = arith.constant 0 : i32  linalg.fill ins(%zero : i32) outs(%c : memref<4x37xi32>)  linalg.matmul ins(%a, %b : memref<4x4xi32>, memref<4x37xi32>) outs(%c : memref<4x37xi32>)")
+= for i in 0 .. 4 do
+    for j in 0 .. 37 do
+      c.[i * 37 + j] <- a.[i * 4] * b.[j] + a.[i * 4 + 1] * b.[37 + j]
+        + a.[i * 4 + 2] * b.[74 + j] + a.[i * 4 + 3] * b.[111 + j]
+    done
+  done
+
+(*
+// NEON-LABEL: define void @add7(
+// NEON: add <4 x i32>
+// NEON-NOT: masked
+// NEON-LABEL: define void @scale37(
+// NEON: fmul <4 x float>
+// NEON-NOT: masked
+// NEON-LABEL: define void @max129(
+// NEON: <16 x i8>
+// NEON-LABEL: define void @"__pia$LinalgTails$matmul37"(
+// NEON: mul <4 x i32>
+// NEON-NOT: masked
+
+// AVX-LABEL: define void @add7(
+// AVX: @llvm.masked.load.v8i32
+// AVX: add <8 x i32>
+// AVX: @llvm.masked.store.v8i32
+// AVX-LABEL: define void @scale37(
+// AVX: fmul <8 x float>
+// AVX: @llvm.masked.load.v8f32
+// AVX: @llvm.masked.store.v8f32
+// AVX-LABEL: define void @max129(
+// AVX-NOT: masked
+// AVX: <32 x i8>
+// AVX-NOT: masked
+// The fill of c has no reduction, so its remainder is masked; the
+// matmul's is not.
+// AVX-LABEL: define void @"__pia$LinalgTails$matmul37"(
+// AVX: @llvm.masked.store.v8i32
+// AVX: mul <8 x i32>
+// AVX-NOT: call <8 x i32> @llvm.masked.load
+
+// AVXASM-LABEL: {{^}}add7:
+// AVXASM: vpmaskmovd
+// AVXASM-LABEL: {{^}}scale37:
+// AVXASM: vmaskmovps
+*)
