@@ -58,6 +58,8 @@ An interface carries `@keeps` with the function, so a caller in another module r
 
 Today a write through a view does not reach the lender's elements in the verifier's model (docs/irgen.md, "Writable loans"). This change closes that gap as well.
 
+As built in step 2, a view is not yet read through to its lender. Instead, after a `@keeps` call, every buffer that borrows from the argument gets unknown elements and keeps its length. That is sound: before it, a view read before the call was still believed after it, so `let v = view p in poke p; v.[0]` proved the old element although `poke` had written it. Reading through, so that the callee's postconditions reach the view, is left for later.
+
 ### 4. The hash map protocol
 
 `Pia.Mem.HashMap` gets references on these rules. Each is proved against the `table` invariant:
@@ -79,7 +81,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 ## Steps
 
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
-2. Views read through to their lender (section 3).
+2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
 3. `find` and `update` in `Pia.Mem.HashMap`, with the table above in docs/library.md.
 
 ## Consequences

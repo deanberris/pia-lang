@@ -1,0 +1,42 @@
+(* After a `@keeps` call (ADR 0103, step 2), a loan from the argument
+   still views the same storage, so its length stands, but the call may
+   have written the elements, so what the loan read before is forgotten.
+   `stale` claims the old element and fails; `still_long` keeps the length
+   and proves.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+
+let pool = type { cap : u8; mem : [u8] }
+
+let view (p : borrowed pool) : borrowed(p) [u8]
+  requires len p.mem > 0
+  ensures len result = len p.mem && result.[0] = p.mem.[0]
+= p.mem
+
+let poke (@keeps p : inout mutable pool) : unit
+  requires len p.mem > 0
+  ensures len p.mem = len (old p).mem && p.mem.[0] = 7
+= p.mem.[0] <- 7
+
+(* CHECK: borrow_keeps_forget.pia:[[@LINE+3]]:3: failed: the postcondition holds
+*)
+let stale (m : [u8]) : u8
+  requires len m > 0 && m.[0] = 1
+  ensures result = 1
+=
+  let p : mutable pool = { cap = 0; mem = m } in
+  let v = view p in
+  poke p;
+  v.[0]
+
+(* CHECK-NOT: borrow_keeps_forget.pia:{{[0-9]+}}:{{[0-9]+}}: failed
+   CHECK: 1 failed
+*)
+let still_long (m : [u8]) : usize
+  requires len m > 0
+  ensures result = len m
+=
+  let p : mutable pool = { cap = 0; mem = m } in
+  let v = view p in
+  poke p;
+  len v

@@ -6665,6 +6665,16 @@ class Gen {
                                                 b->value, field)
                                     .getResult();
       }
+    // A `@keeps` call kept the storage its argument's loans view, but may
+    // have written its elements: what those loans read is unknown now
+    // (ADR 0103, step 2).
+    if (out && !contract_ && !ghost_) {
+      std::vector<size_t> through = threaded(sig);
+      for (size_t k = 0; k < through.size() && k < rebind.size(); ++k)
+        if (rebind[k].b && rebind[k].path.empty() &&
+            sig.params[through[k]].keeps)
+          forgetLoans(loc(n), rebind[k].b);
+    }
     // A lambda passed for a borrowed reference that writes what it
     // captures stored its closure back: the captured variables are read
     // from it, any value of their types as far as the verifier knows.
@@ -14033,6 +14043,47 @@ class Gen {
 
   // `b` is about to change: not while something that borrows from it is
   // used later.
+  // Every buffer held by a value that borrows from `lender`, directly or
+  // through another borrower, takes unknown elements: `lender` was passed
+  // to a `@keeps` parameter, which kept their storage but may have written
+  // it (ADR 0103, step 2).
+  void forgetLoans(Location l, const BindingPtr &lender) {
+    std::vector<BindingPtr> work = {lender};
+    std::set<Binding *> seen = {lender.get()};
+    while (!work.empty()) {
+      BindingPtr from = work.back();
+      work.pop_back();
+      for (const auto &scope : scopes_)
+        for (const auto &[name, x] : scope) {
+          if (!x || seen.count(x.get()) ||
+              !llvm::is_contained(x->lenders, from))
+            continue;
+          seen.insert(x.get());
+          work.push_back(x);
+          forgetBuffers(l, x->value, x->type);
+        }
+    }
+  }
+
+  void forgetBuffers(Location l, Value v, Type t) {
+    if (!v || !t)
+      return;
+    if (mlir::isa<SliceType>(t)) {
+      auto h = create<contract::HavocOthersOp>(l, v, v, Value());
+      h->setAttr("pia.lent", b_.getUnitAttr());
+      return;
+    }
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt || !holdsSlice(rt))
+      return;
+    for (auto [j, name] : llvm::enumerate(rt.getFieldNames())) {
+      Type ft = rt.getFieldTypes()[j];
+      if (rt.isSpecField(j) || !holdsSlice(ft))
+        continue;
+      forgetBuffers(l, create<FieldOp>(l, ft, v, name).getResult(), ft);
+    }
+  }
+
   // `place`, of type `t`, is about to be replaced. When it is, or is part
   // of, a `@keeps` parameter and holds a buffer, that is an error: the
   // caller's loans from the parameter view those buffers (ADR 0103). Its
