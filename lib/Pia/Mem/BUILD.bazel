@@ -15,6 +15,7 @@ exports_files([
     "Blocks.pia",
     "Box.pia",
     "Btree.pia",
+    "BtreeErase.pia",
     "BtreeGrow.pia",
     "BtreeInsert.pia",
     "BtreeMap.pia",
@@ -127,8 +128,8 @@ pia_library(
 # The ordered map and set as a B+ tree (ADR 0092, step 2), in five
 # modules so each proves on its own: the pools, invariant and model
 # (btree), a leaf split's facts (btree_split), an internal split and a new
-# root (btree_grow), the top-down insert (btree_insert), and btree_map and
-# btree_set (btree_map). tests/std/btree*.pia check their goals;
+# root (btree_grow), the top-down insert (btree_insert), taking a key out
+# (btree_erase), and btree_map and btree_set (btree_map). tests/std/btree*.pia check their goals;
 # tests/std/btree_map_edges.pia and :btree_map_run test them through their
 # interfaces.
 pia_library(
@@ -186,12 +187,29 @@ pia_library(
 )
 
 pia_library(
+    name = "btree_erase",
+    src = "BtreeErase.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":btree",
+        ":btree_grow",
+        ":btree_insert",
+        ":btree_split",
+        ":map",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
+)
+
+pia_library(
     name = "btree_map",
     src = "BtreeMap.pia",
     target_compatible_with = PIA_TARGETS,
     deps = [
         ":alloc",
         ":btree",
+        ":btree_erase",
         ":btree_grow",
         ":btree_insert",
         ":btree_split",

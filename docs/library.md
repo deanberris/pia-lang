@@ -81,7 +81,7 @@ Allocators, boxes, vectors, maps and sets, with no garbage collector and every a
 | [`Pia.Mem.Vec`](../lib/Pia/Mem/Vec.pia) | `vec t a r`, a growable vector that holds its allocator, C++'s `std::vector` with every growth fallible. Each operation has proved cost bounds ([tour](tour.md#cost-bounds)): `with_capacity` calls `alloc` once; `push` is amortised constant, at most 2 iterations plus what it takes out of the potential `phi v.len (len v.buf)`, calls `alloc` at most once, and fails only when full; `get`, `set` and `pop` make no calls and run no loop |
 | [`Pia.Mem.Map`](../lib/Pia/Mem/Map.pia) | Maps and sets ([ADR 0092](adr/0092-maps-and-sets.md)): the concepts `Map c k v` and `Set c k`, stated over a model, `holds m x`; `flat_map k v ka va r` and `flat_set k ka r`, C++'s `std::flat_map` and `std::flat_set`, sorted keys searched by binary search, each buffer from its own allocator; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, and `from_entries`, `from_keys` and `from_sorted` to build one from a slice. Every key stays across an insert and every other key across an erase, a failed allocation leaves the container as it was, and the kernels under them are proved once for every ordered key type. The B-tree `map` follows |
 | [`Pia.Mem.HashMap`](../lib/Pia/Mem/HashMap.pia) | Unordered maps and sets over `Hash` ([ADR 0092](adr/0092-maps-and-sets.md), step 4): `flat_hash_map k v ka va ga r` and `flat_hash_set k ka ga r`, C++'s `std::unordered_map` and `std::unordered_set` laid out as Abseil's flat tables, with keys (and values) inline in a linearly probed table and a byte of each key's hash per slot; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, `from_entries` and `from_keys`. Entries are reached three ways ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md), section 4): moved out by `take` (the key must be there) or `consume`, leased by `find` (a one-slot view of a map's value), or written in place by `update m k { val = v }`. A key hashes to its slot, so it is never written in place: `update m k { key = k2; val = v }` (or `update s k k2` for a set) inserts the new key and takes the old one, and leaves every key as it was when the allocation fails; while a lease is live, `insert`, `erase` and the rest that move entries are rejected at build time. A search is proved to find a key exactly when the table holds one, an erase shifts keys back so no tombstone is left, and the table grows at three quarters' load. The kernels are proved once for every `Hash` key type. The node and sparse tables follow |
-| [`Pia.Mem.BtreeMap`](../lib/Pia/Mem/BtreeMap.pia) | Ordered maps and sets as B+ trees ([ADR 0092](adr/0092-maps-and-sets.md), step 2): `btree_map k v ka va ua za ba r` and `btree_set k ka ua za ba r`, C++'s `std::map` and `std::set`, over two pools of nodes of eight keys, struct of arrays, each array from the allocator of its element type; `with_capacity`, `size`, `contains`, `get`, `insert`, `assign`, `from_entries` and `from_keys`. An insert walks down once from the root, splitting each full node it meets, so a split never climbs back; the pools double when an insert might not fit, and a failed allocation leaves every key where it was. The invariant (every node routes each key of its range to one child, children one lower, leaves sorted in disjoint ranges) and the model (`holds`) are spec functions over the pools in [`Pia.Mem.Btree`](../lib/Pia/Mem/Btree.pia); the split and insert kernels, in `Pia.Mem.BtreeSplit`, `Pia.Mem.BtreeGrow` and `Pia.Mem.BtreeInsert`, are proved once for every ordered key type. Erase, cursors and range walks follow |
+| [`Pia.Mem.BtreeMap`](../lib/Pia/Mem/BtreeMap.pia) | Ordered maps and sets as B+ trees ([ADR 0092](adr/0092-maps-and-sets.md), step 2): `btree_map k v ka va ua za ba r` and `btree_set k ka ua za ba r`, C++'s `std::map` and `std::set`, over two pools of nodes of eight keys, struct of arrays, each array from the allocator of its element type; `with_capacity`, `size`, `contains`, `get`, `insert`, `assign`, `erase`, `from_entries` and `from_keys`. An insert walks down once from the root, splitting each full node it meets, so a split never climbs back; the pools double when an insert might not fit, and a failed allocation leaves every key where it was. The invariant (every node routes each key of its range to one child, children one lower, leaves sorted in disjoint ranges) and the model (`holds`) are spec functions over the pools in [`Pia.Mem.Btree`](../lib/Pia/Mem/Btree.pia); the split and insert kernels, in `Pia.Mem.BtreeSplit`, `Pia.Mem.BtreeGrow` and `Pia.Mem.BtreeInsert`, are proved once for every ordered key type, and so is `Pia.Mem.BtreeErase`'s, which takes a key out of its leaf. Merging and borrowing between leaves on erase, cursors and range walks follow |
 
 A flat map holds its keys and its values in two buffers, each from an allocator of its element type, and every growth returns `result _ oom`. Its contracts are stated over its keys with `has`, so a caller proves what it holds with no lemma of its own: after three inserts and an erase, the keys that stayed are there and the erased one is not. A key is compared by equivalence under `Ord`, as `std::map` does.
 
@@ -166,7 +166,7 @@ let hashes (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (gmem 
   Ok ()
 ```
 
-A B-tree map takes five allocators, one for each element type of its pools: keys, values, `u32` children and parents, `usize` counts and `bool` flags. Its importer builds the interfaces of the five modules under it:
+A B-tree map takes five allocators, one for each element type of its pools: keys, values, `u32` children and parents, `usize` counts and `bool` flags. Its importer builds the interfaces of the six modules under it:
 
 ```console
 $ piac --emit=interface -o . lib/Pia/Mem/Btree.pia
@@ -185,6 +185,10 @@ $ piac --emit=interface -o . lib/Pia/Mem/BtreeInsert.pia
 ```
 
 ```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeErase.pia
+```
+
+```console
 $ piac --emit=interface -o . lib/Pia/Mem/BtreeMap.pia
 ```
 
@@ -199,6 +203,7 @@ import Pia.Mem.Btree.Btrees
 import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
 import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeErase.Erases
 import Pia.Mem.BtreeMap.BtreeMaps
 
 let btrees (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : result unit Pia.Mem.Alloc.oom =
@@ -213,6 +218,8 @@ let btrees (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem 
   let c = Pia.Mem.BtreeMap.insert m 20 9? in
   assert a && b && c = false;
   assert Pia.Mem.BtreeMap.contains m 10 && Pia.Mem.BtreeMap.contains m 20 && Pia.Mem.BtreeMap.contains m 15 = false;
+  let d = Pia.Mem.BtreeMap.erase m 10 in
+  assert d && Pia.Mem.BtreeMap.contains m 10 = false && Pia.Mem.BtreeMap.contains m 20;
   Ok ()
 ```
 
