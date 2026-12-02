@@ -13,8 +13,9 @@
      `with_arena` or a caller's buffer. Its `alloc` is generic over `t`,
      and meets Allocator for `bump t` at every `t` (ADR 0034).
 
-   Not here yet: a pool that frees blocks one by one (tests/verify/pool.pia),
-   which must hand blocks out as linear values, and allocators over pages. *)
+   Allocators that free blocks one by one, handing them out as linear
+   leases, are in Pia.Mem.Pool (ADR 0100); allocators over pages are not
+   here yet. *)
 module Pia.Mem.Alloc : Allocators
 
 interface Allocators = sig

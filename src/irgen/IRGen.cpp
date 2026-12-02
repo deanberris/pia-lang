@@ -10519,8 +10519,21 @@ class Gen {
     const Node &def = *generic.item;
     syntax::SourceLoc at = req.loc;
     // The definition's own contract is what importers get with its body,
-    // so an interface that states it exactly has nothing to prove.
-    if (sameTree(*def.kids[2], *req.kids[2]))
+    // so an interface that states it exactly has nothing to prove. A
+    // definition's `with` reveals are how it is proved, not part of its
+    // contract, and an interface cannot state them.
+    auto clauses = [](const Node &cs) {
+      std::vector<const Node *> out;
+      for (const syntax::NodePtr &c : cs.kids)
+        if (c->kind != NodeKind::Reveal && c->kind != NodeKind::Comment)
+          out.push_back(c.get());
+      return out;
+    };
+    std::vector<const Node *> mine = clauses(*def.kids[2]),
+                              theirs = clauses(*req.kids[2]);
+    if (mine.size() == theirs.size() &&
+        llvm::all_of(llvm::seq<size_t>(0, mine.size()),
+                     [&](size_t i) { return sameTree(*mine[i], *theirs[i]); }))
       return;
     auto unproved = [&](const std::string &why) {
       diags_.error(at, "the interface's contract of '" + req.text +
@@ -13916,6 +13929,13 @@ class Gen {
       case NodeKind::Field:
         l = lendersOf(*n.kids[0]);
         w = writable(*n.kids[0]);
+        // A slice read from a local that owns its slices, such as an
+        // allocator's lease, is lent from that local: it cannot be given
+        // back, freeing the slice, while the slice is used (ADR 0100).
+        if (n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty())
+          if (BindingPtr b = lookup(n.kids[0]->text))
+            if (ownsSlices(b->type))
+              addLenders(l, {b});
         break;
       case NodeKind::Index:
         if (n.kids[1]->kind == NodeKind::Range) {
