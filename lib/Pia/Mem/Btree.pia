@@ -1,0 +1,799 @@
+(* Pia.Mem.Btree: the B+ tree's pools, invariant and model (ADR 0092,
+   step 2, #661).
+
+   - Two pools of nodes, struct of arrays, indexed by u32. An internal
+     node n has `deg.[n]` children `kids.[n * 8 ..]`, separators
+     `seps.[n * 8 + 1 .. n * 8 + deg.[n]]`, a height `ht.[n]` (1 above
+     leaves), a parent, and a key range `ilo.[n]` to `ihi.[n]`, open at an
+     end when `ilop.[n]` or `ihop.[n]`. A leaf l holds `cnt.[l]` sorted
+     keys `keys.[l * 8 ..]` and the values beside them, and a range.
+   - `routes n`: n's separators are in order, and child j covers from
+     separator j to separator j + 1 (n's own bounds at the ends), is live,
+     names n as its parent, and is a leaf when n has height 1, else one
+     lower. `inner_ok`: every live internal node routes. `leaves_ok`:
+     every live leaf is sorted inside its range, and no two live leaves'
+     ranges meet. So every leaf is at the same depth.
+   - `has keys cnt llive x`: some live leaf holds a key equivalent to x,
+     the model. `seek` walks from a node to the leaf whose range holds x,
+     and `leaf_put` puts a key into a leaf with room.
+   - Every spec and kernel is generic in the key type and proved once. *)
+
+module Pia.Mem.Btree : Btrees
+
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+
+interface Btrees = sig
+  (** x is at or above node n's lower bound: lo.[n], or none when lopen.[n]. *)
+  let spec above_lo : (k : type where Pia.Core.Order.Ord k) -> (lo : [k]) -> (lopen : [bool]) -> (n : usize) -> (x : k) -> bool
+  (** x is below node n's upper bound. *)
+  let spec below_hi : (k : type where Pia.Core.Order.Ord k) -> (hi : [k]) -> (hopen : [bool]) -> (n : usize) -> (x : k) -> bool
+  (** Nothing before p is greater than x. *)
+  let lemma upto : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (p : usize) -> (x : k) -> unit
+  (** C++: std::upper_bound. The first position whose key is greater than x. *)
+  let upper : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (x : k) -> usize
+  (** x is inside the range lo.[n] (or none, when lop.[n]) to hi.[n] (or none). *)
+  let spec within : (k : type where Pia.Core.Order.Ord k) -> (lo : [k]) -> (lop : [bool]) -> (hi : [k]) -> (hop : [bool]) -> (n : usize) -> (x : k) -> bool
+  (** The range from bound a (open when ao) to bound b is not empty. Opaque, so the order laws stay out of goals that don't need them. *)
+  let spec span : (k : type where Pia.Core.Order.Ord k) -> (ao : bool) -> (a : k) -> (bo : bool) -> (b : k) -> bool
+  (** Child m of a node covers from bound a (open when ao) to bound b, and that range is not empty. *)
+  let spec covers : (k : type where Pia.Core.Order.Ord k) -> (lo : [k]) -> (lop : [bool]) -> (hi : [k]) -> (hop : [bool]) -> (m : usize) -> (ao : bool) -> (a : k) -> (bo : bool) -> (b : k) -> bool
+  (** Child j of internal node n covers from separator j (or n's lower bound, for j = 0) up to separator j + 1 (or n's upper bound, for the last), is live, names n as its parent, and is a leaf when n has height 1, else an internal node one lower. Opaque. *)
+  let spec kid_ok : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> (j : usize) -> bool
+  (** Internal node n routes each key of its range to the one child whose range holds it: kid j covers from separator j (or n's lower bound, for j = 0) up to separator j + 1 (or n's upper bound, for the last). The separators are seps.[n * 8 + 1 .. n * 8 + deg.[n]]. A node of height 1 has leaves for children, a higher one internal nodes one lower; each child names n as its parent, and no child comes twice. Opaque. *)
+  let spec routes : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> bool
+  (** What routes says of node n itself. *)
+  let lemma route_deg : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> unit
+  (** What routes says of node n's child j. *)
+  let lemma route_kid : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> (j : usize) -> unit
+  (** What kid_ok says of node n's child j. *)
+  let lemma route_at : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> (j : usize) -> unit
+  (** Node n routes: what routes says, part by part. *)
+  let lemma routes_by : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> unit
+  (** Two children of node n are different nodes. *)
+  let lemma route_distinct : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> (i : usize) -> (j : usize) -> unit
+  (** A child covering from a to b holds x, when n's range holds x and x is at or above a (unless j = 0) and below b (unless j is the last). *)
+  let lemma cover_in : (k : type where Pia.Core.Order.Ord k) -> (lo : [k]) -> (lop : [bool]) -> (hi : [k]) -> (hop : [bool]) -> (m : usize) -> (ao : bool) -> (a : k) -> (bo : bool) -> (b : k) -> (x : k) -> unit
+  (** The child of internal node n whose range holds x, when n's does. *)
+  let child : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> (x : k) -> usize
+  (** Every live internal node routes. *)
+  let spec inner_ok : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> bool
+  (** From internal node n down to the leaf whose range holds x. *)
+  let seek : (k : type where Pia.Core.Order.Ord k) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> (x : k) -> usize
+  (** Leaf n's keys are in order and inside its range. Opaque. *)
+  let spec leaf_ok : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> bool
+  (** Nodes a and b cover ranges that share no key: one ends where, or before, the other starts. *)
+  let spec apart : (k : type where Pia.Core.Order.Ord k) -> (lo : [k]) -> (lop : [bool]) -> (hi : [k]) -> (hop : [bool]) -> (a : usize) -> (b : usize) -> bool
+  (** Keys in two apart ranges are not equivalent. *)
+  let lemma clash : (k : type where Pia.Core.Order.Ord k) -> (lo : [k]) -> (lop : [bool]) -> (hi : [k]) -> (hop : [bool]) -> (a : usize) -> (b : usize) -> (x : k) -> (y : k) -> unit
+  (** No two live leaves share a key of their ranges. Opaque. *)
+  let spec disjoint : (k : type where Pia.Core.Order.Ord k) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> bool
+  (** Every live leaf is in order, and no two share any part of their ranges. Opaque. *)
+  let spec leaves_ok : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> bool
+  (** The tree's model: some live leaf holds a key equivalent to x. Slot s of the pool is key s % 8 of leaf s / 8. Opaque. *)
+  let spec has : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (x : k) -> bool
+  (** A live leaf of a tree whose leaves are ok is ok. *)
+  let lemma leaf_of : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (n : usize) -> unit
+  (** Two live leaves are apart. *)
+  let lemma apart_of : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (a : usize) -> (b : usize) -> unit
+  (** Key i of an ok leaf is inside its range. *)
+  let lemma key_in : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> (i : usize) -> unit
+  (** Slot s of a live leaf is not equivalent to x, when leaf l's range holds x and l has no such key. *)
+  let lemma not_there : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (l : usize) -> (x : k) -> (s : usize) -> unit
+  (** Leaf l's range holds x and no key of l is equivalent to x: then no live leaf has one. *)
+  let lemma alone : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (l : usize) -> (x : k) -> unit
+  (** Some live leaf holds exactly y. Opaque. *)
+  let spec in_tree : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (y : k) -> bool
+  (** Slot s's key is in the tree. *)
+  let lemma in_at : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (s : usize) -> unit
+  (** Slot s's key is equivalent to x: the tree has x. *)
+  let lemma has_at : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (s : usize) -> (x : k) -> unit
+  (** The tree has no x: slot s's key is not equivalent to x. *)
+  let lemma has_none_at : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (s : usize) -> (x : k) -> unit
+  (** The tree has no x: no key of live leaf l is equivalent to x. *)
+  let lemma absent_in : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (l : usize) -> (x : k) -> unit
+  (** Every key of tree a is in tree b, the leaves alive in both. Opaque. *)
+  let spec tsub : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> bool
+  (** What tsub says, one key at a time. *)
+  let lemma tsub_by : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> unit
+  (** Every key tree a has, tree b has. *)
+  let lemma tsub_all : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> unit
+  (** Every key of tree b is x or in tree a. Opaque. *)
+  let spec tadd : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> (x : k) -> bool
+  (** What tadd says, one key at a time. *)
+  let lemma tadd_by : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> (x : k) -> unit
+  (** Every key tree b has, tree a has, or it is equivalent to x. *)
+  let lemma tadd_all : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> (x : k) -> unit
+  (** Two runs equal at every place are sorted alike. *)
+  let lemma sorted_same : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (b : [k]) -> (n : usize) -> unit
+  (** What leaf_ok says of leaf n. *)
+  let lemma leaf_parts : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> unit
+  (** Leaf n is ok: its keys in order and in its range. *)
+  let lemma leaf_by : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> unit
+  (** Every live leaf ok and the leaves disjoint: the leaves are ok. *)
+  let lemma leaves_by : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> unit
+  (** The leaves of an ok tree are disjoint. *)
+  let lemma disjoint_of : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> unit
+  (** Leaf n is ok in pool b when it was in pool a and its keys and count are the same. *)
+  let lemma leaf_frame : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> unit
+  (** Key j of leaf l, from q on, bumped up one place. *)
+  let lemma bumped : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (kb : [k]) -> (l : usize) -> (q : usize) -> (c : usize) -> (j : usize) -> unit
+  (** Key i of leaf l, before q, stayed. *)
+  let lemma stayed : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (kb : [k]) -> (l : usize) -> (q : usize) -> (i : usize) -> unit
+  (** Key i of leaf l after x was put at q is inside l's range. *)
+  let lemma within_slot : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (l : usize) -> (q : usize) -> (x : k) -> (i : usize) -> unit
+  (** Leaf l of pool b is pool a's with x put at q: the other leaves stay ok, and so the leaves are. *)
+  let lemma put_leaves : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (l : usize) -> (q : usize) -> (x : k) -> unit
+  (** Slot s of pool a, which x was put into at q of leaf l: its key is in pool b. *)
+  let lemma keep_slot : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> (l : usize) -> (q : usize) -> (x : k) -> (t : usize) -> unit
+  (** Slot s of pool b: its key is x or in pool a. *)
+  let lemma add_slot : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> (l : usize) -> (q : usize) -> (x : k) -> (t : usize) -> unit
+  (** Pool b is pool a with x put at q of leaf l: b has every key a has, and only x besides. *)
+  let lemma put_model : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llive : [bool]) -> (l : usize) -> (q : usize) -> (x : k) -> unit
+  (** Adds x, which no live leaf has, with value y, to leaf l, whose range holds x and which has room. Only leaf l changes. *)
+  let leaf_put : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (keys : borrowed inout mutable [k]) -> (cnt : borrowed inout mutable [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (vals : borrowed inout mutable [v]) -> (l : usize) -> (x : k) -> (y : v) -> unit
+
+end
+
+(* x is at or above node n's lower bound: lo.[n], or none when lopen.[n]. *)
+let spec above_lo (k : type where Pia.Core.Order.Ord k) (lo : [k]) (lopen : [bool]) (n : usize) (x : k) : bool
+  requires n < len lo && n < len lopen
+= lopen.[n] || less x lo.[n] = false
+
+(* x is below node n's upper bound. *)
+let spec below_hi (k : type where Pia.Core.Order.Ord k) (hi : [k]) (hopen : [bool]) (n : usize) (x : k) : bool
+  requires n < len hi && n < len hopen
+= hopen.[n] || less x hi.[n]
+
+(* Nothing before p is greater than x. *)
+let lemma upto (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (p : usize) (x : k) : unit
+  requires p <= n && n <= len ks && Pia.Mem.Map.sorted ks n
+  requires p = 0 || less x ks.[p - 1] = false
+  ensures forall (i in 0 .. p). less x ks.[i] = false
+  decreases p
+= if p <= 1 then ()
+  else (assert (Pia.Mem.Map.nb ks (p - 2)); (with Pia.Mem.Map.nb in assert (less ks.[p - 2] ks.[p - 1])); upto ks n (p - 1) x)
+
+(* C++: std::upper_bound. The first position whose key is greater than x. *)
+let upper (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (x : k) : usize
+  requires n <= len ks && Pia.Mem.Map.sorted ks n
+  ensures result <= n
+  ensures forall (i in 0 .. result). less x ks.[i] = false
+  ensures forall (i in result .. n). less x ks.[i]
+= let lo : mutable usize = 0 in
+  let hi : mutable usize = n in
+  while lo < hi
+    invariant lo <= hi && hi <= n
+    invariant lo = 0 || less x ks.[lo - 1] = false
+    invariant hi = n || less x ks.[hi]
+    decreases hi - lo
+  do
+    let mid = lo + (hi - lo) / 2 in
+    if less x ks.[mid] then hi <- mid else lo <- mid + 1
+  done;
+  Pia.Mem.Map.beyond ks n lo x;
+  upto ks n lo x;
+  lo
+
+
+(* x is inside the range lo.[n] (or none, when lop.[n]) to hi.[n] (or none). *)
+let spec within (k : type where Pia.Core.Order.Ord k) (lo : [k]) (lop : [bool]) (hi : [k]) (hop : [bool]) (n : usize) (x : k) : bool
+  requires n < len lo && n < len lop && n < len hi && n < len hop
+= above_lo lo lop n x && below_hi hi hop n x
+
+(* The range from bound a (open when ao) to bound b is not empty.
+   Opaque, so the order laws stay out of goals that don't need them. *)
+let spec span (k : type where Pia.Core.Order.Ord k) (ao : bool) (a : k) (bo : bool) (b : k) : bool @opaque
+= ao || bo || less a b
+
+(* Child m of a node covers from bound a (open when ao) to bound b, and
+   that range is not empty. *)
+let spec covers (k : type where Pia.Core.Order.Ord k) (lo : [k]) (lop : [bool]) (hi : [k]) (hop : [bool]) (m : usize) (ao : bool) (a : k) (bo : bool) (b : k) : bool
+  requires m < len lo && m < len lop && m < len hi && m < len hop
+= lop.[m] = ao && (ao || lo.[m] = a) && hop.[m] = bo && (bo || hi.[m] = b) && span ao a bo b
+
+(* Child j of internal node n covers from separator j (or n's lower
+   bound, for j = 0) up to separator j + 1 (or n's upper bound, for the
+   last), is live, names n as its parent, and is a leaf when n has height
+   1, else an internal node one lower. Opaque. *)
+let spec kid_ok (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) (j : usize) : bool @opaque
+  requires n < len deg && j < deg.[n] && deg.[n] <= 8
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+= let m : usize = kids.[n * 8 + j] in
+  let ao = j = 0 && ilop.[n] in
+  let a = if j = 0 then ilo.[n] else seps.[n * 8 + j] in
+  let bo = j + 1 = deg.[n] && ihop.[n] in
+  let b = if j + 1 = deg.[n] then ihi.[n] else seps.[n * 8 + j + 1] in
+  if ht.[n] = 1 then
+    (if m < len cnt then llive.[m] && lpar.[m] = n && covers llo llop lhi lhop m ao a bo b else false)
+  else
+    (if m < len deg && 1 <= ht.[n] then ilive.[m] && ipar.[m] = n && ht.[m] = ht.[n] - 1 && covers ilo ilop ihi ihop m ao a bo b else false)
+
+(* Internal node n routes each key of its range to the one child whose
+   range holds it: kid j covers from separator j (or n's lower bound, for
+   j = 0) up to separator j + 1 (or n's upper bound, for the last). The
+   separators are seps.[n * 8 + 1 .. n * 8 + deg.[n]]. A node of height 1
+   has leaves for children, a higher one internal nodes one lower; each
+   child names n as its parent, and no child comes twice. Opaque. *)
+let spec routes (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) : bool @opaque
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+= if deg.[n] < 1 || 8 < deg.[n] || ht.[n] < 1 then false else
+  Pia.Mem.Map.sorted seps.[n * 8 + 1 .. n * 8 + deg.[n]] (deg.[n] - 1)
+  && (forall (i in 0 .. deg.[n]). forall (j in 0 .. deg.[n]). i = j || kids.[n * 8 + i] <> kids.[n * 8 + j])
+  && (forall (j in 0 .. deg.[n]). kid_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n j)
+
+(* What routes says of node n itself. *)
+let lemma route_deg (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) : unit
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires routes seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n
+  ensures 1 <= deg.[n] && deg.[n] <= 8 && 1 <= ht.[n]
+  ensures Pia.Mem.Map.sorted seps.[n * 8 + 1 .. n * 8 + deg.[n]] (deg.[n] - 1)
+  with routes
+= ()
+
+(* What routes says of node n's child j. *)
+let lemma route_kid (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) (j : usize) : unit
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires routes seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n && j < deg.[n] && deg.[n] <= 8
+  ensures kid_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n j
+  with routes
+= ()
+
+(* What kid_ok says of node n's child j. *)
+let lemma route_at (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) (j : usize) : unit
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires routes seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n && j < deg.[n] && deg.[n] <= 8
+  ensures (let m : usize = kids.[n * 8 + j] in
+           let ao = j = 0 && ilop.[n] in
+           let a = if j = 0 then ilo.[n] else seps.[n * 8 + j] in
+           let bo = j + 1 = deg.[n] && ihop.[n] in
+           let b = if j + 1 = deg.[n] then ihi.[n] else seps.[n * 8 + j + 1] in
+           if ht.[n] = 1 then
+             m < len cnt && llive.[m] && lpar.[m] = n && covers llo llop lhi lhop m ao a bo b
+           else
+             m < len deg && ilive.[m] && ipar.[m] = n && ht.[m] + 1 = ht.[n] && covers ilo ilop ihi ihop m ao a bo b)
+  with kid_ok
+= route_kid seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n j
+
+(* Node n routes: what routes says, part by part. *)
+let lemma routes_by (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) : unit
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires 1 <= deg.[n] && deg.[n] <= 8 && 1 <= ht.[n]
+  requires Pia.Mem.Map.sorted seps.[n * 8 + 1 .. n * 8 + deg.[n]] (deg.[n] - 1)
+  requires forall (i in 0 .. deg.[n]). forall (j in 0 .. deg.[n]). i = j || kids.[n * 8 + i] <> kids.[n * 8 + j]
+  requires forall (j in 0 .. deg.[n]). kid_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n j
+  ensures routes seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n
+  with routes
+= ()
+
+(* Two children of node n are different nodes. *)
+let lemma route_distinct (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) (i : usize) (j : usize) : unit
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires routes seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n && i < deg.[n] && j < deg.[n] && i <> j && deg.[n] <= 8
+  ensures kids.[n * 8 + i] <> kids.[n * 8 + j]
+  with routes
+= ()
+
+(* A child covering from a to b holds x, when n's range holds x and x is
+   at or above a (unless j = 0) and below b (unless j is the last). *)
+let lemma cover_in (k : type where Pia.Core.Order.Ord k) (lo : [k]) (lop : [bool]) (hi : [k]) (hop : [bool]) (m : usize) (ao : bool) (a : k) (bo : bool) (b : k) (x : k) : unit
+  requires m < len lo && m < len lop && m < len hi && m < len hop
+  requires covers lo lop hi hop m ao a bo b
+  requires ao || less x a = false
+  requires bo || less x b
+  ensures within lo lop hi hop m x
+= ()
+
+(* The child of internal node n whose range holds x, when n's does. *)
+let child (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) (x : k) : usize
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires routes seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n && within ilo ilop ihi ihop n x
+  ensures ht.[n] = 1 ==> result < len cnt && llive.[result] && within llo llop lhi lhop result x
+  ensures ht.[n] <> 1 ==> result < len deg && ilive.[result] && ht.[result] + 1 = ht.[n] && within ilo ilop ihi ihop result x
+= route_deg seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n;
+  let f = deg.[n] in
+  let ss = seps.[n * 8 + 1 .. n * 8 + f] in
+  let u = upper ss (f - 1) x in
+  (if u > 0 then (assert (less x ss.[u - 1] = false); assert (less x seps.[n * 8 + u] = false)) else ());
+  (if u + 1 < f then (assert (less x ss.[u]); assert (less x seps.[n * 8 + u + 1])) else ());
+  route_at seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n u;
+  let m : usize = kids.[n * 8 + u] in
+  let ao = u = 0 && ilop.[n] in
+  let a = if u = 0 then ilo.[n] else seps.[n * 8 + u] in
+  let bo = u + 1 = f && ihop.[n] in
+  let b = if u + 1 = f then ihi.[n] else seps.[n * 8 + u + 1] in
+  (if ht.[n] = 1 then cover_in llo llop lhi lhop m ao a bo b x
+   else cover_in ilo ilop ihi ihop m ao a bo b x);
+  m
+
+(* Every live internal node routes. *)
+let spec inner_ok (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) : bool
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+= forall (n in 0 .. len deg). ilive.[n] = false || routes seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive n
+
+(* From internal node n down to the leaf whose range holds x. *)
+let seek (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) (x : k) : usize
+  requires n < len deg
+  requires len deg <= 4294967295 && len seps = 8 * len deg && len kids = 8 * len deg
+  requires len ht = len deg && len ipar = len deg && len ilo = len deg && len ilop = len deg && len ihi = len deg && len ihop = len deg && len ilive = len deg
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires inner_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive && ilive.[n] && within ilo ilop ihi ihop n x
+  ensures result < len cnt && llive.[result] && within llo llop lhi lhop result x
+= let at : mutable usize = n in
+  while ht.[at] > 1
+    invariant at < len deg && ilive.[at] && within ilo ilop ihi ihop at x
+    decreases ht.[at]
+  do
+    at <- child seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive at x
+  done;
+  route_deg seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive at;
+  child seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive at x
+
+(* Leaf n's keys are in order and inside its range. Opaque. *)
+let spec leaf_ok (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (n : usize) : bool @opaque
+  requires n < len cnt && len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt
+= if 8 < cnt.[n] then false else
+  Pia.Mem.Map.sorted keys.[n * 8 .. n * 8 + 8] cnt.[n]
+  && (forall (i in 0 .. cnt.[n]). within llo llop lhi lhop n keys.[n * 8 + i])
+
+(* Nodes a and b cover ranges that share no key: one ends where, or
+   before, the other starts. *)
+let spec apart (k : type where Pia.Core.Order.Ord k) (lo : [k]) (lop : [bool]) (hi : [k]) (hop : [bool]) (a : usize) (b : usize) : bool
+  requires a < len lo && a < len lop && a < len hi && a < len hop
+  requires b < len lo && b < len lop && b < len hi && b < len hop
+= (hop.[a] = false && lop.[b] = false && less lo.[b] hi.[a] = false)
+  || (hop.[b] = false && lop.[a] = false && less lo.[a] hi.[b] = false)
+
+(* Keys in two apart ranges are not equivalent. *)
+let lemma clash (k : type where Pia.Core.Order.Ord k) (lo : [k]) (lop : [bool]) (hi : [k]) (hop : [bool]) (a : usize) (b : usize) (x : k) (y : k) : unit
+  requires a < len lo && a < len lop && a < len hi && a < len hop
+  requires b < len lo && b < len lop && b < len hi && b < len hop
+  requires apart lo lop hi hop a b && within lo lop hi hop a x && within lo lop hi hop b y
+  ensures Pia.Mem.Map.equiv x y = false
+= ()
+
+(* No two live leaves share a key of their ranges. Opaque. *)
+let spec disjoint (k : type where Pia.Core.Order.Ord k) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) : bool @opaque
+  requires len llo = len llive && len llop = len llive && len lhi = len llive && len lhop = len llive
+= forall (a in 0 .. len llive). forall (b in 0 .. len llive).
+    a = b || llive.[a] = false || llive.[b] = false || apart llo llop lhi lhop a b
+
+(* Every live leaf is in order, and no two share any part of their ranges. Opaque. *)
+let spec leaves_ok (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) : bool @opaque
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+= (forall (n in 0 .. len cnt). llive.[n] = false || leaf_ok keys cnt llo llop lhi lhop n)
+  && disjoint llo llop lhi lhop llive
+
+(* The tree's model: some live leaf holds a key equivalent to x. Slot s
+   of the pool is key s % 8 of leaf s / 8. Opaque. *)
+let spec has (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (x : k) : bool @opaque
+  requires len keys = 8 * len cnt && len llive = len cnt
+= exists (s in 0 .. len keys). llive.[s / 8] && s % 8 < cnt.[s / 8] && Pia.Mem.Map.equiv keys.[s] x
+
+(* A live leaf of a tree whose leaves are ok is ok. *)
+let lemma leaf_of (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (n : usize) : unit
+  requires n < len cnt
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires leaves_ok keys cnt lpar llo llop lhi lhop llive && llive.[n]
+  ensures leaf_ok keys cnt llo llop lhi lhop n
+  with leaves_ok
+= ()
+
+(* Two live leaves are apart. *)
+let lemma apart_of (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (a : usize) (b : usize) : unit
+  requires a < len cnt && b < len cnt && a <> b
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires leaves_ok keys cnt lpar llo llop lhi lhop llive && llive.[a] && llive.[b]
+  ensures apart llo llop lhi lhop a b
+  with leaves_ok, disjoint
+= ()
+
+(* Key i of an ok leaf is inside its range. *)
+let lemma key_in (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (n : usize) (i : usize) : unit
+  requires n < len cnt && len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt
+  requires leaf_ok keys cnt llo llop lhi lhop n && i < cnt.[n]
+  ensures i < 8 && within llo llop lhi lhop n keys.[n * 8 + i]
+  with leaf_ok
+= ()
+
+(* Slot s of a live leaf is not equivalent to x, when leaf l's range
+   holds x and l has no such key. *)
+let lemma not_there (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (l : usize) (x : k) (s : usize) : unit
+  requires l < len cnt
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires leaves_ok keys cnt lpar llo llop lhi lhop llive
+  requires llive.[l] && cnt.[l] <= 8 && within llo llop lhi lhop l x
+  requires forall (j in 0 .. cnt.[l]). Pia.Mem.Map.equiv keys.[l * 8 + j] x = false
+  requires s < len keys && llive.[s / 8] && s % 8 < cnt.[s / 8]
+  ensures Pia.Mem.Map.equiv keys.[s] x = false
+= let n = s / 8 in
+  let i = s % 8 in
+  assert (n * 8 + i = s);
+  if n = l then ()
+  else (
+    leaf_of keys cnt lpar llo llop lhi lhop llive n;
+    key_in keys cnt llo llop lhi lhop n i;
+    apart_of keys cnt lpar llo llop lhi lhop llive l n;
+    clash llo llop lhi lhop l n x keys.[n * 8 + i])
+
+(* Leaf l's range holds x and no key of l is equivalent to x: then no
+   live leaf has one. *)
+let lemma alone (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (l : usize) (x : k) : unit
+  requires l < len cnt
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires leaves_ok keys cnt lpar llo llop lhi lhop llive
+  requires llive.[l] && cnt.[l] <= 8 && within llo llop lhi lhop l x
+  requires forall (i in 0 .. cnt.[l]). Pia.Mem.Map.equiv keys.[l * 8 + i] x = false
+  ensures has keys cnt llive x = false
+  with has
+= for s in 0 .. len keys
+    invariant forall (t in 0 .. s).
+      llive.[t / 8] = false || cnt.[t / 8] <= t % 8 || Pia.Mem.Map.equiv keys.[t] x = false
+  do
+    if llive.[s / 8] && s % 8 < cnt.[s / 8] then not_there keys cnt lpar llo llop lhi lhop llive l x s
+  done
+
+(* Some live leaf holds exactly y. Opaque. *)
+let spec in_tree (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (y : k) : bool @opaque
+  requires len keys = 8 * len cnt && len llive = len cnt
+= exists (s in 0 .. len keys). llive.[s / 8] && s % 8 < cnt.[s / 8] && keys.[s] = y
+
+(* Slot s's key is in the tree. *)
+let lemma in_at (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (s : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt
+  requires s < len keys && llive.[s / 8] && s % 8 < cnt.[s / 8]
+  ensures in_tree keys cnt llive keys.[s]
+  with in_tree
+= ()
+
+(* Slot s's key is equivalent to x: the tree has x. *)
+let lemma has_at (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (s : usize) (x : k) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt
+  requires s < len keys && llive.[s / 8] && s % 8 < cnt.[s / 8] && Pia.Mem.Map.equiv keys.[s] x
+  ensures has keys cnt llive x
+  with has
+= ()
+
+(* The tree has no x: slot s's key is not equivalent to x. *)
+let lemma has_none_at (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (s : usize) (x : k) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt
+  requires s < len keys && llive.[s / 8] && s % 8 < cnt.[s / 8] && has keys cnt llive x = false
+  ensures Pia.Mem.Map.equiv keys.[s] x = false
+  with has
+= ()
+
+(* The tree has no x: no key of live leaf l is equivalent to x. *)
+let lemma absent_in (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (l : usize) (x : k) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt
+  requires l < len cnt && llive.[l] && cnt.[l] <= 8 && has keys cnt llive x = false
+  ensures forall (j in 0 .. cnt.[l]). Pia.Mem.Map.equiv keys.[l * 8 + j] x = false
+= for i in 0 .. cnt.[l]
+    invariant forall (j in 0 .. i). Pia.Mem.Map.equiv keys.[l * 8 + j] x = false
+  do
+    has_none_at keys cnt llive (l * 8 + i) x
+  done
+
+(* Every key of tree a is in tree b, the leaves alive in both. Opaque. *)
+let spec tsub (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) : bool @opaque
+  requires len ka = 8 * len ca && len kb = 8 * len cb && len ca = len cb && len llive = len ca
+= forall (s in 0 .. len ka). llive.[s / 8] = false || ca.[s / 8] <= s % 8 || in_tree kb cb llive ka.[s]
+
+(* What tsub says, one key at a time. *)
+let lemma tsub_by (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) : unit
+  requires len ka = 8 * len ca && len kb = 8 * len cb && len ca = len cb && len llive = len ca
+  requires forall (s in 0 .. len ka). llive.[s / 8] = false || ca.[s / 8] <= s % 8 || in_tree kb cb llive ka.[s]
+  ensures tsub ka ca kb cb llive
+  with tsub
+= ()
+
+(* Every key tree a has, tree b has. *)
+let lemma tsub_all (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) : unit
+  requires len ka = 8 * len ca && len kb = 8 * len cb && len ca = len cb && len llive = len ca
+  requires tsub ka ca kb cb llive
+  ensures forall (z : k). has ka ca llive z ==> has kb cb llive z
+  with has, tsub, in_tree
+= ()
+
+(* Every key of tree b is x or in tree a. Opaque. *)
+let spec tadd (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) (x : k) : bool @opaque
+  requires len ka = 8 * len ca && len kb = 8 * len cb && len ca = len cb && len llive = len ca
+= forall (s in 0 .. len kb). llive.[s / 8] = false || cb.[s / 8] <= s % 8 || kb.[s] = x || in_tree ka ca llive kb.[s]
+
+(* What tadd says, one key at a time. *)
+let lemma tadd_by (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) (x : k) : unit
+  requires len ka = 8 * len ca && len kb = 8 * len cb && len ca = len cb && len llive = len ca
+  requires forall (s in 0 .. len kb). llive.[s / 8] = false || cb.[s / 8] <= s % 8 || kb.[s] = x || in_tree ka ca llive kb.[s]
+  ensures tadd ka ca kb cb llive x
+  with tadd
+= ()
+
+(* Every key tree b has, tree a has, or it is equivalent to x. *)
+let lemma tadd_all (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) (x : k) : unit
+  requires len ka = 8 * len ca && len kb = 8 * len cb && len ca = len cb && len llive = len ca
+  requires tadd ka ca kb cb llive x
+  ensures forall (z : k). has kb cb llive z ==> has ka ca llive z || Pia.Mem.Map.equiv x z
+  with has, tadd, in_tree
+= ()
+
+(* Two runs equal at every place are sorted alike. *)
+let lemma sorted_same (k : type where Pia.Core.Order.Ord k) (a : [k]) (b : [k]) (n : usize) : unit
+  requires n <= len a && len a = len b && Pia.Mem.Map.sorted a n
+  requires forall (i in 0 .. len a). b.[i] = a.[i]
+  ensures Pia.Mem.Map.sorted b n
+= for j in 0 .. n
+    invariant forall (i in 0 .. j). i + 1 >= n || Pia.Mem.Map.nb b i
+  do
+    if j + 1 < n then (
+      assert (Pia.Mem.Map.nb a j);
+      (with Pia.Mem.Map.nb in assert (less a.[j] a.[j + 1]));
+      (with Pia.Mem.Map.nb in assert (Pia.Mem.Map.nb b j)))
+    else ()
+  done
+
+(* What leaf_ok says of leaf n. *)
+let lemma leaf_parts (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (n : usize) : unit
+  requires n < len cnt && len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt
+  requires leaf_ok keys cnt llo llop lhi lhop n
+  ensures cnt.[n] <= 8 && Pia.Mem.Map.sorted keys.[n * 8 .. n * 8 + 8] cnt.[n]
+  ensures forall (i in 0 .. cnt.[n]). within llo llop lhi lhop n keys.[n * 8 + i]
+  with leaf_ok
+= ()
+
+(* Leaf n is ok: its keys in order and in its range. *)
+let lemma leaf_by (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (n : usize) : unit
+  requires n < len cnt && len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt
+  requires cnt.[n] <= 8 && Pia.Mem.Map.sorted keys.[n * 8 .. n * 8 + 8] cnt.[n]
+  requires forall (i in 0 .. cnt.[n]). within llo llop lhi lhop n keys.[n * 8 + i]
+  ensures leaf_ok keys cnt llo llop lhi lhop n
+  with leaf_ok
+= ()
+
+(* Every live leaf ok and the leaves disjoint: the leaves are ok. *)
+let lemma leaves_by (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) : unit
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires forall (n in 0 .. len cnt). llive.[n] = false || leaf_ok keys cnt llo llop lhi lhop n
+  requires disjoint llo llop lhi lhop llive
+  ensures leaves_ok keys cnt lpar llo llop lhi lhop llive
+  with leaves_ok
+= ()
+
+(* The leaves of an ok tree are disjoint. *)
+let lemma disjoint_of (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) : unit
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires leaves_ok keys cnt lpar llo llop lhi lhop llive
+  ensures disjoint llo llop lhi lhop llive
+  with leaves_ok
+= ()
+
+(* Leaf n is ok in pool b when it was in pool a and its keys and count
+   are the same. *)
+let lemma leaf_frame (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (n : usize) : unit
+  requires n < len ca && len ca <= 4294967295 && len ka = 8 * len ca && len kb = len ka && len cb = len ca
+  requires len llo = len ca && len llop = len ca && len lhi = len ca && len lhop = len ca
+  requires leaf_ok ka ca llo llop lhi lhop n
+  requires forall (i in 0 .. 8). kb.[n * 8 + i] = ka.[n * 8 + i]
+  requires cb.[n] = ca.[n]
+  ensures leaf_ok kb cb llo llop lhi lhop n
+= leaf_parts ka ca llo llop lhi lhop n;
+  sorted_same ka.[n * 8 .. n * 8 + 8] kb.[n * 8 .. n * 8 + 8] ca.[n];
+  leaf_by kb cb llo llop lhi lhop n
+
+
+
+(* Key j of leaf l, from q on, bumped up one place. *)
+let lemma bumped (k : type where Pia.Core.Order.Ord k) (ka : [k]) (kb : [k]) (l : usize) (q : usize) (c : usize) (j : usize) : unit
+  requires len kb = len ka && l * 8 + 8 <= len ka && c < 8
+  requires forall (i in 0 .. c). i < q || kb.[l * 8 + i + 1] = ka.[l * 8 + i]
+  requires q <= j && j < c
+  ensures kb.[l * 8 + j + 1] = ka.[l * 8 + j]
+= ()
+
+(* Key i of leaf l, before q, stayed. *)
+let lemma stayed (k : type where Pia.Core.Order.Ord k) (ka : [k]) (kb : [k]) (l : usize) (q : usize) (i : usize) : unit
+  requires len kb = len ka && l * 8 + 8 <= len ka && q <= 8
+  requires forall (j in 0 .. q). kb.[l * 8 + j] = ka.[l * 8 + j]
+  requires i < q
+  ensures kb.[l * 8 + i] = ka.[l * 8 + i]
+= ()
+
+(* Key i of leaf l after x was put at q is inside l's range. *)
+let lemma within_slot (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (l : usize) (q : usize) (x : k) (i : usize) : unit
+  requires len ca <= 4294967295 && len ka = 8 * len ca && len kb = len ka && len cb = len ca
+  requires len llo = len ca && len llop = len ca && len lhi = len ca && len lhop = len ca
+  requires l < len ca && ca.[l] < 8 && q <= ca.[l] && cb.[l] = ca.[l] + 1
+  requires kb.[l * 8 + q] = x
+  requires forall (h in 0 .. q). kb.[l * 8 + h] = ka.[l * 8 + h]
+  requires forall (j in 0 .. ca.[l]). j < q || kb.[l * 8 + j + 1] = ka.[l * 8 + j]
+  requires forall (j in 0 .. ca.[l]). within llo llop lhi lhop l ka.[l * 8 + j]
+  requires within llo llop lhi lhop l x && i < cb.[l]
+  ensures within llo llop lhi lhop l kb.[l * 8 + i]
+= if i < q then stayed ka kb l q i
+  else if i = q then ()
+  else bumped ka kb l q ca.[l] (i - 1)
+
+(* Leaf l of pool b is pool a's with x put at q: the other leaves stay
+   ok, and so the leaves are. *)
+let lemma put_leaves (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (l : usize) (q : usize) (x : k) : unit
+  requires len ca <= 4294967295 && len ka = 8 * len ca && len kb = len ka && len cb = len ca
+  requires len lpar = len ca && len llo = len ca && len llop = len ca && len lhi = len ca && len lhop = len ca && len llive = len ca
+  requires l < len ca && ca.[l] < 8 && q <= ca.[l] && cb.[l] = ca.[l] + 1
+  requires forall (n in 0 .. len ca). n = l || cb.[n] = ca.[n]
+  requires forall (s in 0 .. len ka). s / 8 = l || kb.[s] = ka.[s]
+  requires kb.[l * 8 + q] = x
+  requires forall (i in 0 .. q). kb.[l * 8 + i] = ka.[l * 8 + i]
+  requires forall (j in 0 .. ca.[l]). j < q || kb.[l * 8 + j + 1] = ka.[l * 8 + j]
+  requires leaves_ok ka ca lpar llo llop lhi lhop llive
+  requires llive.[l] && within llo llop lhi lhop l x
+  requires Pia.Mem.Map.sorted kb.[l * 8 .. l * 8 + 8] cb.[l]
+  ensures leaves_ok kb cb lpar llo llop lhi lhop llive
+= leaf_of ka ca lpar llo llop lhi lhop llive l;
+  leaf_parts ka ca llo llop lhi lhop l;
+  for i in 0 .. cb.[l]
+    invariant forall (j in 0 .. i). within llo llop lhi lhop l kb.[l * 8 + j]
+  do
+    within_slot ka ca kb cb llo llop lhi lhop l q x i
+  done;
+  leaf_by kb cb llo llop lhi lhop l;
+  for n in 0 .. len ca
+    invariant forall (m in 0 .. n). llive.[m] = false || leaf_ok kb cb llo llop lhi lhop m
+  do
+    if n <> l && llive.[n] then (
+      leaf_of ka ca lpar llo llop lhi lhop llive n;
+      leaf_frame ka ca kb cb llo llop lhi lhop n)
+    else ()
+  done;
+  disjoint_of ka ca lpar llo llop lhi lhop llive;
+  leaves_by kb cb lpar llo llop lhi lhop llive
+
+(* Slot s of pool a, which x was put into at q of leaf l: its key is in
+   pool b. *)
+let lemma keep_slot (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) (l : usize) (q : usize) (x : k) (t : usize) : unit
+  requires len ca <= 4294967295 && len ka = 8 * len ca && len kb = len ka && len cb = len ca && len llive = len ca
+  requires l < len ca && ca.[l] < 8 && q <= ca.[l] && cb.[l] = ca.[l] + 1
+  requires forall (n in 0 .. len ca). n = l || cb.[n] = ca.[n]
+  requires forall (s in 0 .. len ka). s / 8 = l || kb.[s] = ka.[s]
+  requires kb.[l * 8 + q] = x
+  requires forall (i in 0 .. q). kb.[l * 8 + i] = ka.[l * 8 + i]
+  requires forall (j in 0 .. ca.[l]). j < q || kb.[l * 8 + j + 1] = ka.[l * 8 + j]
+  requires llive.[l] && t < len ka
+  ensures llive.[t / 8] = false || ca.[t / 8] <= t % 8 || in_tree kb cb llive ka.[t]
+= if llive.[t / 8] && t % 8 < ca.[t / 8] then (
+    if t / 8 <> l then in_at kb cb llive t
+    else (
+      let p = t % 8 in
+      assert (l * 8 + p = t);
+      if p < q then (stayed ka kb l q p; in_at kb cb llive t)
+      else (bumped ka kb l q ca.[l] p; in_at kb cb llive (t + 1))))
+  else ()
+
+(* Slot s of pool b: its key is x or in pool a. *)
+let lemma add_slot (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) (l : usize) (q : usize) (x : k) (t : usize) : unit
+  requires len ca <= 4294967295 && len ka = 8 * len ca && len kb = len ka && len cb = len ca && len llive = len ca
+  requires l < len ca && ca.[l] < 8 && q <= ca.[l] && cb.[l] = ca.[l] + 1
+  requires forall (n in 0 .. len ca). n = l || cb.[n] = ca.[n]
+  requires forall (s in 0 .. len ka). s / 8 = l || kb.[s] = ka.[s]
+  requires kb.[l * 8 + q] = x
+  requires forall (i in 0 .. q). kb.[l * 8 + i] = ka.[l * 8 + i]
+  requires forall (j in 0 .. ca.[l]). j < q || kb.[l * 8 + j + 1] = ka.[l * 8 + j]
+  requires llive.[l] && t < len kb
+  ensures llive.[t / 8] = false || cb.[t / 8] <= t % 8 || kb.[t] = x || in_tree ka ca llive kb.[t]
+= if llive.[t / 8] && t % 8 < cb.[t / 8] then (
+    if t / 8 <> l then in_at ka ca llive t
+    else (
+      let p = t % 8 in
+      assert (l * 8 + p = t);
+      if p < q then (stayed ka kb l q p; in_at ka ca llive t)
+      else if p = q then ()
+      else (
+        assert (t / 8 = l && p < cb.[l] && p - 1 < ca.[l] && q <= p - 1);
+        bumped ka kb l q ca.[l] (p - 1);
+        assert (l * 8 + (p - 1) + 1 = t && l * 8 + (p - 1) = t - 1);
+        assert ((t - 1) / 8 = l && (t - 1) % 8 = p - 1);
+        in_at ka ca llive (t - 1))))
+  else ()
+
+(* Pool b is pool a with x put at q of leaf l: b has every key a has, and
+   only x besides. *)
+let lemma put_model (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usize]) (kb : [k]) (cb : [usize]) (llive : [bool]) (l : usize) (q : usize) (x : k) : unit
+  requires len ca <= 4294967295 && len ka = 8 * len ca && len kb = len ka && len cb = len ca && len llive = len ca
+  requires l < len ca && ca.[l] < 8 && q <= ca.[l] && cb.[l] = ca.[l] + 1
+  requires forall (n in 0 .. len ca). n = l || cb.[n] = ca.[n]
+  requires forall (s in 0 .. len ka). s / 8 = l || kb.[s] = ka.[s]
+  requires kb.[l * 8 + q] = x
+  requires forall (i in 0 .. q). kb.[l * 8 + i] = ka.[l * 8 + i]
+  requires forall (j in 0 .. ca.[l]). j < q || kb.[l * 8 + j + 1] = ka.[l * 8 + j]
+  requires llive.[l]
+  ensures forall (z : k). has ka ca llive z ==> has kb cb llive z
+  ensures forall (z : k). has kb cb llive z ==> has ka ca llive z || Pia.Mem.Map.equiv x z
+= for s in 0 .. len ka
+    invariant forall (t in 0 .. s). llive.[t / 8] = false || ca.[t / 8] <= t % 8 || in_tree kb cb llive ka.[t]
+  do
+    keep_slot ka ca kb cb llive l q x s
+  done;
+  tsub_by ka ca kb cb llive;
+  tsub_all ka ca kb cb llive;
+  for s in 0 .. len kb
+    invariant forall (t in 0 .. s). llive.[t / 8] = false || cb.[t / 8] <= t % 8 || kb.[t] = x || in_tree ka ca llive kb.[t]
+  do
+    add_slot ka ca kb cb llive l q x s
+  done;
+  tadd_by ka ca kb cb llive x;
+  tadd_all ka ca kb cb llive x
+
+(* Adds x, which no live leaf has, with value y, to leaf l, whose range
+   holds x and which has room. Only leaf l changes. *)
+let leaf_put (k : type where Pia.Core.Order.Ord k) (v : type) (keys : borrowed inout mutable [k]) (cnt : borrowed inout mutable [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (vals : borrowed inout mutable [v]) (l : usize) (x : k) (y : v) : unit
+  requires l < len cnt
+  requires len cnt <= 4294967295 && len keys = 8 * len cnt
+  requires len lpar = len cnt && len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt && len llive = len cnt
+  requires len vals = len keys
+  requires leaves_ok keys cnt lpar llo llop lhi lhop llive
+  requires llive.[l] && cnt.[l] < 8 && within llo llop lhi lhop l x
+  requires has keys cnt llive x = false
+  ensures len keys = old (len keys) && len cnt = old (len cnt) && len vals = old (len vals)
+  ensures leaves_ok keys cnt lpar llo llop lhi lhop llive
+  ensures cnt.[l] = old (cnt.[l]) + 1
+  ensures forall (n in 0 .. len cnt). n = l || cnt.[n] = old (cnt.[n])
+  ensures forall (s in 0 .. len keys). s / 8 = l || keys.[s] = old (keys.[s])
+  ensures has keys cnt llive x
+  ensures forall (z : k). has (old keys) (old cnt) llive z ==> has keys cnt llive z
+  ensures forall (z : k). has keys cnt llive z ==> has (old keys) (old cnt) llive z || Pia.Mem.Map.equiv x z
+= let c = cnt.[l] in
+  leaf_of keys cnt lpar llo llop lhi lhop llive l;
+  leaf_parts keys cnt llo llop lhi lhop l;
+  absent_in keys cnt llive l x;
+  let q = Pia.Mem.Map.insert_at keys.[l * 8 .. l * 8 + 8] c x in
+  Pia.Mem.Map.shift_up vals.[l * 8 .. l * 8 + 8] q c;
+  vals.[l * 8 + q] <- y;
+  cnt.[l] <- c + 1;
+  put_leaves (old keys) (old cnt) keys cnt lpar llo llop lhi lhop llive l q x;
+  put_model (old keys) (old cnt) keys cnt llive l q x;
+  has_at keys cnt llive (l * 8 + q) x
