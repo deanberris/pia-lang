@@ -842,6 +842,43 @@ A theory built by a metaprogram crosses modules as the exported metaprogram (`le
 
 A generated model whose sort is a fixed array, `let sort vec = [$t; $k]`, builds its operations' results with a spec comprehension, `let spec plus ($a : [$t; $k]) ($b : [$t; $k]) : [$t; $k] = [$a.[j] +| $b.[j] for j < $k]` (ADR 0088, section 5), and each instance's model is proved to meet the axioms at its own `k` ([tests/verify/array_for.pia](../tests/verify/array_for.pia)).
 
+## Testing a theory
+
+A theory's sorts give a case space ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md)). `G.laws T`, from `Pia.Test.Gen`, builds the terms of each sort of `T` from its constructors, which are its spec functions that return the sort. It instantiates each axiom at every combination of those terms and its other parameters' boundary values, and writes one lemma per combination:
+
+<!-- untested: needs Pia.Test.Gen's interface artifact; tests/std/test_gen_laws.pia proves it -->
+```ocaml
+import Pia.Test.Gen.Gen as G
+
+let theory Stack = sig
+  let sort stack
+  let spec empty : stack
+  let spec push : (s : stack) -> (x : u8) -> stack
+  let spec depth : (s : stack) -> u8
+  let axiom empty_depth ensures depth empty = 0
+  let axiom push_depth (s : stack) (x : u8)
+    requires depth s < 255
+    ensures depth (push s x) = depth s + 1
+end
+
+let small = type { n : u8 }
+
+let model counts : Stack = struct
+  let sort stack = small
+  let spec empty : small = { n = 0 }
+  let spec push (s : small) (x : u8) : small = { n = if s.n < 255 then s.n + 1 else 255 }
+  let spec depth (s : small) : u8 = s.n
+end
+
+G.laws Stack
+```
+
+- **Terms.** `G.terms T depth doms` gives the terms of each sort. Depth 1 is the sort's variable, which stands for any value of the sort, and the constructors that take no sort, such as `Stack.empty`. Each further depth applies every constructor to the terms so far, such as `Stack.push Stack.empty 255`. A constructor's other parameters take the values that `doms` gives their type, as `[["u8"; [0; 7]]]`, or else their edges. Terms that are the same code are kept once. Each constructor makes at most 16 terms per depth.
+- **Rows.** `G.laws` uses depth 2 and gives each axiom's other parameters their edges. It combines the parameters as `G.cases` combines a function's, within 256 rows. `G.laws_with T depth doms budget` sets each of these.
+- **Lemmas.** Row `k` of the axiom `push_depth` is the lemma `Stack_push_depth_law_k`, tagged `@case(law, Stack.push_depth, k)`. In the lemma, each sort parameter is replaced by its term, and each other parameter is pinned to its value. When a term is the sort's variable, that variable becomes the lemma's parameter. `Stack.push_depth`'s rows above give 40 lemmas, and each one reports as `case 7: the axiom 'Stack.push_depth' holds of these terms`.
+
+With a proved model, every instance is proved. A theory whose model is trusted or foreign (its spec functions are `extern`) is refused for now. Its instances are meant to run against the implementation as run cases ([meta](meta.md#run-cases)), and that is not built yet ([#766](https://github.com/deanberris/pia-lang/issues/766)).
+
 ## Writing a theory
 
 - **Write the model first.** If no model is easy to write, the axioms may say more than you mean. A theory without a model needs `@trusted`, and every user must import it with `trusting`. Keep trusted axioms in a theory of their own, as `Pia.Rand.Ideal` does, since trust covers a whole theory. A model can also live in another module, found by the ADL rule, which suits a theory with several implementations.

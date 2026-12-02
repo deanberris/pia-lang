@@ -43,6 +43,22 @@
      Of an overloaded f, each overload takes the rows its types hold;
      examples_at [u32] f rows gives them to the overload taking a u32.
 
+   - terms T depth doms: the terms of each sort of the theory T, as
+     [[sort; terms]; ...] (ADR 0093). A sort's spec functions are its
+     constructors. Depth 1 is the sort's variable (the sort's own name,
+     which stands for any value of it) and the constructors that take no
+     sort; each further depth applies every constructor to the terms so
+     far, at most 16 applications each. A constructor's other parameters
+     take the values doms gives their type, [[type name; values]; ...],
+     or else their edges. Terms that are the same code are kept once.
+   - laws T: each axiom of T instantiated over the terms of its sorts'
+     parameters (depth 2) and the edges of its other parameters, combined
+     as cases combines a function's within 256 rows: one lemma per row,
+     tagged @case(law, T.axiom, k), with a sort's variable and the other
+     parameters as its parameters. laws_with T depth doms budget sets
+     each. Every instance is proved; a theory whose model is trusted or
+     foreign is refused until its instances run as run cases (#766).
+
    A call's argument that names an overloaded function, such as an
    imported `Pia.Core.Bit.bit_floor`, runs the call for each overload, and
    the lemmas are named after `symbol f`, `bit_floor_u16`. *)
@@ -54,6 +70,9 @@ interface Gen = sig
   let meta cases : list
   let meta examples : list
   let meta examples_at : list
+  let meta terms : list
+  let meta laws : list
+  let meta laws_with : list
   (* The helpers they call, which an exported definition must list. *)
   let meta has : bool
   let meta dedupe : list
@@ -78,6 +97,21 @@ interface Gen = sig
   let meta pow2 : int
   let meta one_example : list
   let meta holds : bool
+  let meta first_n : list
+  let meta qual : string
+  let meta sorts_of : list
+  let meta sort_named : string
+  let meta qualify : syntax
+  let meta values_of : list
+  let meta pool_of : list
+  let meta makers : list
+  let meta takes_sort : bool
+  let meta apply_maker : list
+  let meta grow_terms : list
+  let meta mentions : bool
+  let meta rename : syntax
+  let meta var_of : string
+  let meta one_law : list
 end
 
 (* Lists. *)
@@ -308,3 +342,102 @@ let meta examples_at (types : list) (f : syntax) (rows : list) : list =
   if same then examples f rows
   else if symbol f <> name f then []
   else fail (concat (concat "examples_at: the types given are not those of '" (name f)) "'")
+(* terms and laws (ADR 0093): a theory's sorts give a case space. *)
+let meta first_n (n : int) (xs : list) : list =
+  if length xs <= n then xs else map (let (i) => nth xs i) (range n)
+let meta qual (t : syntax) (m : string) : string = concat (concat (name t) ".") m
+let meta sorts_of (t : syntax) : list =
+  map name (filter (let (m) => member_kind m = "sort") (members t))
+(* The sort a type names, bare inside the theory or qualified outside it,
+   or "" for a type that is no sort of t. *)
+let meta sort_named (t : syntax) (ty : syntax) : string =
+  if kind ty <> "TypeName" then ""
+  else fold (let (acc) (s) => if name ty = s || name ty = qual t s then s else acc) "" (sorts_of t)
+(* An axiom names the theory's spec functions bare; a lemma outside the
+   theory names them T.f. *)
+let meta qualify (t : syntax) (e : syntax) : syntax =
+  fold (let (acc) (m) => if member_kind m = "spec" then subst acc (name m) (qual t (name m)) else acc)
+       e (members t)
+let meta values_of (ty : syntax) (doms : list) : list =
+  let given = filter (let (d) => kind ty = "TypeName" && nth d 0 = name ty) doms in
+  if length given > 0 then nth (nth given 0) 1 else edges_of ty "" []
+let meta pool_of (pool : list) (s : string) : list =
+  fold (let (acc) (e) => if nth e 0 = s then nth e 1 else acc) [] pool
+let meta makers (t : syntax) (s : string) : list =
+  filter (let (m) => member_kind m = "spec" && sort_named t (nth (signature m) 1) = s) (members t)
+let meta takes_sort (t : syntax) (c : syntax) : bool =
+  length (filter (let (ty) => sort_named t ty <> "") (nth (signature c) 0)) > 0
+let meta apply_maker (t : syntax) (c : syntax) (pool : list) (doms : list) : list =
+  let args = map (let (ty) => let s = sort_named t ty in
+                              if s = "" then values_of ty doms else pool_of pool s)
+                 (nth (signature c) 0) in
+  if length (filter (let (a) => length a = 0) args) > 0 then []
+  else map (let (row) => make_call (qual t (name c)) row) (first_n 16 (combine args 16))
+let meta grow_terms (t : syntax) (doms : list) (pool : list) (all : bool) : list =
+  map (let (s) =>
+         let made = fold (let (acc) (c) =>
+                            if all || takes_sort t c = false then concat acc (apply_maker t c pool doms) else acc)
+                         [] (makers t s) in
+         [s; dedupe (concat (pool_of pool s) made)])
+      (sorts_of t)
+let meta terms (t : syntax) (depth : int) (doms : list) : list =
+  let vars = map (let (s) => [s; [make_call s []]]) (sorts_of t) in
+  fold (let (pool) (i) => grow_terms t doms pool true)
+       (grow_terms t doms vars false) (range (depth - 1))
+
+let meta mentions (e : syntax) (n : string) : bool =
+  (kind e = "Name" && op e = n) || length (filter (let (c) => mentions c n) (children e)) > 0
+(* In the term given to the parameter p of sort s, s's variable is p, and
+   another sort's variable is p_<sort>. *)
+let meta var_of (s : string) (p : string) (s2 : string) : string =
+  if s2 = s then p else concat (concat p "_") s2
+let meta rename (t : syntax) (e : syntax) (s : string) (p : string) : syntax =
+  fold (let (acc) (s2) => subst acc s2 (var_of s p s2)) e (sorts_of t)
+let meta one_law (t : syntax) (ax : syntax) (pool : list) (doms : list) (budget : int) : list =
+  let ps = params ax in
+  let tys = param_types ax in
+  let idx = range (length ps) in
+  let sorted = map (let (i) => sort_named t (nth tys i)) idx in
+  let plain_idx = filter (let (i) => nth sorted i = "") idx in
+  let argdoms = map (let (i) =>
+                       let s = nth sorted i in
+                       if s = "" then values_of (nth tys i) doms
+                       else map (let (e) => rename t e s (nth ps i)) (pool_of pool s)) idx in
+  let rows = combine argdoms budget in
+  let axn = qual t (name ax) in
+  let sym = concat (concat (name t) "_") (name ax) in
+  let pre0 = qualify t (conj (hypotheses ax)) in
+  let post0 = qualify t (conclusion ax) in
+  map (let (k) =>
+         let row = nth rows k in
+         let num = k + 1 in
+         (* A sort's parameter is replaced by its term; any other is pinned
+            to its value, so a failed instance prints it. *)
+         let sub = (let (e) => fold (let (acc) (i) => if nth sorted i = "" then acc else subst acc (nth ps i) (nth row i)) e idx) in
+         let pins = map (let (i) => let p = nth ps i in let v = nth row i in `( $p = $v )) plain_idx in
+         let pre = sub (if length pins = 0 then pre0 else `( $(conj pins) && $pre0 )) in
+         let post = sub post0 in
+         let plain = map (let (i) => param (nth ps i) (nth tys i)) plain_idx in
+         let free = fold (let (acc) (i) =>
+                            let s = nth sorted i in
+                            if s = "" then acc
+                            else concat acc (map (let (s2) => param (var_of s (nth ps i) s2) (qual t s2))
+                                                 (filter (let (s2) => mentions (nth row i) (var_of s (nth ps i) s2)) (sorts_of t))))
+                         [] idx in
+         let fps = concat plain free in
+         let n = concat (concat sym "_law_") num in
+         if length fps = 0 then
+           `( let lemma $n () : unit @case(law, $axn, $num) requires $pre ensures $post = () )
+         else
+           `( let lemma $n $fps : unit @case(law, $axn, $num) requires $pre ensures $post = () ))
+      (range (length rows))
+let meta laws_with (t : syntax) (depth : int) (doms : list) (budget : int) : list =
+  let unproved = filter (let (md) => nth md 2 <> "proved") (models t) in
+  if length unproved > 0 then
+    fail (concat (concat "laws: the theory '" (name t))
+                 "' has a trusted or foreign model, whose instances must run as run cases, which are not built yet (#766)")
+  else
+    (let pool = terms t depth doms in
+     fold (let (acc) (ax) => concat acc (one_law t ax pool doms budget))
+          [] (filter (let (m) => member_kind m = "axiom") (members t)))
+let meta laws (t : syntax) : list = laws_with t 2 [] 256
