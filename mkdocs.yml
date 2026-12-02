@@ -121,6 +121,7 @@ nav:
       - Migrations: migrations.md
       - Module initialisation: init.md
       - Coroutines, races and deadlocks: concurrency.md
+      - "The tutorial site (design)": tutorial-site.md
       - Hardware attacks as theories: hardware-attacks.md
   - Compiler internals:
       - Architecture: architecture.md
@@ -224,6 +225,9 @@ nav:
       - adr/0091-models-as-pipelines-of-layers-over-tile-theories.md
       - adr/0092-maps-and-sets.md
       - adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
+      - adr/0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md
+      - adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md
+      - adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md
       - adr/0097-metaprograms-call-proved-library-code.md
       - adr/0098-optimising-from-proved-facts.md
       - adr/0099-continuous-performance-and-quality-gates.md
@@ -232,3 +236,5 @@ nav:
       - adr/0102-theories-and-models-are-checked-not-trusted.md
       - adr/0103-loans-end-at-writes-unless-kept.md
       - adr/0104-hardware-attacks-are-theories.md
+      - adr/0105-ranges-walks-and-set-operators.md
+      - adr/0106-senders-and-receivers.md

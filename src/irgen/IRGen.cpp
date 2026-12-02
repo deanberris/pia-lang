@@ -1433,7 +1433,7 @@ class Gen {
         hasRange = true;
         Value lo = create<FieldOp>(l, types_.usize(), b->value, "lo");
         Value hi = create<FieldOp>(l, types_.usize(), b->value, "hi");
-        create<contract::AssumeOp>(l, cmp(l, CmpPredicate::le, lo, hi));
+        derivedAssume(l, cmp(l, CmpPredicate::le, lo, hi));
         continue;
       }
       const Node *annot = pn->kids.empty() ? nullptr : pn->kids[0].get();
@@ -1458,7 +1458,7 @@ class Gen {
       Value count =
           create<SubOp>(l, types_.usize(), hi, lo,
                         OverflowModeAttr::get(&ctx_, OverflowMode::wrap));
-      create<contract::AssumeOp>(l, cmp(l, CmpPredicate::eq, n, count));
+      derivedAssume(l, cmp(l, CmpPredicate::eq, n, count));
     }
     // An instance's value parameters are constants: `n` is 8 in the
     // instance of `last` for a `row 8 r` (ADR 0074).
@@ -1974,6 +1974,15 @@ class Gen {
                              typeName(body->type) + "'");
           return;
         }
+        // `: borrowed(m) [v]` of a view into `m`'s buffers from the region
+        // `r`: the loan is narrowed to `m`, which lives within `r`, so a
+        // call that may move `m`'s buffers ends it.
+        if (l->region && l->regionOf.empty() && !sig.resultLender.empty() &&
+            llvm::any_of(sig.params, [&](const sema::Param &p) {
+              return p.name == sig.resultLender &&
+                     llvm::is_contained(p.regions, l->name);
+            }))
+          continue;
         if (l->region && !llvm::is_contained(sig.resultRegions, l->name)) {
           fail(bodyNode, "'" + name + "' returns a value borrowed from the "
                              "region '" + l->name + "'; say so in its result "
@@ -2646,9 +2655,15 @@ class Gen {
     std::string from;
     llvm::SmallVector<llvm::StringRef> words;
     llvm::StringRef(item.flags).split(words, ' ', -1, false);
-    for (llvm::StringRef w : words)
+    bool trusted = false;
+    for (llvm::StringRef w : words) {
       if (w.consume_front("from:")) from = w.str();
+      // Its interface marks its contract `@trusted` (ADR 0098, section 5).
+      trusted |= w == "trusted";
+    }
     fn->setAttr(PiaDialect::getImportAttrName(), b_.getStringAttr(from));
+    if (trusted)
+      fn->setAttr("pia.trusted_contract", b_.getUnitAttr());
     fn.setPrivate();
     const Node &contracts = *item.kids[2];
     for (const syntax::NodePtr &c : contracts.kids) {
@@ -4950,6 +4965,7 @@ class Gen {
       }
       auto p = create<RecPayloadOp>(l, mlir::TypeRange{c->payload}, b->value,
                                     b_.getStringAttr(c->name));
+      passPayloadLenders(n, *b);
       return stored(n, TV{p->getResult(0), c->payload});
     }
     auto rt = mlir::cast<RecordType>(b->type);
@@ -4964,7 +4980,19 @@ class Gen {
     }
     Value v = create<FieldOp>(l, c->payload, b->value,
                               b_.getStringAttr(c->name));
+    passPayloadLenders(n, *b);
     return stored(n, TV{v, c->payload});
+  }
+
+  // A payload is lent from whatever its variant was, so `match find m x
+  // with Some w -> ...` keeps `m` lent while `w` is live, as binding the
+  // option with `let` first does.
+  void passPayloadLenders(const Node &n, const Binding &b) {
+    if (contract_ || ghost_ || b.lenders.empty())
+      return;
+    lent_[&n] = b.lenders;
+    if (writableValue(b))
+      writable_.insert(&n);
   }
 
   // `abort ()`: proved unreachable. In a context that wants a value it has
@@ -5628,6 +5656,11 @@ class Gen {
     op.getThenRegion().push_back(thenBlock.release());
     op.getElseRegion().getBlocks().clear();
     op.getElseRegion().push_back(elseBlock.release());
+    // A branch in a contract, such as a postcondition's `match`, never
+    // runs: codegen erases it with its contract even when it calls a
+    // function it cannot see is pure, such as a concept's `same`.
+    if (contract_)
+      op->setAttr("pia.in_contract", b_.getUnitAttr());
     return op;
   }
 
@@ -6710,6 +6743,22 @@ class Gen {
                                                 b->value, field)
                                     .getResult();
       }
+    // A `@keeps` call kept the storage its argument's loans view, but may
+    // have written its elements: what those loans read is unknown now
+    // (ADR 0103, step 2).
+    if (out && !contract_ && !ghost_) {
+      // A borrower the call itself rebinds, as `push m v x` rebinds `v`,
+      // holds the callee's new value, which its postconditions describe.
+      std::vector<size_t> through = threaded(sig);
+      std::set<Binding *> rebound;
+      for (const Rebind &r : rebind)
+        if (r.b)
+          rebound.insert(r.b.get());
+      for (size_t k = 0; k < through.size() && k < rebind.size(); ++k)
+        if (rebind[k].b && rebind[k].path.empty() &&
+            sig.params[through[k]].keeps)
+          forgetLoans(loc(n), rebind[k].b, rebound);
+    }
     // A lambda passed for a borrowed reference that writes what it
     // captures stored its closure back: the captured variables are read
     // from it, any value of their types as far as the verifier knows.
@@ -8432,7 +8481,7 @@ class Gen {
         callable[i] = callableOf(*args[i]);
       if (callable[i])
         continue;
-      if (!isLiteral(*args[i])) {
+      if (!isLiteral(*args[i]) && !untypedRecord(*args[i])) {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
@@ -8466,8 +8515,10 @@ class Gen {
     auto argTypes = [&] {
       std::string out = "(";
       for (size_t i = 0; i < args.size(); ++i)
-        out += (i ? ", " : "") +
-               (early[i] ? typeName(early[i]->type) : "an integer literal");
+        out += (i ? ", " : "") + (early[i] ? typeName(early[i]->type)
+                                  : untypedRecord(*args[i])
+                                      ? "a record literal"
+                                      : "an integer literal");
       return out + ")";
     };
     for (sema::FuncSig *cand : set) {
@@ -8546,6 +8597,8 @@ class Gen {
           score = takesBorrowed(want, callable[i], early[i]) ? 2 : 0;
         else if (callable[i])
           score = 0;
+        else if (!early[i] && untypedRecord(*args[i]))
+          score = hasExactlyFields(want, *args[i]) ? 2 : 0;
         else if (!early[i])
           score = mlir::isa<IntType>(want) ? 2 : 0;
         else if (early[i]->type == want)
@@ -10680,7 +10733,14 @@ class Gen {
     if (cur->kind == NodeKind::ArrowType) return false;
     const Node &ret = *def.kids[1];
     if (ret.kind != NodeKind::RetAnnot || ret.kids.empty() ||
-        ret.kids[0]->kids.size() < 2 || !sameTree(*ret.kids[0]->kids[1], *cur))
+        ret.kids[0]->kids.size() < 2)
+      return false;
+    // `-> borrowed(m) t`: a lent result keeps its modifiers, which say
+    // what callers' loans come from (ADR 0103).
+    if (cur->kind == NodeKind::Annot && cur->kids.size() >= 2)
+      return sameTree(*cur->kids[0], *ret.kids[0]->kids[0]) &&
+             sameTree(*cur->kids[1], *ret.kids[0]->kids[1]);
+    if (!sameTree(*ret.kids[0]->kids[1], *cur))
       return false;
     // Importers get the definition's contract with its body, so the
     // interface's copy is documentation; the artifact holds the real one.
@@ -12310,6 +12370,52 @@ class Gen {
     return TV{op.getResult(), arr};
   }
 
+  // The record types of this program whose fields are exactly those `n`,
+  // a record literal, writes.
+  std::vector<RecordType> recordsWithFields(const Node &n) {
+    std::set<std::string> written;
+    for (const syntax::NodePtr &f : n.kids)
+      written.insert(f->text);
+    std::vector<RecordType> matches;
+    for (const auto &[name, t] : types_.namedTypes()) {
+      auto r = mlir::dyn_cast<RecordType>(t);
+      if (!r || r.getName() != name || types_.isVariant(r))
+        continue;
+      std::set<std::string> fields;
+      for (mlir::StringAttr f : r.getFieldNames())
+        fields.insert(f.str());
+      if (fields == written)
+        matches.push_back(r);
+    }
+    return matches;
+  }
+
+  // A record literal no one record type names by its fields, such as `{
+  // val = v }` for a generic `just v`: an overloaded call types it from
+  // the parameter it is passed to, once the other arguments have chosen
+  // that parameter's type (ADR 0103, `update m k { val = v }`).
+  bool untypedRecord(const Node &n) {
+    if (n.kind != NodeKind::RecordLit || n.kids.empty())
+      return false;
+    for (const syntax::NodePtr &f : n.kids)
+      if (f->kind != NodeKind::FieldInit ||
+          llvm::StringRef(f->text).starts_with("raw#"))
+        return false;
+    return recordsWithFields(n).size() != 1;
+  }
+
+  // Whether `t` is a record whose fields are exactly those `n` writes.
+  bool hasExactlyFields(Type t, const Node &n) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt || types_.isVariant(rt) ||
+        rt.getFieldNames().size() != n.kids.size())
+      return false;
+    for (const syntax::NodePtr &f : n.kids)
+      if (!rt.fieldIndex(f->text))
+        return false;
+    return true;
+  }
+
   // `{ r = x; g = 0 }`: the record type comes from the context or, failing
   // that, from the one record whose fields are exactly these.
   R genRecordLit(const Node &n, Type expected) {
@@ -12318,16 +12424,7 @@ class Gen {
       return fail(n, typeName(rt) + " is a variant; build it with one of its "
                      "constructors");
     if (!rt) {
-      std::set<std::string> written;
-      for (const syntax::NodePtr &f : n.kids) written.insert(f->text);
-      std::vector<RecordType> matches;
-      for (const auto &[name, t] : types_.namedTypes()) {
-        auto r = mlir::dyn_cast<RecordType>(t);
-        if (!r || r.getName() != name || types_.isVariant(r)) continue;
-        std::set<std::string> fields;
-        for (mlir::StringAttr f : r.getFieldNames()) fields.insert(f.str());
-        if (fields == written) matches.push_back(r);
-      }
+      std::vector<RecordType> matches = recordsWithFields(n);
       if (matches.size() != 1)
         return fail(n, matches.empty()
                            ? "no record type has exactly these fields"
@@ -12819,6 +12916,14 @@ class Gen {
   // from after the call, except in a match's `Err` arms (genMatch). Only
   // a local or a `moved` parameter can be left empty, since the checker
   // tracks nothing else.
+  // A fact IRGen derives from the language's own rules, such as that a box
+  // just made is full or that a gathered argument is the iteration's own:
+  // a fact of the compiler, not a trusted `assume` of the program's (ADR
+  // 0023), so the verifier does not count it as a premise (ADR 0098).
+  void derivedAssume(Location l, Value p) {
+    create<contract::AssumeOp>(l, p)->setAttr("pia.derived", b_.getUnitAttr());
+  }
+
   // `full v` for a box over a concept (ADR 0046, a box's state), assumed
   // or asserted with the claim `claim`; nothing for any other value, or in
   // a contract.
@@ -12843,7 +12948,7 @@ class Gen {
       return false;
     Location l = loc(at);
     if (assume) {
-      create<contract::AssumeOp>(l, p->value);
+      derivedAssume(l, p->value);
       return true;
     }
     auto a = create<contract::AssertOp>(l, p->value);
@@ -13778,6 +13883,7 @@ class Gen {
   // "regions:r,s" (Regions.cpp) -> {r, s}.
   static std::vector<std::string> regionsOfFlags(llvm::StringRef flags) {
     std::vector<std::string> out;
+    flags.consume_front("keeps;");
     if (!flags.consume_front("regions:")) return out;
     llvm::SmallVector<llvm::StringRef> names;
     flags.split(names, ',', -1, false);
@@ -14098,6 +14204,49 @@ class Gen {
 
   // `b` is about to change: not while something that borrows from it is
   // used later.
+  // Every buffer held by a value that borrows from `lender`, directly or
+  // through another borrower, takes unknown elements: `lender` was passed
+  // to a `@keeps` parameter, which kept their storage but may have written
+  // it (ADR 0103, step 2).
+  void forgetLoans(Location l, const BindingPtr &lender,
+                   const std::set<Binding *> &rebound) {
+    std::vector<BindingPtr> work = {lender};
+    std::set<Binding *> seen = {lender.get()};
+    while (!work.empty()) {
+      BindingPtr from = work.back();
+      work.pop_back();
+      for (const auto &scope : scopes_)
+        for (const auto &[name, x] : scope) {
+          if (!x || seen.count(x.get()) ||
+              !llvm::is_contained(x->lenders, from))
+            continue;
+          seen.insert(x.get());
+          work.push_back(x);
+          if (!rebound.count(x.get()))
+            forgetBuffers(l, x->value, x->type);
+        }
+    }
+  }
+
+  void forgetBuffers(Location l, Value v, Type t) {
+    if (!v || !t)
+      return;
+    if (mlir::isa<SliceType>(t)) {
+      auto h = create<contract::HavocOthersOp>(l, v, v, Value());
+      h->setAttr("pia.lent", b_.getUnitAttr());
+      return;
+    }
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt || !holdsSlice(rt))
+      return;
+    for (auto [j, name] : llvm::enumerate(rt.getFieldNames())) {
+      Type ft = rt.getFieldTypes()[j];
+      if (rt.isSpecField(j) || !holdsSlice(ft))
+        continue;
+      forgetBuffers(l, create<FieldOp>(l, ft, v, name).getResult(), ft);
+    }
+  }
+
   // `place`, of type `t`, is about to be replaced. When it is, or is part
   // of, a `@keeps` parameter and holds a buffer, that is an error: the
   // caller's loans from the parameter view those buffers (ADR 0103). Its
@@ -15017,8 +15166,8 @@ class Gen {
           popScope();
         return all;
       }
-      create<contract::AssumeOp>(
-          loc(*a), gpuOk ? implies(loc(*a), gpuOk, all->value) : all->value);
+      derivedAssume(loc(*a),
+                    gpuOk ? implies(loc(*a), gpuOk, all->value) : all->value);
     }
     if (onGpu) {
       R r = gpuItem(n, "__pia_gpu_result", true);
@@ -15293,7 +15442,7 @@ class Gen {
     R every = genPredicate(*keep(std::move(q)));
     if (!every)
       return false;
-    create<contract::AssumeOp>(l, every->value);
+    derivedAssume(l, every->value);
     return true;
   }
 
@@ -15342,7 +15491,7 @@ class Gen {
     R every = genPredicate(*keep(std::move(q)));
     if (!every)
       return false;
-    create<contract::AssumeOp>(l, every->value);
+    derivedAssume(l, every->value);
     return true;
   }
 
@@ -15532,7 +15681,7 @@ class Gen {
       Value count = create<ExactSubOp>(
           l, intT, create<ExactConvertOp>(l, intT, spread_->hi),
           create<ExactConvertOp>(l, intT, spread_->lo));
-      create<contract::AssumeOp>(
+      derivedAssume(
           l, create<ExactCmpOp>(l, b_.getI1Type(),
                                 CmpPredicateAttr::get(&ctx_, CmpPredicate::eq),
                                 create<ExactConvertOp>(l, intT, len), count));
@@ -15545,7 +15694,7 @@ class Gen {
                              boolConst(l, true))
                              .getResult()
                        : cmp(l, CmpPredicate::eq, own, x->value);
-      create<contract::AssumeOp>(l, same);
+      derivedAssume(l, same);
       std::string tmp = "$gathered" + std::to_string(p);
       bind(tmp, xs, st, false);
       if (argType == x->type && sharedArgument(arg) &&

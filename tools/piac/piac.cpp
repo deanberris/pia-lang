@@ -597,6 +597,38 @@ std::string obligations(size_t n) {
 // from the lint switches, before anything is compiled.
 bool gBoxDispatchLint = true;
 
+// The functions this module's interfaces export without `@trusted`, whose
+// contracts importers optimise from as proved (ADR 0098, section 5).
+std::set<std::string> gProvedExports;
+
+// Refuses to compile a module one of whose interfaces exports a function
+// as proved when the verifier found its proof resting on a trusted item:
+// the interface was written before proving, from the source, and must
+// never claim more than the proof gives. trustedContracts is written to be
+// conservative, so this is a check of piac itself.
+bool checkExportMarks(mlir::ModuleOp module) {
+  bool ok = true;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    llvm::StringRef name = f.getSymName().split('(').first;
+    if (!gProvedExports.count(name.str()))
+      continue;
+    mlir::ArrayAttr items = f->getAttrOfType<mlir::ArrayAttr>("pia.trusted");
+    f.walk([&](mlir::Operation *op) {
+      if (!items)
+        items = op->getAttrOfType<mlir::ArrayAttr>("pia.trusted");
+    });
+    if (!items || items.empty())
+      continue;
+    std::cerr << pia::verify::formatLoc(f.getLoc()) << ": error: the "
+              << "interface exports '" << name.str()
+              << "' as proved, but its proof rests on "
+              << mlir::cast<mlir::StringAttr>(items[0]).str()
+              << " (a piac bug: its interface should mark it @trusted)\n";
+    ok = false;
+  }
+  return ok;
+}
+
 // Chooses between overloads told apart by their preconditions, and warns
 // at each call through a box whose type is not proved, since it costs a
 // load and an indirect call where a proved one costs nothing.
@@ -1067,6 +1099,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   // Only facts whose goals were proved reach LLVM, and with
   // --optimise-from=trusted those that rest on a trusted item (ADR 0098).
   pia::verify::classifyTrust(module, outcomes);
+  if (!checkExportMarks(module))
+    return 1;
   pia::codegen::resolveFacts(module, options.trustedFacts);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
@@ -1811,8 +1845,7 @@ int main(int argc, char **argv) {
     return usage();
 #endif
   bool emitInterface = mode == "--emit=interface";
-  if (emitInterface && (output.empty() || verify || contracts ||
-                        !ifacePaths.empty()))
+  if (emitInterface && (output.empty() || verify || contracts))
     return usage();
   // With no --jobs, $PIA_JOBS caps the solver threads, so a machine running
   // many piac processes at once (a Bazel test suite, several worktrees) can
@@ -1887,10 +1920,20 @@ int main(int argc, char **argv) {
       pia::syntax::dump(std::cout, *tree, showComments);
     // An interface artifact is the interface as written (ADR 0039), so it
     // needs neither metaprograms nor the verifier.
+    // Which exported contracts may rest on a trusted item, read from the
+    // source and the imported interfaces' marks (ADR 0098, section 5), on
+    // a copy, since the program's own imports are resolved later.
+    std::map<std::string, std::string> trustedExports;
+    if (!diags.hasErrors() && !contracts && (emitInterface || codegen)) {
+      pia::syntax::NodePtr copy = pia::syntax::clone(*tree);
+      pia::syntax::Diagnostics ignored; // resolving the program reports them
+      pia::syntax::resolveImports(*copy, ifacePaths, ignored);
+      trustedExports = pia::syntax::trustedContracts(*copy);
+    }
     if (!diags.hasErrors() && emitInterface) {
       for (const pia::syntax::InterfaceArtifact &a :
            pia::syntax::interfaceArtifacts(*tree, source, literate, diags,
-                                           &embedOptions)) {
+                                           &embedOptions, &trustedExports)) {
         std::string path = output + "/" + a.fileName();
         std::ofstream out(path, std::ios::binary);
         out << a.text;
@@ -1929,8 +1972,18 @@ int main(int argc, char **argv) {
     std::vector<pia::syntax::InterfaceArtifact> provided, imported;
     if (!diags.hasErrors() && codegen) {
       pia::syntax::Diagnostics ignored; // the module check reports them
-      provided = pia::syntax::interfaceArtifacts(*tree, source, literate,
-                                                 ignored, &embedOptions);
+      provided = pia::syntax::interfaceArtifacts(
+          *tree, source, literate, ignored, &embedOptions, &trustedExports);
+#ifndef PIA_NO_MLIR
+      // The functions the interfaces export as proved, which the verifier
+      // must find proved without a trusted item (checked in generateCode).
+      for (const pia::syntax::NodePtr &item : tree->kids)
+        if (item->kind == pia::syntax::NodeKind::Interface)
+          for (const pia::syntax::NodePtr &k : item->kids)
+            if (k->kind == pia::syntax::NodeKind::SigVal &&
+                !trustedExports.count(k->text))
+              gProvedExports.insert(k->text);
+#endif
     }
     if (!diags.hasErrors() && !contracts && mode != "--dump-ast" &&
         mode != "--check" && !emitInterface)

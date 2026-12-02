@@ -189,8 +189,12 @@ class Eraser {
          lender.flags = "region";
          addUnique(m, lender.text);
        });
+       // Kept after `keeps;`, as a definition's parameter is, so the
+       // interface still says the parameter is `@keeps` (ADR 0103).
        if (!m.empty())
-         dom.flags = "regions:" + join(m);
+         dom.flags =
+             (llvm::StringRef(dom.flags).starts_with("keeps") ? "keeps;" : "") +
+             std::string("regions:") + join(m);
      }
      forEachLender(*cur, [&](Node &lender) {
        if (isRegion(lender.text))
