@@ -222,4 +222,4 @@ nav:
       - adr/0099-continuous-performance-and-quality-gates.md
       - adr/0100-freeing-allocators.md
       - adr/0103-loans-end-at-writes-unless-kept.md
-      - adr/0104-ranges-walks-and-set-operators.md
+      - adr/0105-ranges-walks-and-set-operators.md
