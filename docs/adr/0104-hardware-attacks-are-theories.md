@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 
-Status: Proposed
+Status: Proposed (Dean answered its three questions on 2026-12-02, recorded under "Answers")
 
 Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee by default), [ADR 0036](0036-library-theories.md) (theories), [ADR 0049](0049-targets-are-theories.md) (targets as models of `Pia.Target`, and the post-optimisation check of atomics), [ADR 0064](0064-distinct-types.md) (distinct types), [ADR 0065](0065-lowerings-written-in-pia.md) (`@lower`), [ADR 0068](0068-gpu-compute-through-spirv-and-metal.md) (a measured hardware model and its litmus battery), [ADR 0073](0073-prover-identity-abi-version-and-advisories.md) (advisories) and [ADR 0098](0098-optimising-from-proved-facts.md) (proved facts only). The survey and the design in full are in [docs/hardware-attacks.md](../hardware-attacks.md).
 
@@ -14,7 +14,7 @@ He is right, and Pia already does this for two hardware behaviours. The Apple GP
 
 The survey in [docs/hardware-attacks.md](../hardware-attacks.md#what-compilers-ship) finds two things true of every mitigation compilers ship for Spectre v1 and v2, straight-line speculation, timing leaks, MDS and data memory-dependent prefetchers:
 
-1. **Each rests on a stated hardware fact**: a select is not predicted on its value, a barrier stops speculation, an instruction is in the vendor's data-independent timing list, the predictor cannot be trained across contexts on this CPU and microcode.
+1. **Each rests on a stated hardware fact**: a select is not predicted on its value, a barrier stops speculation, an instruction is on the vendor's data-independent timing list, the predictor cannot be trained across contexts on this CPU and microcode.
 2. **Each is a flag whose effect is trusted**, and later passes can undo it: LLVM turns branchless selects into branches (which is why `llvm.ct.select` is under review), deletes stores that zero a dead key, and drops fences.
 
 Rowhammer differs. Compilers ship almost nothing for it, because it is a fault rather than a leak. Its defences are placement (ZebRAM, CATT, GuardION), detection (ANVIL) and the DRAM and memory controller (TRR, ECC).
@@ -26,7 +26,16 @@ Rowhammer differs. Compilers ship almost nothing for it, because it is a fault r
 - **`Pia.Leak`** gives each operation its observation on a target: a branch leaks its condition, a load or store its address, and an instruction outside the target's data-independent set its operands. **`Pia.Speculation`** extends it: a conditional branch may go either way for a bounded window, a speculated path observes like a committed one, and a barrier, a select on a value, or a data dependence on the resolved condition ends the window for what follows.
 - **`Pia.Fault`** lets a load from an exposed region return the stored word with up to `k` bits flipped.
 
-Each target model of `Pia.Target` gains what these theories need: the data-independent instruction set (Arm DIT, Intel DOIT), whether DIT also stops the data memory-dependent prefetcher (true for the M3, false for M1 and M2), which selects are not predicted, the speculation barriers, and whether the CPU's indirect predictor and return predictor are isolated. Each fact names its source, which is either a vendor's published list, a battery run on the hardware like the GPU float battery, or the environment at start-up (section 6). The trust report lists every fact a program used, with its source.
+Each target model of `Pia.Target` gains what these theories need: the data-independent instruction set (Arm DIT, Intel DOIT), whether DIT also stops the data memory-dependent prefetcher (true for the M3, false for M1 and M2), which selects are not predicted, the speculation barriers, and whether the CPU's indirect predictor and return predictor are isolated. Every fact is measured (Dean, 2026-12-02, question 2). It comes from a battery run on each core, as the GPU float model comes from its litmus battery, or from the environment at start-up (section 6), and never from a vendor's word alone. A vendor's list (Arm DIT, Intel DOIT) only nominates the candidates a battery tests. The trust report lists every fact a program used, with the battery and the hardware that measured it.
+
+The batteries are these:
+
+- **Timing.** Each candidate instruction runs on operand classes chosen to provoke variation: zeros, ones, all bits set, single bits at each position, subnormals and special values for floats, and random words, under the dudect method (Welch's t-test between classes, with cycle counters and the core pinned). An instruction joins the data-independent set only when no class differs at the stated confidence, over a stated number of runs, with DIT or DOIT set as the model requires. The model records both numbers, so a fact about timing is as strong as its measurement says and no stronger.
+- **Speculation.** Litmus programs try to leak through each claimed barrier and unpredicted select: a Spectre v1 gadget guarded by the select or barrier must show no cache signal, while the same gadget behind a plain branch must show one, which proves the battery can see a leak on that core.
+- **Prefetchers.** A GoFetch-style test shows whether DIT or DOIT stops the data memory-dependent prefetcher on each core.
+- **Predictors.** Branch-target and return-injection tests across contexts show whether the indirect and return predictors are isolated.
+
+A fact no battery has measured on a core is absent from that core's model, so code that needs it does not prove there.
 
 ### 2. A secret is a distinct type, and constant time follows from what it derives
 
@@ -64,12 +73,12 @@ ADR 0073's advisories gain a second kind: a hardware fact, with the CPUs and mic
 
 Programs that keep data in exposed regions can be proved correct under `Pia.Fault`: a structure with a checksum, a MAC or a duplicate returns the stored value or a `corrupted` error, never a wrong value. This is portable and holds on any machine whose flips the model bounds.
 
-Placement comes later, on Linux only (question 3). A battery measures how physical addresses map to DRAM rows and how far a disturbance reaches, as DRAMA did, giving a model of a `Pia.Dram` theory. A guard-row allocator over 1 GiB huge pages refines the freeing allocators' block theory (ADR 0100) and proves every live block has only guard rows within the disturbance distance. It is `@target(x86_64_linux)` and lists the measured mapping as trusted.
+Placement comes later, on Linux only (Dean, 2026-12-02, question 3). A battery measures how physical addresses map to DRAM rows and how far a disturbance reaches, as DRAMA did, giving a model of a `Pia.Dram` theory. A guard-row allocator over 1 GiB huge pages refines the freeing allocators' block theory (ADR 0100) and proves every live block has only guard rows within the disturbance distance. It is `@target(x86_64_linux)` and lists the measured mapping as trusted.
 
 ### 8. Build order
 
 1. `Pia.Leak` and `secret t` as a library, with `select` and `reveal`, its type rules from derives, and tests in `tests/verify/secret_*.pia`. No compiler change beyond what derives already do.
-2. The target models' data-independent sets, DIT on arm64, and lowering lemmas for every derived secret operation.
+2. The timing, speculation, prefetcher and predictor batteries, the target models' measured data-independent sets, DIT on arm64, and lowering lemmas for every derived secret operation.
 3. The post-optimisation object check for secrets, erasure and register clearing.
 4. Self-composition goals for noninterference beyond the types.
 5. `Pia.Speculation`: stable and control-derived facts in the verifier, transient sources and transmitters, cut placement, the protecting lowerings, and stability in interfaces. The proof benchmark and the codegen benchmarks measure its cost before it becomes the default.
@@ -83,6 +92,8 @@ Each step is its own pull request and updates the public docs and the skill pack
 ## Answers (Dean)
 
 1. **Spectre v1 protection:** all code by default, with the minimal cut of section 4 (2026-12-02). Opting out is an explicit attribute naming the attack, listed in the trust report.
+2. **Sources of hardware facts:** measured facts only (2026-12-02). Vendor lists nominate candidates; batteries decide (section 1).
+3. **Rowhammer:** the fault model and integrity proofs first; the guard-row allocator later, on Linux only, after the freeing allocators land (2026-12-02).
 
 ## Questions for Dean
 

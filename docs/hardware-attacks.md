@@ -57,7 +57,7 @@ Making a secret public again is the one place where a proof cannot help, because
 
 The type rules hold of the Pia program, and LLVM sees something else. So the theory's observations are checked twice more:
 
-1. **Each derived operation's lowering is proved to use only instructions in the target's data-independent set.** That set is part of the target's model in `Pia.Target`: the Arm DIT list on arm64, with `PSTATE.DIT` set on entry to any function that touches a secret, and the Intel DOIT list on x86_64. On the M3, DIT also switches off the data memory-dependent prefetcher that GoFetch used, so the model can say so for that core and not for M1 and M2.
+1. **Each derived operation's lowering is proved to use only instructions in the target's data-independent set.** That set is part of the target's model in `Pia.Target`, and it is measured, not copied from a datasheet. The Arm DIT and Intel DOIT lists nominate candidates, and a timing battery runs each one on each core, over operand classes chosen to provoke variation, with the dudect method's statistical test. An instruction joins the set only if no class differs, at a confidence the model records. On arm64, `PSTATE.DIT` is set on entry to any function that touches a secret. A GoFetch-style test shows that on the M3, DIT also switches off the data memory-dependent prefetcher, so the model says so for that core and not for M1 and M2.
 2. **The object is checked after optimisation.** piac follows secret values from where they enter (parameters, loads from secret buffers) through the final machine code, and a secret that reaches a branch, an address or an instruction outside the set is a compile error, as a reordered atomic is under [ADR 0049](adr/0049-targets-are-theories.md). This is translation validation of the property, so a select that LLVM turned into a branch fails the build instead of shipping.
 
 Erasure is a goal of the same kind. A `secret` buffer's drop overwrites it, and the store survives because the post-optimisation check looks for it, which is what `explicit_bzero` and `memset_s` try to guarantee by naming. Functions that hold secrets in registers clear them on return, as `-fzero-call-used-regs` does, and the check covers that too. MDS and its relatives leak what stays in the CPU's buffers, and erasure is the part of their mitigation that belongs to the program.
@@ -104,7 +104,7 @@ Rowhammer is a fault, so it needs a different kind of claim. A program cannot st
 
 ## What this changes in the claim
 
-Theories do not change the hardware. They change what a proof is about. With these models, a Pia proof that a function is constant time covers the instructions the CPU runs and the paths it speculates down, and a proof that a structure returns what was stored covers a machine that flips bits. What the proof trusts is the model of the machine, and each part of it is either measured by a battery, taken from a vendor's published list, or checked at start-up, and named in the trust report.
+Theories do not change the hardware. They change what a proof is about. With these models, a Pia proof that a function is constant time covers the instructions the CPU runs and the paths it speculates down, and a proof that a structure returns what was stored covers a machine that flips bits. What the proof trusts is the model of the machine, and each part of it is either measured by a battery on that core or checked at start-up, and named in the trust report. A vendor's list says where to look, and the battery decides.
 
 ## References
 
