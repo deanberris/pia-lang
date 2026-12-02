@@ -7889,14 +7889,23 @@ class Gen {
                               ? "the generic '" + name + "' at line " +
                                     std::to_string(sig->item->loc.line)
                               : "'" + sig->name + "'";
-      std::vector<const Node *> vps = valueParamsOf(*sig);
+      // A concept's requirement, `Assignable<c, v>.assign`, is declared by
+      // a signature, not a definition with parameter nodes: its parameters
+      // are those of the signature.
+      std::vector<const Node *> vps;
+      if (sig->isGeneric())
+        vps = valueParamsOf(*sig);
+      size_t arity = sig->isGeneric() ? vps.size() : sig->params.size();
+      auto paramName = [&](size_t i) {
+        return sig->isGeneric() ? vps[i]->text : sig->params[i].name;
+      };
       std::string why;
-      if (vps.size() != args.size())
-        why = "takes " + plural(vps.size(), "argument");
+      if (arity != args.size())
+        why = "takes " + plural(arity, "argument");
       std::map<std::string, Type> bound;
       for (size_t i = 0; i < args.size() && why.empty(); ++i) {
         if (isFunction(*args[i])) {
-          why = "'" + vps[i]->text + "' takes a value, and argument " +
+          why = "'" + paramName(i) + "' takes a value, and argument " +
                 std::to_string(i + 1) + " is a function";
           break;
         }
@@ -11037,6 +11046,16 @@ class Gen {
                                    "' returns a record");
         return;
       }
+      // A requirement is an uninterpreted function of the theory, which
+      // cannot write: one that writes a parameter, such as Assignable's
+      // `assign (d : inout mutable c)`, is proved at each instance.
+      for (const sema::Param &p : r.params)
+        if (sema::hasModifier(p.modifiers, "out") ||
+            sema::hasModifier(p.modifiers, "inout")) {
+          notParametric(generic, "the requirement '" + r.name +
+                                     "' writes its parameter '" + p.name + "'");
+          return;
+        }
     }
     std::vector<std::string> made = {key};
     // The instances the body made at the stand-ins are part of its proof;

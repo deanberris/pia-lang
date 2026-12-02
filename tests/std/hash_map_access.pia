@@ -1,7 +1,7 @@
 (* The three ways to reach a hash map's entry (ADR 0103, section 4), from
    the interface alone: move a value out with `take`, whose key must be
-   there, or `consume`; lease it with `find` and write it in place; or
-   write it with `update m k { val = v }`, which keeps every loan. A set
+   there, `consume`, or `move` into an option cell; lease it with `find`
+   and write it in place; or write it with `update m k { val = v }`, which keeps every loan. A set
    lends its keys only to read.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
@@ -26,6 +26,18 @@ let moves (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc
   (match Pia.Mem.HashMap.consume m 7 with
    | Some _ -> abort ()
    | None -> y)
+
+(* move hands the value to anything that meets Assignable, here an option
+   cell, and says whether the key was there. *)
+let hands (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : u8
+  requires Pia.Mem.HashMap.valid m && Pia.Mem.HashMap.stored m.keys m.tags 7
+  ensures Pia.Mem.HashMap.stored m.keys m.tags 7 = false
+= let cell : mutable Pia.Core.Option.option u8 = None in
+  let got = Pia.Mem.HashMap.move m 7 cell in
+  assert got;
+  (match cell with
+   | Some y -> y
+   | None -> 0)
 
 (* A lease writes in place, and update writes the value with the key
    proved present. *)

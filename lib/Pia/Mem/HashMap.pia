@@ -208,6 +208,8 @@ interface HashMaps = sig
   let take : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> v
   (** take, for a key not proved present: None, and the map as it was, when it has no key the same as x. *)
   let consume : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> Pia.Core.Option.option v
+  (** take, into d: moves x's value into anything that meets Assignable, such as an option cell, and says whether there was one (ADR 0103). *)
+  let move : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (c : type where Pia.Mem.Map.Assignable c v) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (d : inout mutable c) -> bool
   (** A lease of x's value: a view of its one slot, read and written in place, or None when the map has no key the same as x. While the view is live, a call that may move entries is rejected (ADR 0103). *)
   let find : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> borrowed(m) mutable Pia.Core.Option.option [v]
   (** Writes e.val as x's value, in place: no entry moves, so every loan from the map is kept, though what a lease knew of the value is forgotten (ADR 0103). The key must be there. *)
@@ -250,6 +252,8 @@ interface HashMaps = sig
   let take : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> k
   (** take, for a key not proved present: None, and the set as it was, when it has no key the same as x. *)
   let consume : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> Pia.Core.Option.option k
+  (** take, into d: moves the stored key the same as x into anything that meets Assignable, and says whether there was one. *)
+  let move : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (c : type where Pia.Mem.Map.Assignable c k) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> (d : inout mutable c) -> bool
   (** The stored key the same as x, read-only, or None when the set has none: useful where the same keys are not identical, as in interning. *)
   let find : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> Pia.Core.Option.option k
   (** Replaces the element x with y, in one operation: an element cannot be written in place, since it hashes to its slot (ADR 0103). x must be there, and y must not be another element the set has. y is inserted first, so a failed allocation leaves every element as it was, and then x is taken. An element the same as x stays as it is. *)
@@ -1175,6 +1179,17 @@ let consume (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : t
   ensures forall (z : k). stored (old m.keys) (old m.tags) z && same x z = false ==> stored m.keys m.tags z
 = if contains m x then Some (take m x) else None
 
+(* take, into d: moves x's value into anything that meets Assignable, such
+   as an option cell, and says whether there was one (ADR 0103). *)
+let move (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (c : type where Pia.Mem.Map.Assignable c v) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) (d : inout mutable c) : bool
+  requires valid m
+  ensures valid m && stored m.keys m.tags x = false
+  ensures result = stored (old m.keys) (old m.tags) x
+  ensures (if result then m.len + 1 = old m.len else m.len = old m.len)
+  ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z
+  ensures forall (z : k). stored (old m.keys) (old m.tags) z && same x z = false ==> stored m.keys m.tags z
+= if contains m x then (assign d (take m x); true) else false
+
 (* A lease of x's value: a view of its one slot, read and written in
    place, or None when the map has no key the same as x. While the view
    is live, a call that may move entries is rejected (ADR 0103). *)
@@ -1462,6 +1477,17 @@ let consume (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : r
   ensures forall (z : k). stored (old s.keys) (old s.tags) z && same x z = false ==> stored s.keys s.tags z
 = if contains s x then Some (take s x) else None
 
+(* take, into d: moves the stored key the same as x into anything that
+   meets Assignable, and says whether there was one. *)
+let move (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (c : type where Pia.Mem.Map.Assignable c k) (s : inout mutable flat_hash_set k ka ga r) (x : k) (d : inout mutable c) : bool
+  requires valid s
+  ensures valid s && stored s.keys s.tags x = false
+  ensures result = stored (old s.keys) (old s.tags) x
+  ensures (if result then s.len + 1 = old s.len else s.len = old s.len)
+  ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z
+  ensures forall (z : k). stored (old s.keys) (old s.tags) z && same x z = false ==> stored s.keys s.tags z
+= if contains s x then (assign d (take s x); true) else false
+
 (* The stored key the same as x, read-only, or None when the set has
    none: useful where the same keys are not identical, as in interning. *)
 let find (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (x : k) : Pia.Core.Option.option k
@@ -1551,15 +1577,20 @@ let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump
   requires valid m
 = let q = (match consume m 1 with | Some y -> y | None -> 0) in
   let w = (if contains m 2 then take m 2 else 0) in
+  let cell : mutable Pia.Core.Option.option u64 = None in
+  let got = move m 5 cell in
+  let u = (match cell with | Some y -> y | None -> 0) in
   let changed = (if contains m 3 && contains m 4 = false then update m 3 { key = 4; val = 40 } else Ok ()) in
   changed?;
-  Ok (q / 2 + w / 2)
+  Ok (q / 4 + w / 4 + u / 4)
 
 let check_set_access (t : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : result u32 Pia.Mem.Alloc.oom
   requires valid t
 = let j = (match find t 6 with | Some y -> y | None -> 0) in
   let l = (match consume t 7 with | Some y -> y | None -> 0) in
   let x = (if contains t 6 then take t 6 else 0) in
+  let cell : mutable Pia.Core.Option.option u32 = None in
+  let got = move t 8 cell in
   let changed = (if contains t 5 && contains t 9 = false then update t 5 9 else Ok ()) in
   changed?;
   Ok (j / 4 + l / 4 + x / 4)
