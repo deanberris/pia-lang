@@ -2376,7 +2376,38 @@ class Encoder {
     return true;
   }
 
+  // k when `op` divides, or takes the remainder of, a value that is never
+  // negative by the constant 2^k, k >= 1. Then the quotient is the
+  // dividend shifted right by k and the remainder its low k bits, which
+  // Z3 reads as bit extraction. A division it bit-blasts instead, as a
+  // circuit per term and lazily during the search, where the resource
+  // limit does not count it: `b / 4` in a spec function under a
+  // quantifier cost 150 s for 27M resource units in Pia.Format.Safetensors.
+  std::optional<unsigned> powerOfTwoDivisor(Operation *op) {
+    if (!mlir::isa<DivOp, RemOp>(op))
+      return std::nullopt;
+    Value dividend = op->getOperand(0), divisor = op->getOperand(1);
+    if (!mlir::isa<IntType>(dividend.getType()) ||
+        !mlir::isa<IntType>(divisor.getType()))
+      return std::nullopt;
+    if (valueRange(dividend).first.isNegative())
+      return std::nullopt;
+    Interval d = valueRange(divisor);
+    if (d.first != d.second || !d.first.isStrictlyPositive() ||
+        !d.first.isPowerOf2() || d.first.isOne())
+      return std::nullopt;
+    unsigned k = d.first.logBase2();
+    if (k + 1 >= width_)
+      return std::nullopt;
+    return k;
+  }
+
   Value exactArith(Operation *op, Value a, Value c) {
+    if (auto k = powerOfTwoDivisor(op)) {
+      if (mlir::isa<DivOp>(op))
+        return bvBin("ashr", a, bv(*k));
+      return bvBin("and", a, bv(APInt::getLowBitsSet(width_, *k)));
+    }
     if (mlir::isa<AddOp>(op)) return bvBin("add", a, c);
     if (mlir::isa<SubOp>(op)) return bvBin("sub", a, c);
     if (mlir::isa<MulOp>(op)) return bvBin("mul", a, c);
@@ -2469,6 +2500,10 @@ class Encoder {
   void divisionLemma(Operation *op, Value a, Value c, Value r) {
     using P = mlir::smt::BVCmpPredicate;
     if (quantifierDepth_ > 0 || !mlir::isa<DivOp, RemOp>(op)) return;
+    // A shift or a mask needs no facts, and the lemma's other half would
+    // bring back the division (powerOfTwoDivisor).
+    if (powerOfTwoDivisor(op))
+      return;
     bool nonNegative = true;
     for (Value operand : op->getOperands()) {
       auto t = mlir::dyn_cast<IntType>(operand.getType());
