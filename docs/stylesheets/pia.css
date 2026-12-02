@@ -1,0 +1,19 @@
+/* Pia orange: the logo's colour, used for the header and links. The dark
+   scheme takes a lighter orange so links keep their contrast on slate. */
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #f26a1b;
+  --md-primary-fg-color--light: #ff8a3d;
+  --md-primary-fg-color--dark: #c9520f;
+  --md-primary-bg-color: #ffffff;
+  --md-accent-fg-color: #c9520f;
+  --md-typeset-a-color: #b84a0c;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #f26a1b;
+  --md-primary-fg-color--light: #ff8a3d;
+  --md-primary-fg-color--dark: #c9520f;
+  --md-accent-fg-color: #ff8a3d;
+  --md-typeset-a-color: #ff9a55;
+}
