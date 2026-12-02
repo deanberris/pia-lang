@@ -6,7 +6,7 @@ Status: Accepted (2026-11-26, from Dean's answers on the design questions)
 
 ## Context
 
-Step 1 of the GPU toolchain ([ADR 0068](0068-gpu-compute-through-spirv-and-metal.md), PR [#430](https://github.com/deanberris/pia-lang/pull/430)) builds a compiled Metal library (`.metallib`) and embeds it into a binary by piping the file through `xxd -i` into a generated C source file wrapped in a `cc_library` (`tools/gpu/metal.bzl`), which C code then reads through `extern const unsigned char <symbol>[]` and `<symbol>_len` (`tests/gpu/embed_test.c`).
+Step 1 of the GPU toolchain ([ADR 0068](0068-gpu-compute-through-spirv-and-metal.md), PR [#430](https://github.com/pia-language/pia-lang/pull/430)) builds a compiled Metal library (`.metallib`) and embeds it into a binary by piping the file through `xxd -i` into a generated C source file wrapped in a `cc_library` (`tools/gpu/metal.bzl`), which C code then reads through `extern const unsigned char <symbol>[]` and `<symbol>_len` (`tests/gpu/embed_test.c`).
 
 In review of PR #430, Dean asked that embedding a compiled `.metallib` (or any binary asset) become a first-class Pia feature so a pure Pia binary with a `main` entry point can bind and embed binary blobs directly without a `cc_library` or `xxd` wrapper:
 

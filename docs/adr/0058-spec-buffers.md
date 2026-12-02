@@ -6,7 +6,7 @@ Status: Accepted (2026-11-24)
 
 ## Context
 
-ADR 0054 promises that the GIF and inflate decoders match a written specification over the whole stream, and that GIF round-trips exactly. Step 2a proved the GIF LZW decoder ([#338](https://github.com/deanberris/pia-lang/pull/338)) total and safe. It also proved that each code writes exactly its dictionary entry's string. It could not state the whole-stream claim: that the output equals what a reference LZW reading of the stream gives ([#339](https://github.com/deanberris/pia-lang/issues/339)). That claim needs the reference's state as a value, and its state evolves code by code. The dictionary after each code, and the sequence of indices so far, are both arrays.
+ADR 0054 promises that the GIF and inflate decoders match a written specification over the whole stream, and that GIF round-trips exactly. Step 2a proved the GIF LZW decoder ([#338](https://github.com/pia-language/pia-lang/pull/338)) total and safe. It also proved that each code writes exactly its dictionary entry's string. It could not state the whole-stream claim: that the output equals what a reference LZW reading of the stream gives ([#339](https://github.com/pia-language/pia-lang/issues/339)). That claim needs the reference's state as a value, and its state evolves code by code. The dictionary after each code, and the sequence of indices so far, are both arrays.
 
 What exists today:
 

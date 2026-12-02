@@ -1,6 +1,6 @@
 # IRGen: the scalar subset
 
-Status: implemented in M4 ([#5](https://github.com/deanberris/pia-lang/issues/5)).
+Status: implemented in M4 ([#5](https://github.com/pia-language/pia-lang/issues/5)).
 
 `piac --emit=mlir file.pia` lowers a program to the `pia` and `pia_contract` dialects ([ADR 0018](adr/0018-dialect-layering.md)), with control flow in upstream `scf` and functions in `func`. This page describes the subset it accepts and how each construct lowers. Anything outside the subset is reported as "not supported yet" at its source location.
 

@@ -317,7 +317,7 @@ let spec holds (fill : [u16]) (down : [usize]) (acc : [u32]) (bed0 : [u32]) (bed
        && flux.[c] = el (seen.[c]) (cap_of fill down acc c) (bed0.[c])
 ```
 
-A `usize` element read through a spec function, so that the read keeps its range inside a quantifier ([#330](https://github.com/deanberris/pia-lang/issues/330)).
+A `usize` element read through a spec function, so that the read keeps its range inside a quantifier ([#330](https://github.com/pia-language/pia-lang/issues/330)).
 
 ```pia
 let spec at (xs : [usize]) (k : usize) : usize
@@ -673,7 +673,7 @@ let lemma done_step (fill : [u16]) (down : [usize]) (acc : [u32]) (bed0 : [u32])
 
 ## 3. The sequential step, recording what each cell took
 
-From here to `visit`, the pieces of [sediment.pia.md](sediment.pia.md) sections 1 to 3, copied because a module cannot export lemmas over buffers yet ([#327](https://github.com/deanberris/pia-lang/issues/327)), with stronger postconditions: the exact bed and load each function leaves, and what it leaves alone. An element of a sum, with its `u32` range.
+From here to `visit`, the pieces of [sediment.pia.md](sediment.pia.md) sections 1 to 3, copied because a module cannot export lemmas over buffers yet ([#327](https://github.com/pia-language/pia-lang/issues/327)), with stronger postconditions: the exact bed and load each function leaves, and what it leaves alone. An element of a sum, with its `u32` range.
 
 ```pia
 let spec elt (xs : [u32]) (i : usize) : u32
