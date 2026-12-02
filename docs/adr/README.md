@@ -97,6 +97,9 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0091](0091-models-as-pipelines-of-layers-over-tile-theories.md) | Models are pipelines of layers, built on a family of theories from scalars to tiles | Accepted |
 | [0092](0092-maps-and-sets.md) | Maps and sets are one family over shared concepts, chosen by words in brackets, with a B-tree as the default | Proposed |
 | [0093](0093-theory-case-spaces-covering-arrays-and-sampling.md) | Generated tests: run cases check their contracts at run time; theories give case spaces; rows are covered n-wise and sampled from a seed | Proposed |
+| [0094](0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md) | A tutorial site that proves and runs every example in the browser, over a wasm64 target | Accepted |
+| [0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) | UI components whose layout is solved from their contracts, by the Pia solver running in wasm | Accepted |
+| [0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md) | A terminal UI library in 0.3.0 and a GPU-drawn GUI in 0.5.x, both on Pia.Ui | Accepted |
 | [0097](0097-metaprograms-call-proved-library-code.md) | Metaprograms call proved, compiled library code, run through ORC in a per-expansion arena | Proposed |
 | [0098](0098-optimising-from-proved-facts.md) | The optimiser uses only facts that Z3 or Lean proved, each tied to its goal; trusted facts are an opt-in (`--optimise-from=trusted`) listed in the trust report; facts are written into Pia IR and debug info | Accepted |
 | [0099](0099-continuous-performance-and-quality-gates.md) | Every pull request measures the compiler: deterministic counters gate, wall clocks trend, and agents read one report | Accepted |
@@ -105,3 +108,5 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0102](0102-theories-and-models-are-checked-not-trusted.md) | Theories and models are checked, not trusted: every carrier is inhabited, every axiom can apply, a theory's intended model is part of what is proved, and implementations are proved or tested to refine it | Accepted |
 | [0103](0103-loans-end-at-writes-unless-kept.md) | A write to a lender ends its loans, unless the callee proves it keeps them with `@keeps` | Accepted |
 | [0104](0104-hardware-attacks-are-theories.md) | Hardware attacks are theories: leakage, speculation and faults are modelled per target, programs are proved against them, mitigations are proved lowerings, and the final object is checked | Accepted |
+| [0105](0105-ranges-walks-and-set-operators.md) | Ranges, walks, set operators and a range DSL over containers: views that lend, so operators never allocate | Accepted |
+| [0106](0106-senders-and-receivers.md) | Senders and receivers: one protocol for sequential, parallel and async pipelines, with joins proved equal to the sequential fold | Accepted |

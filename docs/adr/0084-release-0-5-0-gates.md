@@ -32,6 +32,10 @@ The release policy of [ADR 0080](0080-release-0-1-0-gates.md) applies.
 - The proof benchmark's files are solved by the Pia solver and by Z3, compared on time and goals proved, and published. The Pia solver proves the goals of the theories it covers with no disagreement against Z3.
 - The write-up on pia-lang.dev shows the survey, the benchmark and what still needs Z3.
 
+### Amendment (2026-11-30): the solver's second client
+
+[ADR 0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) (Accepted) makes UI layout a second client of this solver: components whose layout rules are contracts, solved in the browser by this solver compiled to `wasm64`. Dean chose (2026-11-30) to make it a 0.5.x demo after the SAT demo, so the libraries above also cover an incremental interface (assumptions, push and pop), models with a checker for `sat` answers, weighted preferences by MaxSAT over the SAT core, and a single-threaded `wasm64` build; and the survey counts layout goals beside the compiler's. [ADR 0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md) (Accepted; Dean chose 0.5.x) adds a desktop GUI demo on the same solver, with Metal and OpenGL rendering; its libraries are not tag gates.
+
 ## Consequences
 
 - Z3 stays in the build and the trusted base through 1.0; the Pia solver adds a second engine, not a replacement.

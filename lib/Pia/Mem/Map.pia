@@ -36,6 +36,10 @@ import Pia.Mem.Alloc.Allocators
 interface Maps = sig
   (** A key and its value, as from_entries and from_sorted take them, until Pia has tuples (ADR 0040, section 9). *)
   let entry = let (k : type) (v : type) => type { key : k; value : v }
+  (** An entry's new value, as `update m k { val = v }` writes it in place (ADR 0103). *)
+  let new_val = let (v : type) => type { val : v }
+  (** An entry's new key and value, as `update m k { key = k2; val = v }` moves the entry to k2 (ADR 0103). *)
+  let new_entry = let (k : type) (v : type) => type { key : k; val : v }
   (** b.[j] is less than the key after it. Opaque, so that a quantifier over it does not chase b.[j + 1] to b.[j + 2] and on. *)
   let spec nb : (k : type where Pia.Core.Order.Ord k) -> (b : [k]) -> (j : usize) -> bool
   (** ks.[0 .. n] is strictly increasing. *)
@@ -175,6 +179,14 @@ end
 (* A key and its value, as from_entries and from_sorted take them, until
    Pia has tuples (ADR 0040, section 9). *)
 let entry = let (k : type) (v : type) => type { key : k; value : v }
+
+(* An entry's new value, as `update m k { val = v }` writes it in place
+   (ADR 0103). Callers write the literal; the overload it picks names it. *)
+let new_val = let (v : type) => type { val : v }
+
+(* An entry's new key and value, as `update m k { key = k2; val = v }`
+   moves the entry to k2 (ADR 0103). *)
+let new_entry = let (k : type) (v : type) => type { key : k; val : v }
 
 (* b.[j] is less than the key after it. Opaque, so that a quantifier over
    it does not chase b.[j + 1] to b.[j + 2] and on. *)
