@@ -71,6 +71,9 @@ std::string named(const RunCase &c) {
       llvm::formatv("{0} {1}: '{2}'", c.label(), c.number, c.function);
   if (!c.overload.empty())
     s += llvm::formatv(" ({0})", c.overload).str();
+  // A sampled row says how to draw it again (ADR 0093, section 4).
+  if (!c.seed.empty())
+    s += llvm::formatv(" (sampled, seed {0})", c.seed).str();
   return s;
 }
 

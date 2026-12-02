@@ -1,0 +1,23 @@
+(* Pia.Linalg.Float (issue #672): every goal of the module is proved, from
+   the kernels of Pia.Float, and its interface states each op over the
+   opaque `bounded`, so an importer's goals see one fact per buffer.
+// RUN: FileCheck %s < %S/../../lib/Pia/Linalg/float.goals
+// RUN: mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Linalg/Float.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Linalg.Float.Float.piai
+*)
+
+(* CHECK-NOT: failed
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+// IFACE: module Pia.Linalg.Float
+// IFACE: let spec bounded : (xs : [f32]) -> (b : real) -> bool
+// IFACE: let matvec :
+// IFACE: let rmsnorm :
+// IFACE: let softmax :
+// IFACE: let accumulate :
+// IFACE: let swiglu :
+// IFACE: let rope :
+// IFACE: let store_column :
+// IFACE: let attention :
+// IFACE: let spec bounded (xs : [f32]) (b : real) : bool @opaque
+*)

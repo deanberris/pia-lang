@@ -48,9 +48,35 @@ let push_flat (s : inout mutable stack) : unit
      s.cap <- 2 * s.cap + 1);
   s.len <- s.len + 1
 
+(* A borrowed meter: each call's bound is what it took out of `left`.
+   At the call, the bound's `old` is the argument before the call, so two
+   calls take what the two calls took, at most `fuel`. *)
+let meter = type { left : u64 } where left <= 4294967295
+
+let eat (row : [u16]) (d : borrowed inout mutable meter) : unit
+  ensures d.left <= old d.left
+  costs iterations <= old d.left - d.left
+  costs calls <= 0
+= let c : mutable usize = 0 in
+  while d.left > 0 && c < 3
+    invariant d.left <= old d.left
+    invariant spent iterations + d.left <= old d.left && spent calls = 0
+    decreases d.left
+  do d.left <- d.left - 1; c <- c + 1 done
+
+let twice (fuel : u32) : unit
+  costs iterations <= fuel
+  costs calls <= 2
+= let d : mutable meter = { left = fuel } in
+  let row : mutable [u16; 16] = zeros in
+  eat row d;
+  eat row d
+
 (*
 // CHECK-DAG: cost_amortised.pia:27:3: proved: the cost on iterations is within its bound
 // CHECK-DAG: cost_amortised.pia:35:3: proved: the cost on iterations is within its bound
 // CHECK-DAG: cost_amortised.pia:45:3: failed: the cost on iterations is within its bound
-// CHECK: 26 proved, 1 failed, 0 skipped
+// CHECK-DAG: cost_amortised.pia:58:3: proved: the cost on iterations is within its bound
+// CHECK-DAG: cost_amortised.pia:68:3: proved: the cost on iterations is within its bound
+// CHECK: 43 proved, 1 failed, 0 skipped
 *)
