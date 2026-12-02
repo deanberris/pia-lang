@@ -103,3 +103,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0100](0100-freeing-allocators.md) | Freeing allocators: a pool of fixed blocks and a slab of size classes, handing out linear leases | Accepted |
 | [0103](0103-loans-end-at-writes-unless-kept.md) | A write to a lender ends its loans, unless the callee proves it keeps them with `@keeps` | Accepted |
 | [0105](0105-ranges-walks-and-set-operators.md) | Ranges, walks, set operators and a range DSL over containers: views that lend, so operators never allocate | Proposed |
+| [0106](0106-senders-and-receivers.md) | Senders and receivers: one protocol for sequential, parallel and async pipelines, with joins proved equal to the sequential fold | Proposed |

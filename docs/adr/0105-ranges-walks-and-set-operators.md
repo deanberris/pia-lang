@@ -89,6 +89,8 @@ extend out hot ?
 - **Fusion by construction.** Each adaptor is its own concrete type over its input (a lambda's type is its captures, ADR 0044), so a chain compiles to one loop with no allocation and no indirect call, as C++ ranges do, with no optimiser pass to trust. Only `extend` allocates, once.
 - **Showcase.** A worked example in the docs proves a pipeline over two hash sets and a map equal to its set-builder specification, and gives its build and run time beside C++ ranges and Rust iterators, as every benchmark comparison does.
 
+Fork, join, errors inside a pipeline and placement go through senders and receivers ([ADR 0106](0106-senders-and-receivers.md)): a view is a sender that completes in place (Dean, 2026-12-02).
+
 ## Steps
 
 1. `Iterable` and `for e in v`, with `all m` for the dense hash map and set, `retain` and `extend`.
