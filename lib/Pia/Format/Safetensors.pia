@@ -134,13 +134,16 @@ let spec width (d : dtype) : int{1..8} =
    facts are not bit-blasted in goals that never need them (ADR 0063). *)
 let spec times (a : u64) (b : u64) : u64 @overflow(saturate) @opaque = a * b
 
-(* Division by the width, rather than a product, so that the claim has no
-   arithmetic that can overflow. *)
+(* A shift and a mask by the width, rather than a product, so that the
+   claim has no arithmetic that can overflow, and rather than a division:
+   Z3 bit-blasts a divider for every instance of this spec under a
+   quantifier, and the loop invariant over every tensor in `parse` took
+   150 s that way. *)
 let spec sized (c : u64) (d : dtype) (b : u64) : bool =
   if width d = 1 then b = c
-  else if width d = 2 then b % 2 = 0 && b / 2 = c
-  else if width d = 4 then b % 4 = 0 && b / 4 = c
-  else b % 8 = 0 && b / 8 = c
+  else if width d = 2 then b & 1 = 0 && b >> 1 = c
+  else if width d = 4 then b & 3 = 0 && b >> 2 = c
+  else b & 7 = 0 && b >> 3 = c
 
 let spec is_f32 (d : dtype) : bool =
   match d with
