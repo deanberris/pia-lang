@@ -98,7 +98,6 @@ Each step is its own pull request and updates the public docs and the skill pack
 
 ## Answers (Dean)
 
-
 1. **Spectre v1 protection:** opt-in for sensitive workloads, through `@harden(spectre)` or `--harden=spectre`, and always on for code that touches a secret (2026-12-02). Dean first chose all code by default, and revised it after the cost measurements below, which showed up to 22% on the benchmarks when every load is hardened.
 2. **Sources of hardware facts:** measured facts only (2026-12-02). Vendor lists nominate candidates; batteries decide (section 1).
 3. **Rowhammer:** the fault model and integrity proofs first; the guard-row allocator later, on Linux only, after the freeing allocators land (2026-12-02).
