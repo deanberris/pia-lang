@@ -115,6 +115,7 @@ nav:
       - Migrations: migrations.md
       - Module initialisation: init.md
       - Coroutines, races and deadlocks: concurrency.md
+      - Hardware attacks as theories: hardware-attacks.md
   - Compiler internals:
       - Architecture: architecture.md
       - IRGen: irgen.md
@@ -221,3 +222,4 @@ nav:
       - adr/0098-optimising-from-proved-facts.md
       - adr/0099-continuous-performance-and-quality-gates.md
       - adr/0103-loans-end-at-writes-unless-kept.md
+      - adr/0104-hardware-attacks-are-theories.md

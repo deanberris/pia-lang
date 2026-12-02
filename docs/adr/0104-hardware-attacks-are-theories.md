@@ -1,0 +1,96 @@
+# 104. Hardware attacks are theories: leakage, speculation and faults are modelled per target, programs are proved against them, mitigations are proved lowerings, and the final object is checked
+
+Date: 2026-12-02
+
+Status: Proposed
+
+Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee by default), [ADR 0036](0036-library-theories.md) (theories), [ADR 0049](0049-targets-are-theories.md) (targets as models of `Pia.Target`, and the post-optimisation check of atomics), [ADR 0064](0064-distinct-types.md) (distinct types), [ADR 0065](0065-lowerings-written-in-pia.md) (`@lower`), [ADR 0068](0068-gpu-compute-through-spirv-and-metal.md) (a measured hardware model and its litmus battery), [ADR 0073](0073-prover-identity-abi-version-and-advisories.md) (advisories) and [ADR 0098](0098-optimising-from-proved-facts.md) (proved facts only). The survey and the design in full are in [docs/hardware-attacks.md](../hardware-attacks.md).
+
+## Context
+
+On a public post about Pia, people asked how Pia could mitigate hardware attacks such as Spectre, Meltdown and Rowhammer. The first answer given was that theories cannot stop hardware faults and can only shrink the attack surface. Dean disagreed (2026-12-02): compilers already ship mitigations for these attacks, and each mitigation rests on a fact about the hardware, so the mitigations can be modelled as theories and invariants and proved.
+
+He is right, and Pia already does this for two hardware behaviours. The Apple GPU's float model states that subnormals may flush to zero, and a litmus battery measures it (ADR 0068, section 7). Each target's hardware memory model is a theory the atomics lowering is proved against, and the final IR is checked after optimisation so that LLVM cannot undo the proof (ADR 0049, section 4).
+
+The survey in [docs/hardware-attacks.md](../hardware-attacks.md#what-compilers-ship) finds two things true of every mitigation compilers ship for Spectre v1 and v2, straight-line speculation, timing leaks, MDS and data memory-dependent prefetchers:
+
+1. **Each rests on a stated hardware fact**: a select is not predicted on its value, a barrier stops speculation, an instruction is in the vendor's data-independent timing list, the predictor cannot be trained across contexts on this CPU and microcode.
+2. **Each is a flag whose effect is trusted**, and later passes can undo it: LLVM turns branchless selects into branches (which is why `llvm.ct.select` is under review), deletes stores that zero a dead key, and drops fences.
+
+Rowhammer differs. Compilers ship almost nothing for it, because it is a fault rather than a leak. Its defences are placement (ZebRAM, CATT, GuardION), detection (ANVIL) and the DRAM and memory controller (TRR, ECC).
+
+## Decision
+
+### 1. Two theories describe what the machine does that the honest model leaves out
+
+- **`Pia.Leak`** gives each operation its observation on a target: a branch leaks its condition, a load or store its address, and an instruction outside the target's data-independent set its operands. **`Pia.Speculation`** extends it: a conditional branch may go either way for a bounded window, a speculated path observes like a committed one, and a barrier, a select on a value, or a data dependence on the resolved condition ends the window for what follows.
+- **`Pia.Fault`** lets a load from an exposed region return the stored word with up to `k` bits flipped.
+
+Each target model of `Pia.Target` gains what these theories need: the data-independent instruction set (Arm DIT, Intel DOIT), whether DIT also stops the data memory-dependent prefetcher (true for the M3, false for M1 and M2), which selects are not predicted, the speculation barriers, and whether the CPU's indirect predictor and return predictor are isolated. Each fact names its source, which is either a vendor's published list, a battery run on the hardware like the GPU float battery, or the environment at start-up (section 6). The trust report lists every fact a program used, with its source.
+
+### 2. A secret is a distinct type, and constant time follows from what it derives
+
+`Pia.Leak` defines `secret t` as a distinct type over `t` that derives only the operations every target computes in data-independent time. Because a distinct type inherits nothing (ADR 0064), a secret cannot be a branch condition, an index or a divisor without a type error, and comparisons return `secret bool`. Branchless choice is `select`, an ordinary Pia function whose body is its specification and whose `@lower` gives the target's constant-time form, proved to refine it (ADR 0065). No keyword is added and no builtin.
+
+Making a secret public is `reveal`, which names what it releases and is listed in the trust report like an `assume`. Nothing else turns a secret into a public value.
+
+The type rules give architectural constant time for the Pia program. Programs that need more than types allow, such as a branch on a secret whose two arms make the same observations, prove noninterference directly: two copies of the function run on equal public inputs, and their observation traces are proved equal (self-composition, as ct-verif does).
+
+### 3. The final object is checked against the theory
+
+After optimisation, piac follows secret values through the machine code of every function that touches one, from parameters and secret buffers, and a secret that reaches a branch, an address or an instruction outside the target's data-independent set is a compile error. On arm64, every such function sets `PSTATE.DIT` on entry and restores it on return.
+
+The same check covers erasure and barriers. A `secret` buffer's drop overwrites it, and the overwrite must still be in the object. Registers holding secrets are cleared on return. Every `ret` and indirect branch is followed by the target's straight-line speculation barrier. A failed check is a compile error, as a reordered atomic is under ADR 0049, so LLVM cannot remove a mitigation that the proof assumed.
+
+### 4. Spectre v1 is a goal about where facts come from
+
+The verifier classifies each in-bounds fact as **stable**, true on every speculated path (from types, or from data such as a mask, `min` or a select), or **control-derived**, true only because a branch went one way. A load in bounds only by a control-derived fact is a transient source. The goal is that no transient source reaches a transmitter (a load or store address, a branch condition, or the operand of an instruction outside the data-independent set) before the branches it depends on resolve.
+
+Where the goal fails, piac protects the flow at the cheapest cut, as Blade does: it masks the index or the loaded value with the target's unpredicted select (`csel` and `CSDB` on arm64, `cmov` on x86_64), and uses a fence only where no mask fits. Each protection is a `@lower` of a Pia identity function, so the program means the same with and without it, and the lowering is proved against the target's statement that the select is not predicted. Which `requires` a caller meets stably is computed at each call and published in the interface, as purity is (ADR 0069).
+
+This applies to every function by default (question 1). A module may give it up with an explicit attribute that names the attack it accepts, listed in the trust report.
+
+### 5. Indirect branches are devirtualised by proof, and the rest are lowered by the target's model
+
+Calls through a function reference or a box descriptor whose targets the proof knows are lowered as compares and direct calls. The rest get a retpoline, or a plain indirect call where the model says the CPU isolates its predictor, with BTI or IBT landing pads on every address-taken function and authenticated returns on arm64. Returns are thunks where the model says the CPU predicts returns from the branch target buffer. The type system already proves an indirect call reaches a function of its arrow type, so the landing pads are a hardware backstop to a proved policy.
+
+### 6. Environment facts are checked at start-up, and broken hardware facts are revoked by advisories
+
+Meltdown, L1TF, MDS, speculative store bypass and the prefetcher switches are mitigated by the kernel and microcode. Each is an environment fact in the target model. A program that relies on one gets an `@init` hook ([ADR 0033](0033-module-initialisation-and-registries.md)) that reads Linux's `/sys/devices/system/cpu/vulnerabilities/` files, or the macOS equivalent, and refuses to run where the mitigation is missing.
+
+ADR 0073's advisories gain a second kind: a hardware fact, with the CPUs and microcode revisions it no longer holds on. Branch History Injection would have been one, revoking eIBRS isolation. A certificate whose proofs used a revoked fact stops verifying until the module is rebuilt against the new model.
+
+### 7. Rowhammer is a fault model, and placement is a proved allocator over a measured DRAM model
+
+Programs that keep data in exposed regions can be proved correct under `Pia.Fault`: a structure with a checksum, a MAC or a duplicate returns the stored value or a `corrupted` error, never a wrong value. This is portable and holds on any machine whose flips the model bounds.
+
+Placement comes later, on Linux only (question 3). A battery measures how physical addresses map to DRAM rows and how far a disturbance reaches, as DRAMA did, giving a model of a `Pia.Dram` theory. A guard-row allocator over 1 GiB huge pages refines the freeing allocators' block theory (ADR 0100) and proves every live block has only guard rows within the disturbance distance. It is `@target(x86_64_linux)` and lists the measured mapping as trusted.
+
+### 8. Build order
+
+1. `Pia.Leak` and `secret t` as a library, with `select` and `reveal`, its type rules from derives, and tests in `tests/verify/secret_*.pia`. No compiler change beyond what derives already do.
+2. The target models' data-independent sets, DIT on arm64, and lowering lemmas for every derived secret operation.
+3. The post-optimisation object check for secrets, erasure and register clearing.
+4. Self-composition goals for noninterference beyond the types.
+5. `Pia.Speculation`: stable and control-derived facts in the verifier, transient sources and transmitters, cut placement, the protecting lowerings, and stability in interfaces. The proof benchmark and the codegen benchmarks measure its cost before it becomes the default.
+6. Indirect branches: devirtualisation by proof, landing pads, retpolines and return thunks by model, and the straight-line speculation barrier check.
+7. Environment facts with their `@init` checks, and hardware advisories.
+8. `Pia.Fault` and integrity proofs for checksummed and duplicated structures.
+9. The DRAM battery, `Pia.Dram` and the guard-row allocator on Linux.
+
+Each step is its own pull request and updates the public docs and the skill pack. The theories go in [docs/theories.md](../theories.md) as each is built.
+
+## Questions for Dean
+
+1. **Spectre v1 protection by default for all code, or only for code that touches secrets?** Recommendation: all code, with the minimal cut of section 4, because an attacker reads secrets through gadgets in code that never names them. Opting out is an explicit attribute naming the attack, listed in the trust report. Its cost is measured on the benchmarks first (step 5).
+2. **Which sources may a hardware fact come from?** Recommendation: a vendor's published list (DIT, DOIT, the unpredicted select) is accepted as a model, checked by a battery where a battery can observe it, and listed as trusted with its source. Requiring every fact to be measured would leave constant time without a model, because timing measurements cannot prove that an instruction never varies.
+3. **Rowhammer placement now or later?** Recommendation: build the fault model and integrity proofs (step 8) first, since they hold on every target, and the guard-row allocator after the freeing allocators land, on Linux only, because macOS gives no control of physical placement.
+
+## Consequences
+
+- A proof that code is constant time covers the instructions the CPU runs and the paths it speculates, and a proof about a checksummed structure covers a machine that flips bits. What the proofs trust is the model of each machine, and every fact in it is named with its source in the trust report.
+- No new keywords and no new builtins: `secret`, `select`, `reveal` and the protections are Pia functions and types with `@lower`.
+- The post-optimisation check grows from atomics to secrets, erasure, register clearing and barriers, and needs a machine-code reader built on LLVM's MC layer.
+- Default speculation protection costs run time where the cut is not empty. The cost is measured on every pull request (ADR 0099) and appears in the codegen benchmarks beside the build times.
+- Hardware advisories make certificates age with the hardware, which is the honest outcome when a published mitigation is broken.
+- Placement against Rowhammer is Linux-only, and detection (ANVIL) is out of scope.

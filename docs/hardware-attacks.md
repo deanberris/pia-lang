@@ -1,0 +1,122 @@
+# Hardware attacks as theories
+
+A proof in Pia is a proof about a machine, and until now the machine has been an honest one: a branch goes the way its condition says, a load returns what the last store wrote, and an instruction takes as long as it takes. Real machines break all three. Spectre runs code down the wrong side of a branch and leaves its footprints in the cache. Timing differences between `div` instructions, or between a cache hit and a miss, leak whatever chose them. Rowhammer flips bits in a row of DRAM that nobody wrote, by reading its neighbours fast enough.
+
+None of that is out of reach. Pia already proves programs against machines that misbehave in stated ways: the Apple GPU's float model says a subnormal may read as zero, and the litmus battery measures that it does ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md), section 7). x86_64 and arm64 reorder memory differently, and each target's hardware memory model is a theory the atomics lowering is proved against ([ADR 0049](adr/0049-targets-are-theories.md), section 4). A hardware attack is the same kind of fact. It is a behaviour of the machine that the honest model leaves out, and once it is written down as a theory, a program can be proved safe against it, and a lowering can be proved to put the mitigation where the theory says it is needed.
+
+This page surveys what compilers ship today against each attack, what each mitigation guarantees and where it stops, and how each one becomes a theory and a set of goals in Pia. [ADR 0104](adr/0104-hardware-attacks-are-theories.md) records the decisions and the build order.
+
+## What compilers ship
+
+| Attack | What compilers ship | What it rests on |
+| --- | --- | --- |
+| Spectre v1, bounds check bypass (2018) | `lfence` after bounds checks (MSVC `/Qspectre`, ICC); index masking (Linux `array_index_nospec`, V8, WebKit); speculative load hardening, which masks every load's address or result with a predicate carried in a register (LLVM `-mspeculative-load-hardening`); GCC's `__builtin_speculation_safe_value`; Arm's `CSDB` after a conditional select | A conditional move or select is not predicted on the value (Intel's guidance for `cmov`; Arm's for `csel` followed by `CSDB`), and `lfence` waits for earlier instructions to complete |
+| Spectre v2, branch target injection (2018) | Retpolines (`-mretpoline`, GCC `-mindirect-branch=thunk`); IBRS, eIBRS and IBPB from microcode and the kernel; indirect branch tracking (Intel CET IBT, Arm BTI: `-fcf-protection=branch`, `-mbranch-protection=bti`); return thunks for Retbleed (`-mfunction-return=thunk-extern`) | The predictor cannot be steered from another context, or the branch is not an indirect branch at all. Branch History Injection (2022) and later attacks broke eIBRS, so each fact holds for a CPU and a microcode revision |
+| Straight-line speculation (2020) | A speculation barrier after every `ret` and indirect jump: `-mharden-sls=all` in Clang and GCC, `int3` on x86, `sb` or `dsb; isb` on arm64 | The CPU does not execute past the barrier |
+| Speculative store bypass, Spectre v4 (2018) | SSBD, set per thread by the kernel (`prctl(PR_SET_SPECULATION_CTRL)` on Linux); `lfence` between a store and a dependent load | The kernel set it, which is an environment fact |
+| Meltdown, L1TF, MDS, LVI (2018 to 2020) | Fixed mostly outside the compiler: KPTI, flushing the L1 and the CPU's buffers (`VERW`) on context switches, microcode. For SGX enclaves, `lfence` after every load (`-mlvi-hardening`) | The OS and microcode, which Linux reports in `/sys/devices/system/cpu/vulnerabilities/` |
+| Timing leaks of secrets | Constant-time languages and checkers: Jasmin, FaCT, CT-Wasm, HACL\* and Vale (verified constant-time), ct-verif, Binsec/Rel. Clearing registers on return (`-fzero-call-used-regs`). An `llvm.ct.select` intrinsic and Clang's `__builtin_ct_select` are under review in LLVM (2025 and 2026) because optimisers turn branchless code back into branches | Which instructions take the same time on every operand: Intel's DOIT list and the Arm DIT list, switched on with Intel's DOITM and Arm's `PSTATE.DIT` |
+| Speculative constant time (2020 to 2024) | Pitchfork; Blade, which puts the fewest fences or masks on every flow from a speculative load to a leak; Jasmin's selective SLH, a type system with `protect`; Serberus | A speculative semantics with a bounded window and the barriers above |
+| Data memory-dependent prefetchers (GoFetch, 2024) | Set DIT on Apple M3 or DOIT on Raptor Lake around secret work, which switches the prefetcher off; no switch exists on M1 or M2 | A measured fact about each core |
+| Rowhammer (2014) and Half-Double (2021) | Almost nothing in compilers. Defences are in DRAM (TRR, which TRRespass bypassed), the memory controller (ECC), the OS (ANVIL detects hammering from performance counters; CATT and GuardION separate kernel and user memory by guard rows) and in placement (ZebRAM keeps data only in alternate rows and uses the rest as swap) | The DRAM's row layout and how far a disturbance reaches, which are measured per module |
+
+Two things stand out. Every mitigation in the table is a fact about the hardware, and every one of them can be undone later in the build: LLVM can turn a select back into a branch, delete the store that zeroes a key because nothing reads it, or drop a fence it judges redundant. Compilers ship flags, and the flags are trusted. Pia can do better on both, by stating the hardware fact as a theory that names its source, and by checking the final object against it, as it already does for atomics after optimisation.
+
+## The attacker and the observation
+
+Every attack in the table is one observation of the program that the honest model does not count. Spectre and timing attacks observe which cache lines were touched, which branches were taken and how long instructions took, including the ones that ran speculatively and were thrown away. Rowhammer changes what a later load returns. So two theories cover the table:
+
+- **`Pia.Leak`** gives each operation the *observation* it makes on a target: a branch leaks its condition, a load or store leaks its address, an instruction outside the target's data-independent set leaks its operands, and speculation leaks the same things along paths that never commit.
+- **`Pia.Fault`** lets a load return a value that differs from the last store in a bounded way: up to `k` bits of a word, in a region the model names.
+
+A program is then proved against them, and the claims are the usual ones of the literature, made into goals.
+
+## Secrets and constant time
+
+The strongest claim for a secret is noninterference over the observation trace: two runs that agree on public inputs make the same observations, whatever the secrets are. Proved per program, that is the property ct-verif and Binsec/Rel check, by running two copies of the program side by side. Jasmin and FaCT get most of it more cheaply from types, by never letting a secret reach a branch, an address or a variable-time instruction, and Pia can do the same with what it already has.
+
+A secret is a distinct type ([ADR 0064](adr/0064-distinct-types.md)). Nothing is inherited by a distinct type, so a library type `secret t` that derives only the constant-time operations is already most of a constant-time type system: an `if` needs a `bool` and a comparison of secrets gives a `secret bool`, an index needs a `usize`, and `/` is not derived, because division takes data-dependent time on both targets.
+
+```ocaml
+\ Pia.Leak (sketch). secret t has the ops the target computes in data-independent time.
+let secret (t : type) = type t @derive(ct_eq, ct_ord, ct_bits, ct_add, ct_mul)
+
+\ A branchless select. The Pia body is the specification; @lower gives the
+\ target's constant-time form, proved to refine it (ADR 0065).
+let select (c : secret bool) (a : secret u32) (b : secret u32) : secret u32
+  @lower(ct_select)
+  ensures u32 result = (if bool c then u32 a else u32 b)
+= let m = 0 - u32 (bool c) in secret ((u32 a & m) | (u32 b & ~m))
+
+let compare_tags (a : [secret u8; 16]) (b : [secret u8; 16]) : secret bool
+  ensures bool result = (forall i : usize. i < 16 -> u8 a[i] = u8 b[i])
+= ...                             \ an `if a[i] <> b[i] then return false` is a type error
+```
+
+Making a secret public again is the one place where a proof cannot help, because it is a policy: a MAC that verified may say so, a password check may not say where it failed. So `reveal` is a function in `Pia.Leak` that names what it releases, and every call to it is listed in the trust report like an `assume`, which keeps the relaxation explicit.
+
+The type rules hold of the Pia program, and LLVM sees something else. So the theory's observations are checked twice more:
+
+1. **Each derived operation's lowering is proved to use only instructions in the target's data-independent set.** That set is part of the target's model in `Pia.Target`: the Arm DIT list on arm64, with `PSTATE.DIT` set on entry to any function that touches a secret, and the Intel DOIT list on x86_64. On the M3, DIT also switches off the data memory-dependent prefetcher that GoFetch used, so the model can say so for that core and not for M1 and M2.
+2. **The object is checked after optimisation.** piac follows secret values from where they enter (parameters, loads from secret buffers) through the final machine code, and a secret that reaches a branch, an address or an instruction outside the set is a compile error, as a reordered atomic is under [ADR 0049](adr/0049-targets-are-theories.md). This is translation validation of the property, so a select that LLVM turned into a branch fails the build instead of shipping.
+
+Erasure is a goal of the same kind. A `secret` buffer's drop overwrites it, and the store survives because the post-optimisation check looks for it, which is what `explicit_bzero` and `memset_s` try to guarantee by naming. Functions that hold secrets in registers clear them on return, as `-fzero-call-used-regs` does, and the check covers that too. MDS and its relatives leak what stays in the CPU's buffers, and erasure is the part of their mitigation that belongs to the program.
+
+## Speculation
+
+Spectre v1 is a proof problem that Pia is unusually placed to solve, because Pia knows why every index is in bounds. In C, `if (i < n) y = b[a[i] * 64]` is safe architecturally and leaks under speculation, because the branch may be mispredicted, `a[i]` read out of bounds, and the value transmitted through the address of `b`. Pia proves `i < n` before it emits the load, and the proof says where the fact came from.
+
+A fact is **stable** when it holds on every path the CPU may speculate down. Facts from types are stable: a `u8` indexing a 256-element array is in bounds whatever the predictor does. So are facts computed from data: `i & (n - 1)` with `n` a power of two, or `min i (n - 1)`, or a select on `i < n`, because a select is not predicted. A fact that holds only because a branch went one way is **control-derived**, and a misprediction can falsify it. Loop exits are branches, so a loop index is control-derived past the end of the loop.
+
+`Pia.Speculation` gives the semantics. A conditional branch may go either way for a window of instructions, a mispredicted path makes the same observations as a committed one, and a barrier, a select on a value or a data dependence on the resolved condition ends the window for what follows. With it:
+
+- a load is a **transient source** when its address is in bounds only by a control-derived fact, since under speculation it can read anything;
+- a **transmitter** is the address of a later load or store, a branch condition, or an operand of an instruction outside the data-independent set;
+- the goal is that no transient source reaches a transmitter before the branches its fact depends on resolve.
+
+Where the goal fails, piac protects the flow at the cheapest cut, as Blade does: it masks the index (`csel` and `CSDB` on arm64, `cmov` on x86_64) or the loaded value, with an `lfence` only where no mask fits. Each protection is a `@lower` of an ordinary Pia function whose body is the identity, so the program means the same with and without it, and the lowering is proved against the target's statement that the select is not predicted. A loop such as `sum += a[i]` needs nothing, because a transient `a[i]` only reaches an add, and its result reaches no address until the loop has ended. Speculative load hardening protects every load, and its own design document measured the cost in tens of percent. Blade showed that cutting only the flows that reach a transmitter needs far fewer protections, and Pia's stable facts shrink the set of sources before the cut is even computed.
+
+Stability crosses function boundaries through the interface. A `requires i < n` proved by the caller with a branch is control-derived in the callee, unless the caller's proof is stable, so piac computes which `requires` are stably met at every call, as it computes purity ([ADR 0069](adr/0069-pure-and-impure-functions.md)), and publishes it.
+
+## Indirect branches, returns and straight-line speculation
+
+Spectre v2 needs an indirect branch for the attacker to steer. Pia has two kinds: calls through a function reference ([ADR 0071](adr/0071-function-references.md)) and calls through a box's descriptor ([ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)). Where the set of targets is known to the proof, which it usually is inside a module, the call is lowered as a compare and a direct call, and there is nothing to inject; the `box_dispatch` lint already asks for this. What remains is lowered as the target's model says: a retpoline, or a plain indirect call where the model states that eIBRS holds on that CPU, with BTI or IBT landing pads on every function whose address is taken, and pointer authentication of return addresses on arm64.
+
+Pia's types already prove that an indirect call reaches a function of the right arrow type, which is what kCFI checks at run time. The landing pads make the hardware enforce a coarser version of the same fact against an attacker who corrupts memory, so the two together are a proved policy with a hardware backstop.
+
+Straight-line speculation and return mispredictions are a codegen property, so they are an object check: every `ret` and indirect branch is followed by the target's barrier, and each return is a thunk where the model says returns are predicted from the branch target buffer, as Retbleed showed on some cores. LLVM's flags do the work, and piac checks that the object has it.
+
+## Facts that belong to the environment
+
+Meltdown, L1TF, MDS, speculative store bypass and the prefetcher switches are mitigated by the kernel and microcode, and a program cannot prove them. It can state them, and check them where they can be checked. The target model lists each as an environment fact, an `@init` hook ([ADR 0033](adr/0033-module-initialisation-and-registries.md)) reads Linux's vulnerability files or the macOS equivalents at start-up and refuses to run a program that relied on a mitigation the machine does not have, and the trust report names every such fact the program used.
+
+The hardware facts themselves age. eIBRS was a mitigation in 2019 and an attack surface after Branch History Injection in 2022. [ADR 0073](adr/0073-prover-identity-abi-version-and-advisories.md)'s advisories already revoke trust in a faulty prover by version range, and the same mechanism names a hardware fact and the CPUs and microcode it no longer holds on, so a certificate that used it stops verifying until the module is rebuilt with the new model.
+
+## Rowhammer
+
+Rowhammer is a fault, so it needs a different kind of claim. A program cannot stop another process from hammering the rows beside its pages. It can be proved correct against a machine that flips bits, and it can keep its data where flips do not land.
+
+**Integrity under a fault model.** `Pia.Fault` is a sealed theory whose loads may return the stored word with up to `k` bits flipped, in the regions a program marks as exposed. A data structure kept with a checksum, a MAC, or two copies is then proved to return either the value that was stored or a `corrupted` error, never a wrong value. That is the shape of the fail-safe controller in [theories.md](theories.md#fail-safe-control), and it holds on any machine whose flips the model bounds, ECC or not.
+
+**Placement.** ZebRAM, CATT and GuardION keep sensitive data out of rows next to anything an attacker controls, and they need to know how physical addresses map to DRAM rows. That mapping is the kind of hardware fact Pia measures: a battery reverse-engineers it as DRAMA did, and the result is a model of a `Pia.Dram` theory with the rows each address lands in and how far a disturbance reaches (one row for the original attack, two for Half-Double). A guard-row allocator over physically contiguous memory (Linux's 1 GiB huge pages) refines the block theory of the freeing allocators ([ADR 0100](https://github.com/deanberris/pia-lang/pull/734)) and proves that every live block has only guard rows within the disturbance distance. It is `@target(x86_64_linux)` and trusts the measured mapping, which the trust report says.
+
+**Detection.** ANVIL watches performance counters for hammering patterns and refreshes the victim rows. That is an OS service, and Pia's part would be a proved protocol for it, which this design leaves for later.
+
+## What this changes in the claim
+
+Theories do not change the hardware. They change what a proof is about. With these models, a Pia proof that a function is constant time covers the instructions the CPU runs and the paths it speculates down, and a proof that a structure returns what was stored covers a machine that flips bits. What the proof trusts is the model of the machine, and each part of it is either measured by a battery, taken from a vendor's published list, or checked at start-up, and named in the trust report.
+
+## References
+
+- Kocher et al., *Spectre Attacks: Exploiting Speculative Execution*, IEEE S&P 2019. Lipp et al., *Meltdown*, USENIX Security 2018.
+- Carruth, *Speculative Load Hardening*, LLVM design document, 2018.
+- Vassena et al., *Automatically Eliminating Speculative Leaks from Cryptographic Code with Blade*, POPL 2021.
+- Cauligi et al., *Constant-Time Foundations for the New Spectre Era*, PLDI 2020.
+- Shivakumar et al., *Typing High-Speed Cryptography against Spectre v1*, IEEE S&P 2023, and *Spectre Declassified*, USENIX Security 2023.
+- Almeida et al., *Jasmin: High-Assurance and High-Speed Cryptography*, CCS 2017. Cauligi et al., *FaCT*, PLDI 2019. Watt et al., *CT-Wasm*, POPL 2019.
+- Almeida et al., *Verifying Constant-Time Implementations* (ct-verif), USENIX Security 2016. Daniel et al., *Binsec/Rel*, IEEE S&P 2020.
+- Barberis et al., *Branch History Injection*, USENIX Security 2022. Wikner and Razavi, *Retbleed*, USENIX Security 2022.
+- Chen et al., *GoFetch: Breaking Constant-Time Cryptographic Implementations Using Data Memory-Dependent Prefetchers*, USENIX Security 2024 (<https://gofetch.fail>).
+- LLVM `llvm.ct.select` and `__builtin_ct_select`, pull requests 166702 and 166703 (under review).
+- Kim et al., *Flipping Bits in Memory Without Accessing Them*, ISCA 2014. Kwong et al., *Half-Double*, Google, 2021. Frigo et al., *TRRespass*, IEEE S&P 2020.
+- Konoth et al., *ZebRAM*, OSDI 2018. Aweke et al., *ANVIL*, ASPLOS 2016. Brasser et al., *CATT*, USENIX Security 2017. van der Veen et al., *GuardION*, DIMVA 2018. Pessl et al., *DRAMA*, USENIX Security 2016.
