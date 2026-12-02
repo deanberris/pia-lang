@@ -203,6 +203,10 @@ let percent (x : u32) : int{0..100} = if x > 100 then 100 else x
 
 `percent` returns `range(i8 0, 101) i8`. An argument's range rests on the goals at its calls in the module, as a `requires` does, and C makes the same promise. A result's and a load's rest on every goal of the function, any of which may be the one that keeps the value in range, so a function with an accepted goal gets neither; each is listed in `pia.resolved_facts`, as `range` or `load_range` (`tests/codegen/ranges.pia`).
 
+### Buffers C passes
+
+A C caller passes a buffer as long as its type fixes, `[T; n]`, or as long as a `requires` such as `len xs >= 256` asks for at least, so the data pointer of each C entry point is `dereferenceable` for that many bytes (#679), which in LLVM also says it is not null. LLVM may then load from it before it knows the value is needed: a loop that reads `ys.[i]` only when `xs.[i] > 0` vectorises with plain loads instead of masked ones. A buffer whose length nothing bounds may be empty, and C may pass `NULL` for it, so it gets neither. The `requires` bound rests on the goals at the function's calls in the module, as an assume from it does, and is listed in `pia.resolved_facts` as `dereferenceable` (`tests/codegen/dereferenceable.pia`). Inside Pia a buffer is a view with an offset, so the attribute is on the C entry point, and reaches the function's body when LLVM inlines it there. Element addresses were already `inbounds nuw`, from MLIR's lowering of `memref`, since the verifier proved every index.
+
 ## Foreign functions
 
 `let f (x : i32) : i32 ensures ... = extern "sym"` declares a C function (#55). IRGen makes `f` a private function whose whole body is `pia.foreign "sym"(...)`, marked `pia.extern`, so callers see its contract like any other function's: preconditions are proved at each call and postconditions are assumed. The verifier never proves the stub itself; the contract is trusted, and `piac --verify --trust-report` lists it.

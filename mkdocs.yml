@@ -106,6 +106,7 @@ nav:
       - "Bun readFile on Windows": cases/bun-readfile.pia.md
       - "zlib gzip extra field": cases/zlib-gzip-extra.pia.md
       - "giflib background colour": cases/giflib-background.pia.md
+      - "Spectre, Meltdown and Rowhammer": cases/spectre-rowhammer.pia.md
   - Status and roadmap: status.md
   - "Release notes: 0.1.0": releases/0.1.0.md
   - Roadmap to 1.0: roadmap.md
@@ -121,6 +122,7 @@ nav:
       - Module initialisation: init.md
       - Coroutines, races and deadlocks: concurrency.md
       - "The tutorial site (design)": tutorial-site.md
+      - Hardware attacks as theories: hardware-attacks.md
   - Compiler internals:
       - Architecture: architecture.md
       - IRGen: irgen.md
@@ -233,3 +235,4 @@ nav:
       - adr/0101-property-based-tests.md
       - adr/0102-theories-and-models-are-checked-not-trusted.md
       - adr/0103-loans-end-at-writes-unless-kept.md
+      - adr/0104-hardware-attacks-are-theories.md
