@@ -45,12 +45,12 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
 
 // The functions of `resolved`, a program after resolveImports, whose
 // contracts may rest on a trusted item, each with the first such item
-// (ADR 0098, section 5): an `assume`, an extern, an axiom of a theory no
-// model proved, or an imported function its interface marks `@trusted`,
-// in the function or in anything it uses, to a fixpoint. It reads only
-// the syntax tree, before proving, so it is conservative: the verifier's
-// classification of the module (classifyTrust) never finds a function
-// trusted that this leaves out, which piac checks when it compiles.
+// (ADR 0098, section 5): an `assume`, an extern, a lowering, a generic's proof,
+// an axiom of a theory no model proved, or an imported function its interface
+// marks `@trusted`, in the function or in anything it uses, to a fixpoint. It
+// reads only the syntax tree, before proving, so it is conservative: the
+// verifier's classification of the module (classifyTrust) never finds a
+// function trusted that this leaves out, which piac checks when it compiles.
 // interfaceArtifacts marks each exported function listed here `@trusted`,
 // so importers know which callee `ensures` they may optimise from.
 std::map<std::string, std::string> trustedContracts(const Node &resolved);

@@ -633,12 +633,36 @@ std::map<std::string, std::string> trustedContracts(const Node &resolved) {
   };
   // Each function's own trusted item, and the names it uses. Overloads
   // share a name, so one trusted overload marks them all.
-  std::map<std::string, std::string> why;
-  std::map<std::string, std::set<std::string>> uses;
+  // The definitions: the program's items, and those a metaprogram quotes
+  // with a name as written, such as each `let max` of `order_family`,
+  // whose expansions are what the interface exports.
+  std::vector<const Node *> defs;
   for (const NodePtr &item : resolved.kids) {
     if (item->kind != N::LetItem)
       continue;
-    std::string &w = why[item->text];
+    if (!metaprogramItem(*item)) {
+      defs.push_back(item.get());
+      continue;
+    }
+    preorder(*item->kids.back(), [&](const Node &n) {
+      if (n.kind == N::LetItem && !n.text.empty())
+        defs.push_back(&n);
+      return true;
+    });
+  }
+  // A quoted definition whose name is spliced, `let $n ...`, is keyed by
+  // where it is: what it expands to is named only when the metaprogram runs.
+  // A generic is keyed apart from its name's other overloads, which are
+  // proved on their own: `f<>`. A use of `f` may be either.
+  auto keyOf = [](const Node &item) {
+    if (item.text[0] == '$')
+      return "$" + std::to_string(item.loc.offset);
+    return genericItem(item) ? item.text + "<>" : item.text;
+  };
+  std::map<std::string, std::string> why;
+  std::map<std::string, std::set<std::string>> uses;
+  for (const Node *item : defs) {
+    std::string &w = why[keyOf(*item)];
     if (w.empty() && hasWord(item->flags, "trusted"))
       w = "the contract of '" + item->text + "', which its module trusts";
     if (w.empty() && item->kids.size() > 3) {
@@ -647,9 +671,25 @@ std::map<std::string, std::string> trustedContracts(const Node &resolved) {
           body.kids[0]->kind == N::Name && body.kids[0]->text == "extern")
         w = "the extern '" + item->text + "'";
     }
+    // A generic's proof over sorts takes its concepts' laws as axioms no
+    // model proves, so the verifier counts it, and each instance it
+    // discharges, as trusted (ADR 0043, ADR 0098, as built): a generic
+    // with a `where` on a type parameter.
+    if (w.empty() && genericItem(*item))
+      for (const NodePtr &p : item->kids[0]->kids)
+        if (p->kind == N::Param && !p->kids.empty() &&
+            p->kids[0]->kids.size() > 2 &&
+            p->kids[0]->kids[1]->kind == N::TypeKind &&
+            p->kids[0]->kids[2]->kind != N::None)
+          w = "the generic proof of '" + item->text + "'";
     preorder(*item, [&](const Node &n) {
       if (!w.empty())
         return false;
+      // A lowering may not be proved to refine the body (ADR 0065).
+      if (n.kind == N::Attribute && n.text == "lower") {
+        w = "the lowering of '" + item->text + "'";
+        return false;
+      }
       if (n.kind == N::Assume) {
         w = "the 'assume' at line " + std::to_string(n.loc.line);
         return false;
@@ -661,28 +701,76 @@ std::map<std::string, std::string> trustedContracts(const Node &resolved) {
         }
       return true;
     });
-    namesIn(*item, uses[item->text]);
+    namesIn(*item, uses[keyOf(*item)]);
   }
+  // A type's `with` clause or `@derive` runs a metaprogram after the interfaces
+  // are written, and what it makes, under names it computes, is not here to
+  // read: where there is one, a call of a function this program does not
+  // define may be a call of what it made (ADR 0088, section 3).
+  bool derived = containsNode(resolved, [](const Node &n) {
+    return (n.kind == N::TypeValue && n.kids.size() > 3) ||
+           (n.kind == N::Attribute && n.text == "derive");
+  });
+  if (derived)
+    for (const NodePtr &item : resolved.kids) {
+      if (item->kind != N::LetItem || metaprogramItem(*item))
+        continue;
+      std::string &w = why[item->text];
+      preorder(*item, [&](const Node &n) {
+        if (!w.empty())
+          return false;
+        if (n.kind == N::Apply && !n.kids.empty() &&
+            n.kids[0]->kind == N::Name && n.kids[0]->flags.empty() &&
+            !why.count(n.kids[0]->text))
+          w = "'" + n.kids[0]->text + "', which a metaprogram may make";
+        return true;
+      });
+    }
   for (bool changed = true; changed;) {
     changed = false;
     for (auto &[name, used] : uses) {
       std::string &w = why[name];
       if (!w.empty())
         continue;
-      for (const std::string &u : used) {
-        auto it = why.find(u);
-        if (u == name || it == why.end() || it->second.empty())
-          continue;
-        w = "the contract of '" + u + "'";
-        changed = true;
-        break;
-      }
+      for (const std::string &u : used)
+        for (const std::string &key : {u, u + "<>"}) {
+          auto it = why.find(key);
+          if (!w.empty() || key == name || it == why.end() ||
+              it->second.empty())
+            continue;
+          w = "the contract of '" + u + "'";
+          changed = true;
+        }
     }
   }
   std::map<std::string, std::string> out;
-  for (auto &[name, w] : why)
-    if (!w.empty())
+  std::string spliced;
+  for (auto &[name, w] : why) {
+    if (w.empty())
+      continue;
+    if (name[0] == '$')
+      spliced = w;
+    else if (name.size() < 2 || name.compare(name.size() - 2, 2, "<>") != 0)
       out.emplace(name, w);
+  }
+  // An export with no definition but a generic one is an instance of it.
+  // One no definition here names at all is made by a metaprogram under a
+  // spliced name, and is trusted if any such quoted definition may be.
+  for (const NodePtr &item : resolved.kids) {
+    if (item->kind != N::Interface)
+      continue;
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != N::SigVal || !k->flags.empty() || why.count(k->text))
+        continue;
+      auto generic = why.find(k->text + "<>");
+      if (generic != why.end()) {
+        if (!generic->second.empty())
+          out.emplace(k->text, generic->second);
+      } else if (!spliced.empty()) {
+        out.emplace(k->text, spliced);
+      }
+    }
+  }
   return out;
 }
 
