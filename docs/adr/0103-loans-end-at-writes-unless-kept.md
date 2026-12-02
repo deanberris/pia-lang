@@ -79,7 +79,7 @@ let y = take m k in   \ error: failed: the precondition of 'take' holds
 
 All three erase the entry, which shifts the entries after it, so they take `m` as plain `inout` and end every loan from it.
 
-**Lease a reference.** `find m x : option (borrowed(m) mutable [v])` lends a view of the one value slot, which the caller reads and writes in place. While the lease is live, `insert`, `erase`, `reserve`, `take`, `consume` and `move` are rejected at build time. `update` is allowed, since it is `@keeps`, and afterwards the view's element is unknown until read again (section 3, as built).
+**Lease a reference.** `find m x : option (borrowed(m) mutable [v])` lends a view of the one value slot, which the caller reads and writes in place. While the lease is live, `insert`, `erase`, `reserve`, `take`, `consume` and `move` are rejected at build time. `update m x { val = v }` is allowed, since it is `@keeps`, and afterwards the view's element is unknown until read again (section 3, as built).
 
 **Borrow a handle.** `slot m x : option (borrowed(m) slot)` lends a handle, a slot index that is checked like any loan, and explicit operations go through it:
 
@@ -99,13 +99,26 @@ The map's postconditions keep what the handle refers to proved across `set`: the
 
 Today `.[ ]` is built into the syntax for slices, not an operator a library defines (ADR 0008 covers infix operators only). So `.[ ]` becomes a prelude metaprogram, as `+` is (Dean, 2026-12-02): `a.[b]` expands to `index a b`, the one requirement of a concept `Indexable c i v` with a spec `valid c i : bool`: `index (c : borrowed mutable c) (x : i) : borrowed(c) ref v requires valid c x`. A slice meets it with `valid xs i = i < len xs`, which is today's bounds goal, so `xs.[i]` means what it does now; a hash map meets it with `valid m x = has m x`. Every form above follows from `index`: `m.[k] <- v` is `index m k <- v`, which is `assign` on the proxy, and a read is the proxy read through. A key not proved present goes through `find`, whose `option` makes the miss explicit and probes once. A set's element is its key, and writing it would change its hash and so its slot, which is motion, so a set indexes read-only (Dean, 2026-12-02): `index (s : borrowed c) (x : k) : borrowed(s) k`, the stored element equivalent to `x`, with no `ref` and no `<-`. A map's key is read-only for the same reason; only its value is a `ref`. To change a set's element, `take` it and `insert` the new one. Every operation in this section is built for the hash set as well as the hash map, less those that write a value. That is its own step, after the named operations.
 
+**Update in one operation.** Since a key cannot be written in place, changing one is a single operation that does the erase and the insert together (Dean, 2026-12-02). `update` takes the entry's new contents as a record, and which fields the record has chooses the overload:
+
+```
+update m k { val = v2 }               \ the value only: in place, @keeps m, cannot fail
+update m k { key = k2; val = v2 } ?   \ the key too: the entry moves to k2's slot
+update s x y ?                        \ a set: the element x becomes y
+```
+
+- Each requires `has m k`, as `m.[k]` does, and a key change requires `not (has m k2) || k2 = k`, so it can never overwrite another entry by accident. The contract says the model lost `k`, gained `k2` with `v2`, and kept every other key.
+- A key change erases, which shifts later entries back, and inserts, which can probe off the end of the dense table and make it grow (ADR 0092). So it takes `m` plain `inout`, ending every loan from it, and returns `result unit oom`. When `k2` lands in the same bucket as `k`, it rewrites the slot in place, with no shift and no growth. In a node container a key change relinks one node and never allocates, so there it cannot fail and drops the `result`.
+- The value-only form is what `update m x v` was, and keeps `@keeps`, so a lease or handle from `m` survives it.
+
 | Operation | Moves entries? | Signature |
 | --- | --- | --- |
 | `take m x` (requires the key), `consume m x`, `move m x d` | erases the entry, shifting later ones | plain `inout` |
 | `find m x` | no | lends `option (borrowed(m) mutable [v])` |
 | `slot m x` | no | lends `option (borrowed(m) slot)` |
 | `at m h`, `set m h v`, `swap m h d` | no | `set` and `swap` are `@keeps m` |
-| `update m x v` (a present key's value) | no | `@keeps m` |
+| `update m k { val = v }` | no | `@keeps m` |
+| `update m k { key = k2; val = v }`, `update s x y` | erases and inserts, shifting and maybe growing | plain `inout`, returns `result unit oom` |
 | `m.[x]`, `m.[x] <- v`, `let r = m.[x]` (requires the key) | no | the write is `@keeps m`; the binding lends `borrowed(m) ref v`, a proxy |
 | `insert m x v` | may grow, so may move every entry | plain `inout` |
 | `erase m x` | shifts the entries after the hole | plain `inout` |
@@ -121,7 +134,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
-3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; `slot` with `at`, `set` and `swap`; and `update`. The table above goes in docs/library.md.
+3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; `slot` with `at`, `set` and `swap`; and both forms of `update`, for maps and sets. The table above goes in docs/library.md.
 4. `.[ ]` becomes a prelude metaprogram that expands to `index` of a concept `Indexable`, slices meet it with today's meaning, and `Pia.Mem.HashMap` meets it (section 4, "Index it").
 
 ## Consequences
