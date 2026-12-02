@@ -1,0 +1,103 @@
+# 105. Ranges, walks and set operators over containers
+
+Date: 2026-12-02
+
+Status: Proposed
+
+Builds on [ADR 0008](0008-operators-via-metaprograms.md) (operators are metaprograms), [ADR 0040](0040-cpp23-standard-library-in-pia.md) (node containers expose cursors), [ADR 0092](0092-maps-and-sets.md) (maps and sets) and [ADR 0103](0103-loans-end-at-writes-unless-kept.md) (a write to a lender ends its loans; `m.[k]`, `find`, `entry` and the `ref` proxy).
+
+## Context
+
+Dean (2026-12-02), after ADR 0103's access forms: "So now I need 'range' operations", and, on walks, key ranges and bulk operations: "Yes, and I also need other range operations like splice and set operations that should be metaprogram operators."
+
+ADR 0103 gives one entry at a time. This ADR gives many: a key range of an ordered map, a walk over every entry, the bulk operations a walk cannot do safely, and set algebra. Each goes through the loan rules of ADR 0103, so none can invalidate what another holds.
+
+The one constraint that shapes all of it is allocation. A set union builds something new, and building can fail, and Dean does not want a fallible operator, `(a | b)?`, or a new one, `<-?`. So the operators build nothing.
+
+Prior art: C++20 ranges compose lazy views and materialise them with an algorithm over an output iterator; `std::set_union` writes into one. Python's `set` operators and `dict |` (3.9) build new objects. Rust's `BTreeSet::union` returns a lazy iterator, and `HashMap::retain` and `extend` are the bulk forms.
+
+## Decision
+
+### 1. A view is a loan of a container's entries
+
+A view lends from its container, as `r = m.[k]` does in ADR 0103, so while it is live everything that moves entries is rejected, and writing a value in place through it is allowed. Its contents are stated in the container's model (ADR 0092's `keys`/`vals`), so a contract over a view is a contract over the map.
+
+- `m.[lo .. hi]` is the entries with keys from `lo` up to `hi`, in key order, for an ordered map or set. It is `.[ ]` with a range argument: `index m (lo .. hi)` through `Indexable` (ADR 0103, section 4), as `xs.[a .. b]` is a sub-slice. Ordered containers only: a hash map has no key order.
+- Ranges may leave an end open (Dean, 2026-12-02): `m.[lo ..]` is every key from `lo`, `m.[.. hi]` every key before `hi`, and `m.[..]` every entry. The same holds for slices, where `xs.[i ..]` is `xs.[i .. len xs]`. An open end is a range whose missing bound is the container's own, so the bounds goal is only on the end that is written.
+- `all m` is `m.[..]`, every entry, and is the only form a hash map has.
+
+### 2. Walks: `for e in v do`
+
+`for` takes any view, not just `lo .. hi`, through a concept `Iterable v e` whose requirements are a cursor's `first`, `next` and `done`, proved valid by the container's invariant (ADR 0040's cursor). In a map's walk, `e.key` reads the key and `e.val` is a `ref v`, so `e.val <- x` writes the value in place. A key, and so every element of a set, is read-only, since writing it would move it (ADR 0103, section 4):
+
+```
+for e in all m do
+  e.val <- e.val * 2
+done
+```
+
+The walk is a loan, so `insert`, `erase`, `take`, `put` and `entry` on `m` inside it are build-time errors. A walk over `m.[lo .. hi]` visits keys in order; one over a hash map visits slots in table order, which the model leaves unspecified.
+
+### 3. Bulk operations, for what a walk forbids
+
+- `retain m f` keeps the entries `f` accepts, in one pass. For the dense hash map it is one backward-shift sweep, not one shift per erased key.
+- `extend m v ?` inserts every entry of view `v`, reserving once from `v`'s size first, so it fails at most once, before it changes `m`.
+- `v ~> d` splices (Dean, 2026-12-02): it moves the entries of `v`, a view of its source, out of the source and into `d`. The prelude spells `~>` as `splice v d`. It reads source to sink, so a `|>` pipeline can end in it: `s.[lo ..] |> filter (let (x) => x.hot) ~> d`. The view must have one source to take from, so a range, or a range filtered: a view of several containers, as `a & b`, ends in `extend` instead, which copies. It cannot fail, so it needs no `?`. Node containers relink nodes and allocate nothing. A flat destination requires `room d (len v)`, which a `reserve d n ?` before it gives, as `entry` keeps its one fallible step apart from `<-` (ADR 0103).
+
+Each states its effect on the model: `retain` keeps exactly the keys `f` accepts, and `v ~> d` moves exactly `v`'s keys, leaving every other key of both containers as it was.
+
+### 4. Set operators are views, so they cannot fail
+
+The prelude already spells `|`, `&`, `^` and `-` as `bor`, `band`, `bxor` and `sub` (ADR 0008). Sets, and maps by key, overload them, and each returns a view that borrows both operands:
+
+| Operator | Function | View of |
+| --- | --- | --- |
+| `a \| b` | `bor` | union |
+| `a & b` | `band` | intersection |
+| `a - b` | `sub` | difference |
+| `a ^ b` | `bxor` | symmetric difference |
+| `a <= b` | `le` | `bool`: `a`'s keys are all in `b` |
+| `a = b` | `eq` | `bool`: the same keys (and values, for maps) |
+
+A view allocates nothing, so an operator never needs `?`. It is walked like any view, or built into a container with one fallible call:
+
+```
+for x in a & b do ... done          \ walk, no allocation
+let c = with_capacity 0 ? in
+extend c (a | b) ?                  \ build: one reservation, one '?'
+```
+
+Its model is the set operation on its operands' models: `has (a | b) x = (has a x || has b x)`. So a proof about `a | b` needs no lemma about the walk. Over ordered containers a view is a merge walk, `O(|a| + |b|)`. Over hash sets it walks one operand and probes the other: `a & b` walks the smaller one and `a | b` walks `a` then `b - a`, expected `O(|a| + |b|)`.
+
+On maps the operators act on keys, and values follow a fold from left to right, so a later map overwrites an earlier one (Dean, 2026-12-02), as Python's `d1 | d2` does. `a | b | c` is `a`, then `b` written over it, then `c`: `val (a | b) x = (if has b x then val b x else val a x)`. So `a & b` takes `b`'s value for each key both have, `a - b` keeps `a`'s, and `a ^ b` takes whichever map has the key. A merge with any other rule, as summing counts, is `fold` with a function, not an operator.
+
+Because a view borrows its operands, `a <- a | b` is the existing loan error: `a` is lent to the view. The in-place forms are named: `extend a (b - a) ?` for union, `retain a (let [borrowed b] (x) => has b x)` for intersection.
+
+### 5. A range DSL, proved by a theory
+
+Dean (2026-12-02): "This then starts becoming a range processing DSL which could be trivial to implement with theories, concepts, and could be a showcase for 0.1.1."
+
+Views compose. Adaptors take a view and return one, and `|>` chains them, as in ADR 0091's layer DSL:
+
+```
+let hot = (a & b) - c |> filter (let (x) => x.count > 10) |> map (let (x) => x.id) in
+extend out hot ?
+```
+
+- **Concepts.** `View v e` is `Iterable` plus a model. Every adaptor is an ordinary generic function over `View`: `filter`, `map`, `zip`, `take`, `drop`, `take_while`, `enumerate`, and the set operators of section 4. Consumers are `extend`, `fold`, `count`, `any`, `every`, `first`, and `for`.
+- **A theory.** `Pia.Range` gives a view's model as a finite sequence, or a finite set for set views, with one law per adaptor: `has (filter f v) x = (has v x && f x)`, `len (map g v) = len v`, `has (a | b) x = (has a x || has b x)`. A pipeline's contract follows from the laws, so a proof about `hot` above needs no lemma about loops. The laws are checked against a model (ADR 0102), not trusted.
+- **Fusion by construction.** Each adaptor is its own concrete type over its input (a lambda's type is its captures, ADR 0044), so a chain compiles to one loop with no allocation and no indirect call, as C++ ranges do, with no optimiser pass to trust. Only `extend` allocates, once.
+- **Showcase.** A worked example in the docs proves a pipeline over two hash sets and a map equal to its set-builder specification, and gives its build and run time beside C++ ranges and Rust iterators, as every benchmark comparison does.
+
+## Steps
+
+1. `Iterable` and `for e in v`, with `all m` for the dense hash map and set, `retain` and `extend`.
+2. Set operator views over hash sets and maps, with their model contracts.
+3. `Pia.Range`: the `View` concept, the adaptors and consumers, the theory with its model, and the showcase (section 5).
+4. With the B-tree (#661): `m.[lo .. hi]`, ordered merge views, and `~>` for node containers.
+
+## Consequences
+
+- Ranges, walks and set algebra reuse ADR 0103's loan rule, so no view or walk outlives a write that moves entries.
+- No operator allocates, so none can fail; building a result is always one explicit `extend ... ?`.
+- `for` gains a concept. Today's `for i in lo .. hi` meets it, so existing loops do not change.
