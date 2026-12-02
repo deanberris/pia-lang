@@ -25,7 +25,10 @@
      them, so no proof searches for a witness. The records over them are
      proved at each instance.
 
-   Not here yet: cursors and walks, `assign`, the B-tree (`map`, step 2)
+   - `Assignable c v`: a place `move` can put a value, which an option
+     cell meets (ADR 0103).
+
+   Not here yet: cursors and walks, the B-tree (`map`, step 2)
    and the hash containers (steps 4 to 6). *)
 module Pia.Mem.Map : Maps
 
@@ -40,6 +43,11 @@ interface Maps = sig
   let new_val = let (v : type) => type { val : v }
   (** An entry's new key and value, as `update m k { key = k2; val = v }` moves the entry to k2 (ADR 0103). *)
   let new_entry = let (k : type) (v : type) => type { key : k; val : v }
+  (** A place a value can be moved into, as `move m k d` moves a map's value (ADR 0103): an option cell here, and in time a box, a vector and a receiver. *)
+  let meta Assignable : concept
+  (** An option cell holds the value moved into it. *)
+  let assign : (v : type) -> (d : inout mutable Pia.Core.Option.option v) -> (x : moved v) -> unit
+    ensures d = Some x
   (** b.[j] is less than the key after it. Opaque, so that a quantifier over it does not chase b.[j + 1] to b.[j + 2] and on. *)
   let spec nb : (k : type where Pia.Core.Order.Ord k) -> (b : [k]) -> (j : usize) -> bool
   (** ks.[0 .. n] is strictly increasing. *)
@@ -187,6 +195,17 @@ let new_val = let (v : type) => type { val : v }
 (* An entry's new key and value, as `update m k { key = k2; val = v }`
    moves the entry to k2 (ADR 0103). *)
 let new_entry = let (k : type) (v : type) => type { key : k; val : v }
+
+(* A place a value can be moved into (ADR 0103, section 4), as `move m k
+   d` moves a map's value into d. *)
+let meta Assignable (c : type) (v : type) : concept = sig
+  let assign : (d : inout mutable c) -> (x : moved v) -> unit
+end
+
+(* An option cell holds the value moved into it. *)
+let assign (v : type) (d : inout mutable Pia.Core.Option.option v) (x : moved v) : unit
+  ensures d = Some x
+= d <- Some x
 
 (* b.[j] is less than the key after it. Opaque, so that a quantifier over
    it does not chase b.[j + 1] to b.[j + 2] and on. *)
