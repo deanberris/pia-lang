@@ -1551,8 +1551,8 @@ class Encoder {
   // Registers goal number `counter_`. In the listing walk it records the
   // goal; in a query it asserts the negation at the target and assumes
   // the goal everywhere before it.
-  void goal(ObligationKind kind, Operation *op, std::string claim,
-            Value term, bool byIntervals,
+  void goal(ObligationKind kind, Operation *op, std::string claim, Value term,
+            bool byIntervals,
             std::vector<std::pair<std::string, Value>> witnesses = {},
             int probeArm = -1) {
     int index = counter_++;
@@ -7439,8 +7439,8 @@ void probeArms(mlir::ModuleOp module, const std::vector<Probe> &probes,
   llvm::DenseMap<Operation *, llvm::SmallVector<int64_t, 2>> dead;
   for (const Probe &pr : probes) {
     std::vector<Goal> unused;
-    Query q = buildQuery(module, pr.fn, pr.width, static_cast<int>(pr.goal),
-                         unused);
+    Query q =
+        buildQuery(module, pr.fn, pr.width, static_cast<int>(pr.goal), unused);
     if (q.smtlib.empty() || !q.reached || !q.assumes.empty() ||
         !q.axioms.empty())
       continue;
