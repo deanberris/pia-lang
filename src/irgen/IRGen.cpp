@@ -2472,8 +2472,8 @@ class Gen {
         types_.replaceTypeScopes({});
     if (!sig.typeArgs.empty())
       types_.pushTypeScope(sig.typeArgs);
-    bool savedCallee = calleeBound_;
-    calleeBound_ = true;
+    const Node *savedCallee = calleeBound_;
+    calleeBound_ = clause.kids[0].get();
     R v = genBound(*clause.kids[0]);
     calleeBound_ = savedCallee;
     types_.replaceTypeScopes(std::move(savedTypes));
@@ -6124,7 +6124,7 @@ class Gen {
         // entry values are the call's operands already, so the value is
         // the state before the call. `old` there would read the caller's
         // own entry state instead, which a buffer argument makes differ.
-        if (calleeBound_)
+        if (calleeBound_ && within(*calleeBound_, &n))
           return v;
         return TV{create<contract::OldOp>(l, v->type, v->value), v->type};
       }
@@ -17546,7 +17546,18 @@ class Gen {
   std::set<const void *> lentTypes_;  // the types borrowed results borrow
   std::set<const Node *> writable_;    // borrowed buffers that may be written
   std::vector<Value> threadedResults_;  // the last call's threaded values
-  bool calleeBound_ = false;       // generating a callee's cost bound at a call
+  // The callee's cost bound being generated at a call (boundAt). Only an
+  // `old` in its own syntax reads the call's operands; a generic body it
+  // makes the generator instantiate keeps its own `old`.
+  const Node *calleeBound_ = nullptr;
+  static bool within(const Node &root, const Node *n) {
+    if (&root == n)
+      return true;
+    for (const NodePtr &k : root.kids)
+      if (k && within(*k, n))
+        return true;
+    return false;
+  }
   std::set<const void *> linear_;  // the `@linear` types
   std::set<std::string> linearGenerics_;  // generic types marked `@linear`
   Type dropping_;                  // the type a `drop` being generated takes

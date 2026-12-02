@@ -456,6 +456,40 @@ bool ordinaryFunction(const Node &item) {
          item.kids[0]->kind == N::Params && !item.kids[0]->kids.empty();
 }
 
+// The names a metaprogram's own code uses, outside its quotes but inside
+// their splices: what it may call at compile time. A name inside a quote
+// is the code it writes, which the importer resolves as before.
+void callNames(const Node &n, std::set<std::string> &out, bool quoted) {
+  // A concept's signature is code written too, not run.
+  if (n.kind == N::Quote || n.kind == N::Sig)
+    quoted = true;
+  else if (n.kind == N::Splice)
+    quoted = false;
+  else if (!quoted && n.kind == N::Name && n.flags.empty())
+    out.insert(n.text);
+  for (const NodePtr &k : n.kids)
+    if (k)
+      callNames(*k, out, quoted);
+}
+
+// Names a metaprogram's call of a carried function through its module,
+// `M.f`, outside quotes only, so the code its quotes write is unchanged.
+void qualifyCalls(Node &n, const std::string &module,
+                  const std::set<std::string> &names,
+                  const std::set<std::string> &params, bool quoted) {
+  // A concept's signature is code written too, not run.
+  if (n.kind == N::Quote || n.kind == N::Sig)
+    quoted = true;
+  else if (n.kind == N::Splice)
+    quoted = false;
+  else if (!quoted && n.kind == N::Name && n.flags.empty() &&
+           names.count(n.text) && !params.count(n.text))
+    n.text = module + "." + n.text;
+  for (const NodePtr &k : n.kids)
+    if (k)
+      qualifyCalls(*k, module, names, params, quoted);
+}
+
 bool inlinedItem(const Node &item) {
   return genericItem(item) || metaprogramItem(item) || specItem(item);
 }
@@ -903,7 +937,7 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
       if (!metaprogramItem(*def))
         continue;
       std::set<std::string> uses;
-      namesIn(*def, uses);
+      callNames(*def, uses, false);
       for (const std::string &u : uses)
         if (listed.count(u) && !inlined.count(u))
           for (const NodePtr &other : program.kids)
@@ -1163,10 +1197,10 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
         ownComptime.insert(def.kids[0]->text);
       }
     }
-    std::set<std::string> metaNames = typesAndConcepts;
+    std::set<std::string> metaCalls;
     for (const std::string &n : ownComptime)
       if (members.count(n))
-        metaNames.insert(n);
+        metaCalls.insert(n);
     std::vector<NodePtr> &compiledHere = comptimeDefinitions()[module];
     compiledHere.clear();
     for (size_t i = 2; i < artifact->kids.size(); ++i) {
@@ -1266,9 +1300,9 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       std::set<std::string> params;
       for (const NodePtr &p : copy->kids[0]->kids)
         if (p->kind == N::Param) params.insert(p->text);
-      qualify(*copy, module,
-              metaprogramItem(*copy) ? metaNames : typesAndConcepts, params,
-              params);
+      qualify(*copy, module, typesAndConcepts, params, params);
+      if (metaprogramItem(*copy) && !metaCalls.empty())
+        qualifyCalls(*copy, module, metaCalls, params, false);
       relocate(*copy, at);
       out.push_back(std::move(copy));
     }
