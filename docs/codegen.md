@@ -207,6 +207,24 @@ let percent (x : u32) : int{0..100} = if x > 100 then 100 else x
 
 `percent` returns `range(i8 0, 101) i8`. An argument's range rests on the goals at its calls in the module, as a `requires` does, and C makes the same promise. A result's and a load's rest on every goal of the function, any of which may be the one that keeps the value in range, so a function with an accepted goal gets neither; each is listed in `pia.resolved_facts`, as `range` or `load_range` (`tests/codegen/ranges.pia`).
 
+## Arms that cannot run
+
+A `match` arm or an error handler that the proof shows cannot run is dropped (#685). When piac compiles at `-O1` and above, the verifier asks, for each arm that tests a variant's tag (which is what `match`, `?` and handlers are made of), whether the arm's path condition can hold at all: the arm's own query with the goal `false`, given the function's code, its contracts and the goals before it. If that is unsatisfiable, the arm cannot run. Each such probe gets a small budget of its own, 20,000 of Z3's resource units, since an arm that cannot run is usually shown so at once and one that can may take a long search for a model; `unknown` leaves the arm as it is. A probe is not a goal: it is never reported, counted or assumed, and `--verify` alone asks none. `--verify-stats` prints what they cost on a line of its own, `verify-stats-probes: probes=6 dead=1 cost=1981`, which is a few percent of the goals' cost on the files of `tests/verify`.
+
+An arm that cannot run is an `unreachable` fact ([ADR 0098](adr/0098-optimising-from-proved-facts.md)), listed in `pia.resolved_facts`. Its probe assumed every goal before it, so it rests on every goal in its function, as the function's `ends` fact does, and a goal accepted with `--allow-unproved` drops it. A probe whose query was given an `assume`, a theory axiom or the contract of an extern or of a lowering not proved is not asked at all. Codegen gives the arm's `if` the other arm's condition, and the arm folds away before LLVM sees it. Here `size` requires a `Small` shape, so its `Big` arm and the multiply in it are gone, while `f`, which can be given either, keeps both (`tests/codegen/dead_arms.pia`):
+
+```ocaml
+let shape = type | Small of u8 | Big of u32
+
+let size (s : shape) : u32
+  requires (match s with | Small _ -> true | Big _ -> false)
+= match s with
+  | Small n -> n
+  | Big m -> m * 1000
+```
+
+This matters most for code LLVM cannot see into: a callee's contract that rules out an error, an arm a loop invariant rules out, or a program linked as one unit, where it is one more fact the proof carries to the optimiser.
+
 ## Foreign functions
 
 `let f (x : i32) : i32 ensures ... = extern "sym"` declares a C function (#55). IRGen makes `f` a private function whose whole body is `pia.foreign "sym"(...)`, marked `pia.extern`, so callers see its contract like any other function's: preconditions are proved at each call and postconditions are assumed. The verifier never proves the stub itself; the contract is trusted, and `piac --verify --trust-report` lists it.

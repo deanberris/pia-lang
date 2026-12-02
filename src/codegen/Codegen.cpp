@@ -4327,6 +4327,32 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
                               b.getNamedAttr("goals", b.getArrayAttr(ids))}));
     record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt);
 
+    // `unreachable` (#685): a `match` arm or error handler the verifier's
+    // probe showed cannot run, from the function's code, contracts and
+    // earlier goals, so on every goal in it as `ends` is. Its `if` takes
+    // the other arm, and the arm folds away.
+    llvm::SmallVector<mlir::scf::IfOp> marked;
+    fn.walk([&](mlir::scf::IfOp op) {
+      if (op->hasAttr("pia.dead_arms"))
+        marked.push_back(op);
+    });
+    for (mlir::scf::IfOp op : marked) {
+      llvm::ArrayRef<int64_t> arms =
+          op->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.dead_arms")
+              .asArrayRef();
+      op->removeAttr("pia.dead_arms");
+      // Both arms dead: the `if` itself cannot run, which its caller's
+      // facts already say; nothing to choose.
+      if (arms.size() != 1 || (arms[0] == 1 && op.getElseRegion().empty()))
+        continue;
+      if (keeps(c)) {
+        mlir::OpBuilder at(op);
+        op.getConditionMutable().assign(make<mlir::arith::ConstantOp>(
+            at, op.getLoc(), at.getBoolAttr(arms[0] == 1)));
+      }
+      record("unreachable", c, items, ids, op.getLoc(), fn, std::nullopt);
+    }
+
     // `assume` (#682): a conjunct of a `requires` or an invariant that names
     // a length or a bound, such as `len xs % 4 = 0` or `n > 0`, becomes
     // `llvm.assume` where the contract stands, for what LLVM cannot find
