@@ -62,10 +62,23 @@ A **scheduler** gives a sender that completes on some execution resource. `on cp
 
 A coroutine (ADR 0027) awaits a sender: `wait s` suspends until `s` completes, then returns its value, raises its error or propagates `stopped`. Tasks, channels and pipelines then compose through one protocol. A lock held across `wait` stays the compile error it is.
 
+### 7. The sequential case lowers to one fused, vectorised loop
+
+Dean (2026-12-02): "We need to make this so that the sequential case still lowers to a fully fused data pipeline with auto-vectorisation, hoisting, buffering, etc." The protocol must cost nothing there, and that is guaranteed by construction and checked, not left to LLVM:
+
+- **No protocol at run time.** A synchronous sender, its receiver and its operation state are concrete types, so `connect` and `start` are direct calls on stack values that inline away, as a lambda's call does (ADR 0044). A pipeline whose every stage is synchronous lowers to one loop with no completion calls left in it.
+- **Structured ops before LLVM.** Each adaptor lowers, through `@lower` (ADR 0065), to a structured MLIR op whose meaning is its Pia body: `map` and `zip` to an elementwise `linalg.generic`, `fold` and `join` to a reduction, `filter` to a masked compaction. Adjacent elementwise stages are fused in MLIR, where it is a structural rewrite, before LLVM sees a loop.
+- **Vectorisation from proved laws.** A reduction may be reassociated into vector lanes only when its `op` meets `Monoid` (section 4), so the same proved law licenses both the parallel join and the SIMD reduction. Float `+` vectorises only under `@fp(reassoc)`, as today.
+- **Hoisting from purity.** A lambda with no `inout` capture is pure (ADR 0044), so anything in it that does not depend on the element is computed once, before the loop. A capture's value is fixed while the view lends, which the loan rule proves.
+- **Buffering in tiles.** A stage that changes the element count, as `filter`, or a source whose elements are not contiguous, as a hash table's occupied slots, runs in tiles of a fixed size. Each tile is compacted into a small buffer on the stack, and the stages after it run vectorised over that buffer. For the dense hash map the walk scans its tag bytes 16 or 32 at a time and compacts the occupied indices, so a walk over a sparse table costs a vector compare per group, not a branch per slot. The tile size is a constant of the target (ADR 0091's tiles), never an allocation.
+- **Pipeline breakers are explicit.** A stage that needs all its input first, as a sort, or a set operator probing a hash set, is named in the pipeline. Only `into` and `extend` allocate.
+
+A lint, `unfused`, fires when a sequential pipeline does not lower to a single loop, naming the stage that broke it and why, such as a boxed lambda (ADR 0046) or a stage with no structured lowering, as `box_dispatch` does for boxes. The showcase's pipelines are codegen benchmarks under ADR 0099, beside C++ ranges and Rust iterators, with build times.
+
 ## Steps
 
 1. The concepts `Sender`, `Receiver` and `Scheduler`, the linear completion check, and views as synchronous senders (section 2), with `run`.
-2. The error channel through the range DSL's stages (section 3).
+2. The error channel through the range DSL's stages (section 3), and the lowering of section 7: structured ops, fusion, tiles, the tag scan for hash tables and the `unfused` lint.
 3. `fork`, `join` and `Monoid`, with the join theorem proved once in the library, and `spread` as the bulk sender (section 4).
 4. Schedulers over the existing CPU and GPU placement (section 5).
 5. `wait` on a sender in coroutines, once ADR 0027's tasks are built (section 6).
@@ -76,3 +89,4 @@ A coroutine (ADR 0027) awaits a sender: `wait s` suspends until `s` completes, t
 - "Exactly one completion" is the linear check Pia already has, not a new analysis.
 - A parallel join is proved equal to the sequential result, or is a build-time error naming the missing law.
 - Errors leave the middle of pipelines, so `?` appears once, where a pipeline runs.
+- The sequential case is one fused loop, vectorised where a proved law allows, or a lint says which stage stopped it.
