@@ -135,12 +135,8 @@ Line counts are as of 2026-11-23. For a file over 1,500 lines, run `outline.py` 
 ### src/transforms, src/verify, src/codegen
 
 - `src/transforms/ScalarizeRecords.{h,cpp}` replaces each record value with its fields.
-<<<<<<< HEAD
-- `src/verify/Verifier.{h,cpp}` (8k lines) holds the obligations, interval discharge, the `Encoder` that builds the smt dialect, Z3 per goal (`--jobs`), the proof cache, slicing and counterexamples.
+- `src/verify/Verifier.{h,cpp}` (8k lines) holds the obligations, interval and Presburger discharge, the `Encoder` that builds the smt dialect (each goal's queries on `--jobs` threads, `encodeJobs`), Z3 per goal (`--jobs`), the proof cache, slicing and counterexamples.
 - `src/verify/Presburger.{h,cpp}` is the Presburger stage (ADR 0020): it reads a goal's query from the smt dialect as linear integer constraints (exact bit-vector wrap-around, opaque terms as free variables, the goal's cone of influence) and decides it with MLIR's FPL by a depth-first search on one simplex tableau; `solveStaged` in `Verifier.cpp` runs it on the solver threads before Z3, and `--presburger-check` has Z3 confirm it.
-=======
-- `src/verify/Verifier.{h,cpp}` (4.7k lines) holds the obligations, interval and Presburger discharge, the `Encoder` that builds the smt dialect (each goal's queries on `--jobs` threads, `encodeJobs`), Z3 per goal (`--jobs`), the proof cache, slicing and counterexamples.
->>>>>>> origin/main
 - `src/verify/Triggers.{h,cpp}` picks the triggers for axiom instantiation (ADR 0036).
 - `src/verify/Strategy.{h,cpp}` holds the `@solver(...)` strategies and the `@by` tactics.
 - `src/codegen/Codegen.{h,cpp}` erases contracts and lowers to LLVM, and from there to objects, assembly and the C ABI (the record out-pointer and one buffer per field). It also writes each object's witness symbols and certificate section.
