@@ -75,9 +75,9 @@
       "512"
     ],
     "count_args": [
-      "64"
+      "256"
     ],
-    "count_expected": "64 tokens, checksum 10240345096252752200",
+    "count_expected": "256 tokens, checksum 7343580535342254216",
     "reference": "c",
     "programs": [
       "pia",
