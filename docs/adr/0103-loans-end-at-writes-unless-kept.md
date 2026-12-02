@@ -66,14 +66,20 @@ Dean (2026-12-02): "I need multiple ways to do it and not a single way. There sh
 
 So `Pia.Mem.HashMap` offers three ways to reach an entry's value, side by side. A caller picks the one that fits, and each is proved against the `table` invariant.
 
-**Move it out.** As with a box's `take` and `consume` ([ADR 0046](0046-box-over-a-type-or-a-concept.md)), the value leaves its slot and the entry is erased:
+**Move it out.** As with a box's `take` and `consume` ([ADR 0046](0046-box-over-a-type-or-a-concept.md)), the value leaves its slot and the entry is erased. Dean (2026-12-02) wants a second take of the same key to be a compile error, so the plain form states that the key is there and that it is gone afterwards:
 
-- `consume m x : option v` moves it onto the stack.
-- `take m x d : bool` moves it into `d`, any container that meets a new concept `Assign c v`, whose one requirement is `assign (d : inout mutable c) (x : moved v) : unit`. A box, an option cell and a vector's push meet it.
+- `take m x : v` requires `has m x` and ensures `not (has m x)`, with every other key unchanged. A second `take m x` is then a failed precondition, which is a compile error, unless an `insert m x` came between. The proof follows the map's contents, so it tells a repeated take from a take of another key or a take after a reinsert, which a linear or typestate rule could not.
+- `consume m x : option v` has no precondition, for a key not proved present.
+- `move m x d : bool` moves the value into `d`, any container that meets a new concept `Assign c v`, whose one requirement is `assign (d : inout mutable c) (x : moved v) : unit`. A box, an option cell and a vector's push meet it.
 
-Both erase the entry, which shifts the entries after it, so they take `m` as plain `inout` and end every loan from it.
+```
+let x = take m k in
+let y = take m k in   \ error: failed: the precondition of 'take' holds
+```
 
-**Lease a reference.** `find m x : option (borrowed(m) mutable [v])` lends a view of the one value slot, which the caller reads and writes in place. While the lease is live, `insert`, `erase`, `reserve`, `take` and `consume` are rejected at build time. `update` is allowed, since it is `@keeps`, and afterwards the view's element is unknown until read again (section 3, as built).
+All three erase the entry, which shifts the entries after it, so they take `m` as plain `inout` and end every loan from it.
+
+**Lease a reference.** `find m x : option (borrowed(m) mutable [v])` lends a view of the one value slot, which the caller reads and writes in place. While the lease is live, `insert`, `erase`, `reserve`, `take`, `consume` and `move` are rejected at build time. `update` is allowed, since it is `@keeps`, and afterwards the view's element is unknown until read again (section 3, as built).
 
 **Borrow a handle.** `slot m x : option (borrowed(m) slot)` lends a handle, a slot index that is checked like any loan, and explicit operations go through it:
 
@@ -87,7 +93,7 @@ The map's postconditions keep what the handle refers to proved across `set`: the
 
 | Operation | Moves entries? | Signature |
 | --- | --- | --- |
-| `consume m x`, `take m x d` | erases the entry, shifting later ones | plain `inout` |
+| `take m x` (requires the key), `consume m x`, `move m x d` | erases the entry, shifting later ones | plain `inout` |
 | `find m x` | no | lends `option (borrowed(m) mutable [v])` |
 | `slot m x` | no | lends `option (borrowed(m) slot)` |
 | `at m h`, `set m h v`, `swap m h d` | no | `set` and `swap` are `@keeps m` |
@@ -106,7 +112,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
-3. In `Pia.Mem.HashMap`: the `Assign` concept with `consume` and `take`; `find`; `slot` with `at`, `set` and `swap`; and `update`. The table above goes in docs/library.md.
+3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; `slot` with `at`, `set` and `swap`; and `update`. The table above goes in docs/library.md.
 
 ## Consequences
 
