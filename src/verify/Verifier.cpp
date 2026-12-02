@@ -6286,11 +6286,11 @@ std::string nameAxioms(const std::string &smtlib,
   return out;
 }
 
-Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
-                 int target, std::vector<Goal> &goals, bool allAxioms = false,
-                 bool vacuity = false, bool presburgerStage = false,
-                 const std::function<bool(const std::string &)> &known =
-                     nullptr) {
+Query buildQuery(
+    mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width, int target,
+    std::vector<Goal> &goals, bool allAxioms = false, bool vacuity = false,
+    bool presburgerStage = false,
+    const std::function<bool(const std::string &)> &known = nullptr) {
   mlir::MLIRContext *ctx = module.getContext();
   OpBuilder b(ctx);
   mlir::OwningOpRef<mlir::ModuleOp> scratch =
@@ -6594,7 +6594,8 @@ bool cacheLookup(const Options &options, const std::string &key,
   // A goal the Presburger stage proved says so on its own line.
   bool byFpl = rest.consume_front("by presburger");
   rest = rest.ltrim();
-  if (presburger) *presburger = byFpl;
+  if (presburger)
+    *presburger = byFpl;
   if (core && rest.consume_front("axioms ")) {
     llvm::SmallVector<llvm::StringRef> names;
     rest.trim().split(names, ',', -1, false);
@@ -6619,7 +6620,8 @@ void cacheStore(const Options &options, const std::string &key,
   {
     llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
     os << "proved " << cost << "\n";
-    if (presburger) os << "by presburger\n";
+    if (presburger)
+      os << "by presburger\n";
     if (core && !core->empty()) {
       os << "axioms ";
       for (size_t i = 0; i < core->size(); ++i)
@@ -7327,10 +7329,9 @@ void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
           goalHash(keyed(scriptOf(smtlib), job.strategy), options);
       return llvm::sys::fs::exists(cachePath(options, key));
     };
-    job.query =
-        buildQuery(module, p.fn, p.width, static_cast<int>(p.goal), unused,
-                   /*allAxioms=*/false, /*vacuity=*/false, options.presburger,
-                   known);
+    job.query = buildQuery(
+        module, p.fn, p.width, static_cast<int>(p.goal), unused,
+        /*allAxioms=*/false, /*vacuity=*/false, options.presburger, known);
     job.script = scriptOf(job.query.smtlib);
     if (!job.query.theories)
       return;
