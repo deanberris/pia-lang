@@ -2,7 +2,7 @@
 
 Date: 2026-11-30
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-02)
 
 Builds on:
 - [ADR 0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) (`Pia.Ui`, layout rules as contracts, the solver in the browser);

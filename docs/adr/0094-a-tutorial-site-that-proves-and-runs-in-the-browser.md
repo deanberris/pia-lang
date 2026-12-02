@@ -2,7 +2,7 @@
 
 Date: 2026-11-30
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-02)
 
 Builds on:
 - [ADR 0031](0031-verified-repl-and-live-environment.md) (the verified REPL, its session and its teaching guide);

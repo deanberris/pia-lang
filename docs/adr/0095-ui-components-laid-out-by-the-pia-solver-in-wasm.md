@@ -2,7 +2,7 @@
 
 Date: 2026-11-30
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-02)
 
 Builds on:
 - [ADR 0084](0084-release-0-5-0-gates.md) (0.5.0: a SAT and SMT solver written in Pia);
@@ -88,7 +88,7 @@ Writing boxes by hand is verbose, so components are written in a small language 
 
 1. **With 0.2.0, nothing new.** The tutorial site uses Z3, as ADR 0094 says.
 2. **0.5.0 solver requirements** (section 4), added to ADR 0084's library gates and built with them.
-3. **`Pia.Ui`** (moved to 0.3.0 by [ADR 0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), proposed, for the terminal UI): the box theory over layout units, text and colour, with a model that proves it consistent, and the fallback rule. Native only, proved by Z3 or the Pia solver.
+3. **`Pia.Ui`** (moved to 0.3.0 by [ADR 0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), accepted, for the terminal UI): the box theory over layout units, text and colour, with a model that proves it consistent, and the fallback rule. Native only, proved by Z3 or the Pia solver.
 4. **The run-time path**: the Pia solver in `wasm64`, the model checker, `Pia.Dom`, incremental re-solve, and the static prerender at build time.
 5. **The component DSL**, and the tutorial site's own components rebuilt with it.
 6. **The demo** (0.5.x): a page of components that lays out correctly at every width, proved, with the solver's time per layout and per resize published; and the tutorial proving its lessons' goals with the Pia solver where it covers them.
