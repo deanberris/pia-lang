@@ -68,7 +68,7 @@ extend c (a | b) ?                  \ build: one reservation, one '?'
 
 Its model is the set operation on its operands' models: `has (a | b) x = (has a x || has b x)`. So a proof about `a | b` needs no lemma about the walk. Over ordered containers a view is a merge walk, `O(|a| + |b|)`. Over hash sets it walks one operand and probes the other: `a & b` walks the smaller one and `a | b` walks `a` then `b - a`, expected `O(|a| + |b|)`.
 
-Because a view borrows its operands, `a <- a | b` is the existing loan error: `a` is lent to the view. The in-place forms are named: `extend a (b - a) ?` for union, `retain a (fun x -> has b x)` for intersection.
+Because a view borrows its operands, `a <- a | b` is the existing loan error: `a` is lent to the view. The in-place forms are named: `extend a (b - a) ?` for union, `retain a (let [borrowed b] (x) => has b x)` for intersection.
 
 ### 5. A range DSL, proved by a theory
 
@@ -77,7 +77,7 @@ Dean (2026-12-02): "This then starts becoming a range processing DSL which could
 Views compose. Adaptors take a view and return one, and `|>` chains them, as in ADR 0091's layer DSL:
 
 ```
-let hot = (a & b) - c |> filter (fun x -> x.count > 10) |> map (fun x -> x.id) in
+let hot = (a & b) - c |> filter (let (x) => x.count > 10) |> map (let (x) => x.id) in
 extend out hot ?
 ```
 
