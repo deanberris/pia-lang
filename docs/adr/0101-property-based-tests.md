@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Proposed. Dean answered the question on 2026-12-01, recorded at the end.
+Status: Accepted (Dean, 2026-12-02). Dean answered the question on 2026-12-01, recorded at the end.
 
 ## Context
 
