@@ -42,7 +42,7 @@ The walk is a loan, so `insert`, `erase`, `take`, `put` and `entry` on `m` insid
 
 - `retain m f` keeps the entries `f` accepts, in one pass. For the dense hash map it is one backward-shift sweep, not one shift per erased key.
 - `extend m v ?` inserts every entry of view `v`, reserving once from `v`'s size first, so it fails at most once, before it changes `m`.
-- `v ~> d` splices (Dean, 2026-12-02): it moves the entries of `v`, a view of its source, out of the source and into `d`. The prelude spells `~>` as `splice v d`. It reads source to sink, so a `|>` pipeline can end in it: `(a & b) - c |> filter (let (x) => x.hot) ~> d`. It cannot fail, so it needs no `?`. Node containers relink nodes and allocate nothing. A flat destination requires `room d (len v)`, which a `reserve d n ?` before it gives, as `entry` keeps its one fallible step apart from `<-` (ADR 0103).
+- `v ~> d` splices (Dean, 2026-12-02): it moves the entries of `v`, a view of its source, out of the source and into `d`. The prelude spells `~>` as `splice v d`. It reads source to sink, so a `|>` pipeline can end in it: `s.[lo ..] |> filter (let (x) => x.hot) ~> d`. The view must have one source to take from, so a range, or a range filtered: a view of several containers, as `a & b`, ends in `extend` instead, which copies. It cannot fail, so it needs no `?`. Node containers relink nodes and allocate nothing. A flat destination requires `room d (len v)`, which a `reserve d n ?` before it gives, as `entry` keeps its one fallible step apart from `<-` (ADR 0103).
 
 Each states its effect on the model: `retain` keeps exactly the keys `f` accepts, and `v ~> d` moves exactly `v`'s keys, leaving every other key of both containers as it was.
 
