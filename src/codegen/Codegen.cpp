@@ -89,6 +89,7 @@
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/IPO/ThinLTOBitcodeWriter.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 namespace pia::codegen {
@@ -4833,6 +4834,45 @@ bool writeBitcode(const llvm::Module &module, const std::string &path,
     return false;
   }
   llvm::WriteBitcodeToFile(module, out);
+  return true;
+}
+
+bool writeThinLTOBitcode(llvm::Module &module, const Options &options,
+                         llvm::raw_ostream &out, std::string &error) {
+  std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
+  if (!tm)
+    return false;
+  // What clang does for `-flto=thin -c`: the pre-link half of the
+  // pipeline at the module's level, which simplifies but leaves inlining
+  // across modules and vectorising to the link, then the bitcode with its
+  // summary, which the linker's ThinLTO reads to import across objects.
+  llvm::OptimizationLevel level =
+      options.optLevel == 0   ? llvm::OptimizationLevel::O0
+      : options.optLevel == 1 ? llvm::OptimizationLevel::O1
+      : options.optLevel == 2 ? llvm::OptimizationLevel::O2
+                              : llvm::OptimizationLevel::O3;
+  llvm::PipelineTuningOptions tuning;
+  tuning.LoopUnrolling = true;
+  tuning.LoopInterleaving = true;
+  tuning.LoopVectorization = true;
+  tuning.SLPVectorization = true;
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+  llvm::PassBuilder pb(module.getContext(), tm.get(), tuning);
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  llvm::ModulePassManager mpm =
+      level == llvm::OptimizationLevel::O0
+          ? pb.buildO0DefaultPipeline(level,
+                                      llvm::ThinOrFullLTOPhase::ThinLTOPreLink)
+          : pb.buildThinLTOPreLinkDefaultPipeline(level);
+  mpm.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
+  mpm.run(module, mam);
   return true;
 }
 
