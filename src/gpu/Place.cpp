@@ -20,6 +20,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
@@ -177,17 +178,32 @@ bool touchesFloat(Operation *op) {
          llvm::any_of(op->getResultTypes(), isFloat);
 }
 
-// The device rules (ADR 0068, section 1), on the inlined body.
 // Drops each `llvm.assume` a contract left in `body` (#682): it is only a
 // hint to LLVM's optimiser on the CPU, so the device's code, and a placed
 // loop's encoding on the host, go without it.
+// What computed only an assume's condition goes too, since a length it
+// read would otherwise bind its buffer to the kernel.
 void dropAssumes(mlir::Block *body) {
   llvm::SmallVector<mlir::LLVM::AssumeOp> assumes;
   body->walk([&](mlir::LLVM::AssumeOp a) { assumes.push_back(a); });
+  if (assumes.empty())
+    return;
   for (mlir::LLVM::AssumeOp a : assumes)
     a.erase();
+  for (bool erased = true; erased;) {
+    erased = false;
+    llvm::SmallVector<Operation *> dead;
+    body->walk([&](Operation *op) {
+      if (op->getNumResults() > 0 && mlir::isOpTriviallyDead(op))
+        dead.push_back(op);
+    });
+    for (Operation *op : dead)
+      op->erase();
+    erased = !dead.empty();
+  }
 }
 
+// The device rules (ADR 0068, section 1), on the inlined body.
 mlir::LogicalResult checkBody(scf::ForOp f) {
   dropAssumes(f.getBody());
   mlir::LogicalResult result = mlir::success();
