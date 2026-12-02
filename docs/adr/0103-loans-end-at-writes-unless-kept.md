@@ -60,19 +60,41 @@ Today a write through a view does not reach the lender's elements in the verifie
 
 As built in step 2, a view is not yet read through to its lender. Instead, after a `@keeps` call, every buffer that borrows from the argument gets unknown elements and keeps its length. That is sound: before it, a view read before the call was still believed after it, so `let v = view p in poke p; v.[0]` proved the old element although `poke` had written it. Reading through, so that the callee's postconditions reach the view, is left for later.
 
-### 4. The hash map protocol
+### 4. The hash map protocol: three ways to reach a value
 
-`Pia.Mem.HashMap` gets references on these rules. Each is proved against the `table` invariant:
+Dean (2026-12-02): "I need multiple ways to do it and not a single way. There should be an explicit consume/take API just like with a box that moves whatever was in the slot into the stack or another container that has `assign`. An API for a reference borrow or lease should sit beside one that borrows a handle that has explicit operators."
+
+So `Pia.Mem.HashMap` offers three ways to reach an entry's value, side by side. A caller picks the one that fits, and each is proved against the `table` invariant.
+
+**Move it out.** As with a box's `take` and `consume` ([ADR 0046](0046-box-over-a-type-or-a-concept.md)), the value leaves its slot and the entry is erased:
+
+- `consume m x : option v` moves it onto the stack.
+- `take m x d : bool` moves it into `d`, any container that meets a new concept `Assign c v`, whose one requirement is `assign (d : inout mutable c) (x : moved v) : unit`. A box, an option cell and a vector's push meet it.
+
+Both erase the entry, which shifts the entries after it, so they take `m` as plain `inout` and end every loan from it.
+
+**Lease a reference.** `find m x : option (borrowed(m) mutable [v])` lends a view of the one value slot, which the caller reads and writes in place. While the lease is live, `insert`, `erase`, `reserve`, `take` and `consume` are rejected at build time. `update` is allowed, since it is `@keeps`, and afterwards the view's element is unknown until read again (section 3, as built).
+
+**Borrow a handle.** `slot m x : option (borrowed(m) slot)` lends a handle, a slot index that is checked like any loan, and explicit operations go through it:
+
+- `at m h` reads.
+- `set m h v` writes, and is `@keeps`.
+- `swap m h d` exchanges the value with `d`.
+
+The map's postconditions keep what the handle refers to proved across `set`: the slot still holds the key it was found for, and every other slot is unchanged. So a caller can read, write and read again with every fact intact, which a lease cannot do until views read through (section 3). The same build-time rule applies as for a lease: a live handle rejects every operation that moves entries.
 
 | Operation | Moves entries? | Signature |
 | --- | --- | --- |
-| `find m x` | no | returns `option (borrowed(m) mutable [v])`, a view of one value slot |
+| `consume m x`, `take m x d` | erases the entry, shifting later ones | plain `inout` |
+| `find m x` | no | lends `option (borrowed(m) mutable [v])` |
+| `slot m x` | no | lends `option (borrowed(m) slot)` |
+| `at m h`, `set m h v`, `swap m h d` | no | `set` and `swap` are `@keeps m` |
 | `update m x v` (a present key's value) | no | `@keeps m` |
 | `insert m x v` | may grow, so may move every entry | plain `inout` |
 | `erase m x` | shifts the entries after the hole | plain `inout` |
 | `reserve m n` | may grow | plain `inout` |
 
-So a view taken by `find` stays usable across `update` and is rejected across `insert`, `erase` and `reserve`, at build time. A caller that needs both holds the key and calls `find` again. The node `hash_map`, whose entries live in a pool and never move, will give `@keeps` to `insert` and `erase` too, which is the reason to choose it.
+The node `hash_map`, whose entries live in a pool and never move, will give `@keeps` to `insert` and `erase` too, which is the reason to choose it.
 
 ### 5. Migration
 
@@ -82,7 +104,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
-3. `find` and `update` in `Pia.Mem.HashMap`, with the table above in docs/library.md.
+3. In `Pia.Mem.HashMap`: the `Assign` concept with `consume` and `take`; `find`; `slot` with `at`, `set` and `swap`; and `update`. The table above goes in docs/library.md.
 
 ## Consequences
 
