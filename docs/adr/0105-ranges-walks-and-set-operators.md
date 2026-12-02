@@ -69,6 +69,8 @@ extend c (a | b) ?                  \ build: one reservation, one '?'
 
 Its model is the set operation on its operands' models: `has (a | b) x = (has a x || has b x)`. So a proof about `a | b` needs no lemma about the walk. Over ordered containers a view is a merge walk, `O(|a| + |b|)`. Over hash sets it walks one operand and probes the other: `a & b` walks the smaller one and `a | b` walks `a` then `b - a`, expected `O(|a| + |b|)`.
 
+On maps the operators act on keys, and values follow a fold from left to right, so a later map overwrites an earlier one (Dean, 2026-12-02), as Python's `d1 | d2` does. `a | b | c` is `a`, then `b` written over it, then `c`: `val (a | b) x = (if has b x then val b x else val a x)`. So `a & b` takes `b`'s value for each key both have, `a - b` keeps `a`'s, and `a ^ b` takes whichever map has the key. A merge with any other rule, as summing counts, is `fold` with a function, not an operator.
+
 Because a view borrows its operands, `a <- a | b` is the existing loan error: `a` is lent to the view. The in-place forms are named: `extend a (b - a) ?` for union, `retain a (let [borrowed b] (x) => has b x)` for intersection.
 
 ### 5. A range DSL, proved by a theory
@@ -86,10 +88,6 @@ extend out hot ?
 - **A theory.** `Pia.Range` gives a view's model as a finite sequence, or a finite set for set views, with one law per adaptor: `has (filter f v) x = (has v x && f x)`, `len (map g v) = len v`, `has (a | b) x = (has a x || has b x)`. A pipeline's contract follows from the laws, so a proof about `hot` above needs no lemma about loops. The laws are checked against a model (ADR 0102), not trusted.
 - **Fusion by construction.** Each adaptor is its own concrete type over its input (a lambda's type is its captures, ADR 0044), so a chain compiles to one loop with no allocation and no indirect call, as C++ ranges do, with no optimiser pass to trust. Only `extend` allocates, once.
 - **Showcase.** A worked example in the docs proves a pipeline over two hash sets and a map equal to its set-builder specification, and gives its build and run time beside C++ ranges and Rust iterators, as every benchmark comparison does.
-
-### 6. Open questions
-
-1. A map's union keeps one value for a key in both maps. Python's `d1 | d2` keeps `d2`'s, so the right wins. Should Pia's `a | b` follow it, or keep the left, or require the values to agree?
 
 ## Steps
 
