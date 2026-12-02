@@ -107,6 +107,7 @@ Both allocators work over buffers that their caller passes in: `mem`, and the me
 
 - Programs can free and reuse memory one block at a time, proved free of double frees, use after free (by the borrow rule), frees into the wrong allocator (by owners), and overlap (by arithmetic), with O(1) operations and no trusted code.
 - Sparse groups, B-tree nodes and segmented containers stop leaking their old blocks.
+- Users of any freeing allocator reason with one theory, `Blocks.live p.heap`, whose model is unbounded and checked in Lean. A theory modelled in Lean may now take machine integers as arguments, which keeps quantified goals over `u32` free of conversions to `int`.
 - Freeing allocators need the caller to size them up front, until step 4.
 - A lease can still be forged by a record literal that copies a live lease's fields, since the owner is spec-only and the type's fields are public. That needs abstract types that importers can hold (ADR 0039), which closes it for leases and boxes alike.
 - The borrow rule of section 2 rejects some programs that it accepted before: a slice read from a linear or dropped record and used after the record is moved. None in the repository did.
