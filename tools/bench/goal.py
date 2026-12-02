@@ -20,7 +20,10 @@ Usage:
 
 METRIC is `suite/name/metric` from tools/bench/gates.toml:
 `proof/<corpus file>/cost` (Z3's resource count, ADR 0032) or
-`codegen/<problem>/<program>/instructions` (cachegrind, ADR 0075). Targets:
+`codegen/<problem>/<program>/instructions` (cachegrind, ADR 0075) or
+`compiler/<input>/<phase>_instructions` (piac's own cost per phase under
+callgrind, tools/bench/compiler_bench.py; also `peak_rss_kib`, the IR counts,
+and `compiler/piac/startup_instructions`). Targets:
 `--le 8.0e8` (or 800M), `--by=-10%` (with the `=`, since it starts with a minus) against the checked-in baseline at
 --base (default origin/main), or `--ratio-le 1.0 OTHER` against another
 metric measured in the same run. A goal is met only when the target holds
@@ -32,12 +35,13 @@ and every guardrail passes:
 * general: the diff under src/ (and lib/, for a codegen goal) does not name
   the benchmark, so the change helps every program of that shape (Dean,
   2026-11-27);
-* proves: the proof goal's file still proves, with no failed goal;
+* proves: the proof goal's file still proves, with no failed goal, and
+  every compiler benchmark input still compiles;
 * output: a codegen goal's programs still print the expected answer, and
   each --test target passes (`bazel test --config=cloud`);
 * suite: no other metric of the suite regresses past its gates.toml
-  threshold (the whole codegen suite; for proof goals, the --also files;
-  CI's quality gate checks the rest of the corpus).
+  threshold (the whole codegen and compiler suites; for proof goals, the
+  --also files; CI's quality gate checks the rest of the corpus).
 
 --build builds what is measured with `bazel build --config=cloud` first.
 --piac and --bazel-bin point at binaries built some other way. Each run
@@ -68,7 +72,8 @@ TRUST = re.compile(r"(\bassume\b|@trusted|@allow\b|--allow-unproved)")
 TRUSTED_IN = re.compile(r"\.(pia|pia\.md|bzl)$|(^|/)BUILD(\.bazel)?$")
 CODE = re.compile(r"\.(pia|pia\.md|cpp|h|bzl|py)$|(^|/)BUILD(\.bazel)?$")
 BASELINE_PATHS = {"proof": "tools/bench/baseline.json",
-                  "codegen": "bench/codegen/baseline.json"}
+                  "codegen": "bench/codegen/baseline.json",
+                  "compiler": "bench/compiler/baseline.json"}
 
 
 def number(text):
@@ -129,6 +134,17 @@ def measure_codegen(bazel_bin, problems):
         status = sh(cmd, stdout=subprocess.DEVNULL).returncode
         data = json.load(open(out)) if os.path.exists(out) else {"problems": {}}
     return rec.by_id(rec.from_codegen(data, rec.load_gates())), status == 0
+
+
+def measure_compiler(piac):
+    """{id: record} and whether every input compiled."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "compiler.json")
+        cmd = [sys.executable, os.path.join(ROOT, "tools/bench/compiler_bench.py"),
+               "--piac", piac, "--out", out]
+        status = sh(cmd, stdout=subprocess.DEVNULL).returncode
+        data = json.load(open(out)) if os.path.exists(out) else {"inputs": {}}
+    return rec.by_id(rec.from_compiler(data, rec.load_gates())), status == 0
 
 
 def added_lines(base):
@@ -223,6 +239,14 @@ def main():
             ap.error("no piac at %s: --build, or --piac" % args.piac)
         now, exits = measure_proof(os.path.abspath(args.piac), [name] + args.also)
         output_ok = True
+    elif suite == "compiler":
+        if args.build:
+            build(["//tools/piac"])
+        if not os.path.exists(args.piac):
+            ap.error("no piac at %s: --build, or --piac" % args.piac)
+        now, compiled = measure_compiler(os.path.abspath(args.piac))
+        exits = {} if compiled else {"a compiler benchmark input": 1}
+        output_ok = True
     else:
         problem = name.split("/")[0]
         if args.build:
@@ -261,18 +285,23 @@ def main():
     if trust:
         failed.append("trust (adds assume/@trusted/@allow/--allow-unproved in %s)"
                       % ", ".join(trust))
+    # The compiler inputs have generic names (loops, nested_if), so for them
+    # the guardrail is that the inputs themselves did not change.
     words = {problem} if suite == "codegen" else {
-        os.path.basename(name).split(".")[0]}
+        os.path.basename(name).split(".")[0]} if suite == "proof" else set()
     roots = ("src/", "lib/") if suite == "codegen" else ("src/",)
     named = sorted({p for p, l in lines if p.startswith(roots) and CODE.search(p)
                     and any(re.search(r"\b%s\b" % re.escape(w), l, re.I) for w in words)})
     if named:
         failed.append("general (%s names the benchmark)" % ", ".join(named))
+    if suite == "compiler" and any(p.startswith("bench/compiler/") for p, _ in lines):
+        failed.append("general (the compiler benchmark's inputs changed)")
     if suite == "codegen" and any(p.startswith("bench/codegen/%s/" % problem) for p, _ in lines):
         notes.append("the port changed: say in the log why it is still the reference's algorithm")
     bad = [f for f, e in exits.items() if e]
     if bad:
-        failed.append("proves (%s no longer proves)" % ", ".join(bad))
+        failed.append("proves (%s no longer %s)" % (", ".join(bad),
+                      "compiles" if suite == "compiler" else "proves"))
     if not output_ok:
         failed.append("output (a program printed the wrong answer)")
     for t in args.test:

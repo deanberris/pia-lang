@@ -14,6 +14,7 @@ tools/bench/goal.py treat every suite alike:
 
     python3 tools/bench/records.py proof bench-1.json [bench-2.json ...]
     python3 tools/bench/records.py codegen codegen-bench.json
+    python3 tools/bench/records.py compiler compiler-bench.json
 
 prints the records as JSON Lines.
 """
@@ -30,7 +31,8 @@ except ImportError:  # Python < 3.11
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GATES = os.path.join(ROOT, "tools", "bench", "gates.toml")
 
-UNITS = {"cost": "rlimit", "goals": "count", "solved": "count",
+UNITS = {"peak_rss_kib": "KiB", "bytes": "bytes", "object_bytes": "bytes",
+         "startup_instructions": "instructions", "cost": "rlimit", "goals": "count", "solved": "count",
          "wall_ms_1": "ms", "wall_ms_n": "ms", "solve_ms_n": "ms",
          "encode_ms_n": "ms", "instructions": "instructions", "wall_s": "s"}
 
@@ -57,8 +59,10 @@ def split_id(ident):
 
 
 def record(gates, suite, name, metric, value, host, commit):
+    unit = UNITS.get(metric) or ("instructions" if metric.endswith("_instructions")
+                                 else "ms" if metric.endswith("_ms") else "count")
     return {"suite": suite, "name": name, "metric": metric, "value": value,
-            "unit": UNITS.get(metric, ""),
+            "unit": unit,
             "tier": rule(gates, suite, metric).get("tier", "report"),
             "host": host, "commit": commit}
 
@@ -103,7 +107,38 @@ def from_codegen(data, gates, commit=None):
     return out
 
 
-READERS = {"proof": from_proof, "codegen": from_codegen}
+PHASES = ["parse", "expand", "irgen", "verify", "lower", "llvm", "emit", "total"]
+COUNTS = ["mlir_ops_irgen", "mlir_ops_core", "llvm_ir_instructions", "object_bytes",
+          "goals"]
+
+
+def from_compiler(data, gates, commit=None):
+    """Records from a compiler_bench.py --out report or its baseline
+    (bench/compiler/baseline.json): per input, each phase's instructions
+    (`irgen_instructions`), the IR counts, peak RSS and each phase's wall
+    time (`irgen_ms`); and piac's own size and startup, under the name
+    `piac`."""
+    host = data.get("host")
+    out = []
+    for name, row in sorted(data.get("inputs", {}).items()):
+        for phase, n in sorted(row.get("instructions", {}).items()):
+            out.append(record(gates, "compiler", name, phase + "_instructions", n,
+                              host, commit))
+        for m in COUNTS:
+            if m in row.get("counts", {}):
+                out.append(record(gates, "compiler", name, m, row["counts"][m],
+                                  host, commit))
+        if "peak_rss_kib" in row:
+            out.append(record(gates, "compiler", name, "peak_rss_kib",
+                              row["peak_rss_kib"], host, commit))
+        for phase, ms in sorted(row.get("phases_ms", {}).items()):
+            out.append(record(gates, "compiler", name, phase + "_ms", ms, host, commit))
+    for m, v in sorted(data.get("piac", {}).items()):
+        out.append(record(gates, "compiler", "piac", m, v, host, commit))
+    return out
+
+
+READERS = {"proof": from_proof, "codegen": from_codegen, "compiler": from_compiler}
 
 
 def read(suite, paths, gates, commit=None):
