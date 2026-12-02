@@ -1,0 +1,17 @@
+(* A module whose exported function's `ensures` rests on a foreign
+   function's contract, which nothing proves, for ensures_trusted.pia
+   (#684): its interface marks it `@trusted`. *)
+module Hash.Fast : Buckets
+
+interface Buckets = sig
+  let bucket : (x : u32) -> (n : usize) -> usize
+    requires n > 0
+    ensures result < n
+end
+
+let fast_bucket (x : u32) (n : usize) : usize
+  requires n > 0
+  ensures result < n
+= extern "fast_bucket"
+
+let bucket (x : u32) (n : usize) : usize = fast_bucket x n

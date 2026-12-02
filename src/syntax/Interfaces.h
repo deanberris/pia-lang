@@ -40,7 +40,20 @@ struct InterfaceArtifact {
 // interface explicitly exports an `@embed` binding (ADR 0070, section 5).
 std::vector<InterfaceArtifact>
 interfaceArtifacts(const Node &program, std::string_view source, bool literate,
-                   Diagnostics &diags, const EmbedOptions *embeds = nullptr);
+                   Diagnostics &diags, const EmbedOptions *embeds = nullptr,
+                   const std::map<std::string, std::string> *trusted = nullptr);
+
+// The functions of `resolved`, a program after resolveImports, whose
+// contracts may rest on a trusted item, each with the first such item
+// (ADR 0098, section 5): an `assume`, an extern, a lowering, a generic's proof,
+// an axiom of a theory no model proved, or an imported function its interface
+// marks `@trusted`, in the function or in anything it uses, to a fixpoint. It
+// reads only the syntax tree, before proving, so it is conservative: the
+// verifier's classification of the module (classifyTrust) never finds a
+// function trusted that this leaves out, which piac checks when it compiles.
+// interfaceArtifacts marks each exported function listed here `@trusted`,
+// so importers know which callee `ensures` they may optimise from.
+std::map<std::string, std::string> trustedContracts(const Node &resolved);
 
 // Replaces each `import M.I` with the items of `M.I.piai`, found in the
 // first directory of `paths` that has it, and rewrites `M.f` in the

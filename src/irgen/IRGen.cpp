@@ -1433,7 +1433,7 @@ class Gen {
         hasRange = true;
         Value lo = create<FieldOp>(l, types_.usize(), b->value, "lo");
         Value hi = create<FieldOp>(l, types_.usize(), b->value, "hi");
-        create<contract::AssumeOp>(l, cmp(l, CmpPredicate::le, lo, hi));
+        derivedAssume(l, cmp(l, CmpPredicate::le, lo, hi));
         continue;
       }
       const Node *annot = pn->kids.empty() ? nullptr : pn->kids[0].get();
@@ -1458,7 +1458,7 @@ class Gen {
       Value count =
           create<SubOp>(l, types_.usize(), hi, lo,
                         OverflowModeAttr::get(&ctx_, OverflowMode::wrap));
-      create<contract::AssumeOp>(l, cmp(l, CmpPredicate::eq, n, count));
+      derivedAssume(l, cmp(l, CmpPredicate::eq, n, count));
     }
     // An instance's value parameters are constants: `n` is 8 in the
     // instance of `last` for a `row 8 r` (ADR 0074).
@@ -2646,9 +2646,15 @@ class Gen {
     std::string from;
     llvm::SmallVector<llvm::StringRef> words;
     llvm::StringRef(item.flags).split(words, ' ', -1, false);
-    for (llvm::StringRef w : words)
+    bool trusted = false;
+    for (llvm::StringRef w : words) {
       if (w.consume_front("from:")) from = w.str();
+      // Its interface marks its contract `@trusted` (ADR 0098, section 5).
+      trusted |= w == "trusted";
+    }
     fn->setAttr(PiaDialect::getImportAttrName(), b_.getStringAttr(from));
+    if (trusted)
+      fn->setAttr("pia.trusted_contract", b_.getUnitAttr());
     fn.setPrivate();
     const Node &contracts = *item.kids[2];
     for (const syntax::NodePtr &c : contracts.kids) {
@@ -12819,6 +12825,14 @@ class Gen {
   // from after the call, except in a match's `Err` arms (genMatch). Only
   // a local or a `moved` parameter can be left empty, since the checker
   // tracks nothing else.
+  // A fact IRGen derives from the language's own rules, such as that a box
+  // just made is full or that a gathered argument is the iteration's own:
+  // a fact of the compiler, not a trusted `assume` of the program's (ADR
+  // 0023), so the verifier does not count it as a premise (ADR 0098).
+  void derivedAssume(Location l, Value p) {
+    create<contract::AssumeOp>(l, p)->setAttr("pia.derived", b_.getUnitAttr());
+  }
+
   // `full v` for a box over a concept (ADR 0046, a box's state), assumed
   // or asserted with the claim `claim`; nothing for any other value, or in
   // a contract.
@@ -12843,7 +12857,7 @@ class Gen {
       return false;
     Location l = loc(at);
     if (assume) {
-      create<contract::AssumeOp>(l, p->value);
+      derivedAssume(l, p->value);
       return true;
     }
     auto a = create<contract::AssertOp>(l, p->value);
@@ -15017,8 +15031,8 @@ class Gen {
           popScope();
         return all;
       }
-      create<contract::AssumeOp>(
-          loc(*a), gpuOk ? implies(loc(*a), gpuOk, all->value) : all->value);
+      derivedAssume(loc(*a),
+                    gpuOk ? implies(loc(*a), gpuOk, all->value) : all->value);
     }
     if (onGpu) {
       R r = gpuItem(n, "__pia_gpu_result", true);
@@ -15293,7 +15307,7 @@ class Gen {
     R every = genPredicate(*keep(std::move(q)));
     if (!every)
       return false;
-    create<contract::AssumeOp>(l, every->value);
+    derivedAssume(l, every->value);
     return true;
   }
 
@@ -15342,7 +15356,7 @@ class Gen {
     R every = genPredicate(*keep(std::move(q)));
     if (!every)
       return false;
-    create<contract::AssumeOp>(l, every->value);
+    derivedAssume(l, every->value);
     return true;
   }
 
@@ -15532,7 +15546,7 @@ class Gen {
       Value count = create<ExactSubOp>(
           l, intT, create<ExactConvertOp>(l, intT, spread_->hi),
           create<ExactConvertOp>(l, intT, spread_->lo));
-      create<contract::AssumeOp>(
+      derivedAssume(
           l, create<ExactCmpOp>(l, b_.getI1Type(),
                                 CmpPredicateAttr::get(&ctx_, CmpPredicate::eq),
                                 create<ExactConvertOp>(l, intT, len), count));
@@ -15545,7 +15559,7 @@ class Gen {
                              boolConst(l, true))
                              .getResult()
                        : cmp(l, CmpPredicate::eq, own, x->value);
-      create<contract::AssumeOp>(l, same);
+      derivedAssume(l, same);
       std::string tmp = "$gathered" + std::to_string(p);
       bind(tmp, xs, st, false);
       if (argType == x->type && sharedArgument(arg) &&
