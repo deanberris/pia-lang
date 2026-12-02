@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-02)
 
 Builds on [ADR 0008](0008-operators-via-metaprograms.md) (operators are metaprograms), [ADR 0040](0040-cpp23-standard-library-in-pia.md) (node containers expose cursors), [ADR 0092](0092-maps-and-sets.md) (maps and sets) and [ADR 0103](0103-loans-end-at-writes-unless-kept.md) (a write to a lender ends its loans; `m.[k]`, `find`, `entry` and the `ref` proxy).
 
@@ -41,7 +41,7 @@ The walk is a loan, so `insert`, `erase`, `take`, `put` and `entry` on `m` insid
 ### 3. Bulk operations, for what a walk forbids
 
 - `retain m f` keeps the entries `f` accepts, in one pass. For the dense hash map it is one backward-shift sweep, not one shift per erased key.
-- A pipeline may end in any `Assign` sink (ADR 0103, section 4), a function of one argument included: `all m |> map (let (e) => e.val) |> into (let [inout total] (x) => total <- total + x)` is a `for_each`.
+- A pipeline may end in any `Assignable` sink (ADR 0103, section 4), a function of one argument included: `all m |> map (let (e) => e.val) |> into (let [inout total] (x) => total <- total + x)` is a `for_each`.
 - `extend m v ?` inserts every entry of view `v`, reserving once from `v`'s size first, so it fails at most once, before it changes `m`.
 - `v ~> d` splices (Dean, 2026-12-02): it moves the entries of `v`, a view of its source, out of the source and into `d`. The prelude spells `~>` as `splice v d`. It reads source to sink, so a `|>` pipeline can end in it: `s.[lo ..] |> filter (let (x) => x.hot) ~> d`. The view must have one source to take from, so a range, or a range filtered: a view of several containers, as `a & b`, ends in `extend` instead, which copies. It cannot fail, so it needs no `?`. Node containers relink nodes and allocate nothing. A flat destination requires `room d (len v)`, which a `reserve d n ?` before it gives, as `entry` keeps its one fallible step apart from `<-` (ADR 0103).
 
