@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/brand/logo-dark.svg">
-  <img src="docs/images/brand/logo-light.svg" alt="The Pia logo: a lambda standing on a tick" width="72">
+  <img src="docs/images/brand/logo-light.svg" alt="The Pia logo: a lambda followed by the end-of-proof block" width="72">
 </picture>
 
 # Pia
