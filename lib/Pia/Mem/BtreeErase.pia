@@ -117,12 +117,16 @@ let leaf_del (k : type where Pia.Core.Order.Ord k) (v : type) (keys : borrowed i
          past keys.[l * 8 + p] keys.[l * 8 + p + 1] x)
       else ());
      Pia.Mem.Map.beyond keys.[l * 8 .. l * 8 + 8] c (p + 1) x;
+     for i in 0 .. p
+       invariant forall (h in 0 .. i). less keys.[l * 8 + h] x
+     do assert (less keys.[l * 8 .. l * 8 + 8].[i] x)
+     done;
      Pia.Mem.Map.erase_at keys.[l * 8 .. l * 8 + 8] c p;
      Pia.Mem.Map.shift_down vals.[l * 8 .. l * 8 + 8] p c;
      cnt.[l] <- c - 1;
      for i in 0 .. c - 1
        invariant forall (h in 0 .. i). less keys.[l * 8 + h] x || less x keys.[l * 8 + h]
-     do (if i < p then assert (keys.[l * 8 + i] = old (keys.[l * 8 + i]) && less (old (keys.[l * 8 + i])) x)
+     do (if i < p then (assert (less (old (keys.[l * 8 + i])) x); assert (keys.[l * 8 + i] = old (keys.[l * 8 + i])))
          else assert (keys.[l * 8 + i] = old (keys.[l * 8 + i + 1]) && less x (old (keys.[l * 8 + i + 1]))))
      done;
      unlike keys.[l * 8 .. l * 8 + 8] (c - 1) x;

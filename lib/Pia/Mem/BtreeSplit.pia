@@ -173,6 +173,9 @@ let lemma split_low (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usiz
   (with Pia.Mem.Map.nb in assert (less sa.[3] sa.[4]));
   Pia.Mem.Map.below sa 8 4 sa.[4];
   sorted_window sa kb.[l * 8 .. l * 8 + 8] 0 4;
+  Pia.Mem.Btree.key_in ka ca loa lopa hia hopa l 0;
+  assert (less sa.[0] sa.[4] && sa.[0] = ka.[l * 8 + 0] && sa.[4] = ka.[l * 8 + 4]);
+  Pia.Mem.Btree.span_low lopa.[l] loa.[l] ka.[l * 8 + 0] ka.[l * 8 + 4];
   Pia.Mem.Btree.leaf_by kb cb lob lopb hib hopb l
 
 (* The last four keys of full leaf l of pool a are leaf m's in pool b,
@@ -197,6 +200,12 @@ let lemma split_high (k : type where Pia.Core.Order.Ord k) (ka : [k]) (ca : [usi
     assert (less sa.[4 + i] sa.[4] = false);
     assert (Pia.Mem.Btree.within loa lopa hia hopa l ka.[l * 8 + 4 + i])
   done;
+  Pia.Mem.Btree.key_in ka ca loa lopa hia hopa l 7;
+  assert (Pia.Mem.Map.nb sa 4);
+  (with Pia.Mem.Map.nb in assert (less sa.[4] sa.[5]));
+  Pia.Mem.Map.beyond sa 8 5 sa.[4];
+  assert (less sa.[4] sa.[7] && sa.[4] = ka.[l * 8 + 4] && sa.[7] = ka.[l * 8 + 7]);
+  Pia.Mem.Btree.span_high ka.[l * 8 + 4] ka.[l * 8 + 7] hopa.[l] hia.[l];
   Pia.Mem.Btree.leaf_by kb cb lob lopb hib hopb m
 
 (* Range a of pool b lies inside range c of pool a, and c is apart from

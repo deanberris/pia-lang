@@ -110,12 +110,16 @@ interface Btrees = sig
   let lemma sorted_same : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (b : [k]) -> (n : usize) -> unit
   (** What leaf_ok says of leaf n. *)
   let lemma leaf_parts : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> unit
-  (** Leaf n is ok: its keys in order and in its range. *)
+  (** Leaf n is ok: its keys in order and in its range, which is not empty. *)
   let lemma leaf_by : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> unit
   (** Every live leaf ok and the leaves disjoint: the leaves are ok. *)
   let lemma leaves_by : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> unit
   (** The leaves of an ok tree are disjoint. *)
   let lemma disjoint_of : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> unit
+  (** A range from lo (or none, when lop) up to b, where a key a at or above lo is less than b, is not empty. *)
+  let lemma span_low : (k : type where Pia.Core.Order.Ord k) -> (lop : bool) -> (lo : k) -> (a : k) -> (b : k) -> unit
+  (** A range from a up to hi (or none, when hop), where a key b below hi is greater than a, is not empty. *)
+  let lemma span_high : (k : type where Pia.Core.Order.Ord k) -> (a : k) -> (b : k) -> (hop : bool) -> (hi : k) -> unit
   (** Leaf n is ok in pool b when it was in pool a and its keys and count are the same. *)
   let lemma leaf_frame : (k : type where Pia.Core.Order.Ord k) -> (ka : [k]) -> (ca : [usize]) -> (kb : [k]) -> (cb : [usize]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (n : usize) -> unit
   (** Key j of leaf l, from q on, bumped up one place. *)
@@ -366,13 +370,15 @@ let seek (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32]) (deg 
   route_deg seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive at;
   child seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive at x
 
-(* Leaf n's keys are in order and inside its range. Opaque. *)
+(* Leaf n's keys are in order and inside its range, which is not empty.
+   Opaque. *)
 let spec leaf_ok (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (n : usize) : bool @opaque
   requires n < len cnt && len cnt <= 4294967295 && len keys = 8 * len cnt
   requires len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt
 = if 8 < cnt.[n] then false else
   Pia.Mem.Map.sorted keys.[n * 8 .. n * 8 + 8] cnt.[n]
   && (forall (i in 0 .. cnt.[n]). within llo llop lhi lhop n keys.[n * 8 + i])
+  && span llop.[n] llo.[n] lhop.[n] lhi.[n]
 
 (* Nodes a and b cover ranges that share no key: one ends where, or
    before, the other starts. *)
@@ -581,15 +587,17 @@ let lemma leaf_parts (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [
   requires leaf_ok keys cnt llo llop lhi lhop n
   ensures cnt.[n] <= 8 && Pia.Mem.Map.sorted keys.[n * 8 .. n * 8 + 8] cnt.[n]
   ensures forall (i in 0 .. cnt.[n]). within llo llop lhi lhop n keys.[n * 8 + i]
+  ensures span llop.[n] llo.[n] lhop.[n] lhi.[n]
   with leaf_ok
 = ()
 
-(* Leaf n is ok: its keys in order and in its range. *)
+(* Leaf n is ok: its keys in order and in its range, which is not empty. *)
 let lemma leaf_by (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (n : usize) : unit
   requires n < len cnt && len cnt <= 4294967295 && len keys = 8 * len cnt
   requires len llo = len cnt && len llop = len cnt && len lhi = len cnt && len lhop = len cnt
   requires cnt.[n] <= 8 && Pia.Mem.Map.sorted keys.[n * 8 .. n * 8 + 8] cnt.[n]
   requires forall (i in 0 .. cnt.[n]). within llo llop lhi lhop n keys.[n * 8 + i]
+  requires span llop.[n] llo.[n] lhop.[n] lhi.[n]
   ensures leaf_ok keys cnt llo llop lhi lhop n
   with leaf_ok
 = ()
@@ -611,6 +619,22 @@ let lemma disjoint_of (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : 
   requires leaves_ok keys cnt lpar llo llop lhi lhop llive
   ensures disjoint llo llop lhi lhop llive
   with leaves_ok
+= ()
+
+(* A range from lo (or none, when lop) up to b, where a key a at or above
+   lo is less than b, is not empty. *)
+let lemma span_low (k : type where Pia.Core.Order.Ord k) (lop : bool) (lo : k) (a : k) (b : k) : unit
+  requires (lop || less a lo = false) && less a b
+  ensures span lop lo false b
+  with span
+= if lop then () else (if less lo b then () else (if less b lo then () else ()))
+
+(* A range from a up to hi (or none, when hop), where a key b below hi is
+   greater than a, is not empty. *)
+let lemma span_high (k : type where Pia.Core.Order.Ord k) (a : k) (b : k) (hop : bool) (hi : k) : unit
+  requires less a b && (hop || less b hi)
+  ensures span false a hop hi
+  with span
 = ()
 
 (* Leaf n is ok in pool b when it was in pool a and its keys and count
