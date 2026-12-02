@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-02)
 
 Builds on [ADR 0008](0008-operators-via-metaprograms.md) (operators are metaprograms), [ADR 0040](0040-cpp23-standard-library-in-pia.md) (node containers expose cursors), [ADR 0092](0092-maps-and-sets.md) (maps and sets) and [ADR 0103](0103-loans-end-at-writes-unless-kept.md) (a write to a lender ends its loans; `m.[k]`, `find`, `entry` and the `ref` proxy).
 

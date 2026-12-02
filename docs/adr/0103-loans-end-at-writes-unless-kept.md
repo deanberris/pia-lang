@@ -163,6 +163,10 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 - A callee that only writes in place pays nothing at proof time: the check is structural, made when the function is built.
 - The attribute is one more thing to learn. It appears only on functions that are called while their argument is lent. Allocators lend through regions, not through the allocator itself, so they need none; step 1 counts the rest across the library and tests.
 
-## Dean's answer (2026-12-01)
+## Dean's answers
+
+On 2026-12-02 Dean accepted section 4 as amended that day, with ADRs 0105 and 0106: "All three LGTM."
+
+### 2026-12-01
 
 1. Should a write end loans by default, with `@keeps` as the proved opt-in? Yes.

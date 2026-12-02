@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-02)
 
 Builds on [ADR 0027](0027-coroutines-and-race-freedom.md) (tasks, `@linear`, protocol checking), [ADR 0060](0060-spread-v0-ownership-and-runtime.md) and [ADR 0086](0086-spread-collectives.md) (`spread` and its collectives), [ADR 0089](0089-shared-loop-invariants.md) (a spread proved equal to its sequential loop) and [ADR 0105](0105-ranges-walks-and-set-operators.md) (views and the range DSL).
 
