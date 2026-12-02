@@ -2472,7 +2472,10 @@ class Gen {
         types_.replaceTypeScopes({});
     if (!sig.typeArgs.empty())
       types_.pushTypeScope(sig.typeArgs);
+    bool savedCallee = calleeBound_;
+    calleeBound_ = true;
     R v = genBound(*clause.kids[0]);
+    calleeBound_ = savedCallee;
     types_.replaceTypeScopes(std::move(savedTypes));
     scopes_ = std::move(savedScopes);
     if (!v)
@@ -3046,21 +3049,27 @@ class Gen {
   // says so rather than letting the case pass from a contradiction.
   bool genCase(const Node &a, bool isLemma, mlir::func::FuncOp fn) {
     const char *usage = "@case takes spec, oracle or law, the function (or "
-                        "the axiom) and the case's number, as in "
-                        "@case(spec, clamp, 3)";
+                        "the axiom), the case's number and, for a sampled "
+                        "row, its seed, as in @case(spec, clamp, 3)";
     if (!isLemma) {
       fail(a, "@case applies only to a lemma");
       return false;
     }
-    if (a.kids.size() != 3 || a.kids[0]->kind != NodeKind::Name ||
+    // A sampled row's seed comes fourth (ADR 0093, section 4).
+    if ((a.kids.size() != 3 && a.kids.size() != 4) ||
+        a.kids[0]->kind != NodeKind::Name ||
         a.kids[1]->kind != NodeKind::Name ||
-        a.kids[2]->kind != NodeKind::IntLit) {
+        a.kids[2]->kind != NodeKind::IntLit ||
+        (a.kids.size() == 4 && a.kids[3]->kind != NodeKind::IntLit)) {
       fail(a, usage);
       return false;
     }
     const std::string &what = a.kids[0]->text;
     std::string f = "'" + a.kids[1]->text + "'";
-    std::string k = "case " + a.kids[2]->text + ": ";
+    std::string k = "case " + a.kids[2]->text +
+                    (a.kids.size() == 4 ? " (seed " + a.kids[3]->text + ")"
+                                        : std::string()) +
+                    ": ";
     std::string claim, hint;
     if (what == "spec") {
       claim = k + "some result can meet the ensures of " + f;
@@ -6111,6 +6120,12 @@ class Gen {
         R v = genExpr(*n.kids[1], Type());
         for (auto &[b, value] : saved) b->value = value;
         if (!v) return v;
+        // A callee's amortised bound at a call (boundAt): its parameters'
+        // entry values are the call's operands already, so the value is
+        // the state before the call. `old` there would read the caller's
+        // own entry state instead, which a buffer argument makes differ.
+        if (calleeBound_)
+          return v;
         return TV{create<contract::OldOp>(l, v->type, v->value), v->type};
       }
       // `spent iterations`: what the function has spent so far on a
@@ -17531,6 +17546,7 @@ class Gen {
   std::set<const void *> lentTypes_;  // the types borrowed results borrow
   std::set<const Node *> writable_;    // borrowed buffers that may be written
   std::vector<Value> threadedResults_;  // the last call's threaded values
+  bool calleeBound_ = false;       // generating a callee's cost bound at a call
   std::set<const void *> linear_;  // the `@linear` types
   std::set<std::string> linearGenerics_;  // generic types marked `@linear`
   Type dropping_;                  // the type a `drop` being generated takes

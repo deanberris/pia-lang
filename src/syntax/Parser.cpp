@@ -244,7 +244,10 @@ class Parser {
         // `@test item` holds the item, which only test mode keeps (ADR
         // 0093); piac's applyTestItems removes the marker before anything
         // else sees it.
-        if (n->text == "test" && !at(K::Eof))
+        // `@comptime item`, only in an interface artifact, holds a
+        // definition that importers compile for compile-time calls (ADR
+        // 0097).
+        if ((n->text == "test" || n->text == "comptime") && !at(K::Eof))
           n->add(item());
         return n;
       }

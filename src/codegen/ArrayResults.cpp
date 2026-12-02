@@ -6,6 +6,7 @@
 #include "dialect/PiaDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/Config/llvm-config.h"
 
@@ -39,10 +40,17 @@ mlir::LogicalResult arrayResultsToBuffers(mlir::ModuleOp module) {
   // The functions to change, with the positions of their array results.
   std::map<std::string, std::vector<unsigned>> changed;
   bool failed = false;
+  // An imported declaration nothing calls, such as a library function its
+  // metaprograms called at expansion time, needs no calling convention.
+  std::vector<mlir::func::FuncOp> unused;
   module.walk([&](mlir::func::FuncOp f) {
     std::vector<unsigned> at = arrayResults(f.getFunctionType());
     if (at.empty()) return;
     if (f.isExternal()) {
+      if (mlir::SymbolTable::symbolKnownUseEmpty(f, module)) {
+        unused.push_back(f);
+        return;
+      }
       f.emitError("a foreign function cannot return an array yet");
       failed = true;
       return;
@@ -50,6 +58,8 @@ mlir::LogicalResult arrayResultsToBuffers(mlir::ModuleOp module) {
     changed[f.getSymName().str()] = at;
   });
   if (failed) return mlir::failure();
+  for (mlir::func::FuncOp f : unused)
+    f.erase();
   if (changed.empty()) return mlir::success();
 
   // Each function takes one output buffer per array result, after its

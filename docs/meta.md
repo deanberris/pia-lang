@@ -526,6 +526,32 @@ Step 6 of [ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
 
 A law's lemma is tagged `@case(law, C.law, k)` and reports as `case k: 'Same.reflexive' holds of these values` (`tests/std/test_gen_over.pia`).
 
+### Strength and sampling
+
+Step 3 of [ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md) adds covering arrays of any strength up to 4, and rows sampled from a seed. The work is done by ordinary proved functions in `Pia.Test.Gen`, `cover`, `sample` and `draws`, which the metaprograms call at expansion time (see [Compile-time calls](#compile-time-calls)), so it runs compiled, within the step budget its cost bounds are charged to.
+
+- **`G.strength t`** asks for every combination of values of every `t` parameters in some row, for `t` of 2, 3 or 4. Strength 2 without sampling is step 2's pairwise array, unchanged. Above it, a row starts from the first combination no row covers yet, and each other parameter takes, in turn, the value that covers the most new combinations (the density method of Bryce and Colbourn). The rows come most new combinations first, so a budget too small for the whole array keeps the best of it, and a note says how much it covers: `note: the cases of mix3 cover 240 of the 640 triples of values; a larger budget covers more`. A strength above 2 needs at most 16 parameters of at most 16 values each; past that, the cases cover pairs, and a note says so.
+- **The budget is spent in order**: the two corner rows (every parameter at its first value, then at its last), then the covering array, then, with `G.fill_sampled`, rows sampled from the product until the budget is full. A sampled row the constants rule out is dropped, and so is one already kept; at most ten times the rows wanted are drawn.
+- **The seed.** Sampled rows come from a PCG32 generator. Its seed is a hash of the function's symbol and its options, so every build draws the same rows and adding a function to the file changes no other function's. `piac --verify --seed=N` (or `--test --seed=N`) mixes `N` into every seed, to explore other rows on purpose, and `G.seed n` sets one function's seed outright. Each sampled case carries its seed, `@case(spec, f, k, seed)`, and reports with it: `case 18 (seed 42): 'pick' meets its ensures`. A note gives the seed of each function's samples.
+- **`G.ints lo hi n`** is a domain for `G.over`: `lo`, `hi` and `n` values drawn between them, for a parameter whose range is too large to list. Its seed is a hash of its arguments, mixed with `--seed`.
+
+```ocaml
+import Pia.Test.Gen.Gen as G
+
+let mix (a : u8) (b : u8) (c : u8) (d : u8) (e : u8) : u8
+  ensures result <= a
+= a / 2
+
+let pick (a : u8) (b : u8) (c : u8) (d : u8) : u8
+  ensures result <= d
+= d
+
+G.cases_with mix [G.strength 3]
+G.cases_with pick [G.fill_sampled; G.budget 30; G.seed 42]
+```
+
+`mix`'s five parameters have four edges each, 640 triples of values, and its 64 rows cover them all. `tests/std/test_gen_strength.pia` has these, a budget that covers only part of the triples, a default seed changed by `--seed`, and `G.ints`.
+
 ## Top-level calls
 
 An item that is a call of a metaprogram, such as `make_byte ()` in column 1, runs it. The items it returns replace the call. A metaprogram may return a list of items, which all replace the call. A metaprogram may also return a call of another metaprogram, which runs in the next pass. An argument may be a lambda, which the metaprogram applies to syntax: `tiled_matmul` in [tests/codegen/tiled_matmul.pia](../tests/codegen/tiled_matmul.pia) takes `(let (v) (x) (y) => `( $v + fast $x * fast $y ))` as the step of its accumulators, and returns three items per instance, a record of the tile's accumulators and two functions, from tile sizes given as integers. `tiled_matmul_simd` in [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is the same kernel on `Pia.Simd`'s vector registers, with the lane count as one more integer.
@@ -538,18 +564,20 @@ A metaprogram may call an ordinary function of the program, a `let` with paramet
 
 The function is refused, with the reason, unless:
 
-- everything it reaches has a body to compile: no `extern`, and of imported code only what its interface shows the body of, such as `Pia.Mem.Vec`'s generic functions. An imported function its interface shows only the signature of would be linked from the library's objects, which is not built yet;
+- everything it reaches has a body to compile: no `extern`, and of imported code only what its interface shows the body of, such as `Pia.Mem.Vec`'s generic functions, or carries for compile-time calls (below). An imported function its interface shows only the signature of would be linked from the library's objects, which is not built yet;
 - nothing it reaches uses `assume`, and every goal of what it reaches proves. A lowering is never used: the proved Pia body runs, as with `--lower=off`;
 - its parameters and result cross, as the C entry point takes them ([codegen.md](codegen.md)):
 
 | Pia | From a metaprogram | Back |
 | --- | --- | --- |
 | an integer, `bool` | an integer, a bool | the same |
-| `[t]`, `[t; n]` of integers or `bool` | a list, or a string as its bytes | not yet |
+| `[t]`, `[t; n]` of integers or `bool` | a list, or a string as its bytes | `[t; n]` as a list; a slice not yet |
 | a record of those | a list of its fields, in order | a list of its fields |
 | `borrowed mutable [t]`, `inout mutable [t]` | `arena` only | |
 
 A mutable slice is memory the function may write, so a metaprogram passes `arena`: memory mapped fresh for that call and unmapped after it, `--meta-memory` MiB (default 256) long, so `len` is that size over the element's. The pages are reserved, not committed, so only what the call touches costs memory. That is what lets library code that allocates run, `Pia.Mem`'s bump allocator over the arena and the `vec`s it lends. A variant, `option` or `result`, does not cross yet.
+
+**Across modules.** A module's exported metaprogram may call the module's own ordinary functions. The interface lists the ones it calls, with their contracts, as any function is listed, and the interface artifact then carries their definitions, and those of the module's functions they call, as `@comptime` items. An importer compiles those definitions to run the call, and does not prove them again: the module's build proved them, as it proves every body an importer links against. `Pia.Test.Gen` calls `cover` and `sample` this way (`tests/meta/comptime_modules.pia`). The meta builtin `test_seed ()` is `piac --seed=N`'s `N`, or 0.
 
 At each call, before anything runs:
 
@@ -593,7 +621,7 @@ The loop stops when a pass changes nothing. A metaprogram still waiting then is 
 | `waiting.pia` | a derive waiting for a type that is never defined |
 | `cycles.pia` | `--meta-cycles` and its default |
 | `meta_stats.pia` | `--meta-stats`: runs, calls and steps per metaprogram, and a run that ran out of steps |
-| `comptime.pia`, `comptime_buffers.pia`, `comptime_cache.pia`, `comptime_errors.pia` | compile-time calls of proved functions: loops and recursion with cost bounds, a `requires` that calls a function, strings, lists, records and `arena`, the compiled-code cache, and what is refused |
+| `comptime.pia`, `comptime_buffers.pia`, `comptime_cache.pia`, `comptime_errors.pia`, `comptime_modules.pia` | compile-time calls of proved functions: loops and recursion with cost bounds, a `requires` that calls a function, strings, lists, records and `arena`, the compiled-code cache, what is refused, and a module's metaprogram calling the module's functions, with an array result and `test_seed` |
 | `shadowing.pia`, `builtin_name.pia` | the no-shadowing rule, and that quote binders never trip it |
 | `comments.pia` | where comments attach, and that quotes, splices, derives and operators keep them |
 | `doc_lint.pia` | a metaprogram that walks `listing ()` and insists on doc comments |
