@@ -48,7 +48,7 @@ The verifier classifies each in-bounds fact as **stable**, true on every specula
 
 Where the goal fails, piac protects the flow at the cheapest cut, as Blade does: it masks the index or the loaded value with the target's unpredicted select (`csel` and `CSDB` on arm64, `cmov` on x86_64), and uses a fence only where no mask fits. Each protection is a `@lower` of a Pia identity function, so the program means the same with and without it, and the lowering is proved against the target's statement that the select is not predicted. Which `requires` a caller meets stably is computed at each call and published in the interface, as purity is (ADR 0069).
 
-This applies to every function by default (question 1). A module may give it up with an explicit attribute that names the attack it accepts, listed in the trust report.
+This applies to every function by default (Dean, 2026-12-02, question 1). A module may give it up with an explicit attribute that names the attack it accepts, listed in the trust report.
 
 ### 5. Indirect branches are devirtualised by proof, and the rest are lowered by the target's model
 
@@ -79,6 +79,10 @@ Placement comes later, on Linux only (question 3). A battery measures how physic
 9. The DRAM battery, `Pia.Dram` and the guard-row allocator on Linux.
 
 Each step is its own pull request and updates the public docs and the skill pack. The theories go in [docs/theories.md](../theories.md) as each is built.
+
+## Answers (Dean)
+
+1. **Spectre v1 protection:** all code by default, with the minimal cut of section 4 (2026-12-02). Opting out is an explicit attribute naming the attack, listed in the trust report.
 
 ## Questions for Dean
 
