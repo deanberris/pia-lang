@@ -640,8 +640,7 @@ private:
     return depth_ > kMaxDepth ||
            (here < stackTop_ && stackTop_ - here > kStackBudget);
   }
-  uintptr_t stackTop_ =
-      reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  uintptr_t stackTop_ = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
   unsigned depth_ = 0;
   const Limits &limits_;
   std::vector<Atom> bounds_;
