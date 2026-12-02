@@ -180,15 +180,24 @@ std::string interpretedSMTLIB(const std::string &smtlib) {
     if (end == std::string::npos) end = smtlib.size();
     llvm::StringRef line(smtlib.data() + pos, end - pos);
     pos = end + 1;
-    if (line == ("(declare-sort " + kRealSort + " 0)").str()) continue;
-    // A datatype and its functions are declared together (withDatatypes).
-    if (line.starts_with(("(declare-sort " + kRecPrefix).str()) ||
-        line.starts_with(("(declare-fun " + kRecPrefix).str()) ||
-        line.starts_with(("(declare-const " + kRecPrefix).str()))
-      continue;
+    // Every line is looked at, and most are assertions, so the declarations
+    // are matched without building a string per line: building them was
+    // half the time of exporting a query.
+    llvm::StringRef rest = line;
     bool drop = false;
-    for (llvm::StringRef f : kInterpreted)
-      if (line.starts_with(("(declare-fun " + f + " (").str())) drop = true;
+    if (rest.consume_front("(declare-sort ")) {
+      drop = (rest.starts_with(kRealSort) &&
+              rest.drop_front(kRealSort.size()) == " 0)") ||
+             rest.starts_with(kRecPrefix);
+    } else if (rest.consume_front("(declare-fun ")) {
+      // A datatype and its functions are declared together (withDatatypes).
+      drop = rest.starts_with(kRecPrefix);
+      for (llvm::StringRef f : kInterpreted)
+        if (rest.starts_with(f) && rest.drop_front(f.size()).starts_with(" ("))
+          drop = true;
+    } else if (rest.consume_front("(declare-const ")) {
+      drop = rest.starts_with(kRecPrefix);
+    }
     if (drop) continue;
     out.append(line.begin(), line.end()).push_back('\n');
   }
@@ -7172,6 +7181,79 @@ void solve(const Job &job, const Options &options, Outcome &out,
     out.counterexample.push_back({d.display, value(d)});
 }
 
+// An SMT goal listed by verifyModule whose queries are not encoded yet.
+struct PendingJob {
+  size_t job; // its index in the jobs
+  mlir::func::FuncOp fn;
+  size_t goal;
+  unsigned width;
+  // The same goal in the function's witness copy in a model, if any.
+  mlir::func::FuncOp witnessFn = nullptr;
+  int witnessGoal = -1;
+  unsigned witnessWidth = 0;
+};
+
+// Encodes each pending goal's queries into its job: the goal's own, the
+// one in the model's witness copy and the fallback with every axiom.
+// Each query is a pure function of the module, the function and the goal,
+// built in a scratch module of its own, so goals are encoded on --jobs
+// threads and the queries are the same as on one. The module is only
+// read; the one thing reading it may write, a block's cached order of its
+// ops (Operation::isBeforeInBlock), is computed for every block first.
+void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
+                std::vector<Job> &jobs, const Options &options) {
+  unsigned threads = options.jobs
+                         ? options.jobs
+                         : std::max(1u, std::thread::hardware_concurrency());
+  // The MLIR context's uniquers lock only when it is multi-threaded.
+  if (!module.getContext()->isMultithreadingEnabled())
+    threads = 1;
+  threads = std::min<size_t>(threads, pending.size());
+  if (threads > 1)
+    module->walk([](mlir::Block *block) { block->recomputeOpOrder(); });
+  auto encode = [&](const PendingJob &p) {
+    Job &job = jobs[p.job];
+    std::vector<Goal> unused;
+    job.query =
+        buildQuery(module, p.fn, p.width, static_cast<int>(p.goal), unused);
+    job.script = scriptOf(job.query.smtlib);
+    if (!job.query.theories)
+      return;
+    if (p.witnessFn) {
+      std::vector<Goal> unused3;
+      Query wq = buildQuery(module, p.witnessFn, p.witnessWidth, p.witnessGoal,
+                            unused3);
+      if (!wq.smtlib.empty() && wq.reached) {
+        job.witnessScript = scriptOf(wq.smtlib);
+        job.witnessWidth = p.witnessWidth;
+        job.witnessModel =
+            p.witnessFn->getAttrOfType<mlir::StringAttr>("pia.model")
+                .getValue()
+                .str();
+        job.witness = std::move(wq);
+      }
+    }
+    std::vector<Goal> unused2;
+    Query all = buildQuery(module, p.fn, p.width, static_cast<int>(p.goal),
+                           unused2, /*allAxioms=*/true);
+    if (all.axioms.size() > job.query.axioms.size()) {
+      job.fallbackScript = scriptOf(all.smtlib);
+      job.fallback = std::move(all);
+    }
+  };
+  std::atomic<size_t> next{0};
+  auto worker = [&] {
+    for (size_t k; (k = next.fetch_add(1)) < pending.size();)
+      encode(pending[k]);
+  };
+  std::vector<std::thread> pool;
+  for (unsigned t = 1; t < threads; ++t)
+    pool.emplace_back(worker);
+  worker();
+  for (std::thread &t : pool)
+    t.join();
+}
+
 // Solves every job on a pool of threads. Each job writes only its own
 // outcome, so the outcomes keep the walk order whatever the schedule.
 unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
@@ -7639,8 +7721,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   // The encoding has no records: each record value becomes its fields.
   (void)transforms::scalarizeRecords(module);
   markRecursiveGroups(module);
-  // Encoding uses the module's MLIR context, so it runs on this thread;
-  // only solving is parallel.
+  // Goals are listed on this thread, function by function; their queries
+  // are encoded and solved on --jobs threads (encodeJobs, solveAll).
   std::vector<Outcome> outcomes;
   std::vector<Operation *> opOf;  // the op that raised each outcome
   llvm::DenseSet<Operation *> partial;  // ops with an unselected goal
@@ -7659,6 +7741,43 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     if (auto w = fn->getAttrOfType<mlir::StringAttr>("pia.witness_of"))
       witnessOf[w.getValue().str()] = fn;
   std::map<Operation *, std::vector<Goal>> witnessGoals;
+  // The SMT goals listed but not yet encoded, each with its job.
+  std::vector<PendingJob> pending;
+  // Encodes the pending goals' queries in parallel, then, in the order
+  // they were listed, does what the encoding used to do inline: the
+  // outcomes' axioms and premises, --dump-smt and the vacuity list. So
+  // the output is the same whatever the number of threads.
+  auto encodePending = [&]() {
+    if (pending.empty())
+      return;
+    encodeJobs(module, pending, jobs, options);
+    for (const PendingJob &p : pending) {
+      Job &job = jobs[p.job];
+      Outcome &out = outcomes[job.outcome];
+      if (options.dumpSmt && !job.query.smtlib.empty())
+        llvm::errs() << "; " << out.where << ": " << out.claim << "\n"
+                     << withStrategy(job.query.smtlib, job.strategy) << "\n";
+      out.axioms = job.query.axioms;
+      // Everything the query was given that a proof may have used,
+      // whatever its unsat core says: an earlier goal of the function,
+      // assumed untracked, can stand in for any of them (ADR 0098).
+      out.premises = job.query.assumes;
+      for (const std::string &c : job.query.contracts)
+        out.premises.push_back("contract " + c);
+      if (options.dumpSmt && job.witness)
+        llvm::errs() << "; " << out.where << ": " << out.claim
+                     << " (in the model '" << job.witnessModel << "')\n"
+                     << withStrategy(job.witness->smtlib, job.strategy) << "\n";
+      if (options.dumpSmt && job.fallback && !job.fallback->smtlib.empty())
+        llvm::errs() << "; " << out.where << ": " << out.claim
+                     << " (fallback, every axiom)\n"
+                     << withStrategy(job.fallback->smtlib, job.strategy)
+                     << "\n";
+      if (options.checkVacuity)
+        proofs.push_back({job.outcome, p.fn, p.goal, p.width});
+    }
+    pending.clear();
+  };
   // A trusted theory, one with axioms and no model, is checked for
   // consistency once (ADR 0036): are its axioms satisfiable?
   if (options.only.empty()) {
@@ -7757,6 +7876,7 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   std::set<std::string> provedOnce;
   unsigned threads = 0;
   auto settleGenerics = [&]() {
+    encodePending();
     if (!jobs.empty()) {
       threads = std::max(threads, solveAll(jobs, outcomes, options, st));
       jobs.clear();
@@ -7768,11 +7888,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
             !fnOrder[k]->hasAttr(PiaDialect::getAxiomAttrName()))
           held.try_emplace(g.getValue().str(), true);
     for (const Outcome &o : outcomes) {
-      if (!o.generic) continue;
+      if (!o.generic)
+        continue;
       auto f = module.lookupSymbol<mlir::func::FuncOp>(o.function);
-      if (!f) continue;
+      if (!f)
+        continue;
       if (auto g = f->getAttrOfType<mlir::StringAttr>("pia.generic_proof"))
-        if (o.status != Status::Proved) held[g.getValue().str()] = false;
+        if (o.status != Status::Proved)
+          held[g.getValue().str()] = false;
     }
     for (Operation *op : partial)
       if (auto f = op->getParentOfType<mlir::func::FuncOp>())
@@ -7786,11 +7909,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       for (size_t k = 0; k < firstPass; ++k) {
         auto by = fnOrder[k]->getAttrOfType<mlir::StringAttr>("pia.proved_by");
         auto g = fnOrder[k]->getAttrOfType<mlir::StringAttr>("pia.generic_proof");
-        if (!by || !g) continue;
+        if (!by || !g)
+          continue;
         auto dep = held.find(by.getValue().str());
         auto own = held.find(g.getValue().str());
-        if (own == held.end() || !own->second) continue;
-        if (dep != held.end() && dep->second) continue;
+        if (own == held.end() || !own->second)
+          continue;
+        if (dep != held.end() && dep->second)
+          continue;
         own->second = false;
         changed = true;
         llvm::StringRef name = g.getValue(), on = by.getValue();
@@ -7803,7 +7929,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       }
     }
     for (auto &[g, ok] : held)
-      if (ok) provedOnce.insert(g);
+      if (ok)
+        provedOnce.insert(g);
     // A higher-order function's proved-once copy, `f#proof` (ADR 0044,
     // step 6), is only a way to share its specialisations' proofs: when it
     // does not hold, its goals are dropped, and each specialisation is
@@ -7830,7 +7957,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
                  (outcomes[i].status == Status::Failed ? "false or unknown"
                                                        : "unchecked")});
       }
-      if (drop) continue;
+      if (drop)
+        continue;
       keptOutcomes.push_back(std::move(outcomes[i]));
       keptOps.push_back(opOf[i]);
     }
@@ -7964,71 +8092,38 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         out.status = Status::Proved;
         out.method = "intervals";
       } else {
-        std::vector<Goal> unused;
-        Job job{outcomes.size(),
-                buildQuery(module, fn, width, static_cast<int>(i), unused),
-                width, ""};
-        job.script = scriptOf(job.query.smtlib);
+        // The goal's queries are encoded later, with the other goals',
+        // on --jobs threads (encodePending). Only what needs this walk's
+        // shared state is found here: the goal in the witness copy.
+        PendingJob p{jobs.size(), fn, i, width};
+        if (auto w = witnessOf.find(fn.getSymName().str());
+            w != witnessOf.end()) {
+          mlir::func::FuncOp wf = w->second;
+          auto &wgoals = witnessGoals[wf.getOperation()];
+          unsigned wwidth = encodingWidth(module, wf);
+          if (wgoals.empty())
+            buildQuery(module, wf, wwidth, -1, wgoals);
+          for (size_t k = 0; k < wgoals.size(); ++k)
+            if (wgoals[k].kind == g.kind && !wgoals[k].skipped &&
+                wgoals[k].op->getLoc() == g.op->getLoc()) {
+              p.witnessFn = wf;
+              p.witnessGoal = static_cast<int>(k);
+              p.witnessWidth = wwidth;
+              break;
+            }
+        }
+        Job job{outcomes.size(), Query{}, width, ""};
         job.autoSlice = fn->hasAttr(PiaDialect::getRecordBuffersAttrName());
         job.strategy = strategyOf(fn);
-        if (options.dumpSmt && !job.query.smtlib.empty())
-          llvm::errs() << "; " << out.where << ": " << out.claim << "\n"
-                       << withStrategy(job.query.smtlib, job.strategy) << "\n";
-        out.axioms = job.query.axioms;
-        // Everything the query was given that a proof may have used,
-        // whatever its unsat core says: an earlier goal of the function,
-        // assumed untracked, can stand in for any of them (ADR 0098).
-        out.premises = job.query.assumes;
-        for (const std::string &c : job.query.contracts)
-          out.premises.push_back("contract " + c);
-        if (job.query.theories)
-          if (auto w = witnessOf.find(fn.getSymName().str());
-              w != witnessOf.end()) {
-            mlir::func::FuncOp wf = w->second;
-            auto &wgoals = witnessGoals[wf.getOperation()];
-            unsigned wwidth = encodingWidth(module, wf);
-            if (wgoals.empty()) buildQuery(module, wf, wwidth, -1, wgoals);
-            for (size_t k = 0; k < wgoals.size(); ++k)
-              if (wgoals[k].kind == g.kind && !wgoals[k].skipped &&
-                  wgoals[k].op->getLoc() == g.op->getLoc()) {
-                std::vector<Goal> unused3;
-                Query wq = buildQuery(module, wf, wwidth, static_cast<int>(k),
-                                      unused3);
-                if (wq.smtlib.empty() || !wq.reached) break;
-                job.witnessScript = scriptOf(wq.smtlib);
-                job.witnessWidth = wwidth;
-                job.witnessModel =
-                    wf->getAttrOfType<mlir::StringAttr>("pia.model").getValue().str();
-                if (options.dumpSmt)
-                  llvm::errs() << "; " << out.where << ": " << out.claim
-                               << " (in the model '" << job.witnessModel
-                               << "')\n" << withStrategy(wq.smtlib, job.strategy) << "\n";
-                job.witness = std::move(wq);
-                break;
-              }
-          }
-        if (job.query.theories) {
-          std::vector<Goal> unused2;
-          Query all = buildQuery(module, fn, width, static_cast<int>(i),
-                                 unused2, /*allAxioms=*/true);
-          if (all.axioms.size() > job.query.axioms.size()) {
-            job.fallbackScript = scriptOf(all.smtlib);
-            if (options.dumpSmt && !all.smtlib.empty())
-              llvm::errs() << "; " << out.where << ": " << out.claim
-                           << " (fallback, every axiom)\n"
-                           << withStrategy(all.smtlib, job.strategy) << "\n";
-            job.fallback = std::move(all);
-          }
-        }
-        if (options.checkVacuity)
-          proofs.push_back({outcomes.size(), fn, i, width});
         jobs.push_back(std::move(job));
+        pending.push_back(p);
       }
       opOf.push_back(g.op);
       outcomes.push_back(std::move(out));
     }
   }
   if (firstPass == fnOrder.size()) settleGenerics();
+  encodePending();
   st.encodeMs = msSince(start);
   auto solving = std::chrono::steady_clock::now();
   st.threads = std::max(threads, solveAll(jobs, outcomes, options, st));

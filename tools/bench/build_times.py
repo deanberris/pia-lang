@@ -16,8 +16,8 @@ so that each number is one command on one stated machine:
   - warm: the same command again with the proof cache the cold run filled, so
     no goal goes to Z3. This is a rebuild after a change elsewhere.
   - front end: `piac --verify --verify-stats` with that cache, less the time
-    it reports for encoding the goals (`encode_ms`). Encoding is sequential
-    and runs whether or not a proof is cached, so it is its own column.
+    it reports for encoding the goals (`encode_ms`). Encoding runs whether
+    or not a proof is cached, so it is its own column.
   - prove: cold minus warm, the time Z3 spends solving.
   - code generation: warm minus the cached `--verify`.
 * link: `piac --link -O3` over the modules' bitcode for a program built as one
@@ -179,8 +179,8 @@ def build_pia(args, config, modules, deps, work, tag):
         row["warm_s"] = median_of(args.runs, warm)
         verify = ([args.piac, "--verify", "--verify-stats"] + iface_args + allow +
                   PIAC_LIMITS + ["--jobs=%d" % args.jobs, "--proof-cache=" + warm_cache, src])
-        # Encoding the goals for Z3 is sequential and happens whether or not
-        # a goal's proof is cached; --verify-stats says how long it took.
+        # Encoding the goals for Z3 happens whether or not a goal's proof is
+        # cached; --verify-stats says how long it took.
         encodes = []
 
         def front_end():
