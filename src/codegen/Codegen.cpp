@@ -72,6 +72,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
@@ -90,6 +91,7 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/IPO/ThinLTOBitcodeWriter.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 namespace pia::codegen {
@@ -5370,11 +5372,32 @@ std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
   return unit;
 }
 
+// Drops every `llvm.assume`, and what computed only its condition, once
+// the optimiser is done with them (#682). Instruction selection ignores
+// them, but loop strength reduction, which runs before it, counts the
+// compare an assume reads as a use of the loop's induction variable: an
+// assume from a callee's `requires`, inlined into a loop, makes it keep a
+// second form of the variable live, and on x86-64 the loop spills
+// (Llama's forward pass, +0.6% instructions).
+static void dropAssumes(llvm::Module &module) {
+  llvm::SmallVector<llvm::AssumeInst *> assumes;
+  for (llvm::Function &f : module)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *a = llvm::dyn_cast<llvm::AssumeInst>(&i))
+        assumes.push_back(a);
+  for (llvm::AssumeInst *a : assumes) {
+    llvm::Value *cond = a->getArgOperand(0);
+    a->eraseFromParent();
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(cond);
+  }
+}
+
 bool emitObject(llvm::Module &module, const Options &options,
                 llvm::raw_pwrite_stream &os, std::string &error,
                 bool assembly) {
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm) return false;
+  dropAssumes(module);
   llvm::legacy::PassManager pm;
   if (tm->addPassesToEmitFile(pm, os, nullptr,
                               assembly ? llvm::CodeGenFileType::AssemblyFile
