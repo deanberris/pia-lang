@@ -105,3 +105,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0102](0102-theories-and-models-are-checked-not-trusted.md) | Theories and models are checked, not trusted: every carrier is inhabited, every axiom can apply, a theory's intended model is part of what is proved, and implementations are proved or tested to refine it | Accepted |
 | [0103](0103-loans-end-at-writes-unless-kept.md) | A write to a lender ends its loans, unless the callee proves it keeps them with `@keeps` | Accepted |
 | [0105](0105-ranges-walks-and-set-operators.md) | Ranges, walks, set operators and a range DSL over containers: views that lend, so operators never allocate | Proposed |
+| [0106](0106-senders-and-receivers.md) | Senders and receivers: one protocol for sequential, parallel and async pipelines, with joins proved equal to the sequential fold | Proposed |

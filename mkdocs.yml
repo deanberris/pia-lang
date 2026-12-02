@@ -230,3 +230,4 @@ nav:
       - adr/0102-theories-and-models-are-checked-not-trusted.md
       - adr/0103-loans-end-at-writes-unless-kept.md
       - adr/0105-ranges-walks-and-set-operators.md
+      - adr/0106-senders-and-receivers.md

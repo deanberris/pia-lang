@@ -41,6 +41,7 @@ The walk is a loan, so `insert`, `erase`, `take`, `put` and `entry` on `m` insid
 ### 3. Bulk operations, for what a walk forbids
 
 - `retain m f` keeps the entries `f` accepts, in one pass. For the dense hash map it is one backward-shift sweep, not one shift per erased key.
+- A pipeline may end in any `Assign` sink (ADR 0103, section 4), a function of one argument included: `all m |> map (let (e) => e.val) |> into (let [inout total] (x) => total <- total + x)` is a `for_each`.
 - `extend m v ?` inserts every entry of view `v`, reserving once from `v`'s size first, so it fails at most once, before it changes `m`.
 - `v ~> d` splices (Dean, 2026-12-02): it moves the entries of `v`, a view of its source, out of the source and into `d`. The prelude spells `~>` as `splice v d`. It reads source to sink, so a `|>` pipeline can end in it: `s.[lo ..] |> filter (let (x) => x.hot) ~> d`. The view must have one source to take from, so a range, or a range filtered: a view of several containers, as `a & b`, ends in `extend` instead, which copies. It cannot fail, so it needs no `?`. Node containers relink nodes and allocate nothing. A flat destination requires `room d (len v)`, which a `reserve d n ?` before it gives, as `entry` keeps its one fallible step apart from `<-` (ADR 0103).
 
@@ -87,7 +88,9 @@ extend out hot ?
 - **Concepts.** `View v e` is `Iterable` plus a model. Every adaptor is an ordinary generic function over `View`: `filter`, `map`, `zip`, `take`, `drop`, `take_while`, `enumerate`, and the set operators of section 4. Consumers are `extend`, `fold`, `count`, `any`, `every`, `first`, and `for`.
 - **A theory.** `Pia.Range` gives a view's model as a finite sequence, or a finite set for set views, with one law per adaptor: `has (filter f v) x = (has v x && f x)`, `len (map g v) = len v`, `has (a | b) x = (has a x || has b x)`. A pipeline's contract follows from the laws, so a proof about `hot` above needs no lemma about loops. The laws are checked against a model (ADR 0102), not trusted.
 - **Fusion by construction.** Each adaptor is its own concrete type over its input (a lambda's type is its captures, ADR 0044), so a chain compiles to one loop with no allocation and no indirect call, as C++ ranges do, with no optimiser pass to trust. Only `extend` allocates, once.
-- **Showcase.** A worked example in the docs proves a pipeline over two hash sets and a map equal to its set-builder specification, and gives its build and run time beside C++ ranges and Rust iterators, as every benchmark comparison does.
+- **Showcase** (Dean chose on a card, 2026-12-02). First, Ben Hoyt's count-words benchmark (github.com/benhoyt/countwords, MIT; the King James Bible ten times over, public domain): a pipeline builds the corpus's word distribution, extended to a bigram distribution `P(w2 | w1)` kept as exact counts, with the proof that each conditional distribution sums to 1 and the counts sum to the number of tokens. It is compared with that repository's C, C++, Rust, Go and Zig versions, and its bigram part with our own C++ and Rust ports, with build times. Second, the One Billion Row Challenge (github.com/gunnarmorling/1brc, Apache 2.0) as the fork/join showcase of [ADR 0106](0106-senders-and-receivers.md): per-station `{min, max, sum, count}` is a commutative monoid, so the parallel join is proved equal to the sequential fold.
+
+Fork, join, errors inside a pipeline and placement go through senders and receivers ([ADR 0106](0106-senders-and-receivers.md)): a view is a sender that completes in place (Dean, 2026-12-02).
 
 ## Steps
 
