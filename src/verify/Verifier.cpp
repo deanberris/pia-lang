@@ -1981,6 +1981,16 @@ class Encoder {
       return true;
     }
     if (auto h = mlir::dyn_cast<contract::HavocOthersOp>(op);
+        h && h->hasAttr("pia.lent")) {
+      // A loan whose lender a `@keeps` call may have written: its storage
+      // is kept, so its length stands, but every element is unknown (ADR
+      // 0103, step 2).
+      Value root = rootBuffer(h.getBuffer());
+      if (arrays_.count(root))
+        havocArray(root);
+      return true;
+    }
+    if (auto h = mlir::dyn_cast<contract::HavocOthersOp>(op);
         h && h->hasAttr("pia.unless_ok")) {
       // After a for loop placed on the GPU: every cell of a buffer it
       // writes is unknown unless the run succeeded, `iv` (ADR 0068,

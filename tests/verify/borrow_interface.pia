@@ -1,0 +1,26 @@
+(* An interface lists a generic function's loans as its definition does
+   (ADR 0103): a result `borrowed(m)` keeps its modifiers, and a `@keeps`
+   parameter whose type mentions a region is still `@keeps`, so the
+   module meets the interface.
+// RUN: piac --verify --no-lint %s | FileCheck %s
+*)
+module Lent : L
+
+interface L = sig
+  let table = let (t : type) (r : region) => type { vals : borrowed(r) mutable [t]; n : usize }
+  let seat = type { i : usize }
+  let lend : (t : type) -> (r : region) -> (m : borrowed table t r) -> borrowed(m) seat
+  let poke : (t : type) -> (r : region) -> (@keeps m : inout mutable table t r) -> (h : borrowed seat) -> (x : t) -> unit
+end
+
+let table = let (t : type) (r : region) => type { vals : borrowed(r) mutable [t]; n : usize }
+let seat = type { i : usize }
+
+let lend (t : type) (r : region) (m : borrowed table t r) : borrowed(m) seat = { i = 0 }
+
+let poke (t : type) (r : region) (@keeps m : inout mutable table t r) (h : borrowed seat) (x : t) : unit
+= if h.i < len m.vals then m.vals.[h.i] <- x else ()
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)
