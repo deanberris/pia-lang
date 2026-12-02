@@ -28,7 +28,7 @@ A view lends from its container, as `r = m.[k]` does in ADR 0103, so while it is
 
 ### 2. Walks: `for e in v do`
 
-`for` takes any view, not just `lo .. hi`, through a concept `Iterable v e` whose requirements are a cursor's `first`, `next` and `done`, proved valid by the container's invariant (ADR 0040's cursor). In a map's walk, `e.key` reads the key and `e.val` is a `ref v`, so `e.val <- x` writes the value in place:
+`for` takes any view, not just `lo .. hi`, through a concept `Iterable v e` whose requirements are a cursor's `first`, `next` and `done`, proved valid by the container's invariant (ADR 0040's cursor). In a map's walk, `e.key` reads the key and `e.val` is a `ref v`, so `e.val <- x` writes the value in place. A key, and so every element of a set, is read-only, since writing it would move it (ADR 0103, section 4):
 
 ```
 for e in all m do
