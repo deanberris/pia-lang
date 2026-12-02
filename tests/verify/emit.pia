@@ -9,8 +9,8 @@
 // CHECK-LABEL: func.func @good
 // CHECK: pia.add %{{.*}}, %{{.*}} {pia.goal = 0 : i64, pia.proved = "intervals"}
 // CHECK-LABEL: func.func @checked
-// CHECK: pia.add %{{.*}}, %{{.*}} {pia.goal = 0 : i64, pia.proved = "smt"}
-// CHECK: pia_contract.ensures %{{.*}} {pia.goal = 1 : i64, pia.proved = "smt"}
+// CHECK: pia.add %{{.*}}, %{{.*}} {pia.goal = 0 : i64, pia.proved = "presburger"}
+// CHECK: pia_contract.ensures %{{.*}} {pia.goal = 1 : i64, pia.proved = "presburger"}
 // CHECK-LABEL: func.func @bad
 // CHECK: pia.add %{{.*}}, %{{.*}} {pia.goal = 0 : i64}
 // CHECK-NOT: pia.proved

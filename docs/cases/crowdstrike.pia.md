@@ -74,10 +74,10 @@ let matches (wild : [bool]) (want : [u32]) (inputs : [u32]) : bool
 
 ```console
 $ piac --verify interpreter.pia
-interpreter.pia:6:8: proved: the index is within bounds [smt]
+interpreter.pia:6:8: proved: the index is within bounds [presburger]
 interpreter.pia:6:33: failed: the index is within bounds
   counterexample: len wild = 9223372036854775936, len want = 9223372036854775936, len inputs = 0, index = 9223372036854775934, length = 0
-interpreter.pia:6:47: proved: the index is within bounds [smt]
+interpreter.pia:6:47: proved: the index is within bounds [presburger]
 2 proved, 1 failed, 0 skipped
 ```
 
@@ -163,7 +163,7 @@ $ piac --verify crowdstrike.pia.md
 ...
 crowdstrike.pia.md:139:3: proved: the postcondition holds [smt]
 ...
-crowdstrike.pia.md:156:3: proved: the precondition of 'matches' holds [smt]
+crowdstrike.pia.md:156:3: proved: the precondition of 'matches' holds [presburger]
 10 proved, 0 failed, 0 skipped
 ```
 

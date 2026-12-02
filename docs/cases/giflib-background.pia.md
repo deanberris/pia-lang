@@ -82,7 +82,7 @@ Every goal on this page is proved:
 ```console
 $ piac --verify giflib-background.pia.md
 ...
-giflib-background.pia.md:77:3: proved: the index is within bounds [smt]
+giflib-background.pia.md:77:3: proved: the index is within bounds [presburger]
 6 proved, 0 failed, 0 skipped
 ```
 

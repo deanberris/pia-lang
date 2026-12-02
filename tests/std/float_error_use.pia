@@ -11,7 +11,7 @@ import Pia.Float.Error.Error
 import Pia.Float.Matvec.Matvec
 
 (* The dot product of the weights and the activations.
-// CHECK: float_error_use.pia:[[@LINE+6]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: float_error_use.pia:[[@LINE+6]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 // CHECK: float_error_use.pia:[[@LINE+6]]:{{[0-9]+}}: proved: the postcondition holds [smt]
 *)
 let neuron (w : [f32]) (x : [f32]) : f32

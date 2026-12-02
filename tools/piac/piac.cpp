@@ -62,6 +62,10 @@
 //   piac --no-slice ...             always solve each goal's full query
 //   piac --no-int-blast ...         bit-blast every goal, nonlinear ones
 //                                   too (ADR 0066)
+//   piac --no-presburger ...        send affine goals to Z3 too, instead
+//                                   of deciding them with FPL (ADR 0020)
+//   piac --presburger-check ...     solve the goals FPL proves with Z3 as
+//                                   well, failing any Z3 refutes (tests)
 //   piac --verify-stats ...         print a summary of the proof work, and
 //                                   how long it took, to stderr; with
 //                                   theories, each axiom's triggers and the
@@ -195,7 +199,7 @@ int usage() {
          "             "
          "[--verify-only=<function>|<file.pia>|<file:line[:col]>]...\n"
          "             [--proof-cache=<dir>] [--slice | --no-slice] "
-         "[--no-int-blast] "
+         "[--no-int-blast] [--no-presburger] [--presburger-check] "
          "[--verify-stats] [--stats=<file>] [--trust-report [--why]] "
          "[--check-vacuity]\n"
          "             [--explain-overloads=<file:line>]\n"
@@ -634,7 +638,8 @@ void printStats(const pia::verify::Stats &st) {
             << " contract_smt=" << st.contractSmt
             << " contract_cost=" << st.contractCost
             << " generic=" << st.genericGoals << " instances=" << st.instances
-            << " intblast=" << st.intBlasted << "\n";
+            << " intblast=" << st.intBlasted
+            << " presburger=" << st.presburger << "\n";
   // Theories (ADR 0036): each axiom's triggers. Their own prefix keeps the
   // line above the only `verify-stats:` line.
   // --check-vacuity's extra queries, on a line of their own.
@@ -977,12 +982,13 @@ void printTrustReport(
 std::vector<std::string>
 proofEngines(const std::vector<pia::verify::Outcome> &outcomes,
              const pia::verify::Stats &stats, bool lean) {
-  bool intervals = false, smt = false, generic = false;
+  bool intervals = false, presburger = false, smt = false, generic = false;
   std::set<std::string> theories;
   for (const pia::verify::Outcome &o : outcomes) {
     if (o.status != pia::verify::Status::Proved)
       continue;
     intervals |= o.method == "intervals";
+    presburger |= o.method == "presburger";
     smt |= o.method == "smt";
     generic |= o.method == "generic";
     lean |= o.method == "lean";
@@ -1003,6 +1009,8 @@ proofEngines(const std::vector<pia::verify::Outcome> &outcomes,
   std::vector<std::string> engines;
   if (intervals)
     engines.push_back("intervals");
+  if (presburger)
+    engines.push_back("presburger");
   if (smt && stats.solved > 0)
     engines.push_back("z3");
   if (stats.intBlasted > 0)
@@ -1544,6 +1552,8 @@ int main(int argc, char **argv) {
   std::string proofCache;
   int slice = 0;  // 0 automatic, 1 --slice, -1 --no-slice
   bool intBlast = true; // --no-int-blast turns it off (ADR 0066)
+  bool presburger = true; // --no-presburger turns it off (ADR 0020)
+  bool presburgerCheck = false; // --presburger-check: Z3 checks FPL's proofs
   bool verifyStats = false;
   bool checkVacuity = false;
   bool trustReport = false;
@@ -1658,6 +1668,10 @@ int main(int argc, char **argv) {
       slice = -1;
     else if (arg == "--no-int-blast")
       intBlast = false;
+    else if (arg == "--no-presburger")
+      presburger = false;
+    else if (arg == "--presburger-check")
+      presburgerCheck = true;
     else if (arg == "--verify-stats")
       verifyStats = true;
     else if (arg == "--check-vacuity")
@@ -1966,6 +1980,8 @@ int main(int argc, char **argv) {
       ct.verify.rlimit = solverRlimit;
       ct.verify.jobs = jobs;
       ct.verify.intBlast = intBlast;
+      ct.verify.presburger = presburger;
+      ct.verify.presburgerCheck = presburgerCheck;
       ct.verify.cacheDir = proofCache;
       ct.meta = meta;
       ct.memoryMiB = metaMemoryMiB;
@@ -2104,6 +2120,8 @@ int main(int argc, char **argv) {
         options.cacheDir.clear();
       }
       options.intBlast = intBlast;
+      options.presburger = presburger;
+      options.presburgerCheck = presburgerCheck;
       options.only = verifyOnly;
       options.checkVacuity = checkVacuity;
       options.leanProofs =
@@ -2232,6 +2250,7 @@ int main(int argc, char **argv) {
         stats.solved += s2.solved;
         stats.cached += s2.cached;
         stats.intBlasted += s2.intBlasted;
+        stats.presburger += s2.presburger;
         stats.cost += s2.cost;
         stats.encodeMs += s2.encodeMs;
         stats.solveMs += s2.solveMs;

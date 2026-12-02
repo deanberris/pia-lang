@@ -16,6 +16,6 @@ let lemma twice_nonneg (n : int) : unit
 (* Expected report.
 // CHECK: by_lean.pia:8:{{[0-9]+}}: failed: the Lean theorem 'Proofs.square_nonneg' proves 'square_nonneg' [no receipt]
 // CHECK-NEXT: hint: build its pia_lean_proof target and pass the receipt with --lean-receipt=<file>
-// CHECK: by_lean.pia:13:3: proved: the postcondition holds [{{smt|intervals}}]
+// CHECK: by_lean.pia:13:3: proved: the postcondition holds [{{smt|intervals|presburger}}]
 // CHECK: 1 proved, 1 failed, 0 skipped
 *)

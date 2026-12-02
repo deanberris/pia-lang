@@ -148,8 +148,8 @@ Every goal on this page is proved:
 ```console
 $ piac --verify libwebp.pia.md
 ...
-libwebp.pia.md:135:5: proved: the loop invariant holds after each iteration [smt]
-libwebp.pia.md:130:3: proved: the postcondition holds [smt]
+libwebp.pia.md:135:5: proved: the loop invariant holds after each iteration [presburger]
+libwebp.pia.md:130:3: proved: the postcondition holds [presburger]
 8 proved, 0 failed, 0 skipped
 ```
 

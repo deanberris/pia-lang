@@ -81,16 +81,16 @@ let up (x : u8) (s : step) : u8 requires x < 100 =
 // CHECK: function_object.pia:25:3: proved: the postcondition holds [generic]
 // CHECK: function_object.pia:62:3: proved: the assertion holds [generic]
 // CHECK: function_object.pia:61:3: proved: the postcondition holds [generic]
-// CHECK: function_object.pia:16:3: proved: the postcondition holds [smt]
-// CHECK: function_object.pia:34:3: proved: the postcondition holds [smt]
-// CHECK: function_object.pia:48:3: proved: the postcondition holds [smt]
-// CHECK: function_object.pia:57:5: proved: '+' does not overflow u8 [smt]
-// CHECK: function_object.pia:67:3: proved: the precondition of 'bump[step]' holds [smt]
+// CHECK: function_object.pia:16:3: proved: the postcondition holds [presburger]
+// CHECK: function_object.pia:34:3: proved: the postcondition holds [presburger]
+// CHECK: function_object.pia:48:3: proved: the postcondition holds [presburger]
+// CHECK: function_object.pia:57:5: proved: '+' does not overflow u8 [presburger]
+// CHECK: function_object.pia:67:3: proved: the precondition of 'bump[step]' holds [presburger]
 // CHECK: function_object.pia:23:1: proved: 'find[below]' is an instance of the generic proof of 'find#proof' [generic]
 // CHECK: function_object.pia:39:1: proved: 'count<u8, below>' is an instance of the generic proof of 'count' [generic]
 // CHECK: function_object.pia:67:10: failed: the precondition of 'apply(step, u8)' holds
 // CHECK-NEXT: counterexample: g.by = {{-?[0-9]+}}, y = {{-?[0-9]+}}
-// CHECK: function_object.pia:67:10: proved: the postcondition holds [smt]
+// CHECK: function_object.pia:67:10: proved: the postcondition holds [presburger]
 // CHECK: function_object.pia:59:1: proved: 'bump[step]' is an instance of the generic proof of 'bump#proof' [generic]
 // CHECK: 23 proved, 1 failed, 0 skipped
 *)

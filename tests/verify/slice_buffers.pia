@@ -37,21 +37,21 @@ let unchecked (xs : borrowed [[u16]]) : u16
 = xs.[0].[0]
 
 (* Expected report, in order.
-// CHECK: slice_buffers.pia:14:3: proved: the index is within bounds [smt]
-// CHECK: slice_buffers.pia:14:3: proved: the index is within bounds [smt]
-// CHECK: slice_buffers.pia:20:3: proved: the index is within bounds [smt]
-// CHECK: slice_buffers.pia:20:3: proved: the index is within bounds [smt]
+// CHECK: slice_buffers.pia:14:3: proved: the index is within bounds [presburger]
+// CHECK: slice_buffers.pia:14:3: proved: the index is within bounds [presburger]
+// CHECK: slice_buffers.pia:20:3: proved: the index is within bounds [presburger]
+// CHECK: slice_buffers.pia:20:3: proved: the index is within bounds [presburger]
 // CHECK: slice_buffers.pia:19:3: proved: the postcondition holds [smt]
-// CHECK: slice_buffers.pia:26:12: proved: the index is within bounds [smt]
-// CHECK: slice_buffers.pia:26:27: proved: the index is within bounds [smt]
-// CHECK: slice_buffers.pia:26:39: proved: the index is within bounds [smt]
-// CHECK: slice_buffers.pia:26:39: proved: the index is within bounds [smt]
+// CHECK: slice_buffers.pia:26:12: proved: the index is within bounds [presburger]
+// CHECK: slice_buffers.pia:26:27: proved: the index is within bounds [presburger]
+// CHECK: slice_buffers.pia:26:39: proved: the index is within bounds [presburger]
+// CHECK: slice_buffers.pia:26:39: proved: the index is within bounds [presburger]
 // CHECK: slice_buffers.pia:25:3: proved: the postcondition holds [smt]
-// CHECK: slice_buffers.pia:32:3: proved: the index is within bounds [smt]
-// CHECK: slice_buffers.pia:32:3: proved: the index is within bounds [smt]
+// CHECK: slice_buffers.pia:32:3: proved: the index is within bounds [presburger]
+// CHECK: slice_buffers.pia:32:3: proved: the index is within bounds [presburger]
 // CHECK: slice_buffers.pia:31:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample: lens xs.slot = {{-?[0-9]+}}, len xs.slot = {{-?[0-9]+}}
-// CHECK: slice_buffers.pia:37:3: proved: the index is within bounds [smt]
+// CHECK: slice_buffers.pia:37:3: proved: the index is within bounds [presburger]
 // CHECK: slice_buffers.pia:37:3: failed: the index is within bounds
 // CHECK-NEXT: counterexample: lens xs = {{-?[0-9]+}}, len xs = {{-?[0-9]+}}, index = {{-?[0-9]+}}, length = {{-?[0-9]+}}
 // CHECK: 13 proved, 2 failed, 0 skipped
