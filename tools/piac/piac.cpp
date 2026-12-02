@@ -674,6 +674,10 @@ void printStats(const pia::verify::Stats &st) {
     std::cerr << "verify-stats-vacuity: checks=" << st.vacuityChecks
               << " vacuous=" << st.vacuous << " unknown=" << st.vacuityUnknown
               << " cost=" << st.vacuityCost << "\n";
+  // The reachability probes on match arms (#685), likewise.
+  if (st.probes)
+    std::cerr << "verify-stats-probes: probes=" << st.probes
+              << " dead=" << st.deadArms << " cost=" << st.probeCost << "\n";
   for (const auto &[axiom, triggers] : st.triggers) {
     std::cerr << "verify-stats-axiom: " << axiom << " triggers=";
     for (size_t i = 0; i < triggers.size(); ++i)
@@ -2159,6 +2163,9 @@ int main(int argc, char **argv) {
       options.intBlast = intBlast;
       options.only = verifyOnly;
       options.checkVacuity = checkVacuity;
+      // A build that optimises drops the match arms and error handlers a
+      // proof shows cannot run (#685), so it asks which those are.
+      options.probeArms = codegen && cg.optLevel > 0;
       options.leanProofs =
           checkLean(lean, receipts, pia::irgen::isTrustedFile(*tree));
       // Which axioms each proof used is only reported by these, and kept
