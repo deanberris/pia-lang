@@ -40,4 +40,4 @@ Pia is licensed under the [Apache License 2.0](LICENSE). Under section 5 of that
 
 ## Contributors
 
-Pia was started by [Dean Michael Berris](https://github.com/deanberris). Everyone who has contributed is listed by Git, in `git shortlog -sn`, and on GitHub's [contributors page](https://github.com/deanberris/pia-lang/graphs/contributors).
+Pia was started by [Dean Michael Berris](https://github.com/deanberris). Everyone who has contributed is listed by Git, in `git shortlog -sn`, and on GitHub's [contributors page](https://github.com/pia-language/pia-lang/graphs/contributors).

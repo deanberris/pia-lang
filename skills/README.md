@@ -21,7 +21,7 @@ These are [Agent Skills](https://agentskills.io): folders with a `SKILL.md` that
 The pack is also a Claude Code plugin, with the `pia-lsp` language server and the `pia mcp` server alongside the skills ([`.claude-plugin/`](../.claude-plugin)). [docs/agents.md](../docs/agents.md) has the install steps for Claude Code and other agents; in short:
 
 ```sh
-claude plugin marketplace add deanberris/pia-lang
+claude plugin marketplace add pia-language/pia-lang
 claude plugin install pia@pia-lang
 ```
 

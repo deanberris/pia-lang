@@ -11,7 +11,7 @@
 //   solver = { z3 = { introduced = "4.15.0", fixed = "4.15.2" } }
 //   lean = []                 # receipt hashes of single Lean proofs
 //   severity = "unsound"      # or "incomplete", which never revokes
-//   fixed_by = "https://github.com/deanberris/pia-lang/pull/496"
+//   fixed_by = "https://github.com/pia-language/pia-lang/pull/496"
 //
 // A certificate matches an advisory when its prover is in the piac range,
 // or one of its solvers in that solver's range, and, when the advisory

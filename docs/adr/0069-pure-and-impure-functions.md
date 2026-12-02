@@ -6,7 +6,7 @@ Status: Accepted (2026-11-25)
 
 ## Context
 
-Issue [#375](https://github.com/deanberris/pia-lang/issues/375) showed that when an ordinary function returning a record — such as `Pia.Time.civil_from_days` — is named more than once in a contract, the verifier encoded each mention as an unrelated fresh value. The interface conformance check substitutes `result` with a call at every mention, so `ensures days_from_civil result.year result.month result.day = z` became three separate calls whose fields were never tied together.
+Issue [#375](https://github.com/pia-language/pia-lang/issues/375) showed that when an ordinary function returning a record — such as `Pia.Time.civil_from_days` — is named more than once in a contract, the verifier encoded each mention as an unrelated fresh value. The interface conformance check substitutes `result` with a call at every mention, so `ensures days_from_civil result.year result.month result.day = z` became three separate calls whose fields were never tied together.
 
 Inside a single module, the verifier can walk a function's body and call graph to decide whether it is deterministic. **Across a module boundary, it cannot.** Today a `.piai` interface ([ADR 0039](0039-module-and-interface-syntax.md)) carries no purity information:
 
@@ -74,7 +74,7 @@ Matches [ADR 0004](0004-strongest-guarantee-by-default.md) ("the strongest guara
 
 - **No impure calls in contracts:** calling an `@impure` function (or a weakly-pure mutating function) inside `requires`, `ensures`, `invariant`, `assert`, `let spec` or `let lemma` is a compile-time error — generalising [ADR 0044](0044-function-values-and-lambdas.md) section 6's ban on effectful lambdas in contracts.
 - **Interface conformance for `@impure` functions:** an `@impure` function may still carry `requires` and `ensures` about its own `result` and parameters (such as `Posix.open`'s `ensures result >= -1`). Its conformance check uses `queueContractCall` (calling the function once as the body and checking `ensures` on `result`) rather than substituting calls into `ensures`.
-- **Verifier uninterpreted-function encoding ([#375](https://github.com/deanberris/pia-lang/issues/375)):** strongly-pure functions — both module-local and imported — are encoded lazily as one uninterpreted SMT function per scalarized result field whenever called more than once or demanded in a contract or quantifier, so repeated calls (such as `civil_from_days z` in `Calendar.civil_from_days.contract`) agree. `@impure` imported functions (such as `Posix.close`, `Posix.lseek` and `Posix.errno`) are **never** encoded as uninterpreted functions, closing the `contractOnly` soundness gap.
+- **Verifier uninterpreted-function encoding ([#375](https://github.com/pia-language/pia-lang/issues/375)):** strongly-pure functions — both module-local and imported — are encoded lazily as one uninterpreted SMT function per scalarized result field whenever called more than once or demanded in a contract or quantifier, so repeated calls (such as `civil_from_days z` in `Calendar.civil_from_days.contract`) agree. `@impure` imported functions (such as `Posix.close`, `Posix.lseek` and `Posix.errno`) are **never** encoded as uninterpreted functions, closing the `contractOnly` soundness gap.
 
 ### 6. Higher-order functions and purity polymorphism
 
@@ -99,7 +99,7 @@ Once purity is checked by the compiler, LLVM lowering can attach `memory(none)` 
 
 ## Build order
 
-1. **Verifier encoding for repeated pure calls ([#375](https://github.com/deanberris/pia-lang/issues/375), this PR):** lazy uninterpreted-function encoding per scalarized result field for module-local pure functions, with `tests/verify/pure_contract_calls.pia`.
+1. **Verifier encoding for repeated pure calls ([#375](https://github.com/pia-language/pia-lang/issues/375), this PR):** lazy uninterpreted-function encoding per scalarized result field for module-local pure functions, with `tests/verify/pure_contract_calls.pia`.
 2. **Computed purity, `@pure`/`@impure` attributes, and contract checks:** compute strong/weak/impure purity (including termination) in IRGen/Verifier, accept `@pure` and `@impure` in `genAttributes`, reject `@pure` on `extern` and impure calls in contracts/specs/lemmas, and route `@impure` interface conformance checks through `queueContractCall`.
 3. **Interfaces, `.piai`, `Pia.Sys.Posix`, and `contractOnly` fix:** export computed purity in `.piai` and include it in the interface hash; enforce unmarked interface rows as non-impure; annotate `lib/Pia/Sys/Posix.pia` (and `tools/bindings/gen.py`) with `@impure`; restrict imported uninterpreted-function encoding in `Verifier.cpp` to strongly-pure imports.
 4. **Lint and skills:** add the `impure_interface` lint in `src/syntax/Lint.cpp` (with `tests/lint/`), and document `@pure` and `@impure` in `docs/design.md`, `docs/idioms.md`, and `skills/pia-language/SKILL.md`.

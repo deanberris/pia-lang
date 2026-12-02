@@ -1,6 +1,6 @@
 # Codegen v0
 
-Status: implemented in M6 ([#7](https://github.com/deanberris/pia-lang/issues/7)).
+Status: implemented in M6 ([#7](https://github.com/pia-language/pia-lang/issues/7)).
 
 `piac --emit=obj -o file.o file.pia` verifies a program ([verifier.md](verifier.md)) and compiles it to an object file for Apple silicon (Mach-O) or Linux x86_64 (ELF) ([ADR 0049](adr/0049-targets-are-theories.md)). The result links with C. The other outputs stop earlier in the pipeline:
 
@@ -12,7 +12,7 @@ Status: implemented in M6 ([#7](https://github.com/deanberris/pia-lang/issues/7)
 | `--emit=msl` | the Metal Shading Language source of each spread placed on the GPU, without compiling it for Metal, so it works on any host |
 | `--emit=obj` | an object file, written to `-o` |
 
-`--target=<triple>` and `--cpu=<name>` choose the machine: `arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`. With neither, `piac` builds for the machine it runs on: the host's target and its own CPU, as LLVM names it (`apple-m3`, `znver4`), so the code uses every feature that machine has. Naming a target or a CPU is how to cross-compile, or build for older machines than the one you're on. `x86-64-v3` is also the oldest x86_64 CPU `piac` accepts: a `--cpu` without AVX2, BMI1, BMI2, F16C, FMA, LZCNT and MOVBE is an error ([ADR 0049](adr/0049-targets-are-theories.md)). Bazel always passes both, for the platform it builds for ([tools/piac/targets.bzl](https://github.com/deanberris/pia-lang/blob/main/tools/piac/targets.bzl)). `-O0` to `-O3` set the optimisation level, which defaults to `-O3`.
+`--target=<triple>` and `--cpu=<name>` choose the machine: `arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`. With neither, `piac` builds for the machine it runs on: the host's target and its own CPU, as LLVM names it (`apple-m3`, `znver4`), so the code uses every feature that machine has. Naming a target or a CPU is how to cross-compile, or build for older machines than the one you're on. `x86-64-v3` is also the oldest x86_64 CPU `piac` accepts: a `--cpu` without AVX2, BMI1, BMI2, F16C, FMA, LZCNT and MOVBE is an error ([ADR 0049](adr/0049-targets-are-theories.md)). Bazel always passes both, for the platform it builds for ([tools/piac/targets.bzl](https://github.com/pia-language/pia-lang/blob/main/tools/piac/targets.bzl)). `-O0` to `-O3` set the optimisation level, which defaults to `-O3`.
 
 ## Verification comes first
 

@@ -29,4 +29,4 @@ Dean wants coroutines or green threads in Pia, locking and synchronisation and c
 - The model checker is substantial work. Until it lands, the primitives are trusted wrappers over `os_unfair_lock` and pthreads, and the trust report says so.
 - Races between processes, for example on the file system, are out of scope.
 - Channel protocols join the interface, so changing how an exported function uses a channel changes its interface hash.
-- Implementation is tracked in [#74](https://github.com/deanberris/pia-lang/issues/74).
+- Implementation is tracked in [#74](https://github.com/pia-language/pia-lang/issues/74).

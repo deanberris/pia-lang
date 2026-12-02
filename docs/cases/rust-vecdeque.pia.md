@@ -21,7 +21,7 @@ advisory lists 1.22.0 as the first fixed release.
 The fix was one comparison.
 
 This page is a literate Pia file,
-[`docs/cases/rust-vecdeque.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/rust-vecdeque.pia.md).
+[`docs/cases/rust-vecdeque.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/rust-vecdeque.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.

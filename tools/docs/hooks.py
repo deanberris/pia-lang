@@ -8,7 +8,7 @@ those files, so this rewrites each such link to the file on GitHub.
 import posixpath
 import re
 
-REPO = "https://github.com/deanberris/pia-lang"
+REPO = "https://github.com/pia-language/pia-lang"
 LINK = re.compile(r"\]\((\.\./[^)\s#]*)(#[^)\s]*)?\)")
 # Pygments has no Pia lexer yet. OCaml's is close enough to colour the
 # ```pia blocks of a literate page (docs/streams.pia.md).

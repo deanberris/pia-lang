@@ -6,8 +6,8 @@
 site_name: Pia
 site_description: A programming language whose compiler proves your code correct before it runs.
 site_url: https://pia-lang.dev/
-repo_url: https://github.com/deanberris/pia-lang
-repo_name: deanberris/pia-lang
+repo_url: https://github.com/pia-language/pia-lang
+repo_name: pia-language/pia-lang
 edit_uri: edit/main/docs/
 docs_dir: docs
 strict: true
