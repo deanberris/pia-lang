@@ -32,6 +32,9 @@ pia_object(
 
 # The animated GIF of the evolving landscape: a C entry point for the
 # proved encoder of Pia.Image.Gif.Encode (ADR 0054).
+# The codegen benchmark (bench/codegen/streams) runs on the crop.
+exports_files(["testdata/N46E008_crop256.hgt"])
+
 pia_library(
     name = "gif",
     src = "gif.pia",
@@ -79,6 +82,7 @@ cc_library(
     name = "streams_pia",
     srcs = [":basins_obj", ":gif", ":pull", ":pull_spread", ":sediment_obj", ":streams_obj"],
     hdrs = ["pia_streams.h"],
+    visibility = ["//bench/codegen:__subpackages__"],
     target_compatible_with = PIA_TARGETS,
 )
 

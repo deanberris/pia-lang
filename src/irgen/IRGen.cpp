@@ -4961,7 +4961,7 @@ class Gen {
             l, tt,
             b_.getIntegerAttr(b_.getIntegerType(kWidth),
                               llvm::APInt(kWidth, c->tag)));
-        return TV{cmp(l, CmpPredicate::eq, tag, k), boolType()};
+        return TV{tagTest(cmp(l, CmpPredicate::eq, tag, k)), boolType()};
       }
       auto p = create<RecPayloadOp>(l, mlir::TypeRange{c->payload}, b->value,
                                     b_.getStringAttr(c->name));
@@ -4976,12 +4976,21 @@ class Gen {
           l, tt,
           b_.getIntegerAttr(b_.getIntegerType(kWidth),
                             llvm::APInt(kWidth, c->tag)));
-      return TV{cmp(l, CmpPredicate::eq, tag, k), boolType()};
+      return TV{tagTest(cmp(l, CmpPredicate::eq, tag, k)), boolType()};
     }
     Value v = create<FieldOp>(l, c->payload, b->value,
                               b_.getStringAttr(c->name));
     passPayloadLenders(n, *b);
     return stored(n, TV{v, c->payload});
+  }
+
+  // Marks `c`, a test of a variant's tag (`#is`, which `match`, `?` and
+  // handlers are made of), so that the verifier asks whether each arm it
+  // guards can run (#685), however records are laid out by then.
+  Value tagTest(Value c) {
+    if (mlir::Operation *op = c.getDefiningOp())
+      op->setAttr("pia.tag_test", b_.getUnitAttr());
+    return c;
   }
 
   // A payload is lent from whatever its variant was, so `match find m x

@@ -1,0 +1,35 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bench/codegen:flags.bzl", "C_OPTS")
+load("//tools/piac:targets.bzl", "PIA_TARGETS")
+
+# Stream delineation (docs/streams.pia.md, docs/sediment.pia.md) on the
+# 256 x 256 crop of a real SRTM tile in examples/streams/testdata: the
+# sequential stages of examples/streams/srtm.c, which needs macOS for its
+# pictures, so that every PR's Linux run counts their instructions. Pia
+# only: there is no reference program in another language.
+cc_binary(
+    name = "streams_pia",
+    srcs = ["main.c"],
+    copts = C_OPTS,
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//examples/streams:streams_pia",
+        "@llvm-project//mlir:mlir_async_runtime",
+    ],
+)
+
+sh_test(
+    name = "streams_test",
+    srcs = ["//bench/codegen:same_output_test.sh"],
+    args = [
+        "'0 unreached, 1020 outlets drain 65536 cells, 6287 stream cells, 15604 sediment out'",
+        "'$(rootpath //examples/streams:testdata/N46E008_crop256.hgt) 1'",
+        "$(rootpath :streams_pia)",
+    ],
+    data = [
+        ":streams_pia",
+        "//examples/streams:testdata/N46E008_crop256.hgt",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)

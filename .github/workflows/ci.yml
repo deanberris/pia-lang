@@ -390,67 +390,6 @@ jobs:
         timeout-minutes: 30
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel test --config=ci --keep_going //...
 
-      # `piac -g` (#658): gdb stops at a line of a Pia file and steps. The
-      # tests ran on BuildBuddy's executors, which have no gdb, so this runs
-      # on the runner with the piac they built.
-      - name: Step through Pia in gdb
-        if: steps.test.outcome == 'success'
-        timeout-minutes: 5
-        run: |
-          command -v gdb > /dev/null || sudo apt-get install -y -qq gdb > /dev/null
-          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
-
-      # The library and examples stay migrated (ADR 0073, section 5): a
-      # migration rule's pending rewrite fails here, and its suggestions
-      # are printed for a person to judge.
-      - name: Keep the library migrated
-        if: steps.test.outcome == 'success'
-        timeout-minutes: 5
-        run: git ls-files 'lib/*.pia' 'lib/*.pia.md' 'examples/*.pia' 'examples/*.pia.md' | xargs bazel-bin/tools/piac/piac migrate --check
-
-      # The codegen benchmark (ADR 0075): Pia against C, C++, Rust and Zig on
-      # the binaries the build above made, with cachegrind's instruction
-      # counts and wall times in the job summary. Report only: nothing gates
-      # until wave 1 is complete, so a failure here never fails the job (a
-      # wrong answer already fails //bench/codegen's tests above).
-      - name: Codegen benchmark
-        if: steps.test.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 15
-        run: |
-          sudo apt-get install -y -qq valgrind > /dev/null
-          python3 tools/bench/codegen_bench.py --bazel-bin bazel-bin --runs 5 \
-            --out codegen-bench.json --summary "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the codegen benchmark
-        if: steps.test.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: codegen-bench-linux
-          path: codegen-bench.json
-          if-no-files-found: ignore
-
-      # The compiler benchmark (ADR 0099, section 3): piac's own cost, per
-      # phase, on stress inputs, with this piac (it has symbols, which
-      # callgrind needs; the uploaded release piac is stripped). It reports;
-      # the quality gate in "proof benchmark (Linux)" decides.
-      - name: Compiler benchmark
-        if: steps.test.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 20
-        run: |
-          command -v valgrind > /dev/null || sudo apt-get install -y -qq valgrind > /dev/null
-          python3 tools/bench/compiler_bench.py --piac bazel-bin/tools/piac/piac \
-            --out compiler-bench.json --summary "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the compiler benchmark
-        if: steps.test.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: compiler-bench-linux
-          path: compiler-bench.json
-          if-no-files-found: ignore
-
       # The bench job's shards prove the corpus with this piac, on runners
       # of their own, so this job is not held for the benchmark.
       - name: Keep piac for the benchmark
@@ -471,6 +410,46 @@ jobs:
           path: ${{ runner.temp }}/bench-piac.tar.gz
           retention-days: 1
           compression-level: 0
+
+      # The codegen and compiler benchmarks run in the perf job, beside the
+      # proof benchmark's shards, so neither holds this job (and the shards,
+      # which wait for it) for their five minutes. They need this build's
+      # programs and its piac with symbols, which callgrind reads.
+      - name: Keep the benchmarks' inputs
+        if: steps.test.outcome == 'success'
+        run: |
+          programs=$(python3 -c 'import json
+          for n, p in json.load(open("bench/codegen/problems.json")).items():
+              for g in p["programs"]: print("bench/codegen/%s/%s_%s" % (n, n, g))')
+          tar -czf "${{ runner.temp }}/perf-inputs.tar.gz" -C bazel-bin --dereference \
+            tools/piac/piac $programs
+
+      - name: Upload the benchmarks' inputs
+        if: steps.test.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-inputs-linux
+          path: ${{ runner.temp }}/perf-inputs.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+      # `piac -g` (#658): gdb stops at a line of a Pia file and steps. The
+      # tests ran on BuildBuddy's executors, which have no gdb, so this runs
+      # on the runner with the piac they built.
+      - name: Step through Pia in gdb
+        if: steps.test.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          command -v gdb > /dev/null || sudo apt-get install -y -qq gdb > /dev/null
+          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+
+      # The library and examples stay migrated (ADR 0073, section 5): a
+      # migration rule's pending rewrite fails here, and its suggestions
+      # are printed for a person to judge.
+      - name: Keep the library migrated
+        if: steps.test.outcome == 'success'
+        timeout-minutes: 5
+        run: git ls-files 'lib/*.pia' 'lib/*.pia.md' 'examples/*.pia' 'examples/*.pia.md' | xargs bazel-bin/tools/piac/piac migrate --check
 
       # Prebuilt binaries from main (and manual runs) let cloud sessions and
       # users run `pia repl` and `piac --verify` without building LLVM, MLIR
@@ -579,6 +558,69 @@ jobs:
           compression-level: 0
           if-no-files-found: ignore
 
+  # The codegen benchmark (ADR 0075) and the compiler benchmark (ADR 0099),
+  # on the Linux job's programs and piac, beside the proof benchmark's
+  # shards rather than before them.
+  perf:
+    name: codegen and compiler benchmarks (Linux)
+    if: needs.linux.result == 'success'
+    needs: [changes, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the benchmarks' inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: perf-inputs-linux
+          path: ${{ runner.temp }}
+
+      - name: Unpack the benchmarks' inputs
+        run: mkdir -p perf && tar -xzf "${{ runner.temp }}/perf-inputs.tar.gz" -C perf
+
+      # The codegen benchmark (ADR 0075): Pia against C, C++, Rust and Zig on
+      # the binaries the build above made, with cachegrind's instruction
+      # counts and wall times in the job summary. Report only: nothing gates
+      # until wave 1 is complete, so a failure here never fails the job (a
+      # wrong answer already fails //bench/codegen's tests above).
+      - name: Codegen benchmark
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          sudo apt-get install -y -qq valgrind > /dev/null
+          python3 tools/bench/codegen_bench.py --bazel-bin perf --runs 5 \
+            --out codegen-bench.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the codegen benchmark
+        uses: actions/upload-artifact@v4
+        with:
+          name: codegen-bench-linux
+          path: codegen-bench.json
+          if-no-files-found: ignore
+
+      # The compiler benchmark (ADR 0099, section 3): piac's own cost, per
+      # phase, on stress inputs, with this piac (it has symbols, which
+      # callgrind needs; the uploaded release piac is stripped). It reports;
+      # the quality gate in "proof benchmark (Linux)" decides.
+      - name: Compiler benchmark
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          command -v valgrind > /dev/null || sudo apt-get install -y -qq valgrind > /dev/null
+          python3 tools/bench/compiler_bench.py --piac perf/tools/piac/piac \
+            --out compiler-bench.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the compiler benchmark
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-bench-linux
+          path: compiler-bench.json
+          if-no-files-found: ignore
+
   # The proof build-time benchmark (ADR 0032), gated on Linux. The corpus
   # is split into three shards, balanced by the baseline's wall times
   # (proof_bench.py --shard), each on a runner of its own with the Linux
@@ -646,7 +688,7 @@ jobs:
   bench-gate:
     name: proof benchmark (Linux)
     if: always()
-    needs: [changes, linux, bench]
+    needs: [changes, linux, bench, perf]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
