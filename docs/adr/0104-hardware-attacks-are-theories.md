@@ -101,6 +101,22 @@ Each step is its own pull request and updates the public docs and the skill pack
 2. **Which sources may a hardware fact come from?** Recommendation: a vendor's published list (DIT, DOIT, the unpredicted select) is accepted as a model, checked by a battery where a battery can observe it, and listed as trusted with its source. Requiring every fact to be measured would leave constant time without a model, because timing measurements cannot prove that an instruction never varies.
 3. **Rowhammer placement now or later?** Recommendation: build the fault model and integrity proofs (step 8) first, since they hold on every target, and the guard-row allocator after the freeing allocators land, on Linux only, because macOS gives no control of physical placement.
 
+## Cost
+
+Measured on 2026-12-02 in a cloud x86_64 VM (Intel Xeon at 2.3 GHz, 4 cores), on the codegen benchmarks' Pia programs: piac's optimised LLVM IR, compiled by clang 18 at `-O2 -march=x86-64-v3` with and without each LLVM mitigation. Instructions are cachegrind counts on each problem's smaller input. Wall times are medians of five runs on the full input, and the VM is noisy, so they are only indicative.
+
+| Mitigation, applied everywhere | nqueen | nsieve | matmul | base64 |
+| --- | --- | --- | --- | --- |
+| Speculative load hardening, instructions | +41.6% | +51.2% | +30.9% | +39.2% |
+| Speculative load hardening, wall time | +23% | +22% | within noise | 4.3x |
+| `lfence` after every load (`-mlvi-hardening`), wall time | +51% | within noise | +67% | 20x |
+| Straight-line speculation barriers, instructions | 0 | 0 | 0 | 0 |
+| Retpolines, instructions | 0 | 0 | 0 | 0 |
+
+Hardening every load is the upper bound for section 4, and a fence after every load is the worst case. Section 4 protects only loads whose bound is control-derived and whose value reaches a transmitter, and it masks with a select rather than a fence. Blade reports under 20% even when it protects with fences, on cryptographic code, which is dense with such flows. matmul, whose loads feed only arithmetic, shows what most numeric Pia code should pay, which is nothing. base64's table lookups are the case that needs a mask on each lookup. These per-site costs are estimates until step 5 is built and measured on the codegen benchmarks and the stories15M speed gate. Straight-line speculation barriers are never executed, and retpolines cost only at indirect calls, and these benchmarks have none.
+
+Build time: clang's code generation took the same time with and without speculative load hardening (from 0.02 s for nqueen to 0.20 s for base64), beside piac's whole build of 0.3 s for nqueen to 44 s for base64, which is mostly proofs. The new build-time work is the provenance check of section 4, the post-optimisation object check of section 3, which is linear in the code it scans, and self-composition goals, which roughly double the proof cost of the functions that opt into them. The start-up check of section 6 read Linux's 19 vulnerability files in 2.6 ms. Measured facts cost nothing per build, because the batteries run per core, not per program.
+
 ## Consequences
 
 - A proof that code is constant time covers the instructions the CPU runs and the paths it speculates, and a proof about a checksummed structure covers a machine that flips bits. What the proofs trust is the model of each machine, and every fact in it is named with its source in the trust report.
