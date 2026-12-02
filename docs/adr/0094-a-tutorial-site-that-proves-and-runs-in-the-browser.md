@@ -61,12 +61,15 @@ The verifier already turns each goal into SMT-LIB text before Z3 parses it (`exp
 
 A native build keeps calling Z3 in process. The change to native code is one interface in the verifier, `GoalSolver`, with the in-process solver and the message-passing one behind it.
 
-### 4. Programs: a wasm32 target
+### 4. Programs: a wasm64 target
 
-Cells run as wasm, compiled by piac in the page. This adds a third target, `wasm32-wasi`, to the two of ADR 0049:
+Cells run as wasm, compiled by piac in the page. This adds a third target, `wasm64-wasi`, to the two of ADR 0049. It is wasm64 (the Memory64 proposal), not wasm32, so that `usize` stays 64 bits wide, as it is on both of today's targets (Dean, 2026-12-02). A 32-bit target needs `usize` to follow the target model, which the usize audit plans as background work, not as a step of this ADR. The REPL, the verifier and Z3 themselves are C++ built by Emscripten and stay wasm32; only the programs piac compiles in the page are wasm64.
 
-- **A `Pia.Target` model** `wasm32`: 32-bit pointers, little-endian, 16-byte maximum alignment, 64 KiB pages, no vector width beyond SIMD128. A proof that leaned on 64-bit `usize` fails here, as it should.
-- **Codegen** through LLVM's WebAssembly backend, `--target=wasm32-wasi`, with SIMD128 for `simd t k`. A `spread` runs its iterations in order (a schedule the ownership proofs already allow); threads in wasm need shared memory, and wait for a later ADR. `@place(gpu)` reports `Gpu_unavailable`, as on a target without Metal today.
+Memory64 shipped in Chrome 133 and Firefox 134. Safari has it in Technology Preview, and the app checks for it: where it is missing, cells still prove in the page and show the output CI baked in.
+
+
+- **A `Pia.Target` model** `wasm64`: 64-bit pointers, little-endian, 16-byte maximum alignment, 64 KiB pages, no vector width beyond SIMD128. It meets every axiom of `Pia.Target`, so target-generic proofs hold unchanged.
+- **Codegen** through LLVM's WebAssembly backend, `--target=wasm64-wasi`, with SIMD128 for `simd t k`. A `spread` runs its iterations in order (a schedule the ownership proofs already allow); threads in wasm need shared memory, and wait for a later ADR. `@place(gpu)` reports `Gpu_unavailable`, as on a target without Metal today.
 - **The runtime** is `Pia.Sys` over WASI preview 1. In the page, WASI is a shim: standard output goes to the cell's output pane, files are an in-memory file system holding the lesson's assets.
 - **Linking and the REPL.** Each cell compiles to a wasm object and is linked in the page by `wasm-ld` (lld, built with the rest) as a side module that imports one shared memory and one function table. Calls between definitions go through that table, the same atomic slots the native REPL uses (`__pia_slot_<name>`), so `:redef` swaps a slot exactly as it does natively.
 - **Tests.** CI builds the target natively and runs `tests/codegen` run tests under Node's WASI on Linux, as a differential test against x86_64.
@@ -102,7 +105,7 @@ An exercise gives an interface: a signature and its contract. The learner writes
 
 0. **Measure** (one PR, no product code): build the front end, then MLIR with the WebAssembly backend, then Z3 with the patch, with Emscripten through Bazel (`--config=cloud`). Record each wasm's size, gzipped and brotli, and the time to prove the tour's goals in Chromium against native. The result sets the budgets in section 7, or reopens this ADR.
 1. **Browser verifier**: `pia-web` with `--no-run`, the `GoalSolver` boundary and the worker pool, the app shell for `learn/lessons/`, the deploy to `deanberris/pia-learn` (which Dean creates once, with Pages from Actions, the custom domain `learn.pia-lang.dev` and its DNS `CNAME`), baked results and the shipped proof cache, the service worker.
-2. **The wasm32 target**: the `Pia.Target` model, codegen, `Pia.Sys` over WASI, run tests under Node in CI.
+2. **The wasm64 target**: the `Pia.Target` model, codegen, `Pia.Sys` over WASI, run tests under Node in CI.
 3. **Running in the page**: wasm-ld in the bundle, cells as side modules, the slot table, `:redef`.
 4. **Units 0 to 7** of the curriculum, with the Playwright differential job.
 5. **Units 8 to 13**: theories, metaprograms, the two DSLs and MLIR, with panes that show a cell's `--emit=mlir` at each stage.
@@ -112,14 +115,14 @@ Steps 1 and 2 are independent; 3 needs both.
 
 ## Decisions
 
-1. **Programs run as wasm from a real wasm32 target** (Dean, 2026-11-30). The alternatives were an interpreter of LLVM IR in the page, or proofs only with outputs baked in at build time.
+1. **Programs run as wasm from a real wasm target in piac** (Dean, 2026-11-30). The alternatives were an interpreter of LLVM IR in the page, or proofs only with outputs baked in at build time. The target is wasm64, not wasm32 (Dean, 2026-12-02), so that `usize` stays 64 bits; a target-width `usize` is background quality-of-implementation work.
 2. **It ships with 0.2.0, the REPL release** (Dean, 2026-11-30). Phase 0 starts after the 0.1.0 tag, and the site is a 0.2.0 gate ([ADR 0081](0081-release-0-2-0-gates.md)).
 
 3. **A separate app at `learn.pia-lang.dev`** (Dean, 2026-11-30), deployed through a second repository's Pages site. The alternative was a `/learn/` section of the MkDocs site.
 
 ## Later: the Pia solver in the page
 
-When the solver written in Pia arrives (0.5.0, [ADR 0084](0084-release-0-5-0-gates.md)), the page proves the goals it covers with it, compiled to `wasm32`, and keeps Z3 for the rest; the browser test runs both and fails on a disagreement. [ADR 0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) uses the same solver in the browser to lay out UI components from their contracts.
+When the solver written in Pia arrives (0.5.0, [ADR 0084](0084-release-0-5-0-gates.md)), the page proves the goals it covers with it, compiled to `wasm64`, and keeps Z3 for the rest; the browser test runs both and fails on a disagreement. [ADR 0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) uses the same solver in the browser to lay out UI components from their contracts.
 
 ## Consequences
 
