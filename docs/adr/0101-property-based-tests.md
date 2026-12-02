@@ -14,7 +14,7 @@ All of that works on **rows**: tuples of constants chosen when the test file is 
 
 Property-based testing, as QuickCheck and Hypothesis do it, is the other half: a property over values of any type, checked on many values drawn at run time, with a failure shrunk to a small one. Four things in Pia have no answer yet.
 
-1. **Values with structure.** The run stage takes integers and `bool`. 0.2.0 is mostly code over structured data: Protocol Buffers messages generated from `.proto` files, HTTP/2 frames and HPACK tables, byte buffers handed to BoringSSL, and the REPL's sessions. Their inputs are records, variants, recursive types (`let rec`), slices, buffers, maps and strings ([ADR 0081](0081-release-0-2-0-gates.md)).
+1. **Values with structure.** The run stage takes integers and `bool`. 0.2.0 is mostly code over structured data: Protocol Buffers messages generated from `.proto` files, HTTP/2 frames and HPACK tables, byte buffers handed to BoringSSL, and the REPL's sessions. Their inputs are records, variants, recursive types, slices, buffers, maps and strings ([ADR 0081](0081-release-0-2-0-gates.md)).
 2. **Properties that are not one function's contract.** `G.cases f` checks `f`'s own `ensures`. A round trip, `decode (encode m) = m`, relates two functions; an equivalence, `Pia.Http2.Hpack.decode` against nghttp2, relates Pia code to C. These are lemmas, not contracts.
 3. **Small failures.** A row's failure is already small, since rows are edges. A value drawn at run time is not: a failing message may have forty fields and a nested list, and the interesting part is one field.
 4. **State.** An API used through a sequence of calls (an HTTP/2 connection, a TLS session, an embedded REPL session) fails on sequences, not on single calls. ADR 0056 named this `walks` and gave it no design.
@@ -73,7 +73,7 @@ A generator is ordinary Pia, compiled into the test binary and proved like any o
 | `bool`, a variant with no payloads | uniformly |
 | a record | each field in order. If the record has an invariant, the drawn fields are kept when they meet it, and otherwise the type's witness is returned (below) |
 | a variant | a constructor, weighted so that at `size` 0 only constructors with no recursive payload are chosen, then its payloads at `size / 2` |
-| a `let rec` type | as a variant; halving `size` at each level bounds the depth by `log2 size` |
+| a recursive type | as a variant; halving `size` at each level bounds the depth by `log2 size` |
 | a fixed array `t[n]` | `n` elements |
 | a slice or buffer | a length up to `size`, then that many elements |
 | a map or set ([ADR 0092](0092-maps-and-sets.md)) | a list of keys and values up to `size`, through the builder |
@@ -161,7 +161,7 @@ Each is one issue, labelled `release: 0.2.0`, and one PR with its tests, its doc
 2. **`Pia.Test.Arb`** ([#744](https://github.com/deanberris/pia-lang/issues/744)): `Source`, `Arbitrary`, combinators, and derived generators for integers, `bool`, records (with witnesses) and fixed arrays.
 3. **`G.check`** ([#745](https://github.com/deanberris/pia-lang/issues/745)) on lemmas and contracts: prove first, then draw and run, with `--runs`, discards, the `discarding_property` lint and the report.
 4. **Shrinking** ([#746](https://github.com/deanberris/pia-lang/issues/746)) over choice sequences, `--shrink-budget`, and shrunk cases written as rows to the case file (which brings ADR 0056's step 4, case files, with it).
-5. **Derived generators for variants, `let rec` types, slices, buffers, maps, sets, strings and boxes.** ([#747](https://github.com/deanberris/pia-lang/issues/747))
+5. **Derived generators for variants, recursive types, slices, buffers, maps, sets, strings and boxes.** ([#747](https://github.com/deanberris/pia-lang/issues/747))
 6. **Solver-seeded generation** ([#748](https://github.com/deanberris/pia-lang/issues/748)) for preconditions that discarding cannot meet.
 7. **`G.walk`** ([#749](https://github.com/deanberris/pia-lang/issues/749)): stateful properties against a theory's model through an abstraction function, with transition coverage for `machine` theories.
 8. **`G.against`** ([#750](https://github.com/deanberris/pia-lang/issues/750)) for 0.2.0's references: `protoc` for the gRPC plugin's codecs, nghttp2 for HPACK.
