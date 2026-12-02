@@ -91,6 +91,14 @@ The handle's operations are named functions. Dean (2026-12-02): "Yes, named oper
 
 The map's postconditions keep what the handle refers to proved across `set`: the slot still holds the key it was found for, and every other slot is unchanged. So a caller can read, write and read again with every fact intact, which a lease cannot do until views read through (section 3). The same build-time rule applies as for a lease: a live handle rejects every operation that moves entries.
 
+**Index it.** Dean (2026-12-02): "`m.[k]` should be a meaningful alias to a borrowed mutable ref of the value associated with k." So `m.[k]` is a place, as `xs.[i]` is for a slice, with `has m k` as its goal where a slice has its bounds goal:
+
+- read: `m.[k]` reads the value, as `at m h` does;
+- write: `m.[k] <- v` writes it in place, as `set` does, so it is `@keeps m`;
+- bind: `let r = m.[k] in` lends `r : borrowed(m) mutable v`, a lease with no `option`, since the key is proved present. While `r` is live, everything that moves entries is rejected, as for `find`.
+
+Today `.[ ]` is built into the syntax for slices, not an operator a library defines (ADR 0008 covers infix operators only). This needs `.[ ]` on any other type to expand to a library function, `index m k`, whose contract gives the goal and whose result is the lent place. That is its own step, after the named operations.
+
 | Operation | Moves entries? | Signature |
 | --- | --- | --- |
 | `take m x` (requires the key), `consume m x`, `move m x d` | erases the entry, shifting later ones | plain `inout` |
@@ -98,6 +106,7 @@ The map's postconditions keep what the handle refers to proved across `set`: the
 | `slot m x` | no | lends `option (borrowed(m) slot)` |
 | `at m h`, `set m h v`, `swap m h d` | no | `set` and `swap` are `@keeps m` |
 | `update m x v` (a present key's value) | no | `@keeps m` |
+| `m.[x]`, `m.[x] <- v`, `let r = m.[x]` (requires the key) | no | the write is `@keeps m`; the binding lends `borrowed(m) mutable v` |
 | `insert m x v` | may grow, so may move every entry | plain `inout` |
 | `erase m x` | shifts the entries after the hole | plain `inout` |
 | `reserve m n` | may grow | plain `inout` |
@@ -113,6 +122,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
 3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; `slot` with `at`, `set` and `swap`; and `update`. The table above goes in docs/library.md.
+4. `.[ ]` on a library type expands to its `index` function, and `Pia.Mem.HashMap` defines one (section 4, "Index it").
 
 ## Consequences
 
