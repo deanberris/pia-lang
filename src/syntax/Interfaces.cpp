@@ -451,6 +451,50 @@ bool metaprogramItem(const Node &item) {
   return item.kind == N::LetItem && hasWord(item.flags, "meta");
 }
 
+// Whether an item is an ordinary function, which a metaprogram may call
+// at compile time (ADR 0097): a `let` with parameters that is not a
+// metaprogram, spec function or lemma.
+bool ordinaryFunction(const Node &item) {
+  return item.kind == N::LetItem && !hasWord(item.flags, "meta") &&
+         !hasWord(item.flags, "spec") && !hasWord(item.flags, "lemma") &&
+         !hasWord(item.flags, "axiom") && !item.kids.empty() &&
+         item.kids[0]->kind == N::Params && !item.kids[0]->kids.empty();
+}
+
+// The names a metaprogram's own code uses, outside its quotes but inside
+// their splices: what it may call at compile time. A name inside a quote
+// is the code it writes, which the importer resolves as before.
+void callNames(const Node &n, std::set<std::string> &out, bool quoted) {
+  // A concept's signature is code written too, not run.
+  if (n.kind == N::Quote || n.kind == N::Sig)
+    quoted = true;
+  else if (n.kind == N::Splice)
+    quoted = false;
+  else if (!quoted && n.kind == N::Name && n.flags.empty())
+    out.insert(n.text);
+  for (const NodePtr &k : n.kids)
+    if (k)
+      callNames(*k, out, quoted);
+}
+
+// Names a metaprogram's call of a carried function through its module,
+// `M.f`, outside quotes only, so the code its quotes write is unchanged.
+void qualifyCalls(Node &n, const std::string &module,
+                  const std::set<std::string> &names,
+                  const std::set<std::string> &params, bool quoted) {
+  // A concept's signature is code written too, not run.
+  if (n.kind == N::Quote || n.kind == N::Sig)
+    quoted = true;
+  else if (n.kind == N::Splice)
+    quoted = false;
+  else if (!quoted && n.kind == N::Name && n.flags.empty() &&
+           names.count(n.text) && !params.count(n.text))
+    n.text = module + "." + n.text;
+  for (const NodePtr &k : n.kids)
+    if (k)
+      qualifyCalls(*k, module, names, params, quoted);
+}
+
 bool inlinedItem(const Node &item) {
   return genericItem(item) || metaprogramItem(item) || specItem(item);
 }
@@ -1106,6 +1150,52 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
       a.text += canonicalItem(tokens, def.loc.offset, end, bodyStart(def));
       exported.push_back(&def);
     }
+    // An ordinary function an exported metaprogram calls runs compiled in
+    // the importer's expansion (ADR 0097), so its definition, and every
+    // item of this module that it reaches, goes into the artifact marked
+    // `@comptime`. Importers compile and prove these only for compile-time
+    // calls; their programs keep the function's declaration.
+    std::set<std::string> comptime;
+    std::vector<std::string> work;
+    for (const Node *def : exported) {
+      if (!metaprogramItem(*def))
+        continue;
+      std::set<std::string> uses;
+      callNames(*def, uses, false);
+      for (const std::string &u : uses)
+        if (listed.count(u) && !inlined.count(u))
+          for (const NodePtr &other : program.kids)
+            if (other->text == u && ordinaryFunction(*other))
+              work.push_back(u);
+    }
+    while (!work.empty()) {
+      std::string n = work.back();
+      work.pop_back();
+      if (!comptime.insert(n).second)
+        continue;
+      for (const NodePtr &other : program.kids) {
+        if (other->kind != N::LetItem || other->text != n ||
+            metaprogramItem(*other))
+          continue;
+        std::set<std::string> uses;
+        namesIn(*other, uses);
+        for (const std::string &u : uses)
+          if (topLevel.count(u) && !comptime.count(u) && !inlined.count(u))
+            work.push_back(u);
+      }
+    }
+    for (size_t i = 0; i < program.kids.size(); ++i) {
+      const Node &def = *program.kids[i];
+      if (def.kind != N::LetItem || !comptime.count(def.text) ||
+          metaprogramItem(def) || inlined.count(def.text) ||
+          (listed.count(def.text) && !ordinaryFunction(def)))
+        continue;
+      uint32_t end = i + 1 < program.kids.size()
+                         ? program.kids[i + 1]->loc.offset
+                         : static_cast<uint32_t>(source.size());
+      a.text += "@comptime " +
+                canonicalItem(tokens, def.loc.offset, end, bodyStart(def));
+    }
     // Each exported definition must read back as it was written: importers
     // instantiate and run what they parse, and a body read into a contract
     // is a different function from the one proved (#259). The artifact is
@@ -1141,6 +1231,11 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
     out.push_back(std::move(a));
   }
   return out;
+}
+
+std::map<std::string, std::vector<NodePtr>> &comptimeDefinitions() {
+  static std::map<std::string, std::vector<NodePtr>> defs;
+  return defs;
 }
 
 namespace {
@@ -1314,9 +1409,45 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       imp.items.insert(qualified);
       out.push_back(std::move(fn));
     }
+    // The definitions compile-time calls compile (ADR 0097), each named
+    // through the module, as are the names they use of each other; a
+    // metaprogram's call of one names it so too, as `M.f`.
+    std::set<std::string> comptimeNames = typesAndConcepts, ownComptime;
+    for (size_t i = 2; i < artifact->kids.size(); ++i) {
+      const Node &def = *artifact->kids[i];
+      if (def.kind == N::FileAttr && def.text == "comptime" &&
+          !def.kids.empty()) {
+        comptimeNames.insert(def.kids[0]->text);
+        ownComptime.insert(def.kids[0]->text);
+      }
+    }
+    std::set<std::string> metaCalls;
+    for (const std::string &n : ownComptime)
+      if (members.count(n))
+        metaCalls.insert(n);
+    std::vector<NodePtr> &compiledHere = comptimeDefinitions()[module];
+    compiledHere.clear();
     for (size_t i = 2; i < artifact->kids.size(); ++i) {
       const Node &def = *artifact->kids[i];
       if (def.kind == N::Comment) continue;
+      if (def.kind == N::FileAttr && def.text == "comptime") {
+        if (def.kids.empty() || def.kids[0]->kind != N::LetItem) {
+          diags.error(at, "'" + found +
+                              "' is not an interface artifact: "
+                              "'@comptime' holds no definition");
+          continue;
+        }
+        NodePtr copy = clone(*def.kids[0]);
+        copy->text = module + "." + copy->text;
+        std::set<std::string> params;
+        for (const NodePtr &p : copy->kids[0]->kids)
+          if (p->kind == N::Param)
+            params.insert(p->text);
+        qualify(*copy, module, comptimeNames, params, params);
+        relocate(*copy, at);
+        compiledHere.push_back(std::move(copy));
+        continue;
+      }
       if (def.kind == N::Theory && theoriesListed.count(def.text)) {
         std::string qualified = module + "." + def.text;
         if (!imported.insert(qualified + " = theory").second)
@@ -1394,6 +1525,8 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       for (const NodePtr &p : copy->kids[0]->kids)
         if (p->kind == N::Param) params.insert(p->text);
       qualify(*copy, module, typesAndConcepts, params, params);
+      if (metaprogramItem(*copy) && !metaCalls.empty())
+        qualifyCalls(*copy, module, metaCalls, params, false);
       relocate(*copy, at);
       out.push_back(std::move(copy));
     }

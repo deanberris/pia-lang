@@ -1,0 +1,78 @@
+(* Pia.Test.Gen, step 3 of ADR 0093: covering arrays of a strength, and
+   sampled rows from a seed. `cover`, `sample` and `draws` are ordinary
+   proved functions in Gen.pia, which the metaprograms call at expansion
+   time (ADR 0097).
+
+   - `G.strength 3` asks for every three values of every three
+     parameters in some row. mix's 5 parameters of 4 values have 640
+     triples, and its 64 rows cover them all.
+   - Within a budget of 24 rows, mix3's rows cover only part of them, and
+     a note says what fraction.
+   - `G.fill_sampled` fills the rows the pairwise array leaves with rows
+     sampled from the product, from a seed: by default a hash of the
+     function's symbol and options, mixed with `piac --seed=N`; `G.seed
+     n` sets it. Each sampled case says its seed.
+   - `G.ints lo hi n` is a domain of lo, hi and n values drawn between.
+// RUN: FileCheck --check-prefix=GOALS %s < %S/../../lib/Pia/Test/gen.goals
+// RUN: mkdir -p %t && piac --emit=interface -o %t %S/../../lib/Pia/Test/Gen.pia
+// RUN: piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+// RUN: piac --verify --seed=7 --iface-path=%t %s 2>&1 | FileCheck --check-prefix=SEED %s
+// RUN: piac --dump-expanded --iface-path=%t %s | FileCheck --check-prefix=AST %s
+*)
+import Pia.Test.Gen.Gen as G
+
+let mix (a : u8) (b : u8) (c : u8) (d : u8) (e : u8) : u8
+  ensures result <= a
+= a / 2
+
+let mix3 (a : u8) (b : u8) (c : u8) (d : u8) (e : u8) : u8
+  ensures result <= b
+= b / 2
+
+let deal (a : u8) (b : u8) (c : u8) (d : u8) : u8
+  ensures result <= a
+= a / 4
+
+let pick (a : u8) (b : u8) (c : u8) (d : u8) : u8
+  ensures result <= d
+= d
+
+let wide (x : u64) (y : u64) (z : bool) : u64
+  requires x <= y
+  ensures result <= y
+= if z then x else y
+
+G.cases_with mix [G.strength 3]
+G.cases_with mix3 [G.strength 3; G.budget 24]
+G.cases_with deal [G.fill_sampled; G.budget 40]
+G.cases_with pick [G.fill_sampled; G.budget 30; G.seed 42]
+G.cases_with wide [G.over "x" (G.ints 0 1000000 4)]
+
+(* The values `G.ints 0 1000000 4` gives after its edges. *)
+let meta drawn (n : string) (i : int) : item = `( let $n : u64 = $(nth (G.ints 0 1000000 4) i) )
+drawn "d2" 2
+drawn "d5" 5
+
+(* The library's own proof, which its build did: cover, sample and the
+   rest prove, so a compile-time call can run them.
+   GOALS: proved: the cost on iterations is within its bound
+   GOALS: 0 failed, 0 skipped
+
+   CHECK-NOT: : failed:
+   CHECK-NOT: note: the cases of mix cover
+   CHECK: note: the cases of mix3 cover 240 of the 640 triples of values; a larger budget covers more
+   CHECK: note: deal has 23 sampled cases from seed 1159065636742032569
+   CHECK: note: pick has 13 sampled cases from seed 42
+   CHECK: proved: case 18 (seed 42): 'pick' meets its ensures
+   CHECK-NOT: : failed:
+   CHECK: 411 proved, 0 failed, 0 skipped
+
+   `--seed=7` changes the default seed, not one `G.seed` gave.
+   SEED: note: deal has 23 sampled cases from seed 357122521907901853
+   SEED: note: pick has 13 sampled cases from seed 42
+
+   AST: (LetItem "d2"
+   AST: (IntLit "810924")
+   AST: (LetItem "d5"
+   AST: (IntLit "665754")
+*)

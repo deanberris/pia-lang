@@ -58,6 +58,7 @@ struct RunCase {
   std::string caller;   // the C entry point that calls f
   std::string overload; // f's parameter types, when f is overloaded
   int number = 0;       // k
+  std::string seed;     // a sampled row's seed, @case(..., k, seed)
   std::vector<std::string> params;
   std::vector<std::string> inputs; // C literals, in parameter order
   std::vector<CType> paramTypes;

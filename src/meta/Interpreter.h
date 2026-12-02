@@ -268,6 +268,7 @@ class Interpreter {
   void setStats(MetaStats *stats) { stats_ = stats; }
   // Where `note` puts what it reports; null drops it.
   void setNotes(std::vector<syntax::Diagnostic> *notes) { notes_ = notes; }
+  void setTestSeed(uint64_t seed) { testSeed_ = seed; }
 
 private:
   ValuePtr eval(const syntax::Node &n, const EnvPtr &env);
@@ -306,6 +307,7 @@ private:
   std::map<std::string, std::vector<syntax::NodePtr>> settled_;
   const syntax::Node *program_ = nullptr;
   std::vector<syntax::Diagnostic> *notes_ = nullptr;
+  uint64_t testSeed_ = 0;
   bool live_ = false;
   const syntax::EmbedOptions *embedOptions_ = nullptr;
   std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>>
