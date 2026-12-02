@@ -28,7 +28,17 @@ The proof benchmark also runs nightly on main, on Linux and macOS, with one solv
 
 `piac --stats=<file>` writes what one run of piac cost, as JSON, when it exits: each phase's wall time (parse, expand, irgen, verify, lower, llvm, emit), the MLIR ops IRGen made and lowering left, the goals and Z3's resource count, the LLVM instructions, the object's size, and peak memory.
 
-The compiler benchmark, `tools/bench/compiler_bench.py`, runs it on stress inputs that `bench/compiler/gen.py` writes (many functions, one long function, deep nesting, many loops) and on a few real files, and counts the instructions each phase retires under callgrind, with the proof cache warm so Z3's search is the proof benchmark's to count. It also counts the instructions of `piac --version`, which is startup, and piac's size. CI runs it on every pull request after the Linux tests, and the quality gate holds each phase's instructions to within 5% of `bench/compiler/baseline.json`, the IR counts to within 10%, and peak memory, which moves by up to 12% between CI's machines, to within 20%. Instruction counts moved less than 0.4% between two CI runs on different processors. The wall times are recorded for the trend.
+The compiler benchmark, `tools/bench/compiler_bench.py`, runs it on stress inputs that `bench/compiler/gen.py` writes (many functions, one long function, deep nesting, many loops) and on a few real files, compiled for the target's baseline CPU (`x86-64-v3` on Linux) so the numbers do not depend on which machine the job lands on, and counts the instructions each phase retires under callgrind, with the proof cache warm so Z3's search is the proof benchmark's to count. It also counts the instructions of `piac --version`, which is startup, and piac's size. CI runs it on every pull request after the Linux tests, and the quality gate holds each phase's instructions to within 5% of `bench/compiler/baseline.json`, the IR counts to within 10%, and peak memory, which moves by up to 12% between CI's machines, to within 20%. Instruction counts moved less than 0.4% between two CI runs on different processors. The wall times are recorded for the trend.
+
+## Gains are locked in
+
+The baselines ratchet. Each night, CI's `baseline ratchet` job compares main's numbers with the checked-in baselines and opens a pull request, from the branch `bench/ratchet`, that moves them:
+
+- a metric whose cost fell by more than its ratchet (half its threshold, or 1% for the compiler's counters, which do not jitter) drops to main's value, so a later pull request that gives the gain back fails;
+- a metric whose cost rose past its threshold rises only if a merged pull request accepted it with a `perf-accept:` line; otherwise it stays, and is listed as a regression to win back;
+- in a proof run whose total barely moved while files moved both ways, a reshuffle of Z3's search order, the drops are held rather than locked in.
+
+`tools/bench/ratchet.py` does the comparing, and prints what it would change when run by hand on a run's records.
 
 ## Hill-climbing one benchmark
 
@@ -41,6 +51,6 @@ ADR 0099 adds, in steps:
 - **Heavier compiler inputs.** Metaprogram-heavy stress inputs, and inputs of thousands of statements once encoding each goal costs less than it does today.
 - **Micro and end-to-end benchmarks.** Library kernels (matrix-vector products, softmax, RMSNorm, `exp`, sort, inflate) counted alone and against plain C loops, and the small llama2.c model counted end to end on Linux.
 - **Correctness signals.** clang-tidy and the clang static analyzer on changed lines; the compiler's tests under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer; fuzzing of everything piac reads from outside (source, module interfaces, proof certificates, the language server's messages); generated programs compiled by Pia and C and compared; and verifier mutation testing, which breaks proved code on purpose and expects a goal to fail.
-- **History and trends.** Every run on main is recorded, baselines follow main so improvements are locked in, and a sustained change in a wall time opens an issue.
+- **History and trends.** Every run on main is recorded, and a sustained change in a wall time opens an issue.
 - **Build times in every comparison.** Every table comparing Pia with another language shows how long each program takes to prove, compile and link, beside how fast it runs.
 - **Charts on this page**, drawn from the recorded history when the site is built.
