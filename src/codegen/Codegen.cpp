@@ -5333,6 +5333,53 @@ bool writeThinLTOBitcode(llvm::Module &module, const Options &options,
   return true;
 }
 
+// Whether `cond`, an `llvm.assume`'s condition, bounds a value above by a
+// constant, such as `len x <= 65536`, or says a remainder is zero, such as
+// `n % 4 = 0`: what keeps index arithmetic from wrapping, and a trip
+// count's divisor (#682).
+static bool boundsOrDivides(llvm::Value *cond) {
+  auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(cond);
+  if (!cmp)
+    return false;
+  llvm::Value *a = cmp->getOperand(0), *b = cmp->getOperand(1);
+  if (cmp->isEquality()) {
+    auto rem = [](llvm::Value *v) {
+      auto *op = llvm::dyn_cast<llvm::BinaryOperator>(v);
+      return op && (op->getOpcode() == llvm::Instruction::URem ||
+                    op->getOpcode() == llvm::Instruction::SRem);
+    };
+    return cmp->getPredicate() == llvm::CmpInst::ICMP_EQ && (rem(a) || rem(b));
+  }
+  llvm::CmpInst::Predicate p = cmp->getPredicate();
+  if (llvm::isa<llvm::Constant>(a))
+    p = llvm::CmpInst::getSwappedPredicate(p);
+  else if (!llvm::isa<llvm::Constant>(b))
+    return false;
+  return llvm::ICmpInst::isLT(p) || llvm::ICmpInst::isLE(p);
+}
+
+// Drops the assumes of a program's modules that do not bound or divide
+// (boundsOrDivides) before the unit is optimised as one: equalities and
+// orders of two values, such as a kernel's `len y = len x`, and lower
+// bounds. Inlined from every kernel into its caller, they let GVN and LICM
+// merge and hoist values across the whole of it, and those values stay
+// live through the hot loops, which spill: Llama's forward pass, with every
+// kernel inlined, kept matvec's row loop bounds in stack slots (#682). A
+// module compiled alone keeps them, since there they reach one kernel.
+static void keepBoundingAssumes(llvm::Module &module) {
+  llvm::SmallVector<llvm::AssumeInst *> drop;
+  for (llvm::Function &f : module)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *a = llvm::dyn_cast<llvm::AssumeInst>(&i))
+        if (!boundsOrDivides(a->getArgOperand(0)))
+          drop.push_back(a);
+  for (llvm::AssumeInst *a : drop) {
+    llvm::Value *cond = a->getArgOperand(0);
+    a->eraseFromParent();
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(cond);
+  }
+}
+
 std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
                                           llvm::LLVMContext &llvmCtx,
                                           const Options &options,
@@ -5368,6 +5415,7 @@ std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
     if (!g.isDeclaration() && g.getName().starts_with("__pia$"))
       g.setLinkage(llvm::GlobalValue::InternalLinkage);
   markEffects(*unit);
+  keepBoundingAssumes(*unit);
   runPipeline(*unit, tm.get(), options.optLevel, kUnitInlineThreshold);
   return unit;
 }
