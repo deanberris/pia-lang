@@ -353,7 +353,7 @@ let opaque (p : pixel) : pixel
 let luma (p : pixel) : u16 = p.r + p.g + p.b
 ```
 
-A record literal takes its type from where it goes, an annotation or a parameter, and otherwise from the one record type whose fields are exactly the ones it writes. Passed to an overloaded function, a literal that no one type names by its fields takes the type of the parameter it goes to, once the other arguments have chosen it, so `update m k { value = v }` and `update m k { key = k2; value = v }` call different overloads over generic records (`tests/verify/record_literal_overloads.pia`).
+A record literal takes its type from where it goes, an annotation or a parameter, and otherwise from the one record type whose fields are exactly the ones it writes. Passed to an overloaded function, a literal that no one type names by its fields takes the type of the parameter it goes to, once the other arguments have chosen it, so `update m k { val = v }` and `update m k { key = k2; val = v }` call different overloads over generic records (`tests/verify/record_literal_overloads.pia`).
 
 `let byte = u8` gives another name to a type: a type is a value, so a `let` can name it. `type` always makes a new type, so `let length = type u32` is a type of its own, which never mixes with a `u32` or with another type over one. Every conversion is written, by applying a type to a value: `length 5` makes a length, and `u32 l` takes one apart. The bounds of the type underneath carry over, and a length proves as the number it holds, at no cost:
 

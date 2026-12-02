@@ -1,6 +1,6 @@
-(* While a lease from `find` or a handle from `slot` is live, a call
+(* While a lease from `find` is live, a call
    that may move the map's entries is rejected when the code is built
-   (ADR 0103); `set`, which writes in place, is not.
+   (ADR 0103); `update`, which writes in place, is not.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia

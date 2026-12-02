@@ -18,14 +18,14 @@
      search runs off its end. A failed allocation leaves every key where it
      was. Erase shifts the run after the hole back, so there are no
      tombstones.
-   - Three ways to reach an entry (ADR 0103, section 4). Move it out:
-     `take` (the key must be there, so a second take is a compile error)
-     and `consume` (an option). Lease it: `find` lends a one-slot view of
-     a map's value, written in place. Hold a handle: `slot` lends a `seat`,
-     read by `at` and, on a map, written by `set` and `swap`, which keep
-     every loan. A call that may move entries, such as `insert` or
-     `erase`, is rejected while a lease or a handle is live. A set's
-     elements are its keys, so nothing writes one in place.
+   - Reaching an entry (ADR 0103, section 4). Move it out: `take` (the
+     key must be there, so a second take is a compile error) and
+     `consume` (an option). Lease it: `find` lends a one-slot view of a
+     map's value, written in place (a `ref` proxy once step 4 lands).
+     Write it: `update m k { val = v }` in place, keeping every loan. A
+     call that may move entries, such as `insert` or `erase`, is rejected
+     while a lease is live. A set's elements are its keys, so nothing
+     writes one in place, and its `find` gives the stored key.
    - The model: `stored ks tags x` (a full slot holds a key the same as x),
      `paired` (with its value y), `unique` (no two full slots hold the same
      key) and `full` (how many slots are full, which is the length). The
@@ -204,22 +204,14 @@ interface HashMaps = sig
   let erase : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> bool
   (** insert, false when an allocation failed. *)
   let put : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (y : v) -> bool
-  (** The handle `slot` lends: the slot of one of a map's entries. *)
-  let seat = type { i : usize }
   (** Moves the value of x's key out and erases its entry. The key must be there, so a second take of it, with no insert between, is a failed precondition: a compile error (ADR 0103). *)
   let take : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> v
   (** take, for a key not proved present: None, and the map as it was, when it has no key the same as x. *)
   let consume : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> Pia.Core.Option.option v
   (** A lease of x's value: a view of its one slot, read and written in place, or None when the map has no key the same as x. While the view is live, a call that may move entries is rejected (ADR 0103). *)
   let find : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> borrowed(m) mutable Pia.Core.Option.option [v]
-  (** A handle to x's entry, or None when the map has no key the same as x. *)
-  let slot : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> borrowed(m) Pia.Core.Option.option seat
-  (** The value in h's slot. *)
-  let at : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (h : borrowed seat) -> v
-  (** Writes y in h's slot, in place: no entry moves, so every loan from the map is kept. *)
-  let set : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (h : borrowed seat) -> (y : v) -> unit
-  (** Exchanges the value in h's slot with d, in place. *)
-  let swap : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (h : borrowed seat) -> (d : inout mutable v) -> unit
+  (** Writes e.val as x's value, in place: no entry moves, so every loan from the map is kept, though what a lease knew of the value is forgotten (ADR 0103). The key must be there. *)
+  let update : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (e : Pia.Mem.Map.new_val v) -> unit
   (** Every key of xs.[0 .. i] that the table ks0, tags0 stored, the table ks, tags, which stores all that one did, stores too. *)
   let lemma kept_keys : (k : type where Pia.Core.Hash.Hash k) -> (ks0 : [k]) -> (tags0 : [u8]) -> (ks : [k]) -> (tags : [u8]) -> (xs : [k]) -> (i : usize) -> unit
   (** kept_keys, for the keys of entries. *)
@@ -258,10 +250,6 @@ interface HashMaps = sig
   let consume : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> Pia.Core.Option.option k
   (** The stored key the same as x, read-only, or None when the set has none: useful where the same keys are not identical, as in interning. *)
   let find : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> Pia.Core.Option.option k
-  (** A handle to x's slot, or None when the set has no key the same as x. It reads with `at`; nothing writes through it. *)
-  let slot : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> borrowed(s) Pia.Core.Option.option seat
-  (** The key in h's slot. *)
-  let at : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (h : borrowed seat) -> k
   (** Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
   let absorb : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (xs : [k]) -> (i : usize) -> bool
   (** A set of xs's keys. *)
@@ -1149,11 +1137,6 @@ let put (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : type
   | Ok _ -> true
   | Err _ -> false
 
-(* The handle `slot` lends: the slot of one of a map's entries. Its
-   operations, `at`, `set` and `swap`, read and write the value in place,
-   and a call that may move entries ends the loan (ADR 0103). *)
-let seat = type { i : usize }
-
 (* Moves the value of x's key out and erases its entry. The key must be
    there, so a second take of it, with no insert between, is a failed
    precondition: a compile error (ADR 0103). *)
@@ -1200,48 +1183,19 @@ let find (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type
   if p < len m.keys && m.tags.[p] <> 0 then (stored_by m.keys m.tags p; Some m.vals.[p .. p + 1])
   else (stored_none m.keys m.tags x; None)
 
-(* A handle to x's entry, or None when the map has no key the same as x. *)
-let slot (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (x : k) : borrowed(m) Pia.Core.Option.option seat
-  requires valid m
-  ensures (match result with
-           | Some h -> h.i < len m.keys && m.tags.[h.i] <> 0 && same m.keys.[h.i] x && stored m.keys m.tags x
-           | None -> stored m.keys m.tags x = false)
+(* Writes e.val as x's value, in place: no entry moves, so every loan
+   from the map is kept, though what a lease knew of the value is
+   forgotten (ADR 0103). The key must be there. *)
+let update (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (@keeps m : inout mutable flat_hash_map k v ka va ga r) (x : k) (e : Pia.Mem.Map.new_val v) : unit
+  requires valid m && stored m.keys m.tags x
+  ensures valid m && m.len = old m.len && len m.vals = old (len m.vals)
+  ensures paired m.keys m.vals m.tags x e.val
+  ensures forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z
 = let p = probe m.keys m.tags m.buckets x in
-  if p < len m.keys && m.tags.[p] <> 0 then (stored_by m.keys m.tags p; Some { i = p })
-  else (stored_none m.keys m.tags x; None)
-
-(* The value in h's slot. *)
-let at (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (h : borrowed seat) : v
-  requires valid m && h.i < len m.keys && m.tags.[h.i] <> 0
-  ensures result = m.vals.[h.i]
-  ensures paired m.keys m.vals m.tags m.keys.[h.i] result
-= (if same m.keys.[h.i] m.keys.[h.i] then paired_at m.keys m.vals m.tags h.i m.keys.[h.i] else ());
-  m.vals.[h.i]
-
-(* Writes y in h's slot, in place: no entry moves, so every loan from the
-   map is kept. *)
-let set (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (@keeps m : inout mutable flat_hash_map k v ka va ga r) (h : borrowed seat) (y : v) : unit
-  requires valid m && h.i < len m.keys && m.tags.[h.i] <> 0
-  ensures valid m && m.len = old m.len && len m.vals = old (len m.vals)
-  ensures len m.keys = old (len m.keys) && m.tags.[h.i] <> 0
-  ensures m.vals.[h.i] = y
-  ensures forall (j in 0 .. len m.vals). j = h.i || m.vals.[j] = old (m.vals.[j])
-  ensures forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z
-= let vs = m.vals in
-  vs.[h.i] <- y
-
-(* Exchanges the value in h's slot with d, in place. *)
-let swap (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (@keeps m : inout mutable flat_hash_map k v ka va ga r) (h : borrowed seat) (d : inout mutable v) : unit
-  requires valid m && h.i < len m.keys && m.tags.[h.i] <> 0
-  ensures valid m && m.len = old m.len && len m.vals = old (len m.vals)
-  ensures len m.keys = old (len m.keys) && m.tags.[h.i] <> 0
-  ensures m.vals.[h.i] = old d && d = old (m.vals.[h.i])
-  ensures forall (j in 0 .. len m.vals). j = h.i || m.vals.[j] = old (m.vals.[j])
-  ensures forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z
-= let vs = m.vals in
-  let y = vs.[h.i] in
-  vs.[h.i] <- d;
-  d <- y
+  (if p < len m.keys && m.tags.[p] <> 0 then () else stored_none m.keys m.tags x);
+  let vs = m.vals in
+  vs.[p] <- e.val;
+  paired_at m.keys m.vals m.tags p x
 
 (* Every key of xs.[0 .. i] that the table ks0, tags0 stored, the table
    ks, tags, which stores all that one did, stores too. *)
@@ -1494,23 +1448,6 @@ let find (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : regi
   if p < len s.keys && s.tags.[p] <> 0 then (stored_by s.keys s.tags p; Some s.keys.[p])
   else (stored_none s.keys s.tags x; None)
 
-(* A handle to x's slot, or None when the set has no key the same as x.
-   It reads with `at`; nothing writes through it. *)
-let slot (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (x : k) : borrowed(s) Pia.Core.Option.option seat
-  requires valid s
-  ensures (match result with
-           | Some h -> h.i < len s.keys && s.tags.[h.i] <> 0 && same s.keys.[h.i] x && stored s.keys s.tags x
-           | None -> stored s.keys s.tags x = false)
-= let p = probe s.keys s.tags s.buckets x in
-  if p < len s.keys && s.tags.[p] <> 0 then (stored_by s.keys s.tags p; Some { i = p })
-  else (stored_none s.keys s.tags x; None)
-
-(* The key in h's slot. *)
-let at (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (h : borrowed seat) : k
-  requires valid s && h.i < len s.keys && s.tags.[h.i] <> 0
-  ensures result = s.keys.[h.i]
-= s.keys.[h.i]
-
 (* Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when
    an allocation failed. *)
 let absorb (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (s : inout mutable flat_hash_set k ka ga r) (xs : [k]) (i : usize) : bool
@@ -1561,11 +1498,9 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (gmem
    function of its own so its goals stay small. *)
 let check_map_access (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : u64
   requires valid m
-= let n = (match slot m 1 with | Some h -> (set m h 11; at m h) | None -> 0) in
+= (if contains m 1 then update m 1 { val = 11 } else ());
   let o = (match find m 1 with | Some w -> w.[0] | None -> 0) in
-  let z : mutable u64 = 12 in
-  (match slot m 1 with | Some h -> swap m h z | None -> ());
-  n / 4 + o / 4 + z / 4
+  o / 2
 
 let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : u64
   requires valid m
@@ -1575,8 +1510,7 @@ let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump
 
 let check_set_access (t : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : u32
   requires valid t
-= let i = (match slot t 6 with | Some h -> at t h | None -> 0) in
-  let j = (match find t 6 with | Some y -> y | None -> 0) in
+= let j = (match find t 6 with | Some y -> y | None -> 0) in
   let l = (match consume t 7 with | Some y -> y | None -> 0) in
   let x = (if contains t 6 then take t 6 else 0) in
-  i / 4 + j / 4 + l / 4 + x / 4
+  j / 4 + l / 4 + x / 4

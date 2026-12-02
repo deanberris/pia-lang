@@ -1,8 +1,8 @@
 (* The three ways to reach a hash map's entry (ADR 0103, section 4), from
    the interface alone: move a value out with `take`, whose key must be
    there, or `consume`; lease it with `find` and write it in place; or
-   hold a `slot` handle that `at` reads and `set` and `swap` write, which
-   keep every loan. A set lends its keys only to read.
+   write it with `update m k { val = v }`, which keeps every loan. A set
+   lends its keys only to read.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia
@@ -27,22 +27,18 @@ let moves (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc
    | Some _ -> abort ()
    | None -> y)
 
-(* A lease writes in place, and a handle reads back what set wrote. *)
+(* A lease writes in place, and update writes the value with the key
+   proved present. *)
 let writes (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : u8
   requires Pia.Mem.HashMap.valid m
 = (match Pia.Mem.HashMap.find m 7 with
    | Some w -> w.[0] <- 1
    | None -> ());
-  match Pia.Mem.HashMap.slot m 7 with
-  | Some h ->
-      (Pia.Mem.HashMap.set m h 9;
-       let x = Pia.Mem.HashMap.at m h in
-       assert x = 9;
-       let d : mutable u8 = 4 in
-       Pia.Mem.HashMap.swap m h d;
-       assert d = 9 && Pia.Mem.HashMap.at m h = 4;
-       x)
-  | None -> 0
+  if Pia.Mem.HashMap.contains m 7 then
+    (Pia.Mem.HashMap.update m 7 { val = 9 };
+     assert Pia.Mem.HashMap.paired m.keys m.vals m.tags 7 9 && Pia.Mem.HashMap.stored m.keys m.tags 7;
+     9)
+  else 0
 
 (*
 // CHECK: 0 failed, 0 skipped
