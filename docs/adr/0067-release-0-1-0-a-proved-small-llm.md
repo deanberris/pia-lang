@@ -10,10 +10,10 @@ Dean asked for 0.1.0 to ship when Pia has floats and the linalg work, shown by a
 
 Where the pieces stand today (main at `738b5ec`):
 
-- **Floats do not exist yet.** `0.5` is a spec-only `real`; a suffixed literal such as `0.5f32` is refused in `genRealConst` (`src/irgen/IRGen.cpp`), and there is no `f32` type in Sema, IRGen, the verifier or codegen. [ADR 0038](0038-float-kernels-against-real-theories.md) (Accepted) designs how float kernels are proved against real specifications, and none of its eight steps is built. [ADR 0012](0012-floating-point-reassociation.md)'s licences and milestone M11 ([#12](https://github.com/deanberris/pia-lang/issues/12)) are open.
+- **Floats do not exist yet.** `0.5` is a spec-only `real`; a suffixed literal such as `0.5f32` is refused in `genRealConst` (`src/irgen/IRGen.cpp`), and there is no `f32` type in Sema, IRGen, the verifier or codegen. [ADR 0038](0038-float-kernels-against-real-theories.md) (Accepted) designs how float kernels are proved against real specifications, and none of its eight steps is built. [ADR 0012](0012-floating-point-reassociation.md)'s licences and milestone M11 ([#12](https://github.com/pia-language/pia-lang/issues/12)) are open.
 - **Reals exist in specs.** `real` and unbounded `int` reach Z3 (ADR 0036, step 1), so spec functions over reals, which ADR 0038's error goals need, already work.
 - **linalg is designed, not linked.** [ADR 0065](0065-lowerings-written-in-pia.md) (Proposed) gives `@lower` and `@schedule`, proved lowerings for integer `linalg.generic`, and the GPU route (tile, map to blocks and threads, `convert-gpu-to-spirv`, SPIRV-Cross to MSL, a trusted Metal shim). Its 4x4 integer matmul prototype proved 51 of 51 goals in 17.5 s. piac links none of `linalg`, `tensor`, `gpu` or `spirv` yet.
-- **Nonlinear index goals** such as `i * dim + j < len w` are what a transformer's indexing is made of. [ADR 0066](https://github.com/deanberris/pia-lang/pull/421) (Accepted, in review as PR #421) turns on Z3 int-blasting for them, which proved 13 of 13 such goals in about a second each where bit-blasting timed out.
+- **Nonlinear index goals** such as `i * dim + j < len w` are what a transformer's indexing is made of. [ADR 0066](https://github.com/pia-language/pia-lang/pull/421) (Accepted, in review as PR #421) turns on Z3 int-blasting for them, which proved 13 of 13 such goals in about a second each where bit-blasting timed out.
 - **Libraries that help:** the JSON library (ADR 0045) reads a safetensors header, `Pia.Mem` allocators and `vec` (ADR 0041, 0046) hold weights and the KV cache, `Pia.Sys.Posix` reads files, and contract-driven tests (ADR 0056) run kernels against references.
 - **libm is never trusted** (stdlib rule, 2026-11-21). `exp`, `sin` and `cos` must be written and proved in Pia. `sqrt` is an IEEE 754 operation, correctly rounded by the hardware (`fsqrt` on arm64), so it is in ADR 0038's `round` encoding like `+` and needs no library.
 - **Nothing GPL** may be used, bundled or depended on, including the model, its tokenizer and any tool in the release path (Dean's standing rule).
@@ -134,7 +134,7 @@ The critical path is F1, F2, F3, F4, X2, K2, K3, M4, then E1 and E4 in parallel.
 - [ ] Every goal in `lib/Pia/Math`, `lib/Pia/Nn`, `lib/Pia/Llm` and `lib/Pia/Format` is proved, with no `--allow` flags; the report gives goals per file, wall-clock time, the costliest goals, and the split between Z3, intervals and Lean.
 - [ ] `piac --trust-report` for the demo lists exactly: the IEEE `round` encoding, the Apple GPU float model, the Metal shim's `extern` contracts, and nothing else. (The GPU lowering and schedule items come with ADR 0065's steps 5 and 7, in 0.2.0.)
 - [ ] The proof benchmark (ADR 0032) includes the float kernels, and the gate passes on CI.
-- [x] M11 ([#12](https://github.com/deanberris/pia-lang/issues/12)) is closed.
+- [x] M11 ([#12](https://github.com/pia-language/pia-lang/issues/12)) is closed.
 - [ ] ADR 0065 is Accepted and its steps 1 to 3 are merged.
 - [x] `docs/llm.pia.md` is on the site and doc-tested, and the status page and the skill pack list floats, `Pia.Math`, `Pia.Nn` and `Pia.Llm`.
 - [ ] Licences audited: no GPL in the build, the release or the fetched model; `stories15M`'s vocabulary licence stated where it is fetched.

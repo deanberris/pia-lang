@@ -26,7 +26,7 @@ import re
 import subprocess
 import sys
 
-REPO = "deanberris/pia-lang"
+REPO = "pia-language/pia-lang"
 
 # What a failure looks like in each kind of log, most specific first.
 PATTERNS = [

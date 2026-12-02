@@ -7,7 +7,15 @@
    loop marked not to be vectorised again. A conditional whose arms only
    compute becomes a select. Every buffer it writes must be proved apart
    from the others (#644). Anything else stays a loop for LLVM, such as
-   the shifted read in `diff` and the reduction in `total`.
+   the shifted read in `diff`.
+
+   Reductions are not raised either: LLVM's loop vectoriser already splits
+   each one into interleaved vector partial sums, which is all the linalg
+   path could do with it (#676). These pin that down: integer sums proved
+   not to overflow (`bytes`), wrapping sums (`total`) and maxima (`peak`)
+   become vector partial sums, a float sum under `@fp(reassoc)` (`dot`)
+   does too, and a strict float sum (`dot_strict`) keeps its order, so its
+   vector multiplies feed an in-order sum on NEON and none is reassociated.
    raise_loops_test.c runs every function against C, bit for bit, at every
    length up to 70.
 // RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
@@ -27,6 +35,13 @@ interface Kernels @abi(c) = sig
   let diff : (xs : [i32]) -> (dst : out mutable [i32]) -> unit
     requires len xs = len dst + 1
   let total : (xs : [i32]) -> i32
+  let bytes : (xs : [u8]) -> usize
+    requires len xs < 1_000_000_000
+  let peak : (xs : [i32]) -> i32
+  let dot : (xs : [f32]) -> (ys : [f32]) -> f32
+    requires len xs = len ys
+  let dot_strict : (xs : [f32]) -> (ys : [f32]) -> f32
+    requires len xs = len ys
 end
 
 (* An elementwise map with a loop-invariant scalar. *)
@@ -55,11 +70,46 @@ let diff (xs : [i32]) (dst : out mutable [i32]) : unit @overflow(wrap)
     dst.[i] <- xs.[i + 1] - xs.[i]
   done
 
-(* A reduction: not a map, left to LLVM. *)
+(* Reductions: not maps, left to LLVM, which vectorises them. *)
 let total (xs : [i32]) : i32 @overflow(wrap)
 = let s : mutable i32 = 0 in
   for i in 0 .. len xs do
     s <- s + xs.[i]
+  done;
+  s
+
+(* Proved not to overflow, so no licence is needed to reorder it. *)
+let bytes (xs : [u8]) : usize
+= let s : mutable usize = 0 in
+  for i in 0 .. len xs
+  invariant s <= 255 * i
+  do
+    let x : usize = xs.[i] in
+    s <- s + x
+  done;
+  s
+
+let peak (xs : [i32]) : i32
+= let m : mutable i32 = -2147483648 in
+  for i in 0 .. len xs do
+    m <- if xs.[i] > m then xs.[i] else m
+  done;
+  m
+
+(* Licensed to reassociate: vector partial sums. *)
+let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc)
+= let s : mutable f32 = 0.0 in
+  for i in 0 .. len xs do
+    s <- s + xs.[i] * ys.[i]
+  done;
+  s
+
+(* Strict: summed in order. The same body as `dot` without the licence,
+   which is the point, so it stays a copy. *)
+let dot_strict (xs : [f32]) (ys : [f32]) : f32 @allow(generic_candidate)
+= let s : mutable f32 = 0.0 in
+  for i in 0 .. len xs do
+    s <- s + xs.[i] * ys.[i]
   done;
   s
 
@@ -81,6 +131,20 @@ let total (xs : [i32]) : i32 @overflow(wrap)
 // NEON: wide.load
 // NEON-LABEL: define i32 @"__pia$RaiseLoops$total"(
 // NEON: wide.load
+// NEON: add <4 x i32>
+// NEON: @llvm.vector.reduce.add.v4i32
+// NEON-LABEL: define i64 @"__pia$RaiseLoops$bytes"(
+// NEON: wide.load
+// NEON: @llvm.vector.reduce.add
+// NEON-LABEL: define i32 @"__pia$RaiseLoops$peak"(
+// NEON: @llvm.smax.v4i32
+// NEON: @llvm.vector.reduce.smax.v4i32
+// NEON-LABEL: define float @"__pia$RaiseLoops$dot"(
+// NEON: fadd reassoc <4 x float>
+// NEON: @llvm.vector.reduce.fadd.v4f32
+// NEON-LABEL: define float @"__pia$RaiseLoops$dot_strict"(
+// NEON-NOT: reassoc
+// NEON: ret float
 
 // AVX-LABEL: define void @"__pia$RaiseLoops$scale"(
 // AVX-NOT: wide.load
@@ -90,6 +154,16 @@ let total (xs : [i32]) : i32 @overflow(wrap)
 // AVX-LABEL: define void @"__pia$RaiseLoops$window"(
 // AVX: mul <8 x i32>
 // AVX: @llvm.masked.store.v8i32
+// AVX-LABEL: define i32 @"__pia$RaiseLoops$total"(
+// AVX: add <8 x i32>
+// AVX: @llvm.vector.reduce.add
+// AVX-LABEL: define i32 @"__pia$RaiseLoops$peak"(
+// AVX: @llvm.smax.v8i32
+// AVX-LABEL: define float @"__pia$RaiseLoops$dot"(
+// AVX: fadd reassoc <8 x float>
+// AVX-LABEL: define float @"__pia$RaiseLoops$dot_strict"(
+// AVX-NOT: reassoc
+// AVX: ret float
 
 // SCALAR-LABEL: define void @"__pia$RaiseLoops$scale"(
 // SCALAR-NOT: x float>

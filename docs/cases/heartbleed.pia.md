@@ -8,7 +8,7 @@ known as Heartbleed. The cause was one missing comparison.
 
 This page recreates the bug in Pia, shows `piac` refusing to compile it,
 and then proves the fix. It is a literate Pia file,
-[`docs/cases/heartbleed.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/heartbleed.pia.md):
+[`docs/cases/heartbleed.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/heartbleed.pia.md):
 the `pia` blocks are the fixed program, which the test suite proves, and the
 other code blocks are the broken versions, each checked to fail exactly as
 shown.

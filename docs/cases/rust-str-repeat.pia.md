@@ -16,7 +16,7 @@ block a few lines further down, which trusted what the safe code had
 computed.
 
 This page is a literate Pia file,
-[`docs/cases/rust-str-repeat.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/rust-str-repeat.pia.md).
+[`docs/cases/rust-str-repeat.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/rust-str-repeat.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.

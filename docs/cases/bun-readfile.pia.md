@@ -18,7 +18,7 @@ the check, the same cast would have handed a garbage byte count to the
 code that reads the buffer.
 
 This page is a literate Pia file,
-[`docs/cases/bun-readfile.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/bun-readfile.pia.md).
+[`docs/cases/bun-readfile.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/bun-readfile.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.

@@ -205,7 +205,7 @@ count : mutable u16 = 20  (redefined, migrated from mutable u8)  (* 3 proved *)
 - **Tasks.** A state that a running task uses belongs to the task until it finishes. Reading it, writing it, redefining it or forgetting it waits for the task, so a task and the session never race on it. Functions that use it can still be redefined while the task runs, as above: a new body that keeps the old contract, and with it the invariant, is swapped into the task.
 - **Cells.** A cell can be a statement, such as `count <- 7`, and its result is checked against the invariant like any definition's.
 
-A state is an integer or a `bool` for now. State belongs to the REPL until modules ([M8](https://github.com/deanberris/pia-lang/issues/9)) bring module state to compiled programs, so `piac` refuses an `invariant` on a definition.
+A state is an integer or a `bool` for now. State belongs to the REPL until modules ([M8](https://github.com/pia-language/pia-lang/issues/9)) bring module state to compiled programs, so `piac` refuses an `invariant` on a definition.
 
 ## Commands
 
@@ -364,7 +364,7 @@ The transcript is not checked by the documentation tests, since they cannot run 
 
 ## The session API
 
-Every front end is a thin layer over two C++ classes in `src/repl`, so the planned Jupyter kernel ([#64](https://github.com/deanberris/pia-lang/issues/64)) will share them too:
+Every front end is a thin layer over two C++ classes in `src/repl`, so the planned Jupyter kernel ([#64](https://github.com/pia-language/pia-lang/issues/64)) will share them too:
 
 - **`pia::repl::Session`** holds the environment. `execute(cell)` runs one cell and returns a `CellResult`: its number, whether it succeeded, and its events. `render` turns that into the text `pia repl` prints and `toJson` into the JSON above. `Session::isComplete(text)` tells a front end whether a cell needs more lines.
 - **`pia::repl::Kernel`** runs a session on a worker thread. `submit(cell)` queues a cell and returns a job number; `poll(job, wait)` returns its state, and its result once it is done. Jobs run one at a time, in order.

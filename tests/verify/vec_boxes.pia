@@ -137,7 +137,7 @@ let overwrite (xs : inout [box u16]) (b : moved box u16) : unit
 // CHECK: vec_boxes.pia:81:18: proved: '+' does not overflow u16 [smt]
 // CHECK: vec_boxes.pia:73:3: proved: the postcondition holds [smt]
 // CHECK: vec_boxes.pia:87:3: failed: the precondition of 'push<u16>' holds
-// CHECK-NEXT: counterexample: lens v.buf.slot = {{-?[0-9]+}}, len v.buf.slot = {{-?[0-9]+}}, len v.buf.state = {{-?[0-9]+}}, v.len = {{-?[0-9]+}}, len b.slot = {{-?[0-9]+}}, b.state = {{-?[0-9]+}}
+// CHECK-NEXT: counterexample: lens v.buf.slot = {{-?[0-9]+}}, len v.buf.slot = {{-?[0-9]+}}, v.len = {{-?[0-9]+}}, len b.slot = {{-?[0-9]+}}, b.state = {{-?[0-9]+}}
 // CHECK: vec_boxes.pia:114:3: proved: the precondition of 'grow<u16>' holds [smt]
 // CHECK: vec_boxes.pia:115:7: proved: the precondition of 'get_at<u16>' holds [smt]
 // CHECK: vec_boxes.pia:111:3: proved: the postcondition holds [smt]

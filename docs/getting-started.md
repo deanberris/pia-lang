@@ -13,7 +13,7 @@ Pia is developed on Apple silicon Macs, and builds, proves, compiles and runs on
 ## Build
 
 ```sh
-git clone https://github.com/deanberris/pia-lang.git
+git clone https://github.com/pia-language/pia-lang.git
 cd pia-lang
 bazel build //tools/piac //tools/pia-lsp
 ```
@@ -200,6 +200,7 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --emit=obj --report=f.goals -o f.o f.pia` | the same, also writing the goal report `--verify` prints to `f.goals`; `pia_library` keeps it as `<name>.goals`, so a test can check what the build proved without proving it again |
 | `piac --emit=obj --bitcode=f.bc -o f.o f.pia` | the same, also writing the module's unoptimised LLVM bitcode, for `--link` |
 | `piac --link -o prog.o a.bc b.bc` | link a program's modules' bitcode and optimise it as one unit, so calls inline across modules ([codegen](codegen.md#stages)) |
+| `piac --emit=bc -o f.bc f.pia` | ThinLTO bitcode with its summary, for a C or C++ link with `-flto=thin` that inlines Pia functions into their C callers ([codegen](codegen.md#stages)) |
 | `piac --emit=interface -o dir f.pia` | write the module's interface artifacts to `dir` |
 | `piac --verify --iface-path=dir f.pia` | prove a program that imports interfaces found in `dir` |
 | `piac --emit=mlir f.pia` | print the program in Pia's MLIR dialects |
@@ -218,7 +219,7 @@ The exit status is 0 on success, 1 when the program has an error or a goal fails
 
 ## VS Code
 
-The VS Code extension in [`editors/vscode`](https://github.com/deanberris/pia-lang/tree/main/editors/vscode) runs `pia-lsp`, Pia's language server. It shows failed goals with their counterexamples as errors in the editor, the proofs of each expression on hover, syntax errors as you type, go to definition, an outline and completion.
+The VS Code extension in [`editors/vscode`](https://github.com/pia-language/pia-lang/tree/main/editors/vscode) runs `pia-lsp`, Pia's language server. It shows failed goals with their counterexamples as errors in the editor, the proofs of each expression on hover, syntax errors as you type, go to definition, an outline and completion.
 
 ```sh
 bazel build //tools/pia-lsp
@@ -234,7 +235,7 @@ Then point the extension at the server in VS Code's settings:
 "pia.server.path": "/path/to/pia-lang/bazel-bin/tools/pia-lsp/pia-lsp"
 ```
 
-By default it verifies when you save. Set `"pia.verify.on": "change"` to verify as you type. The [extension's README](https://github.com/deanberris/pia-lang/blob/main/editors/vscode/README.md) lists the settings and how to use `pia-lsp` from Neovim, Helix, Emacs, Zed or Sublime Text.
+By default it verifies when you save. Set `"pia.verify.on": "change"` to verify as you type. The [extension's README](https://github.com/pia-language/pia-lang/blob/main/editors/vscode/README.md) lists the settings and how to use `pia-lsp` from Neovim, Helix, Emacs, Zed or Sublime Text.
 
 ## Next
 

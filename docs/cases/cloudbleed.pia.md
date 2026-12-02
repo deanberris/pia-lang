@@ -15,7 +15,7 @@ checked using the equality operator and a pointer was able to step past
 the end of the buffer."
 
 This page is a literate Pia file,
-[`docs/cases/cloudbleed.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/cloudbleed.pia.md).
+[`docs/cases/cloudbleed.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/cloudbleed.pia.md).
 The `pia` blocks are the fixed scanner, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
