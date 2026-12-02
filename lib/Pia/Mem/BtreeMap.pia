@@ -23,6 +23,7 @@ import Pia.Mem.Btree.Btrees
 import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
 import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeRebalance.Rebalances
 import Pia.Mem.BtreeErase.Erases
 
 interface BtreeMaps = sig
@@ -1419,10 +1420,17 @@ let erase (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : typ
   ensures result = holds (old m) x
   ensures forall (z : k). holds m z ==> holds (old m) z
   ensures forall (z : k). holds (old m) z && Pia.Mem.Map.equiv x z = false ==> holds m z
-= let keys = m.keys in
+= let seps = m.seps in
+  let kids = m.kids in
+  let deg = m.deg in
+  let keys = m.keys in
   let cnt = m.cnt in
+  let llo = m.llo in
+  let lhi = m.lhi in
+  let lhop = m.lhop in
+  let llive = m.llive in
   let vals = m.vals in
-  let gone = Pia.Mem.BtreeErase.pool_del m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive vals m.st x in
+  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar llo m.llop lhi lhop llive vals m.st x in
   (if gone && m.len > 0 then m.len <- m.len - 1 else ());
   gone
 
@@ -1433,9 +1441,16 @@ let erase (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : ty
   ensures result = holds (old m) x
   ensures forall (z : k). holds m z ==> holds (old m) z
   ensures forall (z : k). holds (old m) z && Pia.Mem.Map.equiv x z = false ==> holds m z
-= let keys = m.keys in
+= let seps = m.seps in
+  let kids = m.kids in
+  let deg = m.deg in
+  let keys = m.keys in
   let cnt = m.cnt in
+  let llo = m.llo in
+  let lhi = m.lhi in
+  let lhop = m.lhop in
+  let llive = m.llive in
   let vals = m.vals in
-  let gone = Pia.Mem.BtreeErase.pool_del m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive vals m.st x in
+  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar llo m.llop lhi lhop llive vals m.st x in
   (if gone && m.len > 0 then m.len <- m.len - 1 else ());
   gone

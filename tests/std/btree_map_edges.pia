@@ -11,6 +11,7 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInsert.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRebalance.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeErase.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
 // RUN: piac --verify --iface-path=%t %s | FileCheck %s
@@ -23,6 +24,7 @@ import Pia.Mem.Btree.Btrees
 import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
 import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeRebalance.Rebalances
 import Pia.Mem.BtreeErase.Erases
 import Pia.Mem.BtreeMap.BtreeMaps
 
