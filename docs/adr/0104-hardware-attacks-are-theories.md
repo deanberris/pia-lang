@@ -57,7 +57,7 @@ The verifier classifies each in-bounds fact as **stable**, true on every specula
 
 Where the goal fails, piac protects the flow at the cheapest cut, as Blade does: it masks the index or the loaded value with the target's unpredicted select (`csel` and `CSDB` on arm64, `cmov` on x86_64), and uses a fence only where no mask fits. Each protection is a `@lower` of a Pia identity function, so the program means the same with and without it, and the lowering is proved against the target's statement that the select is not predicted. Which `requires` a caller meets stably is computed at each call and published in the interface, as purity is (ADR 0069).
 
-This applies to every function by default (Dean, 2026-12-02, question 1). A module may give it up with an explicit attribute that names the attack it accepts, listed in the trust report.
+This is opt-in, for sensitive workloads (Dean, 2026-12-02, revising his answer to question 1 after seeing the cost). A program asks for it in one of two ways. `@harden(spectre)` on a function or a module protects that code and everything it calls, and is recorded in the certificate, so an importer can require it. `piac --harden=spectre` protects the whole build. Code that touches a `secret` (section 2) is always protected, because it is sensitive by definition. Everything else is compiled as today, and `piac --trust-report` says which functions were built without the protection. This is a deliberate exception to [ADR 0004](0004-strongest-guarantee-by-default.md). The guarantee is fully available, but it isn't the default, because its cost falls on every program while the attack matters only where an attacker shares the process or the machine with secrets.
 
 ### 5. Indirect branches are devirtualised by proof, and the rest are lowered by the target's model
 
@@ -81,7 +81,7 @@ Placement comes later, on Linux only (Dean, 2026-12-02, question 3). A battery m
 2. The timing, speculation, prefetcher and predictor batteries, the target models' measured data-independent sets, DIT on arm64, and lowering lemmas for every derived secret operation.
 3. The post-optimisation object check for secrets, erasure and register clearing.
 4. Self-composition goals for noninterference beyond the types.
-5. `Pia.Speculation`: stable and control-derived facts in the verifier, transient sources and transmitters, cut placement, the protecting lowerings, and stability in interfaces. The proof benchmark and the codegen benchmarks measure its cost before it becomes the default.
+5. `Pia.Speculation`: stable and control-derived facts in the verifier, transient sources and transmitters, cut placement, the protecting lowerings, and stability in interfaces. `@harden(spectre)` and `--harden=spectre`. The proof benchmark and the codegen benchmarks measure its cost with the protection on.
 6. Indirect branches: devirtualisation by proof, landing pads, retpolines and return thunks by model, and the straight-line speculation barrier check.
 7. Environment facts with their `@init` checks, and hardware advisories.
 8. `Pia.Fault` and integrity proofs for checksummed and duplicated structures.
@@ -91,7 +91,7 @@ Each step is its own pull request and updates the public docs and the skill pack
 
 ## Answers (Dean)
 
-1. **Spectre v1 protection:** all code by default, with the minimal cut of section 4 (2026-12-02). Opting out is an explicit attribute naming the attack, listed in the trust report.
+1. **Spectre v1 protection:** opt-in for sensitive workloads, through `@harden(spectre)` or `--harden=spectre`, and always on for code that touches a secret (2026-12-02). Dean first chose all code by default, and revised it after the cost measurements below, which showed up to 22% on the benchmarks when every load is hardened.
 2. **Sources of hardware facts:** measured facts only (2026-12-02). Vendor lists nominate candidates; batteries decide (section 1).
 3. **Rowhammer:** the fault model and integrity proofs first; the guard-row allocator later, on Linux only, after the freeing allocators land (2026-12-02).
 
@@ -122,6 +122,6 @@ Build time: clang's code generation took the same time with and without speculat
 - A proof that code is constant time covers the instructions the CPU runs and the paths it speculates, and a proof about a checksummed structure covers a machine that flips bits. What the proofs trust is the model of each machine, and every fact in it is named with its source in the trust report.
 - No new keywords and no new builtins: `secret`, `select`, `reveal` and the protections are Pia functions and types with `@lower`.
 - The post-optimisation check grows from atomics to secrets, erasure, register clearing and barriers, and needs a machine-code reader built on LLVM's MC layer.
-- Default speculation protection costs run time where the cut is not empty. The cost is measured on every pull request (ADR 0099) and appears in the codegen benchmarks beside the build times.
+- Speculation protection costs run time where it is asked for and the cut is not empty. Code that does not ask for it pays nothing. The cost is measured on every pull request (ADR 0099) and appears in the codegen benchmarks beside the build times.
 - Hardware advisories make certificates age with the hardware, which is the honest outcome when a published mitigation is broken.
 - Placement against Rowhammer is Linux-only, and detection (ANVIL) is out of scope.

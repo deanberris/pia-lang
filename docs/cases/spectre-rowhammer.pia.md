@@ -116,7 +116,7 @@ let read_masked (array1 : [u8; 256]) (x : u32) : u8
 = array1.[x & 255]
 ```
 
-ADR 0104 makes this automatic. The verifier already knows why every index
+ADR 0104 makes this automatic for code that asks for it. The verifier already knows why every index
 is in bounds, so it can tell a fact from a type or a mask, which holds on
 every speculated path, from a fact that holds only because a branch went
 one way. It then masks just the loads that depend on the second kind and
@@ -282,7 +282,7 @@ $ piac --verify spectre-rowhammer.pia.md
 
 | Part | Today | ADR 0104 |
 | --- | --- | --- |
-| Spectre v1 | A hand-written `Speculation` theory checks a gadget; masked reads prove | The verifier tells stable facts from control-derived ones and masks only loads that need it, in all code by default |
+| Spectre v1 | A hand-written `Speculation` theory checks a gadget; masked reads prove | The verifier tells stable facts from control-derived ones and masks only loads that need it, where a program asks with `@harden(spectre)` and in code that handles secrets |
 | Spectre v2 and straight-line speculation | Nothing | Indirect calls devirtualised by proof; retpolines, BTI or IBT and barriers by target, checked in the object |
 | Timing leaks | Secrets as a distinct type with no operators, and branchless code with exact contracts | `secret t` with `reveal`, operations measured data-independent per core, DIT on arm64, the object checked after optimisation |
 | Meltdown, L1TF, MDS | Nothing | Environment facts checked at start-up, secrets erased on drop and the erasure checked |
