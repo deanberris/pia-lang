@@ -95,7 +95,7 @@ The map's postconditions keep what the handle refers to proved across `set`: the
 
 - read: `m.[k]` reads the value, as `at m h` does;
 - write: `m.[k] <- v` writes it in place, as `set` does, so it is `@keeps m`;
-- bind: `let r = m.[k] in` lends `r : borrowed(m) mutable v`, a lease with no `option`, since the key is proved present. While `r` is live, everything that moves entries is rejected, as for `find`.
+- bind: `let r = m.[k] in` lends `r : borrowed(m) mutable [v]`, the one-slot view `find` gives, with no `option`, since the key is proved present. While `r` is live, everything that moves entries is rejected, as for `find`.
 
 Today `.[ ]` is built into the syntax for slices, not an operator a library defines (ADR 0008 covers infix operators only). This needs `.[ ]` on any other type to expand to a library function, `index m k`, whose contract gives the goal and whose result is the lent place. That is its own step, after the named operations.
 
@@ -106,7 +106,7 @@ Today `.[ ]` is built into the syntax for slices, not an operator a library defi
 | `slot m x` | no | lends `option (borrowed(m) slot)` |
 | `at m h`, `set m h v`, `swap m h d` | no | `set` and `swap` are `@keeps m` |
 | `update m x v` (a present key's value) | no | `@keeps m` |
-| `m.[x]`, `m.[x] <- v`, `let r = m.[x]` (requires the key) | no | the write is `@keeps m`; the binding lends `borrowed(m) mutable v` |
+| `m.[x]`, `m.[x] <- v`, `let r = m.[x]` (requires the key) | no | the write is `@keeps m`; the binding lends `borrowed(m) mutable [v]` |
 | `insert m x v` | may grow, so may move every entry | plain `inout` |
 | `erase m x` | shifts the entries after the hole | plain `inout` |
 | `reserve m n` | may grow | plain `inout` |
