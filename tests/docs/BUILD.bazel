@@ -58,6 +58,7 @@ CASES = [
     "//docs:cases/bun-readfile.pia.md",
     "//docs:cases/zlib-gzip-extra.pia.md",
     "//docs:cases/giflib-background.pia.md",
+    "//docs:cases/spectre-rowhammer.pia.md",
 ]
 
 py_test(
