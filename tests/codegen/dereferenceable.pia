@@ -1,0 +1,52 @@
+(* What a C caller passes is as long as the type fixes, or as a `requires`
+   asks for at least (#679), so each C entry point's data pointer is
+   `dereferenceable` for that many bytes, which also says it is not null.
+   LLVM may then load from it before knowing it needs the value: `clip`'s
+   loop loads `ys` whether or not the element is used, so it vectorises
+   with plain loads, where it needed masked ones. A buffer whose length
+   nothing bounds, such as `any`'s, may be empty, and C may pass NULL for
+   it, so it gets nothing.
+// RUN: piac --emit=llvm -O0 --no-lint %s 2>/dev/null | FileCheck %s
+// RUN: piac --emit=llvm -O3 --no-lint --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s 2>/dev/null | FileCheck %s --check-prefix=O3
+// RUN: piac --emit=core --no-lint %s 2>/dev/null | FileCheck %s --check-prefix=LIST
+*)
+
+module Deref : Kernels
+
+interface Kernels @abi(c) = sig
+  let first : (xs : [i32]) -> i32
+    requires len xs >= 4
+  let third : (xs : [i32]) -> i32
+    requires 2 < len xs
+  let row : (xs : [u16; 8]) -> u16
+  let any : (xs : [u8]) -> bool
+  let clip : (xs : [i32]) -> (ys : [i32]) -> (dst : out mutable [i32]) -> unit
+    requires len xs >= 256 && len ys >= 256 && len dst >= 256
+end
+
+let first (xs : [i32]) : i32 = xs.[0]
+let third (xs : [i32]) : i32 = xs.[2]
+let row (xs : [u16; 8]) : u16 = xs.[7]
+let any (xs : [u8]) : bool = len xs > 0
+
+let clip (xs : [i32]) (ys : [i32]) (dst : out mutable [i32]) : unit =
+  for i in 0 .. 256
+    invariant len xs >= 256 && len ys >= 256 && len dst >= 256
+  do dst.[i] <- if xs.[i] > 0 then ys.[i] else 0 done
+
+(* CHECK-DAG: define i32 @first(ptr dereferenceable(16) %0, i64 %1)
+   CHECK-DAG: define i32 @third(ptr dereferenceable(12) %0, i64 %1)
+   CHECK-DAG: define zeroext i16 @row(ptr dereferenceable(16) %0)
+   CHECK-DAG: define zeroext i1 @any(ptr %0, i64 %1)
+   CHECK-DAG: define void @clip(ptr dereferenceable(1024) %0, i64 %1, ptr dereferenceable(1024) %2, i64 %3, ptr dereferenceable(1024) %4, i64 %5)
+
+   O3-LABEL: define void @clip(
+   O3-NOT: llvm.masked.load
+   O3: load <8 x i32>
+   O3: ret void
+
+   LIST: pia.resolved_facts = [
+   LIST-SAME: {arg = 0 : i64, class = "proved", function = "first", goals = [], kept = true, kind = "dereferenceable", loc = #loc{{[0-9]*}}, name = "xs"}
+   LIST-SAME: {arg = 0 : i64, class = "proved", function = "clip", goals = ["Deref.Kernels.clip.contract/0"], kept = true, kind = "dereferenceable", loc = #loc{{[0-9]*}}, name = "xs"}
+   LIST-SAME: {arg = 1 : i64, class = "proved", function = "clip", goals = ["Deref.Kernels.clip.contract/0"], kept = true, kind = "dereferenceable", loc = #loc{{[0-9]*}}, name = "ys"}
+*)
