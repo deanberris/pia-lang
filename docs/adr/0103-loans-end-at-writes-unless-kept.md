@@ -97,7 +97,7 @@ The map's postconditions keep what the handle refers to proved across `set`: the
 - write: `m.[k] <- v` writes it in place, as `set` does, so it is `@keeps m`;
 - bind: `let r = m.[k] in` lends `r : borrowed(m) ref v`, with no `option`, since the key is proved present. While `r` is live, everything that moves entries is rejected, as for `find`. Dean (2026-12-02) does not want `r.[0]`: `r` is a proxy for the value. `r <- x` writes through it, by calling `assign` (the `Assign` concept above), and `r` where a value is wanted reads through it. `ref v` is a library type over the one-slot view, so it needs no new storage, but reading through it where a `v` is expected is a compiler change, made with step 4. The loan ends at `r`'s last use (ADR 0042), as every loan does. To end it where the reader can see, `drop r` (Dean, 2026-12-02): `ref` defines `drop (r : moved ref v) : unit`, which does nothing, so the call moves `r`, any later use of `r` is the moved-value error, and the map may be written again from that line. No keyword is added. A guarded handle on a concurrent map would release its lock there too.
 
-Today `.[ ]` is built into the syntax for slices, not an operator a library defines (ADR 0008 covers infix operators only). This needs `.[ ]` on any other type to expand to a library function, `index m k`, whose contract gives the goal and whose result is the lent place. That is its own step, after the named operations.
+Today `.[ ]` is built into the syntax for slices, not an operator a library defines (ADR 0008 covers infix operators only). So `.[ ]` becomes a prelude metaprogram, as `+` is (Dean, 2026-12-02): `a.[b]` expands to `get a b`. For a hash map, `get (m : borrowed mutable hash_map k v r) (x : k) : borrowed(m) ref v` requires `has m x`, and every form above follows from it: `m.[k] <- v` is `get m k <- v`, which is `assign` on the proxy, and a read is the proxy read through. The slice's own `get` keeps today's bounds goal and code, so `xs.[i]` means what it does now. That is its own step, after the named operations.
 
 | Operation | Moves entries? | Signature |
 | --- | --- | --- |
@@ -122,7 +122,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
 3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; `slot` with `at`, `set` and `swap`; and `update`. The table above goes in docs/library.md.
-4. `.[ ]` on a library type expands to its `index` function, and `Pia.Mem.HashMap` defines one (section 4, "Index it").
+4. `.[ ]` becomes a prelude metaprogram that expands to `get`, the slice's `get` keeps today's meaning, and `Pia.Mem.HashMap` defines one (section 4, "Index it").
 
 ## Consequences
 
