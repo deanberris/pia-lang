@@ -48,11 +48,10 @@ pia_library(
     target_compatible_with = PIA_TARGETS,
     deps = [
         ":sample",
-        "//lib/Pia/Float:attention",
         "//lib/Pia/Float:error",
         "//lib/Pia/Float:matvec",
         "//lib/Pia/Float:matvec_gpu",
-        "//lib/Pia/Float:nn",
+        "//lib/Pia/Linalg:float",
         "//lib/Pia/Format:safetensors",
         "//lib/Pia/Text/Json:read",
         "//lib/Pia/Text/Json:spec",

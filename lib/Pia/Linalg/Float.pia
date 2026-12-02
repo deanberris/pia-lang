@@ -1,0 +1,170 @@
+(* Pia.Linalg.Float: the f32 ops a transformer layer is built from, over
+   flat row-major buffers, each with every output proved finite and
+   bounded (ADR 0090; ADR 0067 for the kernels; issue #672).
+
+   The ops speak one vocabulary, `bounded xs b`: every element of xs is
+   finite and within b of 0. It is opaque, so a caller's goals see one
+   fact per buffer, and `with Pia.Linalg.Float.bounded` reveals it.
+   - weaken, slice: a bound holds for a larger b, and for a slice.
+   - matvec y w x bw bx: y = w x, each output within Pia.Float.Error.dot's
+     bound of its exact dot product (Pia.Float.Matvec.row_ok).
+   - rmsnorm y x w bx bw: y = x / rms(x) * w (Pia.Float.Nn).
+   - softmax y e x: y = softmax x, each in [0, 1] (Pia.Float.Nn).
+   - accumulate x y b: x = x + y, element by element (a residual add).
+   - swiglu h g b: h = silu(h) * g, element by element.
+   - rope q k tab pos hs bq bk: rotates each head of q and k by pos,
+     with each angle's cosine and sine computed once into tab when it
+     holds hs values (Pia.Float.Attention).
+   - store_column cache v pos n b: v becomes column pos of the
+     coordinate-major cache of n columns, element i at i * n + pos.
+   - attention dst scores probs e q kc vc pos n nh nkv hs bq bk bv:
+     grouped-query attention of q over the caches' first pos + 1 columns.
+
+   The kernels are proved where they live, in Pia.Float; this module
+   states each op's contract over `bounded`, so a model is written against
+   one interface and its goals stay one fact per buffer. *)
+module Pia.Linalg.Float : Float
+
+import Pia.Float.Error.Error
+import Pia.Float.Matvec.Matvec
+import Pia.Float.Nn.Nn
+import Pia.Float.Attention.Attention
+
+interface Float = sig
+  let spec bounded : (xs : [f32]) -> (b : real) -> bool
+  let lemma weaken : (xs : [f32]) -> (b1 : real) -> (b2 : real) -> unit
+    requires bounded xs b1 && b1 <= b2
+    ensures bounded xs b2
+  let lemma slice : (xs : [f32]) -> (lo : usize) -> (hi : usize) -> (b : real) -> unit
+    requires lo <= hi && hi <= len xs && bounded xs b
+    ensures bounded (xs.[lo .. hi]) b
+
+  let matvec : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> (bw : real) -> (bx : real) -> unit
+    requires len x <= 65536 && bw >= 0.0 && bx >= 0.0
+    requires len y * len x = len w
+    requires real (len x) * (bw * bx) <= 1.0e30
+    requires bounded w bw && bounded x bx
+    ensures forall (r in 0..len y). Pia.Float.Matvec.row_ok w x y.[r] r
+
+  let rmsnorm : (y : borrowed inout mutable [f32]) -> (x : [f32]) -> (w : [f32]) -> (bx : real) -> (bw : real) -> unit
+    requires len y = len x && len w = len x && 0 < len x && len x <= 65536
+    requires bx >= 0.0 && bw >= 0.0 && bx <= 1.0e12 && bw <= 1.0e12
+    requires bounded x bx && bounded w bw
+    ensures bounded y (335.0 * bx * bw + 1.0)
+
+  let softmax : (y : borrowed inout mutable [f32]) -> (e : borrowed inout mutable [f32]) -> (x : [f32]) -> unit
+    requires len y = len x && len e = len x && 0 < len x && len x <= 65536
+    requires bounded x 1.0e30
+    ensures bounded y 1.0
+    ensures forall (i in 0..len y). 0.0 <= to_real y.[i]
+
+  let accumulate : (x : borrowed inout mutable [f32]) -> (y : [f32]) -> (b : real) -> unit
+    requires len x = len y && 0.0 <= b && b <= 1.0e30
+    requires bounded x b && bounded y b
+    ensures bounded x (2.01 * b + 1.0)
+
+  let swiglu : (h : borrowed inout mutable [f32]) -> (g : [f32]) -> (b : real) -> unit
+    requires len h = len g && 0.0 <= b && b <= 1.0e15
+    requires bounded h b && bounded g b
+    ensures bounded h (2.0 * (b * b) + 1.0)
+
+  let rope : (q : borrowed inout mutable [f32]) -> (k : borrowed inout mutable [f32]) -> (tab : borrowed inout mutable [f32]) -> (pos : usize) -> (hs : usize) -> (bq : real) -> (bk : real) -> unit
+    requires 2 <= hs && hs <= 65536 && hs % 2 = 0
+    requires 0 < len q && len q <= 65536 && len q % hs = 0
+    requires 0 < len k && len k <= 65536 && len k % hs = 0
+    requires pos < 65536 && 0.0 <= bq && bq <= 1.0e20 && 0.0 <= bk && bk <= 1.0e20
+    requires bounded q bq && bounded k bk
+    ensures bounded q (2.01 * bq + 1.0) && bounded k (2.01 * bk + 1.0)
+
+  let store_column : (cache : borrowed inout mutable [f32]) -> (v : [f32]) -> (pos : usize) -> (n : usize) -> (b : real) -> unit
+    requires 0 < len v && len v <= 65536 && pos < n && n <= 65536
+    requires n * len v = len cache && 0.0 <= b && b <= 1.0e20
+    requires bounded cache b && bounded v b
+    ensures bounded cache b
+
+  let attention : (dst : borrowed inout mutable [f32]) -> (scores : borrowed inout mutable [f32]) -> (probs : borrowed inout mutable [f32]) -> (e : borrowed inout mutable [f32]) -> (q : [f32]) -> (kc : [f32]) -> (vc : [f32]) -> (pos : usize) -> (n : usize) -> (nh : usize) -> (nkv : usize) -> (hs : usize) -> (bq : real) -> (bk : real) -> (bv : real) -> unit
+    requires 0 < nkv && nkv <= nh && nh % nkv = 0
+    requires 2 <= hs && hs <= 65536
+    requires nh * hs = len q && len dst = len q && len q <= 65536
+    requires pos < n && n <= 65536
+    requires len scores >= pos + 1 && len probs >= pos + 1 && len e >= pos + 1
+    requires n * (nkv * hs) = len kc && len vc = len kc
+    requires 0.0 <= bq && 0.0 <= bk && 0.0 <= bv && bv <= 1.0e12
+    requires real hs * (bq * bk) <= 1.0e28
+    requires bounded q bq && bounded kc bk && bounded vc bv
+    ensures bounded dst (1.1 * bv + 1.0)
+end
+
+let spec bounded (xs : [f32]) (b : real) : bool @opaque
+= forall (i in 0..len xs). finite xs.[i] && Pia.Float.Error.near (to_real xs.[i]) 0.0 b
+
+let lemma weaken (xs : [f32]) (b1 : real) (b2 : real) : unit
+  with bounded
+= ()
+
+let lemma slice (xs : [f32]) (lo : usize) (hi : usize) (b : real) : unit
+  with bounded
+= ()
+
+let matvec (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) (bw : real) (bx : real) : unit
+  with bounded
+= Pia.Float.Matvec.matvec y w x bw bx
+
+let rmsnorm (y : borrowed inout mutable [f32]) (x : [f32]) (w : [f32]) (bx : real) (bw : real) : unit
+  with bounded
+= Pia.Float.Nn.rmsnorm y x w bx bw
+
+let softmax (y : borrowed inout mutable [f32]) (e : borrowed inout mutable [f32]) (x : [f32]) : unit
+  with bounded
+= Pia.Float.Nn.softmax y e x
+
+(* One element of accumulate: the sum's rounding keeps it within 2.01 b + 1. *)
+let add_pair (a : f32) (c : f32) (b : real) : f32
+  requires 0.0 <= b && b <= 1.0e30
+  requires finite a && Pia.Float.Error.near (to_real a) 0.0 b
+  requires finite c && Pia.Float.Error.near (to_real c) 0.0 b
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 (2.01 * b + 1.0)
+= a + c
+
+let accumulate (x : borrowed inout mutable [f32]) (y : [f32]) (b : real) : unit
+  with bounded
+= for i in 0..len x
+    invariant forall (j in 0..i). finite x.[j] && Pia.Float.Error.near (to_real x.[j]) 0.0 (2.01 * b + 1.0)
+    invariant forall (j in i..len x). finite x.[j] && Pia.Float.Error.near (to_real x.[j]) 0.0 b
+  do
+    x.[i] <- add_pair x.[i] y.[i] b
+  done
+
+(* One element of swiglu: silu keeps |s| within |a| (1 + eps) + tiny, and
+   the product's rounding stays inside b^2 + 1 for b <= 1e15. *)
+let swiglu_pair (a : f32) (c : f32) (b : real) : f32 @allow(nonlinear_contract)
+  requires 0.0 <= b && b <= 1.0e15
+  requires finite a && Pia.Float.Error.near (to_real a) 0.0 b
+  requires finite c && Pia.Float.Error.near (to_real c) 0.0 b
+  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 (2.0 * (b * b) + 1.0)
+= let s = Pia.Float.Nn.silu a in
+  s * c
+
+let swiglu (h : borrowed inout mutable [f32]) (g : [f32]) (b : real) : unit
+  with bounded
+= for i in 0..len h
+    invariant forall (j in 0..i). finite h.[j] && Pia.Float.Error.near (to_real h.[j]) 0.0 (2.0 * (b * b) + 1.0)
+    invariant forall (j in i..len h). finite h.[j] && Pia.Float.Error.near (to_real h.[j]) 0.0 b
+  do
+    h.[i] <- swiglu_pair h.[i] g.[i] b
+  done
+
+let rope (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (tab : borrowed inout mutable [f32]) (pos : usize) (hs : usize) (bq : real) (bk : real) : unit
+  with bounded
+= if hs <= len tab && len tab <= 65536 then
+    Pia.Float.Attention.rope_t q k tab pos hs bq bk
+  else
+    Pia.Float.Attention.rope q k pos hs bq bk
+
+let store_column (cache : borrowed inout mutable [f32]) (v : [f32]) (pos : usize) (n : usize) (b : real) : unit
+  with bounded
+= Pia.Float.Attention.kv_store_t cache v pos n b
+
+let attention (dst : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (e : borrowed inout mutable [f32]) (q : [f32]) (kc : [f32]) (vc : [f32]) (pos : usize) (n : usize) (nh : usize) (nkv : usize) (hs : usize) (bq : real) (bk : real) (bv : real) : unit
+  with bounded
+= Pia.Float.Attention.gqa_attention dst scores probs e q kc vc pos n nh nkv hs bq bk bv

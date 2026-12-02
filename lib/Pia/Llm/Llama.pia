@@ -3,9 +3,11 @@
    library kernels:
    - Pia.Format.Safetensors + Pia.Text.Json.Read for checkpoint loading
      and load-time shape/dtype/finiteness/magnitude validation;
-   - Pia.Float.Nn (rmsnorm, silu, softmax);
-   - Pia.Float.Matvec (Q/K/V/O, SwiGLU FFN w1/w2/w3, and classifier);
-   - Pia.Float.Attention (RoPE, KV cache store, and GQA attention);
+   - Pia.Linalg.Float for the forward pass's ops: matvec (Q/K/V/O, the
+     SwiGLU FFN's w1/w2/w3, and the classifier), rmsnorm, swiglu, the
+     residual adds (accumulate), RoPE, the KV cache stores (store_column)
+     and grouped-query attention, each proved over Pia.Float's kernels;
+   - Pia.Float.MatvecGpu for the products on the GPU;
    - Pia.Llm.Sample (greedy argmax, temperature, multinomial, top-p).
 
    What is proved (0 failed, 0 skipped, 0 trusted items):
@@ -22,8 +24,7 @@ module Pia.Llm.Llama : Llama
 import Pia.Float.Error.Error
 import Pia.Float.Matvec.Matvec
 import Pia.Float.MatvecGpu.MatvecGpu
-import Pia.Float.Nn.Nn
-import Pia.Float.Attention.Attention
+import Pia.Linalg.Float.Float
 import Pia.Format.Safetensors.Safetensors as ST
 import Pia.Text.Json.Spec.Grammar as Spec
 import Pia.Text.Json.Read.Reader as J
@@ -204,6 +205,9 @@ let spec valid_config (c : config) : bool @opaque
     && (c.dim / c.n_heads) % 2 = 0
   else false
 
+(* Pia.Linalg.Float.bounded, stated again here so that an importer of
+   this interface needs no other: a function that reveals both sees the
+   same formula, so facts pass between the two names. *)
 let spec bounded_vec (xs : [f32]) (b : real) : bool @opaque
 = forall (i in 0..len xs). finite xs.[i] && Pia.Float.Error.near (to_real xs.[i]) 0.0 b
 
@@ -820,42 +824,7 @@ let emb_offset (token : usize) (vocab_size : int{1..65536}) (dim : int{1..65536}
   ensures result <= table_len && dim <= table_len - result && result + dim <= table_len
 = token * dim
 
-let add_pair (a : f32) (b : f32) : f32
-  requires finite a && Pia.Float.Error.near (to_real a) 0.0 1.0e12
-  requires finite b && Pia.Float.Error.near (to_real b) 0.0 1.0e12
-  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 3.0e12
-= a + b
-
-let residual_add (x : borrowed inout mutable [f32]) (y : [f32]) : unit
-  requires len x = len y && bounded_vec x 1.0e12 && bounded_vec y 1.0e12
-  ensures bounded_vec x 3.0e12
-  with bounded_vec
-= for i in 0..len x
-    invariant forall (j in 0..i). finite x.[j] && Pia.Float.Error.near (to_real x.[j]) 0.0 3.0e12
-    invariant forall (j in i..len x). finite x.[j] && Pia.Float.Error.near (to_real x.[j]) 0.0 1.0e12
-  do
-    x.[i] <- add_pair x.[i] y.[i]
-  done
-
-let swiglu_elem (a : f32) (b : f32) : f32
-  requires finite a && Pia.Float.Error.near (to_real a) 0.0 1.0e11
-  requires finite b && Pia.Float.Error.near (to_real b) 0.0 1.0e11
-  ensures finite result && Pia.Float.Error.near (to_real result) 0.0 2.0e22
-= let s = Pia.Float.Nn.silu a in
-  s * b
-
-let swiglu_mul (hb : borrowed inout mutable [f32]) (hb2 : [f32]) : unit
-  requires len hb = len hb2 && bounded_vec hb 1.0e11 && bounded_vec hb2 1.0e11
-  ensures bounded_vec hb 2.0e22
-  with bounded_vec
-= for i in 0..len hb
-    invariant forall (j in 0..i). finite hb.[j] && Pia.Float.Error.near (to_real hb.[j]) 0.0 2.0e22
-    invariant forall (j in i..len hb). finite hb.[j] && Pia.Float.Error.near (to_real hb.[j]) 0.0 1.0e11
-  do
-    hb.[i] <- swiglu_elem hb.[i] hb2.[i]
-  done
-
-(* Calls Pia.Float.Matvec.matvec, or with `gpu` Pia.Float.MatvecGpu's on
+(* Calls Pia.Linalg.Float.matvec, or with `gpu` Pia.Float.MatvecGpu's on
    the GPU, and verifies the output bound without altering any element.
    An explicit placement never falls back to the CPU (ADR 0068, section
    5): a GPU that cannot run the product is the error GpuFailed. *)
@@ -866,13 +835,13 @@ let matvec_checked (gpu : bool) (y : borrowed inout mutable [f32]) (w : [f32]) (
   ensures (match result with
     | Ok -> bounded_vec y by
     | Err _ -> true)
-  with bounded_vec
+  with bounded_vec, Pia.Linalg.Float.bounded
 = if gpu then
     (match Pia.Float.MatvecGpu.matvec y w x 100.0 bx with
      | Ok -> if check_bound y lim by then Ok () else Err ActivationOverflow
      | Err _ -> Err GpuFailed)
   else (
-    Pia.Float.Matvec.matvec y w x 100.0 bx;
+    Pia.Linalg.Float.matvec y w x 100.0 bx;
     if check_bound y lim by then Ok () else Err ActivationOverflow)
 
 (* Two products of one shape against the same x. On the GPU they are
@@ -913,7 +882,7 @@ let matvec3_checked (gpu : bool) (y1 : borrowed inout mutable [f32]) (y2 : borro
     matvec_checked gpu y1 w1 x bx lim by ?;
     matvec2_checked gpu y2 y3 w2 w3 x bx lim by)
 
-(* Calls Pia.Float.Nn.rmsnorm and verifies the output bound without
+(* Calls Pia.Linalg.Float.rmsnorm and verifies the output bound without
    altering any element. *)
 let rmsnorm_checked (y : borrowed inout mutable [f32]) (x : [f32]) (w : [f32]) : result unit llama_error
   requires len y = len x && len w = len x && 0 < len x && len x <= 65536
@@ -921,45 +890,9 @@ let rmsnorm_checked (y : borrowed inout mutable [f32]) (x : [f32]) (w : [f32]) :
   ensures (match result with
     | Ok -> bounded_vec y 1.0e5
     | Err _ -> true)
-  with bounded_vec
-= Pia.Float.Nn.rmsnorm y x w 1.0e11 100.0;
+  with bounded_vec, Pia.Linalg.Float.bounded
+= Pia.Linalg.Float.rmsnorm y x w 1.0e11 100.0;
   if check_bound y 1.0e5 1.0e5 then Ok () else Err ActivationOverflow
-
-(* Thin wrappers over Pia.Float.Attention that accept and return bounded_vec. *)
-(* `scratch` is any buffer free until attention; the layer passes exp_buf.
-   When it holds head_size values, each angle's cosine and sine are
-   computed once, into it, for every head of q and k. *)
-let rope_b (q : borrowed inout mutable [f32]) (k : borrowed inout mutable [f32]) (scratch : borrowed inout mutable [f32]) (pos : int{0..65535}) (head_size : int{2..65536}) : unit
-  requires is_even head_size
-  requires 0 < len q && len q <= 65536 && len q % head_size = 0
-  requires 0 < len k && len k <= 65536 && len k % head_size = 0
-  requires bounded_vec q 1.0e11 && bounded_vec k 1.0e11
-  ensures bounded_vec q 2.1e11 && bounded_vec k 2.1e11
-  with bounded_vec
-= if head_size <= len scratch && len scratch <= 65536 then
-    Pia.Float.Attention.rope_t q k scratch pos head_size 1.0e11 1.0e11
-  else
-    Pia.Float.Attention.rope q k pos head_size 1.0e11 1.0e11
-
-(* Both caches are coordinate-major (Pia.Float.Attention.kv_store_t),
-   so each coordinate's weighted sum over time reads contiguous memory. *)
-let kv_store_tb (cache : borrowed inout mutable [f32]) (vec : [f32]) (pos : usize) (seq_len : int{1..65536}) (b : real) : unit
-  requires 0 < len vec && len vec <= 65536 && pos < seq_len
-  requires seq_len * len vec = len cache && 0.0 <= b && b <= 1.0e20
-  requires bounded_vec cache b && bounded_vec vec b
-  ensures bounded_vec cache b
-  with bounded_vec
-= Pia.Float.Attention.kv_store_t cache vec pos seq_len b
-
-let gqa_b (dst : borrowed inout mutable [f32]) (scores : borrowed inout mutable [f32]) (probs : borrowed inout mutable [f32]) (exp_buf : borrowed inout mutable [f32]) (q : [f32]) (key_cache : [f32]) (value_cache : [f32]) (pos : usize) (seq_len : int{1..65536}) (n_heads : usize) (n_kv_heads : usize) (head_size : int{2..65536}) : unit @allow(nonlinear_contract)
-  requires 0 < n_kv_heads && n_kv_heads <= n_heads && n_heads % n_kv_heads = 0
-  requires n_heads * head_size = len q && len dst = len q && len q <= 65536
-  requires pos < seq_len && len scores >= pos + 1 && len probs >= pos + 1 && len exp_buf >= pos + 1
-  requires seq_len * (n_kv_heads * head_size) = len key_cache && len value_cache = len key_cache
-  requires bounded_vec q 2.1e11 && bounded_vec key_cache 2.1e11 && bounded_vec value_cache 1.0e11
-  ensures bounded_vec dst 2.0e11
-  with bounded_vec
-= Pia.Float.Attention.gqa_attention dst scores probs exp_buf q key_cache value_cache pos seq_len n_heads n_kv_heads head_size 2.1e11 2.1e11 1.0e11
 
 (* One transformer layer: attention block + SwiGLU FFN block.
    All 12 buffer bounds are opaque bounded_vec atoms so goals stay tiny. *)
@@ -983,28 +916,31 @@ let layer_forward (gpu : bool) (pos : usize) (seq_len : int{1..65536}) (n_heads 
   ensures (match result with
     | Ok -> bounded_vec x 1.0e11
     | Err _ -> true)
+  with bounded_vec, Pia.Linalg.Float.bounded
 = rmsnorm_checked xb x rms_att_l ?;
   matvec3_checked gpu q k v wq_l wk_l wv_l xb 1.0e5 1.0e11 1.0e11 ?;
-  rope_b q k exp_buf pos head_size;
-  kv_store_tb kcache_l k pos seq_len 2.1e11;
-  kv_store_tb vcache_l v pos seq_len 1.0e11;
-  gqa_b xb scores probs exp_buf q kcache_l vcache_l pos seq_len n_heads n_kv_heads head_size;
+  Pia.Linalg.Float.rope q k exp_buf pos head_size 1.0e11 1.0e11;
+  Pia.Linalg.Float.weaken q (2.01 * 1.0e11 + 1.0) 2.1e11;
+  Pia.Linalg.Float.weaken k (2.01 * 1.0e11 + 1.0) 2.1e11;
+  Pia.Linalg.Float.store_column kcache_l k pos seq_len 2.1e11;
+  Pia.Linalg.Float.store_column vcache_l v pos seq_len 1.0e11;
+  Pia.Linalg.Float.attention xb scores probs exp_buf q kcache_l vcache_l pos seq_len n_heads n_kv_heads head_size 2.1e11 2.1e11 1.0e11;
+  Pia.Linalg.Float.weaken xb (1.1 * 1.0e11 + 1.0) 2.0e11;
   matvec_checked gpu xb2 wo_l xb 2.0e11 1.0e12 1.0e12 ?;
   bounded_weaken x 1.0e11 1.0e12;
-  residual_add x xb2;
+  Pia.Linalg.Float.accumulate x xb2 1.0e12;
   if check_bound x 1.0e11 1.0e11 = false then Err ActivationOverflow
   else (
     rmsnorm_checked xb x rms_ffn_l ?;
     matvec2_checked gpu hb hb2 w1_l w3_l xb 1.0e5 1.0e11 1.0e11 ?;
-    swiglu_mul hb hb2;
+    Pia.Linalg.Float.swiglu hb hb2 1.0e11;
     if check_bound hb 1.0e11 1.0e11 = false then Err ActivationOverflow
     else (
       matvec_checked gpu xb w2_l hb 1.0e11 1.0e12 1.0e12 ?;
       bounded_weaken x 1.0e11 1.0e12;
-      residual_add x xb;
+      Pia.Linalg.Float.accumulate x xb 1.0e12;
       if check_bound x 1.0e11 1.0e11 then Ok () else Err ActivationOverflow))
 
-(* Validates all buffer lengths for forward in one pure-integer check. *)
 let spec fwd_layout (cfg : config) (hs : usize) (kv_dim : usize) (l_tok : usize) (l_rms_att : usize) (l_wq : usize) (l_wk : usize) (l_wv : usize) (l_wo : usize) (l_rms_ffn : usize) (l_w1 : usize) (l_w2 : usize) (l_w3 : usize) (l_rms_final : usize) (l_wcls : usize) (l_x : usize) (l_xb : usize) (l_xb2 : usize) (l_hb : usize) (l_hb2 : usize) (l_q : usize) (l_k : usize) (l_v : usize) (l_kc : usize) (l_vc : usize) (l_logits : usize) : bool @opaque
   with valid_config
 = if valid_config cfg && 0 < hs && hs <= 65536 && 0 < kv_dim && kv_dim <= 65536 then
