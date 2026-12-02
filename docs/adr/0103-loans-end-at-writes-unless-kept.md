@@ -70,7 +70,7 @@ So `Pia.Mem.HashMap` offers several ways to reach an entry's value, side by side
 
 - `take m x : v` requires `has m x` and ensures `not (has m x)`, with every other key unchanged. A second `take m x` is then a failed precondition, which is a compile error, unless an `insert m x` came between. The proof follows the map's contents, so it tells a repeated take from a take of another key or a take after a reinsert, which a linear or typestate rule could not.
 - `consume m x : option v` has no precondition, for a key not proved present.
-- `move m x d : bool` moves the value into `d`, any container that meets a new concept `Assign c v`, whose one requirement is `assign (d : inout mutable c) (x : moved v) : unit`. A box, an option cell and a vector's push meet it.
+- `move m x d : bool` moves the value into `d`, any container that meets a new concept `Assign c v`, whose one requirement is `assign (d : inout mutable c) (x : moved v) : unit`. A box, an option cell and a vector's push meet it. So does every function of one argument that returns `unit` (Dean, 2026-12-02): the prelude adapts it, `assign (f : inout (v -> unit)) (x : moved v) : unit = f x`, so `move m k f` hands the value to `f`, and `f <- x` calls it. A lambda with an `inout` capture is the usual such function, a sink that writes where it was made. A function that returns anything else does not meet it, since `<-` would drop its result. This makes a function, a container and a receiver's `value` completion ([ADR 0106](0106-senders-and-receivers.md)) one kind of sink.
 
 ```
 let x = take m k in
