@@ -197,6 +197,16 @@ A callee's `ensures` is a fact after each call into another module, or to an ext
 
 Interfaces are written before their module is proved, so `piac --emit=interface` marks an exported function `@trusted` when its contract may rest on a trusted item: an `assume`, an extern, an axiom of a theory no model proved, or an import marked `@trusted`, in the function or in anything it uses. Its importers' facts from its `ensures` are then trusted facts too (`tests/modules/ensures_trusted.pia`). The mark is read from the source and the imported interfaces, so give `--emit=interface` the same `--iface-path` as the compile, as `pia_library` does. It is conservative, and compiling the module checks it: piac refuses to write an object whose interface exports a function as proved when the verifier found its proof resting on a trusted item. The mark is part of the interface's text, so the hash each certificate records of it ties what an importer optimised from to the object `pia-cert check` links it with.
 
+### Ranges
+
+A range type narrower than its storage, such as `int{0..100}` in an `i8`, tells LLVM its bounds as `range` (#680): on an argument or result of that type, and as `!range` on each load of a buffer's element of it. An `ensures` that compares the result with constants, such as `ensures result <= 1000 && 3 <= result`, narrows a result's range the same way, taken over every return. LLVM then folds a comparison the range decides and narrows the arithmetic around the value, across a call it does not inline too:
+
+```ocaml
+let percent (x : u32) : int{0..100} = if x > 100 then 100 else x
+```
+
+`percent` returns `range(i8 0, 101) i8`. An argument's range rests on the goals at its calls in the module, as a `requires` does, and C makes the same promise. A result's and a load's rest on every goal of the function, any of which may be the one that keeps the value in range, so a function with an accepted goal gets neither; each is listed in `pia.resolved_facts`, as `range` or `load_range` (`tests/codegen/ranges.pia`).
+
 ## Foreign functions
 
 `let f (x : i32) : i32 ensures ... = extern "sym"` declares a C function (#55). IRGen makes `f` a private function whose whole body is `pia.foreign "sym"(...)`, marked `pia.extern`, so callers see its contract like any other function's: preconditions are proved at each call and postconditions are assumed. The verifier never proves the stub itself; the contract is trusted, and `piac --verify --trust-report` lists it.

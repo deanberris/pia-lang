@@ -3078,12 +3078,12 @@ class Gen {
       claim = k + f + " meets its ensures";
       hint = f + " breaks its contract at these inputs";
     } else if (what == "law") {
-      // An instance of a theory's axiom over terms the theory builds
-      // (ADR 0093): `f` is the axiom.
-      claim = k + "the axiom " + f + " holds of these terms";
-      hint = "the axiom " + f +
-             " is false of these terms, so the model "
-             "that proves the theory, or the axiom, is wrong";
+      // An instance of a theory's axiom over terms the theory builds, or
+      // of a concept's law at a type (ADR 0093): `f` is the axiom or law.
+      claim = k + f + " holds of these values";
+      hint = f + " is false of these values, so the model or the "
+                 "functions that meet it, or the axiom or law itself, is "
+                 "wrong";
     } else {
       fail(a, usage);
       return false;

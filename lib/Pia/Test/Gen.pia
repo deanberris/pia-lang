@@ -73,6 +73,11 @@ interface Gen = sig
   let meta terms : list
   let meta laws : list
   let meta laws_with : list
+  let meta laws_at : list
+  let meta laws_at_with : list
+  let meta cases_with : list
+  let meta over : list
+  let meta budget : list
   (* The helpers they call, which an exported definition must list. *)
   let meta has : bool
   let meta dedupe : list
@@ -112,6 +117,19 @@ interface Gen = sig
   let meta rename : syntax
   let meta var_of : string
   let meta one_law : list
+  let meta retype : syntax
+  let meta one_concept_law : list
+  let meta opt_budget : int
+  let meta is_pool : bool
+  let meta over_values : list
+  let meta doms_with : list
+  let meta is_cmp : bool
+  let meta atoms_of : list
+  let meta truth : list
+  let meta seen : bool
+  let meta atoms : list
+  let meta cover_atoms : list
+  let meta report_atoms : unit
 end
 
 (* Lists. *)
@@ -133,7 +151,10 @@ let meta apply2 (o : string) (a : syntax) (b : syntax) : list =
   else if o = "lt" then [a < b] else if o = "le" then [a <= b]
   else if o = "gt" then [a > b] else if o = "ge" then [a >= b]
   else if o = "add" then [a + b] else if o = "sub" then [a - b]
-  else if o = "mul" then [a * b]
+  (* A product past 2^125 leaves a metaprogram's integers: undecided. *)
+  else if o = "mul" then
+    (let m = (let (v) => if v < 0 then 0 - v else v) in
+     if a = 0 || b = 0 || m a <= 4611686018427387904 * 9223372036854775808 / m b then [a * b] else [])
   else if o = "shl" && b >= 0 && b < 120 then [a * pow2 b]
   else if o = "shr" && a >= 0 && b >= 0 && b < 120 then [a / pow2 b]
   else if o = "and" then [a && b] else if o = "or" then [a || b]
@@ -144,7 +165,8 @@ let meta eval (env : list) (e : syntax) : list =
   if k = "IntLit" || k = "BoolLit" then [value e]
   else if k = "Neg" then
     (let v = eval env (nth (children e) 0) in if length v = 1 then [0 - nth v 0] else [])
-  else if k = "Name" then lookup env (op e)
+  (* A term from `over` is not a constant the evaluator knows. *)
+  else if k = "Name" then filter (let (v) => kind v = "int" || kind v = "bool") (lookup env (op e))
   else if k = "Apply" && length (children e) = 3 then
     (let a = eval env (nth (children e) 1) in
      let b = eval env (nth (children e) 2) in
@@ -297,9 +319,7 @@ let meta one_case (f : syntax) (k : int) (row : list) : list =
        (if length known = 1 then [spec; run] else [spec])
      else if length known = 1 then [spec; oracle; compiled]
      else [spec; oracle])
-let meta cases (f : syntax) : list =
-  let rows = combine (edges f) 64 in
-  fold (let (acc) (k) => concat acc (one_case f (k + 1) (nth rows k))) [] (range (length rows))
+let meta cases (f : syntax) : list = cases_with f []
 
 (* examples: values a contract allows but need not imply, `bit_floor 1000
    = 512`. Each row is f's inputs and then the result expected, and
@@ -369,7 +389,7 @@ let meta takes_sort (t : syntax) (c : syntax) : bool =
   length (filter (let (ty) => sort_named t ty <> "") (nth (signature c) 0)) > 0
 let meta apply_maker (t : syntax) (c : syntax) (pool : list) (doms : list) : list =
   let args = map (let (ty) => let s = sort_named t ty in
-                              if s = "" then values_of ty doms else pool_of pool s)
+                              if s = "" then values_of ty doms else pool_of pool (qual t s))
                  (nth (signature c) 0) in
   if length (filter (let (a) => length a = 0) args) > 0 then []
   else map (let (row) => make_call (qual t (name c)) row) (first_n 16 (combine args 16))
@@ -378,10 +398,10 @@ let meta grow_terms (t : syntax) (doms : list) (pool : list) (all : bool) : list
          let made = fold (let (acc) (c) =>
                             if all || takes_sort t c = false then concat acc (apply_maker t c pool doms) else acc)
                          [] (makers t s) in
-         [s; dedupe (concat (pool_of pool s) made)])
+         [qual t s; dedupe (concat (pool_of pool (qual t s)) made)])
       (sorts_of t)
 let meta terms (t : syntax) (depth : int) (doms : list) : list =
-  let vars = map (let (s) => [s; [make_call s []]]) (sorts_of t) in
+  let vars = map (let (s) => [qual t s; [make_call s []]]) (sorts_of t) in
   fold (let (pool) (i) => grow_terms t doms pool true)
        (grow_terms t doms vars false) (range (depth - 1))
 
@@ -402,7 +422,7 @@ let meta one_law (t : syntax) (ax : syntax) (pool : list) (doms : list) (budget 
   let argdoms = map (let (i) =>
                        let s = nth sorted i in
                        if s = "" then values_of (nth tys i) doms
-                       else map (let (e) => rename t e s (nth ps i)) (pool_of pool s)) idx in
+                       else map (let (e) => rename t e s (nth ps i)) (pool_of pool (qual t s))) idx in
   let rows = combine argdoms budget in
   let axn = qual t (name ax) in
   let sym = concat (concat (name t) "_") (name ax) in
@@ -441,3 +461,112 @@ let meta laws_with (t : syntax) (depth : int) (doms : list) (budget : int) : lis
      fold (let (acc) (ax) => concat acc (one_law t ax pool doms budget))
           [] (filter (let (m) => member_kind m = "axiom") (members t)))
 let meta laws (t : syntax) : list = laws_with t 2 [] 256
+
+(* laws_at C t: each law of the concept C at the type t, over t's edges
+   (ADR 0093, step 6). The concept's type parameter becomes t in each
+   law's parameters; its requirements resolve to t's functions where the
+   lemma lands, by overloading. *)
+let meta retype (ty : syntax) (tp : string) (t : syntax) : syntax =
+  if kind ty = "TypeName" && name ty = tp then t else ty
+let meta one_concept_law (c : syntax) (tp : string) (t : syntax) (law : syntax) (doms : list) (budget : int) : list =
+  let ps = params law in
+  let tys = map (let (ty) => retype ty tp t) (param_types law) in
+  let idx = range (length ps) in
+  let rows = combine (map (let (ty) => values_of ty doms) tys) budget in
+  let lawn = concat (concat (name c) ".") (name law) in
+  let sym = concat (concat (concat (concat (name c) "_") (name law)) "_") (name t) in
+  let pre0 = conj (hypotheses law) in
+  let post = conclusion law in
+  let fps = map (let (i) => param (nth ps i) (nth tys i)) idx in
+  map (let (k) =>
+         let row = nth rows k in
+         let num = k + 1 in
+         let pins = map (let (i) => let p = nth ps i in let v = nth row i in `( $p = $v )) idx in
+         let pre = `( $(conj pins) && $pre0 ) in
+         let n = concat (concat sym "_law_") num in
+         `( let lemma $n $fps : unit @case(law, $lawn, $num) requires $pre ensures $post = () ))
+      (range (length rows))
+let meta laws_at_with (c : syntax) (t : syntax) (doms : list) (budget : int) : list =
+  let tps = params c in
+  if length tps <> 1 then
+    fail (concat (concat "laws_at: the concept '" (name c)) "' takes more than one type")
+  else
+    fold (let (acc) (law) => concat acc (one_concept_law c (nth tps 0) t law doms budget))
+         [] (filter (let (m) => member_kind m = "law") (members c))
+let meta laws_at (c : syntax) (t : syntax) : list = laws_at_with c t [] 256
+
+(* cases_with f opts: cases with options (ADR 0093, section 5). `over p
+   dom` gives the parameter p the values dom, or, when dom is a theory's
+   terms (G.terms T depth doms), the closed terms of the sort p's type
+   names. `budget n` sets the rows kept (64). *)
+let meta over (p : string) (dom : list) : list = ["over"; p; dom]
+let meta budget (n : int) : list = ["budget"; n]
+let meta opt_budget (opts : list) (dflt : int) : int =
+  fold (let (acc) (o) => if nth o 0 = "budget" then nth o 1 else acc) dflt opts
+let meta is_pool (dom : list) : bool =
+  length dom > 0 && kind (nth dom 0) = "list" && length (nth dom 0) = 2 &&
+  kind (nth (nth dom 0) 0) = "string" && kind (nth (nth dom 0) 1) = "list"
+(* A term is closed when no sort's variable is in it: a variable stands
+   for any value, which a pin cannot name. Each sort's terms start with its
+   variable. *)
+let meta over_values (t : syntax) (p : string) (dom : list) : list =
+  if is_pool dom = false then dom
+  else
+    (let vars = map (let (e) => op (nth (nth e 1) 0)) dom in
+     let hit = filter (let (e) => kind t = "TypeName" && nth e 0 = name t) dom in
+     if length hit = 0 then
+       fail (concat (concat "over: the type of '" p) "' is not a sort of the terms given")
+     else filter (let (e) => length (filter (let (v) => mentions e v) vars) = 0) (nth (nth hit 0) 1))
+let meta doms_with (f : syntax) (opts : list) : list =
+  map (let (pt) =>
+         let p = nth pt 0 in
+         let t = nth pt 1 in
+         let os = filter (let (o) => nth o 0 = "over" && nth o 1 = p) opts in
+         if length os = 0 then edges_of t p (hypotheses f) else over_values t p (nth (nth os 0) 2))
+      (zip (params f) (param_types f))
+
+(* Atom coverage (ADR 0093, section 2): each comparison of f's requires and
+   ensures that the rows' constants decide should be both true and false
+   in some row. A comparison the kept rows leave one way gets a row of the
+   product that makes it the other, when the product is small enough to
+   search, and one no row decides both ways is reported with a note. *)
+let meta is_cmp (o : string) : bool =
+  o = "lt" || o = "le" || o = "gt" || o = "ge" || o = "eq" || o = "ne"
+let meta atoms_of (e : syntax) : list =
+  if kind e = "Apply" && length (children e) = 3 && is_cmp (op e) then [e]
+  else fold (let (acc) (c) => concat acc (atoms_of c)) [] (children e)
+let meta truth (f : syntax) (row : list) (a : syntax) : list = eval (zip (params f) row) a
+let meta seen (f : syntax) (rows : list) (a : syntax) (v : bool) : bool =
+  length (filter (let (r) => let x = truth f r a in length x = 1 && nth x 0 = v) rows) > 0
+(* The comparisons some row decides. *)
+let meta atoms (f : syntax) (rows : list) : list =
+  let all = fold (let (acc) (h) => concat acc (atoms_of h)) (atoms_of (conclusion f)) (hypotheses f) in
+  filter (let (a) => seen f rows a true || seen f rows a false) (dedupe all)
+(* A row its requires rules out still shows that comparison false: the
+   generator tried the boundary, and the case was dropped for it. *)
+let meta cover_atoms (f : syntax) (doms : list) (rows : list) : list =
+  let full = fold (let (acc) (d) => acc * length d) 1 doms in
+  if full <= length rows || full > 512 then rows
+  else
+  (let pool = product doms in
+   fold (let (rs) (a) =>
+          fold (let (rs2) (v) =>
+                  if seen f rs2 a v then rs2
+                  else
+                    (let found = filter (let (r) => let x = truth f r a in length x = 1 && nth x 0 = v) pool in
+                     if length found > 0 then concat rs2 [nth found 0] else rs2))
+               rs [true; false])
+        rows (atoms f (concat rows pool)))
+let meta report_atoms (f : syntax) (rows : list) : unit =
+  fold (let (acc) (a) =>
+          let t = seen f rows a true in
+          let u = seen f rows a false in
+          if t && u then acc
+          else note a (concat (concat "no case of '" (name f))
+                              (if t then "' makes this comparison false" else "' makes this comparison true")))
+       () (atoms f rows)
+let meta cases_with (f : syntax) (opts : list) : list =
+  let doms = doms_with f opts in
+  let rows = cover_atoms f doms (combine doms (opt_budget opts 64)) in
+  let made = fold (let (acc) (k) => concat acc (one_case f (k + 1) (nth rows k))) [] (range (length rows)) in
+  report_atoms f rows; made
