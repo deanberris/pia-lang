@@ -47,6 +47,13 @@ sys.path.insert(0, os.path.join(ROOT, "bench", "compiler"))
 import gen  # noqa: E402
 
 BASELINE = os.path.join(ROOT, "bench", "compiler", "baseline.json")
+# Code generation is pinned to the target's baseline CPU, as Bazel builds
+# Pia (tools/piac/targets.bzl). Without it piac tunes for the runner's own
+# CPU, and GitHub's Linux runners are Intel and AMD: an object for znver4 is
+# 21% larger than one for an Intel CPU, and LLVM's work differs too (#779).
+PINS = {("Linux", "x86_64"): ["--target=x86_64-unknown-linux-gnu", "--cpu=x86-64-v3"],
+        ("Darwin", "arm64"): ["--target=arm64-apple-macosx14.0.0", "--cpu=apple-m1"]}
+PIN = PINS.get((platform.system(), platform.machine()), [])
 # Real files: small enough for callgrind, and each self-contained.
 REAL = ["tests/verify/lambda_captures.pia"]
 # Each phase, as the functions whose inclusive cost is the phase's.
@@ -104,7 +111,7 @@ def measure_one(piac, name, path, cache, count):
     proof cache, so inputs can run side by side."""
     with tempfile.TemporaryDirectory() as tmp:
         stats = os.path.join(tmp, "stats.json")
-        cmd = [piac, "--emit=obj", "-o", os.path.join(tmp, "x.o"), "--jobs=1",
+        cmd = [piac, "--emit=obj"] + PIN + ["-o", os.path.join(tmp, "x.o"), "--jobs=1",
                "--proof-cache=" + os.path.join(cache, name), "--stats=" + stats,
                os.path.basename(path)]
         p = subprocess.run(cmd, cwd=os.path.dirname(path), capture_output=True,
@@ -182,7 +189,7 @@ def main():
             inputs = {k: v for k, v in inputs.items() if k in args.only}
         cache = os.path.join(work, "cache")
         results, failed = measure(piac, inputs, cache, count, args.jobs)
-        report = {"host": host_label(), "inputs": results,
+        report = {"host": host_label(), "codegen": " ".join(PIN), "inputs": results,
                   "piac": {"bytes": os.path.getsize(piac)}}
         if count:
             _, total = callgrind([piac, "--version"], work)
@@ -196,7 +203,8 @@ def main():
             json.dump(report, f, indent=2, sort_keys=True)
             f.write("\n")
     if args.write_baseline:
-        keep = {"host": report["host"], "piac": report["piac"], "inputs": {}}
+        keep = {"host": report["host"], "codegen": report["codegen"], "piac": report["piac"],
+                "inputs": {}}
         for name, row in results.items():
             keep["inputs"][name] = {k: row[k] for k in ("counts", "peak_rss_kib", "instructions")
                                     if k in row}

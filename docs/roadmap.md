@@ -34,6 +34,8 @@ The demo is a service that hosts a Pia REPL. A control plane sends it new defini
 
 It brings the REPL as a library with a C ABI and a Pia interface, with many isolated sessions in one program; theories of TCP streams and HTTP/2; a fast HTTP/2 server and client proved against them; TLS through BoringSSL, with contracts checked where Pia calls it; and a gRPC plugin that turns `.proto` files into Pia types, proved encoders and decoders, and service interfaces. QUIC and HTTP/3 follow if the same TLS binding covers them. [ADR 0081](adr/0081-release-0-2-0-gates.md) gives the gates.
 
+Two pieces of the toolchain arrive with it, because 0.2.0's libraries sit on C and on models of protocols. Property-based tests ([ADR 0101](adr/0101-property-based-tests.md)) prove a property first and run it, on generated values of any type, only where the proof rests on something unproved, such as BoringSSL or a C host. And theories and their models are checked, not trusted ([ADR 0102](adr/0102-theories-and-models-are-checked-not-trusted.md)): every model is shown to have values and every axiom to apply, a theory proved in Lean records which Mathlib functions it means, and code that implements a theory is proved, or for foreign code tested, to refine it.
+
 ## 0.3.0: a SQL DSL and a proved embedded database
 
 Data processing at the scale of a whole machine, with the storage engine proved.

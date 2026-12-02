@@ -7,6 +7,10 @@
 #   tier = "trend"   a wall clock: recorded and watched, never fails a PR
 #   tier = "report"  shown in the summary, never fails a PR
 #
+# `ratchet` (a fraction; half of `threshold` when absent) is how much cheaper
+# main must get before tools/bench/ratchet.py drops the baseline to lock the
+# gain in. Counters with no jitter ratchet at 1%.
+#
 # `total_threshold` gates the sum over every name in the suite that the
 # baseline also has. `min_base` skips names whose baseline value is below it,
 # where noise is larger than any regression.
@@ -53,50 +57,62 @@ tier = "trend"
 [compiler.parse_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.expand_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.irgen_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.verify_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.lower_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.llvm_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.emit_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.total_instructions]
 tier = "gate"
 threshold = 0.05
+ratchet = 0.01
 
 [compiler.mlir_ops_irgen]
 tier = "gate"
 threshold = 0.10
+ratchet = 0.01
 
 [compiler.mlir_ops_core]
 tier = "gate"
 threshold = 0.10
+ratchet = 0.01
 
 [compiler.llvm_ir_instructions]
 tier = "gate"
 threshold = 0.10
+ratchet = 0.01
 
 [compiler.object_bytes]
 tier = "gate"
 threshold = 0.10
+ratchet = 0.01
 
 [compiler.peak_rss_kib]
 tier = "gate"
@@ -105,6 +121,7 @@ threshold = 0.20
 [compiler.startup_instructions]
 tier = "gate"
 threshold = 0.10
+ratchet = 0.01
 
 [compiler.bytes]
 tier = "gate"

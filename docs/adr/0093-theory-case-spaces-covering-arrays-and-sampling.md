@@ -159,6 +159,7 @@ The reflection builtins the generators need (`cover`, `sample` and `hash` are or
 | `models T` | the models of `T` in scope, each with its sorts' carrier types and whether it is proved, trusted or foreign |
 
 *As built (step 4):* the reflection builtins are in `src/meta/Reflect.cpp`. A theory's or a model's name, as a top-level call's argument, is its item, and a concept's is its metaprogram, which `members` and `name` accept. `member_kind` also gives `"lemma"` for a theory's lemma, and `signature` gives `unit` as the result of an axiom, a lemma or a law. A model in scope is `proved` unless its spec functions are `extern` (`foreign`) or the file is `@trusted` (`trusted`); an imported theory's model is sealed, so `models` gives one entry with no name or carriers and the status its interface records.
+*As built (step 5):* `terms` and `laws` are metaprograms in `Pia.Test.Gen` over the reflection builtins. A sort's terms start from its variable (the sort's name, standing for any value of it) as well as its constants, so a sort with no constant still has terms, and an instance over the variable is a lemma with that variable as a parameter. Terms are kept once when they are the same code (the meta `=` now compares syntax); terms equal only in the model are both kept. Each constructor makes at most 16 terms per depth. `laws` refuses a theory whose model is trusted or foreign until those instances run as run cases (#766); `cover` replaces `combine` when step 3 lands.
 
 ## Implementation steps
 
