@@ -1,7 +1,7 @@
 (* Importers of Pia.Mem.BtreeMap instantiate its maps and sets at their
    own types and prove those instances (ADR 0043), from the interfaces
    alone: a map of u16 keys and u8 values grown from a capacity of one,
-   a key inserted twice and assigned, and a set built from a slice with a
+   a key inserted twice, assigned and erased, and a set built from a slice with a
    repeated key.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
@@ -11,6 +11,7 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInsert.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeErase.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
 // RUN: piac --verify --iface-path=%t %s | FileCheck %s
 *)
@@ -22,11 +23,13 @@ import Pia.Mem.Btree.Btrees
 import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
 import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeErase.Erases
 import Pia.Mem.BtreeMap.BtreeMaps
 
 (* Three inserts into a map made for one entry: every key is there, a
    missing one is not, and get gives a key's value. A second insert of a
-   key keeps its value; assign changes it. *)
+   key keeps its value; assign changes it. An erased key is gone, and
+   erasing it again finds nothing. *)
 let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : result unit Pia.Mem.Alloc.oom =
   let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
   let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
@@ -47,6 +50,9 @@ let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem :
   (match Pia.Mem.BtreeMap.get m 20 with
    | Some y -> assert Pia.Mem.BtreeMap.holds_value m 20 y
    | None -> assert false);
+  let g = Pia.Mem.BtreeMap.erase m 20 in
+  assert g && Pia.Mem.BtreeMap.contains m 20 = false && Pia.Mem.BtreeMap.contains m 10;
+  assert Pia.Mem.BtreeMap.erase m 20 = false;
   Ok ()
 
 (* A set from a slice with a repeated key holds each key of it. *)

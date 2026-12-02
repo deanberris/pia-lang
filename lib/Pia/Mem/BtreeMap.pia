@@ -23,6 +23,7 @@ import Pia.Mem.Btree.Btrees
 import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
 import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeErase.Erases
 
 interface BtreeMaps = sig
   (** Leaf pool b is pool a widened: the same up to a's length, and no leaf live after. Opaque. *)
@@ -415,6 +416,20 @@ interface BtreeMaps = sig
              | Err _ -> true)
   (** The instances this module proves, at u32 keys and u64 values over bumps: a record over a type parameter is proved at each instance (ADR 0043). *)
   let checks : (kmem : borrowed mutable [u32]) -> (vmem : borrowed mutable [u64]) -> (umem : borrowed mutable [u32]) -> (zmem : borrowed mutable [usize]) -> (bmem : borrowed mutable [bool]) -> (xs : [Pia.Mem.Map.entry u32 u64]) -> (ks : [u32]) -> result bool Pia.Mem.Alloc.oom
+  (** Takes x out of the map; true when it had x. C++: std::map::erase. *)
+  let erase : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : inout mutable btree_map k v ka va ua za ba r) -> (x : k) -> bool
+    requires valid m
+    ensures valid m && holds m x = false
+    ensures result = holds (old m) x
+    ensures forall (z : k). holds m z ==> holds (old m) z
+    ensures forall (z : k). holds (old m) z && Pia.Mem.Map.equiv x z = false ==> holds m z
+  (** Takes x out of the set; true when it had x. C++: std::set::erase. *)
+  let erase : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : inout mutable btree_set k ka ua za ba r) -> (x : k) -> bool
+    requires valid m
+    ensures valid m && holds m x = false
+    ensures result = holds (old m) x
+    ensures forall (z : k). holds m z ==> holds (old m) z
+    ensures forall (z : k). holds (old m) z && Pia.Mem.Map.equiv x z = false ==> holds m z
 end
 
 (* Leaf pool b is pool a widened: the same up to a's length, and no leaf
@@ -1389,5 +1404,38 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (umem
   let c = insert s 3? in
   let fm = from_entries<u32, u64> km vm um zm bm xs? in
   let fs = from_keys<u32> km um zm bm ks? in
-  Ok (a && b = false && c && contains m 3 && contains s 3 && size m > 0
-      && (match get m 3 with | Some _ -> true | None -> false))
+  let ok = a && b = false && c && contains m 3 && contains s 3 && size m > 0
+           && (match get m 3 with | Some _ -> true | None -> false) in
+  let e = erase m 3 in
+  let f = erase s 3 in
+  Ok (ok && e && f && contains m 3 = false)
+
+
+
+(* Takes x out of the map; true when it had x. C++: std::map::erase. *)
+let erase (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : inout mutable btree_map k v ka va ua za ba r) (x : k) : bool
+  requires valid m
+  ensures valid m && holds m x = false
+  ensures result = holds (old m) x
+  ensures forall (z : k). holds m z ==> holds (old m) z
+  ensures forall (z : k). holds (old m) z && Pia.Mem.Map.equiv x z = false ==> holds m z
+= let keys = m.keys in
+  let cnt = m.cnt in
+  let vals = m.vals in
+  let gone = Pia.Mem.BtreeErase.pool_del m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive vals m.st x in
+  (if gone && m.len > 0 then m.len <- m.len - 1 else ());
+  gone
+
+(* Takes x out of the set; true when it had x. C++: std::set::erase. *)
+let erase (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : inout mutable btree_set k ka ua za ba r) (x : k) : bool
+  requires valid m
+  ensures valid m && holds m x = false
+  ensures result = holds (old m) x
+  ensures forall (z : k). holds m z ==> holds (old m) z
+  ensures forall (z : k). holds (old m) z && Pia.Mem.Map.equiv x z = false ==> holds m z
+= let keys = m.keys in
+  let cnt = m.cnt in
+  let vals = m.vals in
+  let gone = Pia.Mem.BtreeErase.pool_del m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive vals m.st x in
+  (if gone && m.len > 0 then m.len <- m.len - 1 else ());
+  gone
