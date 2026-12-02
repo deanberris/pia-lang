@@ -5,7 +5,7 @@ description: Prove only the part of a Pia program you changed, quickly, with `pi
 
 # Proving a subset fast
 
-Proof time is a tracked benchmark in Pia (ADR 0032, [docs/verifier.md](../../docs/verifier.md#parallel-sliced-and-cached-proving)). Goals are encoded on one thread, then solved in parallel, one Z3 context per thread, and the result of every goal is the same on any number of threads. Use these levers in this order.
+Proof time is a tracked benchmark in Pia (ADR 0032, [docs/verifier.md](../../docs/verifier.md#parallel-sliced-and-cached-proving)). Goals are listed on one thread, then encoded and solved in parallel, one Z3 context per thread, and the result of every goal is the same on any number of threads. Use these levers in this order.
 
 ## 1. Select only the goals you are working on
 
