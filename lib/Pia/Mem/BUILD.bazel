@@ -1,8 +1,9 @@
+load("//tools/lean:lean.bzl", "pia_lean_proof")
 load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
 # Pia.Mem: allocators, box, vec, maps and sets (ADR 0026, ADR 0041,
-# ADR 0046, ADR 0092). Each
+# ADR 0046, ADR 0092, ADR 0100). Each
 # module is proved and compiled on its own, and importers build against
 # its interface artifacts.
 
@@ -11,9 +12,12 @@ package(default_visibility = ["//visibility:public"])
 # Its tests read the source, to prove it and to write its interfaces.
 exports_files([
     "Alloc.pia",
+    "Blocks.pia",
     "Box.pia",
     "HashMap.pia",
     "Map.pia",
+    "Pool.pia",
+    "Slab.pia",
     "Vec.pia",
 ])
 
@@ -54,6 +58,48 @@ pia_library(
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",
     ],
+)
+
+# The freeing pool and its lease (ADR 0100): tests/std/pool.pia checks its
+# goals; tests/std/pool_edges.pia imports it, and
+# tests/std/pool_errors.pia shows a use after give refused.
+pia_library(
+    name = "pool",
+    src = "Pool.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":blocks",
+    ],
+)
+
+# Blocks of 1 to 64 slots by size class, for sparse hash groups (ADR 0100):
+# tests/std/slab.pia checks its goals; tests/std/slab_edges.pia imports it.
+pia_library(
+    name = "slab",
+    src = "Slab.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":blocks",
+        ":pool",
+    ],
+)
+
+# The protocol of every freeing allocator, free -> live -> free, as the
+# theory Blocks (ADR 0100), modelled in Lean: blocks_proof checks
+# BlocksProofs.lean against `piac --emit=lean` of Blocks.pia.
+pia_lean_proof(
+    name = "blocks_proof",
+    src = "Blocks.pia",
+    proofs = "BlocksProofs.lean",
+)
+
+pia_library(
+    name = "blocks",
+    src = "Blocks.pia",
+    lean_receipts = [":blocks_proof"],
+    target_compatible_with = PIA_TARGETS,
 )
 
 # The unordered maps and sets, flat_hash_map and flat_hash_set, and the
