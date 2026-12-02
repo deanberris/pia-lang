@@ -23,7 +23,8 @@ Prior art: C++20 ranges compose lazy views and materialise them with an algorith
 A view lends from its container, as `r = m.[k]` does in ADR 0103, so while it is live everything that moves entries is rejected, and writing a value in place through it is allowed. Its contents are stated in the container's model (ADR 0092's `keys`/`vals`), so a contract over a view is a contract over the map.
 
 - `m.[lo .. hi]` is the entries with keys from `lo` up to `hi`, in key order, for an ordered map or set. It is `.[ ]` with a range argument: `index m (lo .. hi)` through `Indexable` (ADR 0103, section 4), as `xs.[a .. b]` is a sub-slice. Ordered containers only: a hash map has no key order.
-- `all m` is every entry, for any map or set.
+- Ranges may leave an end open (Dean, 2026-12-02): `m.[lo ..]` is every key from `lo`, `m.[.. hi]` every key before `hi`, and `m.[..]` every entry. The same holds for slices, where `xs.[i ..]` is `xs.[i .. len xs]`. An open end is a range whose missing bound is the container's own, so the bounds goal is only on the end that is written.
+- `all m` is `m.[..]`, every entry, and is the only form a hash map has.
 
 ### 2. Walks: `for e in v do`
 
@@ -90,7 +91,6 @@ extend out hot ?
 
 1. A map's union keeps one value for a key in both maps. Python's `d1 | d2` keeps `d2`'s, so the right wins. Should Pia's `a | b` follow it, or keep the left, or require the values to agree?
 2. Should splice have an operator? `d <<- v` would read as "move `v`'s entries into `d`", but it can fail for flat containers, which is the case section 4 avoids.
-3. Open-ended ranges: `m.[lo ..]` and `m.[.. hi]` need the range syntax to allow a missing end, which ADR 0059's ranges do not today.
 
 ## Steps
 
