@@ -97,6 +97,9 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0091](0091-models-as-pipelines-of-layers-over-tile-theories.md) | Models are pipelines of layers, built on a family of theories from scalars to tiles | Accepted |
 | [0092](0092-maps-and-sets.md) | Maps and sets are one family over shared concepts, chosen by words in brackets, with a B-tree as the default | Proposed |
 | [0093](0093-theory-case-spaces-covering-arrays-and-sampling.md) | Generated tests: run cases check their contracts at run time; theories give case spaces; rows are covered n-wise and sampled from a seed | Proposed |
+| [0094](0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md) | A tutorial site that proves and runs every example in the browser, over a wasm64 target | Accepted |
+| [0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) | UI components whose layout is solved from their contracts, by the Pia solver running in wasm | Accepted |
+| [0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md) | A terminal UI library in 0.3.0 and a GPU-drawn GUI in 0.5.x, both on Pia.Ui | Accepted |
 | [0097](0097-metaprograms-call-proved-library-code.md) | Metaprograms call proved, compiled library code, run through ORC in a per-expansion arena | Proposed |
 | [0098](0098-optimising-from-proved-facts.md) | The optimiser uses only facts that Z3 or Lean proved, each tied to its goal; trusted facts are an opt-in (`--optimise-from=trusted`) listed in the trust report; facts are written into Pia IR and debug info | Accepted |
 | [0099](0099-continuous-performance-and-quality-gates.md) | Every pull request measures the compiler: deterministic counters gate, wall clocks trend, and agents read one report | Accepted |
