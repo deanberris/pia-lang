@@ -180,6 +180,8 @@ bazel build -c opt //examples/llm:stories
 tools/llm/bench_stories.sh bazel-bin/examples/llm/stories data --gpu
 ```
 
+Building takes longer than running. On the M3, `stories` builds from clean in 437 s, proving all 17 modules it imports, and in 180 s with every proof cached; `run.c` builds in 0.36 s. [Matching llama2.c's speed](llm-speed.md#build-times) splits that into proving, encoding and code generation, and [Build times](build-times.md) has the Linux numbers.
+
 Both rates count the same span. run.c starts its clock after the first
 token, so it leaves out reading the checkpoint and the first forward pass.
 `stories` times a one-step run first, which loads and checks the weights,

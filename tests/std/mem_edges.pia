@@ -61,18 +61,21 @@ let empty (mem : borrowed mutable [u8]) : bool =
   | Ok _ -> false
   | Err _ -> true
 
-(* Vec's cost bounds through its interface (ADR 0062): `with_capacity`
-   and each push into room count one call of their own and one of the
-   allocator's, and no iteration, so `n` pushes into a vector made with
-   room for `n` cost the loop's `n` iterations and nothing more. *)
-let fill (mem : borrowed mutable [u16]) (n : usize) : result unit Pia.Mem.Alloc.oom
+(* Vec's amortised cost through its interface (ADR 0062, step 4): a
+   push costs 2 iterations plus what it takes out of the potential
+   `phi`, so the loop keeps `spent iterations + phi` within 3 per push,
+   and `n` pushes from an empty vector cost at most `3n` iterations,
+   the loop's own included, however often the vector grows. Each call
+   of `with_capacity` or `push` counts itself and one allocator call. *)
+let grow (mem : borrowed mutable [u16]) (n : int{0..1000}) : result unit Pia.Mem.Alloc.oom
   costs calls <= 2 * n + 2
-  costs iterations <= n
+  costs iterations <= 3 * n
 = let m : Pia.Mem.Alloc.bump u16 = { mem = mem; used = 0 } in
-  let v : mutable Pia.Mem.Vec.vec u16 (Pia.Mem.Alloc.bump u16) = Pia.Mem.Vec.with_capacity<u16> m n? in
+  let v : mutable Pia.Mem.Vec.vec u16 (Pia.Mem.Alloc.bump u16) = Pia.Mem.Vec.with_capacity<u16> m 0? in
   for i in 0 .. n
-    invariant v.len = i && len v.buf = n
-    invariant spent iterations <= i && spent calls <= 2 * i + 2
+    invariant v.len <= i && v.len <= len v.buf
+    invariant spent iterations + Pia.Mem.Vec.phi v.len (len v.buf) <= 3 * i
+    invariant spent calls <= 2 * i + 2
   do
     (match Pia.Mem.Vec.push v 7 with | Ok () -> () | Err _ -> ())
   done;
@@ -80,5 +83,5 @@ let fill (mem : borrowed mutable [u16]) (n : usize) : result unit Pia.Mem.Alloc.
 
 (*
 // CHECK-NOT: failed
-// CHECK: 111 proved, 0 failed, 0 skipped
+// CHECK: 119 proved, 0 failed, 0 skipped
 *)

@@ -1,0 +1,30 @@
+(* A function with an unproved goal gets no `willreturn` (#683): the goal
+   may be the one that shows a loop ends, as `wild`'s is here. Its `ends`
+   fact rests on every goal of the function, and the build accepting
+   `wild`'s goal leaves `find`'s fact alone (ADR 0098). `nounwind` needs no
+   proof, so it stays.
+// RUN: piac --emit=llvm -O0 --allow-unproved=wild %s 2>&1 | FileCheck %s
+*)
+
+let find (xs : [i32]) (x : i32) : usize =
+  let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> x
+    invariant i <= len xs
+    decreases len xs - i
+  do
+    i <- i + 1
+  done;
+  i
+
+let wild (n : u32) : u32 =
+  let i : mutable u32 = n in
+  while i > 1 do
+    i <- if i % 2 = 0 then i / 2 else i
+  done;
+  i
+
+(* CHECK: define internal i64 @find({{.*}}) #[[ENDS:[0-9]+]] {
+   CHECK: define internal i32 @wild({{.*}}) #[[OPEN:[0-9]+]] {
+   CHECK-DAG: attributes #[[ENDS]] = { mustprogress nounwind willreturn "pia-ends" }
+   CHECK-DAG: attributes #[[OPEN]] = { nounwind }
+*)

@@ -1,6 +1,6 @@
 (* What a cost clause refuses (ADR 0062): a counter that is not
    `iterations`, `calls`, a function of this module, a function parameter
-   or a concept's requirement, two bounds on one counter, `old` in a bound,
+   or a concept's requirement, two bounds on one counter, `old` of a buffer's element in a bound,
    a bound on a spec function, `spent` outside an invariant, an assert or
    a lemma call, `spent` without a clause, recursion without a measure,
    and a spread.
@@ -16,8 +16,8 @@ let twice (n : u8) : unit
   costs iterations <= n + 1
 = ()
 
-let bumped (n : inout u8) : unit
-  costs iterations <= old n
+let cleared (xs : inout [u8]) : unit
+  costs iterations <= old xs.[0]
 = ()
 
 let spec size (n : u8) : u8
@@ -43,7 +43,7 @@ let par (xs : borrowed inout mutable [u32]) : unit
 (* Expected errors, in order.
 // CHECK: cost_errors.pia:11:3: error: 'less' is not a counter: a cost clause counts 'iterations', 'calls', or the calls of a function of this module, a function parameter or a concept's requirement (ADR 0062)
 // CHECK: cost_errors.pia:16:3: error: a second cost clause on iterations; a function has one bound per counter
-// CHECK: cost_errors.pia:20:23: error: a cost bound is read at the parameters' entry values, so it needs no 'old'
+// CHECK: cost_errors.pia:20:23: error: a cost bound reads 'old' of a buffer's element; a caller adds the bound after the call, when the buffer holds its new elements, so bound by lengths and fields instead
 // CHECK: cost_errors.pia:24:3: error: a spec function or a lemma never runs, so it has no cost; a cost clause belongs on code
 // CHECK: cost_errors.pia:28:11: error: 'spent iterations' can be used only in loop invariants, 'assert's and lemma calls
 // CHECK: cost_errors.pia:33:27: error: 'spent iterations' needs a cost clause on iterations, as in 'costs iterations <= ...'

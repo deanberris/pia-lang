@@ -19,6 +19,7 @@
 #include "codegen/Meanings.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
+#include "llvm/ADT/StringRef.h"
 
 namespace mlir {
 class OpPassManager;
@@ -45,6 +46,15 @@ struct Lowering {
 // MLIR when the function it names was lowered, and with a call of the
 // function, whose body is the Pia body, otherwise.
 void lowerLibCalls(mlir::ModuleOp module);
+
+// Marks `pia.may_not_end` each function whose running time the proof does
+// not cover, before lowerLibCalls: one whose body a lowering's MLIR
+// replaced, unless the MLIR ends by its shape alone, and each function
+// that calls one through `pia_lib.call`, which lowerLibCalls may replace
+// with the MLIR. The proof of a Pia body says how long the body runs, not
+// how long the MLIR that replaces it runs (#683).
+void markLoweringsThatMayNotEnd(mlir::ModuleOp module);
+inline constexpr llvm::StringLiteral kMayNotEnd = "pia.may_not_end";
 
 // Loads the dialects a lowering's MLIR may use: linalg, tensor,
 // bufferization, transform and affine, besides those lowerToCore produces.

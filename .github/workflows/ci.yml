@@ -430,6 +430,27 @@ jobs:
           path: codegen-bench.json
           if-no-files-found: ignore
 
+      # The compiler benchmark (ADR 0099, section 3): piac's own cost, per
+      # phase, on stress inputs, with this piac (it has symbols, which
+      # callgrind needs; the uploaded release piac is stripped). It reports;
+      # the quality gate in "proof benchmark (Linux)" decides.
+      - name: Compiler benchmark
+        if: steps.test.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          command -v valgrind > /dev/null || sudo apt-get install -y -qq valgrind > /dev/null
+          python3 tools/bench/compiler_bench.py --piac bazel-bin/tools/piac/piac \
+            --out compiler-bench.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the compiler benchmark
+        if: steps.test.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-bench-linux
+          path: compiler-bench.json
+          if-no-files-found: ignore
+
       # The bench job's shards prove the corpus with this piac, on runners
       # of their own, so this job is not held for the benchmark.
       - name: Keep piac for the benchmark
@@ -644,7 +665,7 @@ jobs:
       # with the PR description's perf-accept lines. tools/ci/checks.py
       # prints its `gate:` lines; gate.json is kept as an artifact.
       - uses: actions/checkout@v4
-        if: needs.changes.outputs.bench == 'true'
+        if: needs.changes.outputs.bench == 'true' || needs.linux.result == 'success'
 
       - name: Download the shards
         if: needs.changes.outputs.bench == 'true'
@@ -662,19 +683,37 @@ jobs:
           name: codegen-bench-linux
           path: codegen
 
+      # The compiler benchmark runs whenever the Linux job passes, since
+      # code generation moves it too, so it is gated even when the proof
+      # benchmark was not needed.
+      - name: Download the compiler benchmark
+        if: needs.linux.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: compiler-bench-linux
+          path: compiler
+
       - name: Quality gate
-        if: needs.changes.outputs.bench == 'true'
+        if: needs.changes.outputs.bench == 'true' || needs.linux.result == 'success'
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
-          set -- $(ls shards/bench-*.json | sed 's/^/--proof /')
+          set --
+          if [ -d shards ]; then
+            set -- $(ls shards/bench-*.json | sed 's/^/--proof /')
+          fi
           if [ -f codegen/codegen-bench.json ]; then
             set -- "$@" --codegen codegen/codegen-bench.json
           fi
+          if [ -f compiler/compiler-bench.json ]; then
+            set -- "$@" --compiler compiler/compiler-bench.json
+          fi
+          if [ $# -eq 0 ]; then echo "gate: nothing measured"; exit 0; fi
           python3 tools/bench/gate.py "$@" --out gate.json --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the gate
-        if: always() && needs.changes.outputs.bench == 'true'
+        if: always() && (needs.changes.outputs.bench == 'true' || needs.linux.result == 'success')
         uses: actions/upload-artifact@v4
         with:
           name: quality-gate

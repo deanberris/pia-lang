@@ -44,3 +44,95 @@ threshold = 0.05
 
 [codegen.wall_s]
 tier = "trend"
+
+# The compiler's own cost (ADR 0099, section 2): tools/bench/compiler_bench.py.
+# Instructions per phase under callgrind, with the proof cache warm; the IR
+# each phase makes; peak RSS; piac's size and startup. Phase wall times
+# (`<phase>_ms`) are trend, and have no entry: report tier by default.
+
+[compiler.parse_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.expand_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.irgen_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.verify_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.lower_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.llvm_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.emit_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.total_instructions]
+tier = "gate"
+threshold = 0.05
+
+[compiler.mlir_ops_irgen]
+tier = "gate"
+threshold = 0.10
+
+[compiler.mlir_ops_core]
+tier = "gate"
+threshold = 0.10
+
+[compiler.llvm_ir_instructions]
+tier = "gate"
+threshold = 0.10
+
+[compiler.object_bytes]
+tier = "gate"
+threshold = 0.10
+
+[compiler.peak_rss_kib]
+tier = "gate"
+threshold = 0.20
+
+[compiler.startup_instructions]
+tier = "gate"
+threshold = 0.10
+
+[compiler.bytes]
+tier = "gate"
+threshold = 0.05
+
+[compiler.goals]
+tier = "report"
+
+[compiler.parse_ms]
+tier = "trend"
+
+[compiler.expand_ms]
+tier = "trend"
+
+[compiler.irgen_ms]
+tier = "trend"
+
+[compiler.verify_ms]
+tier = "trend"
+
+[compiler.lower_ms]
+tier = "trend"
+
+[compiler.llvm_ms]
+tier = "trend"
+
+[compiler.emit_ms]
+tier = "trend"
+
+[compiler.total_ms]
+tier = "trend"

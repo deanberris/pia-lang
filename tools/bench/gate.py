@@ -4,11 +4,11 @@ against their baselines and tools/bench/gates.toml, in one place.
 
     python3 tools/bench/gate.py \\
         --proof bench-1.json --proof bench-2.json --proof bench-3.json \\
-        --codegen codegen-bench.json \\
+        --codegen codegen-bench.json --compiler compiler-bench.json \\
         --out gate.json --summary "$GITHUB_STEP_SUMMARY"
 
 The baselines default to the checked-in ones (tools/bench/baseline.json,
-bench/codegen/baseline.json). For each metric whose tier is `gate`, a value
+bench/codegen/baseline.json, bench/compiler/baseline.json). For each metric whose tier is `gate`, a value
 more than its threshold above the baseline fails, and so does a suite's
 total past `total_threshold`. A failure is accepted, not fixed, by a line in
 the PR description, read from $PR_BODY or --pr-body:
@@ -41,7 +41,8 @@ import records as rec  # noqa: E402
 
 ROOT = rec.ROOT
 BASELINES = {"proof": os.path.join(ROOT, "tools/bench/baseline.json"),
-             "codegen": os.path.join(ROOT, "bench/codegen/baseline.json")}
+             "codegen": os.path.join(ROOT, "bench/codegen/baseline.json"),
+             "compiler": os.path.join(ROOT, "bench/compiler/baseline.json")}
 ACCEPT = re.compile(r"^\s*perf-accept:\s*(\S+)\s+(\S.*)$", re.M)
 
 
@@ -152,22 +153,26 @@ def main():
                     help="a proof_bench.py --out file (repeatable: one per shard)")
     ap.add_argument("--codegen", action="append", default=[],
                     help="a codegen_bench.py --out file")
+    ap.add_argument("--compiler", action="append", default=[],
+                    help="a compiler_bench.py --out file")
     ap.add_argument("--proof-baseline", default=BASELINES["proof"])
+    ap.add_argument("--compiler-baseline", default=BASELINES["compiler"])
     ap.add_argument("--codegen-baseline", default=BASELINES["codegen"])
     ap.add_argument("--gates", default=rec.GATES)
     ap.add_argument("--pr-body", help="the PR description (default: $PR_BODY)")
     ap.add_argument("--out", help="write gate.json here")
     ap.add_argument("--summary", help="append a Markdown summary here")
     args = ap.parse_args()
-    if not args.proof and not args.codegen:
-        ap.error("nothing to gate: give --proof or --codegen")
+    if not args.proof and not args.codegen and not args.compiler:
+        ap.error("nothing to gate: give --proof, --codegen or --compiler")
 
     gates = rec.load_gates(args.gates)
     accepts = accepted_by(args.pr_body if args.pr_body is not None
                           else os.environ.get("PR_BODY", ""))
     now, base, nondeterministic = [], [], []
     for suite, paths, base_path in (("proof", args.proof, args.proof_baseline),
-                                    ("codegen", args.codegen, args.codegen_baseline)):
+                                    ("codegen", args.codegen, args.codegen_baseline),
+                                    ("compiler", args.compiler, args.compiler_baseline)):
         if not paths:
             continue
         for p in paths:

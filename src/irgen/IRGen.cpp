@@ -735,6 +735,10 @@ class Gen {
     // A function parameter that stays a value, an object or the stand-in
     // of a generic proof: its events are its applications.
     bool param = false;
+    // A bound written with `old` reads the parameters at the return, as an
+    // ensures does, and `old` at entry: a potential (ADR 0062, step 4).
+    // `bound` is then made at the return.
+    bool atExit = false;
   };
   std::vector<Counter> costs_;
   std::string costSymbol_; // the function they belong to
@@ -2063,6 +2067,15 @@ class Gen {
       if (!p) return;
       create<contract::EnsuresOp>(loc(*c), p->value);
     }
+    // A bound with `old` is read here, where the parameters hold their
+    // final values, as an ensures is.
+    for (Counter &k : costs_)
+      if (k.atExit) {
+        R e = genBound(*k.clause->kids[0]);
+        if (!e)
+          return;
+        k.bound = e->value;
+      }
     popScope();
     for (const Counter &k : costs_)
       genCostGoal(k);
@@ -2149,14 +2162,23 @@ class Gen {
                        "; a function has one bound per counter");
           return false;
         }
-      if (mentions(*c->kids[0], "old")) {
-        fail(*c->kids[0], "a cost bound is read at the parameters' entry "
-                          "values, so it needs no 'old'");
+      // Without `old`, the bound is read at entry, so a body that writes
+      // a parameter cannot move it. With `old`, it is read at the return.
+      bool atExit = mentions(*c->kids[0], "old");
+      if (atExit && !oldReadsNoBuffer(*c->kids[0])) {
+        fail(*c->kids[0], "a cost bound reads 'old' of a buffer's element; "
+                          "a caller adds the bound after the call, when the "
+                          "buffer holds its new elements, so bound by "
+                          "lengths and fields instead");
         return false;
       }
-      R e = genBound(*c->kids[0]);
-      if (!e)
-        return false;
+      Value bound;
+      if (!atExit) {
+        R e = genBound(*c->kids[0]);
+        if (!e)
+          return false;
+        bound = e->value;
+      }
       Location l = loc(*c);
       auto spent = std::make_shared<Binding>();
       spent->name = "spent " + c->text;
@@ -2164,7 +2186,7 @@ class Gen {
       spent->type = counterType();
       spent->isMutable = true;
       costs_.push_back(
-          {c->text, c.get(), e->value, spent, isParamCounter(c->text)});
+          {c->text, c.get(), bound, spent, isParamCounter(c->text), atExit});
       b_.getBlock()->getParentOp()->setAttr("pia.costs", b_.getUnitAttr());
     }
     return true;
@@ -2423,14 +2445,29 @@ class Gen {
   }
 
   // The callee's bound, with its parameters bound to the call's arguments.
+  // A bound with `old` reads an inout or out parameter's new value, which
+  // the call hands back, and `old` its argument (ADR 0062, step 4).
   std::optional<Value> boundAt(const Node &n, const Node &clause,
                                const sema::FuncSig &sig,
                                llvm::ArrayRef<Value> operands) {
+    bool atExit = mentions(*clause.kids[0], "old");
+    std::vector<size_t> through = threaded(sig);
+    std::vector<Value> after = threadedResults_;
     auto savedScopes = std::move(scopes_);
     scopes_.clear();
     pushScope();
-    for (size_t i = 0; i < sig.params.size() && i < operands.size(); ++i)
-      bind(sig.params[i].name, operands[i], sig.params[i].type, false);
+    for (size_t i = 0; i < sig.params.size() && i < operands.size(); ++i) {
+      BindingPtr b =
+          bind(sig.params[i].name, operands[i], sig.params[i].type, false);
+      if (!atExit)
+        continue;
+      auto k = llvm::find(through, i);
+      if (k == through.end() || size_t(k - through.begin()) >= after.size())
+        continue;
+      b->isParam = true;
+      b->entry = operands[i];
+      b->value = after[k - through.begin()];
+    }
     std::vector<std::map<std::string, Type>> savedTypes =
         types_.replaceTypeScopes({});
     if (!sig.typeArgs.empty())
@@ -15945,6 +15982,20 @@ class Gen {
     used->add(makeNode(NodeKind::IntLit, at, "0"));
     let->add(std::move(n->kids[2]->kids[1]));
     n = std::move(let);
+  }
+
+  // Whether every `old` in a cost bound reads no buffer's element: a
+  // caller reads the bound after the call, where a buffer written in
+  // place has only its new elements.
+  static bool oldReadsNoBuffer(const Node &root) {
+    return !syntax::containsNode(root, [&](const Node &n) {
+      return n.kind == NodeKind::Apply && !n.kids.empty() &&
+             n.kids[0]->kind == NodeKind::Name && n.kids[0]->text == "old" &&
+             n.kids.size() > 1 &&
+             syntax::containsNode(*n.kids[1], [](const Node &m) {
+               return m.kind == NodeKind::Index;
+             });
+    });
   }
 
   static bool mentions(const Node &root, llvm::StringRef name) {
