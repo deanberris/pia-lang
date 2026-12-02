@@ -1096,6 +1096,7 @@ static int run_adversarial_cases(void) {
   return failures;
 }
 
+#ifndef LLAMA_BENCH
 int main(int argc, char **argv) {
   const char *tok_path = argc > 1 ? argv[1] : "tests/std/Inputs/tok512.bin";
   g_gpu = argc > 2 && strcmp(argv[2], "gpu") == 0;
@@ -1136,3 +1137,89 @@ int main(int argc, char **argv) {
   free(tok_bytes);
   return failures == 0 ? 0 : 1;
 }
+#else
+// The codegen benchmark (bench/codegen/llama): greedy generation of argv[1]
+// tokens from BOS on a synthetic model of stories260K's shape, by the Pia
+// engine (LLAMA_BENCH=1) or by run.c's forward pass above (LLAMA_BENCH=2).
+// Both print the same line, so the benchmark checks they agree.
+int main(int argc, char **argv) {
+  int steps = argc > 1 ? atoi(argv[1]) : 64;
+  RefConfig cfg = {64, 172, 5, 8, 4, 512, 512, 1};
+  if (steps < 1 || steps > cfg.seq_len)
+    return 2;
+  SyntheticModel m = make_synthetic_model(cfg, 12345ULL);
+  uint64_t dim = 64, hd = 172, nl = 5, vs = 512, sl = 512, kv_dim = 32;
+  uint32_t *out = (uint32_t *)calloc((size_t)steps, sizeof(uint32_t));
+  uint64_t n = 0;
+#if LLAMA_BENCH == 1
+  uint64_t *ts[kTensorFields];
+  for (int f = 0; f < kTensorFields; f++)
+    ts[f] = (uint64_t *)calloc(kMaxTensors, sizeof(uint64_t));
+  float *b[29];
+  uint64_t lens[29] = {vs * dim,      nl * dim,      nl * dim * dim,
+                       nl * kv_dim * dim, nl * kv_dim * dim, nl * dim * dim,
+                       nl * dim,      nl * hd * dim, nl * dim * hd,
+                       nl * hd * dim, dim,           vs * dim,
+                       dim,           dim,           dim,
+                       hd,            hd,            dim,
+                       kv_dim,        kv_dim,        sl,
+                       sl,            sl,            nl * sl * kv_dim,
+                       nl * sl * kv_dim, vs,         vs,
+                       vs,            vs};
+  for (int i = 0; i < 29; i++)
+    b[i] = (float *)calloc(lens[i], sizeof(float));
+  float *sbuf_prob = (float *)calloc(vs, sizeof(float));
+  uint64_t *sbuf_idx = (uint64_t *)calloc(vs, sizeof(uint64_t));
+  uint32_t bos = 1;
+  int32_t rc = pia_stories_inspect(m.safetensors, m.safetensors_len, ts[0],
+                                   kMaxTensors, ts[1], ts[2], ts[3], ts[4],
+                                   ts[5], ts[6], ts[7], ts[8], ts[9], ts[10],
+                                   (uint64_t[8]){0}, 8);
+  if (rc == 0)
+    rc = pia_stories_generate(
+        m.safetensors, m.safetensors_len, &bos, 1, 1, (uint64_t)steps, 0.0f,
+        0.9f, 42, 0, 0, ts[0], kMaxTensors, ts[1], ts[2], ts[3], ts[4], ts[5],
+        ts[6], ts[7], ts[8], ts[9], ts[10], b[0], lens[0], b[1], lens[1], b[2],
+        lens[2], b[3], lens[3], b[4], lens[4], b[5], lens[5], b[6], lens[6],
+        b[7], lens[7], b[8], lens[8], b[9], lens[9], b[10], lens[10], b[11],
+        lens[11], b[12], lens[12], b[13], lens[13], b[14], lens[14], b[15],
+        lens[15], b[16], lens[16], b[17], lens[17], b[18], lens[18], b[19],
+        lens[19], b[20], lens[20], b[21], lens[21], b[22], lens[22], b[23],
+        lens[23], b[24], lens[24], b[25], lens[25], b[26], lens[26], b[27],
+        lens[27], b[28], lens[28], sbuf_prob, vs, sbuf_idx, out,
+        (uint64_t)steps, &n, 1);
+  if (rc != 0) {
+    fprintf(stderr, "pia_stories_generate: %d\n", rc);
+    return 1;
+  }
+#else
+  RefState rs;
+  rs.x = (float *)calloc(dim, sizeof(float));
+  rs.xb = (float *)calloc(dim, sizeof(float));
+  rs.xb2 = (float *)calloc(dim, sizeof(float));
+  rs.hb = (float *)calloc(hd, sizeof(float));
+  rs.hb2 = (float *)calloc(hd, sizeof(float));
+  rs.q = (float *)calloc(dim, sizeof(float));
+  rs.att = (float *)calloc((size_t)cfg.n_heads * sl, sizeof(float));
+  rs.logits = (float *)calloc(vs, sizeof(float));
+  rs.key_cache = (float *)calloc(nl * sl * kv_dim, sizeof(float));
+  rs.value_cache = (float *)calloc(nl * sl * kv_dim, sizeof(float));
+  int tok = 1;
+  uint64_t rng = 42;
+  for (int pos = 0; pos < steps; pos++) {
+    ref_forward(&cfg, &m.w, &rs, tok, pos);
+    int next = ref_sample(rs.logits, cfg.vocab_size, 0.0f, 0.9f, &rng);
+    if (next == 1)
+      break;
+    out[n++] = (uint32_t)next;
+    tok = next;
+  }
+#endif
+  uint64_t sum = 0;
+  for (uint64_t i = 0; i < n; i++)
+    sum = sum * 31 + out[i];
+  printf("%llu tokens, checksum %llu\n", (unsigned long long)n,
+         (unsigned long long)sum);
+  return 0;
+}
+#endif

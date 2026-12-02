@@ -1,34 +1,104 @@
 {
   "nqueen": {
     "source": "plb2",
-    "args": ["15"],
-    "count_args": ["12"],
+    "args": [
+      "15"
+    ],
+    "count_args": [
+      "12"
+    ],
     "count_expected": "14200",
     "reference": "c",
-    "programs": ["pia", "control", "c", "rust", "zig"]
+    "programs": [
+      "pia",
+      "control",
+      "c",
+      "rust",
+      "zig"
+    ]
   },
   "nsieve": {
     "source": "hanabi1224",
-    "args": ["12"],
-    "count_args": ["8"],
+    "args": [
+      "12"
+    ],
+    "count_args": [
+      "8"
+    ],
     "count_expected": "Primes up to  2560000   187134\nPrimes up to  1280000    98610\nPrimes up to   640000    52074",
     "reference": "c",
-    "programs": ["pia", "c", "cpp", "rust", "zig"]
+    "programs": [
+      "pia",
+      "c",
+      "cpp",
+      "rust",
+      "zig"
+    ]
   },
   "matmul": {
     "source": "plb2",
-    "args": ["1500"],
-    "count_args": ["300"],
+    "args": [
+      "1500"
+    ],
+    "count_args": [
+      "300"
+    ],
     "count_expected": "-28.500833",
     "reference": "c",
-    "programs": ["pia", "c", "rust", "zig"]
+    "programs": [
+      "pia",
+      "c",
+      "rust",
+      "zig"
+    ]
   },
   "base64": {
     "source": "kostya",
-    "args": ["8192"],
-    "count_args": ["64"],
+    "args": [
+      "8192"
+    ],
+    "count_args": [
+      "64"
+    ],
     "count_expected": "encode aaaa... to YWFh...: 11184896\ndecode YWFh... to aaaa...: 8388608",
     "reference": "c",
-    "programs": ["pia", "control", "c"]
+    "programs": [
+      "pia",
+      "control",
+      "c"
+    ]
+  },
+  "llama": {
+    "source": "llama2.c",
+    "demo": true,
+    "args": [
+      "512"
+    ],
+    "count_args": [
+      "64"
+    ],
+    "count_expected": "64 tokens, checksum 10240345096252752200",
+    "reference": "c",
+    "programs": [
+      "pia",
+      "c"
+    ]
+  },
+  "streams": {
+    "source": "docs/streams.pia.md",
+    "demo": true,
+    "args": [
+      "examples/streams/testdata/N46E008_crop256.hgt",
+      "10"
+    ],
+    "count_args": [
+      "examples/streams/testdata/N46E008_crop256.hgt",
+      "1"
+    ],
+    "count_expected": "0 unreached, 1020 outlets drain 65536 cells, 6287 stream cells, 15604 sediment out",
+    "reference": "pia",
+    "programs": [
+      "pia"
+    ]
   }
 }
