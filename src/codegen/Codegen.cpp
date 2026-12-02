@@ -3985,6 +3985,73 @@ const char *className(Goals::Class c) {
   return "unproved";
 }
 
+// Whether `v`, one conjunct of a `requires` or a loop invariant, can be
+// computed in code and handed to LLVM as `llvm.assume` (#682), and names a
+// length or a parameter, as a loop bound does. Only what code can compute
+// as written: lengths of buffers the function was given, parameters of
+// machine types, constants, conversions to and from
+// `index`, comparisons, and division or remainder by a nonzero constant.
+// Nothing that loads, calls or is spec-only, since a contract may evaluate
+// what code must not (eraseContracts).
+bool assumable(Value v, bool &names, llvm::DenseSet<Value> &seen) {
+  if (!seen.insert(v).second)
+    return true;
+  if (isSpecOnly(v.getType()))
+    return false;
+  // A loop's own variables are left out: LLVM finds what an invariant says
+  // of them from the loop itself, and an assume inside the loop only adds
+  // uses that get in the way of its passes.
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+    names = true;
+    return mlir::isa<IntType, mlir::IndexType>(arg.getType()) &&
+           mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp());
+  }
+  mlir::Operation *op = v.getDefiningOp();
+  if (mlir::isa<LenOp>(op)) {
+    names = true;
+    auto arg = mlir::dyn_cast<mlir::BlockArgument>(op->getOperand(0));
+    return arg && mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp());
+  }
+  if (mlir::isa<DivOp, RemOp>(op)) {
+    auto c = op->getOperand(1).getDefiningOp<ConstantOp>();
+    if (!c || c.getValue().isZero())
+      return false;
+  } else if (!mlir::isa<ConstantOp, mlir::arith::ConstantOp, ToIndexOp,
+                        FromIndexOp, CmpOp>(op)) {
+    return false;
+  }
+  for (Value o : op->getOperands())
+    if (!assumable(o, names, seen))
+      return false;
+  return true;
+}
+
+// A key equal for two conjuncts that compute the same thing, so that an
+// invariant repeating a `requires` is assumed once.
+void keyOf(Value v, llvm::raw_ostream &os) {
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+    os << "%" << arg.getArgNumber();
+    return;
+  }
+  mlir::Operation *op = v.getDefiningOp();
+  os << op->getName() << op->getAttrDictionary() << "(";
+  for (Value o : op->getOperands()) {
+    keyOf(o, os);
+    os << ",";
+  }
+  os << ")";
+}
+
+// The conjuncts of `v`, splitting `&&`.
+void conjuncts(Value v, llvm::SmallVectorImpl<Value> &out) {
+  if (auto a = v.getDefiningOp<mlir::arith::AndIOp>()) {
+    conjuncts(a.getLhs(), out);
+    conjuncts(a.getRhs(), out);
+    return;
+  }
+  out.push_back(v);
+}
+
 // The name a function's argument has in the source, from its location.
 std::string argName(mlir::func::FuncOp f, unsigned i) {
   if (auto n = mlir::dyn_cast<mlir::NameLoc>(f.getArgument(i).getLoc()))
@@ -4083,6 +4150,12 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
       fn->removeAttr("pia.apart");
     fn->removeAttr("pia.apart_name");
   }
+  // The calls of each function in this module, for `assume` below.
+  ctx->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  llvm::StringMap<llvm::SmallVector<mlir::Operation *>> calls;
+  module.walk([&](mlir::func::CallOp call) {
+    calls[call.getCallee()].push_back(call);
+  });
   // `ends`: every goal raised in the function was proved, so each `while`
   // loop's `decreases` goal and each recursive call's (docs/verifier.md,
   // "Termination"), and whatever invariants those proofs used; a `for`
@@ -4110,6 +4183,57 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
                              {b.getNamedAttr("kind", b.getStringAttr("ends")),
                               b.getNamedAttr("goals", b.getArrayAttr(ids))}));
     record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt);
+
+    // `assume` (#682): a conjunct of a `requires` or an invariant that names
+    // a length or a bound, such as `len xs % 4 = 0` or `n > 0`, becomes
+    // `llvm.assume` where the contract stands, for what LLVM cannot find
+    // again: a trip count's divisor, or that a loop runs at least once.
+    // An invariant rests on its own goals. A `requires` rests on the goals
+    // at each call of the function in this module, as the facts proved
+    // in its body already do for callers elsewhere.
+    llvm::SmallVector<mlir::Operation *> contracts;
+    fn.walk([&](mlir::Operation *op) {
+      if (mlir::isa<contract::RequiresOp>(op) &&
+          op->getParentOp() == fn.getOperation())
+        contracts.push_back(op);
+      else if (mlir::isa<contract::InvariantOp>(op))
+        contracts.push_back(op);
+    });
+    llvm::StringSet<> assumed;
+    for (mlir::Operation *op : contracts) {
+      llvm::SmallVector<mlir::Attribute> ids, items;
+      Class c = Class::Proved;
+      if (mlir::isa<contract::RequiresOp>(op)) {
+        for (mlir::Operation *call : calls.lookup(fn.getSymName())) {
+          if (call->hasAttr("pia.goal"))
+            ids.push_back(goals.id(call));
+          c = std::max(c, Goals::classOf(call, items));
+        }
+      } else {
+        if (op->hasAttr("pia.goal"))
+          ids.push_back(goals.id(op));
+        c = Goals::classOf(op, items);
+      }
+      llvm::SmallVector<Value> parts;
+      conjuncts(op->getOperand(0), parts);
+      mlir::OpBuilder at(op);
+      at.setInsertionPointAfter(op);
+      for (Value part : parts) {
+        bool names = false;
+        llvm::DenseSet<Value> seen;
+        // An invariant often repeats a `requires`, as the same value.
+        if (!assumable(part, names, seen) || !names)
+          continue;
+        std::string key;
+        llvm::raw_string_ostream os(key);
+        keyOf(part, os);
+        if (!assumed.insert(key).second)
+          continue;
+        if (keeps(c))
+          make<mlir::LLVM::AssumeOp>(at, part.getLoc(), part);
+        record("assume", c, items, ids, part.getLoc(), fn, std::nullopt);
+      }
+    }
   }
   // A module with no facts carries no list, so its core IR says nothing
   // of facts.

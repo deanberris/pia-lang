@@ -6,13 +6,13 @@ A Pia object is proved before it is compiled, so its certificate stands for thos
 
 | Advisory | Severity | Affected | Fixed in | What went wrong |
 | --- | --- | --- | --- | --- |
-| [PIA-2026-0001](https://github.com/deanberris/pia-lang/blob/main/security/advisories/PIA-2026-0001.toml) | unsound | piac before `0.0.0+720` | [#496](https://github.com/deanberris/pia-lang/pull/496) | Termination was checked only for direct recursion, so two lemmas that call each other could prove `ensures false` |
+| [PIA-2026-0001](https://github.com/pia-language/pia-lang/blob/main/security/advisories/PIA-2026-0001.toml) | unsound | piac before `0.0.0+720` | [#496](https://github.com/pia-language/pia-lang/pull/496) | Termination was checked only for direct recursion, so two lemmas that call each other could prove `ensures false` |
 
 Every published piac before `0.0.0+720` predates certificate format 3, and so records no piac version. `pia-cert check` already refuses those objects for having no Pia ABI version, so PIA-2026-0001 is a record of the bug more than a new refusal.
 
 ## What an advisory says
 
-An advisory is a short file in [`security/advisories/`](https://github.com/deanberris/pia-lang/tree/main/security/advisories), reviewed like any other change:
+An advisory is a short file in [`security/advisories/`](https://github.com/pia-language/pia-lang/tree/main/security/advisories), reviewed like any other change:
 
 ```toml
 id = "PIA-2026-0001"
@@ -21,7 +21,7 @@ piac = { introduced = "0.0.0+0", fixed = "0.0.0+720" }
 engines = ["intervals"]          # optional: only objects proved with one of these
 solver = { z3 = { introduced = "4.15.0", fixed = "4.15.2" } }   # optional
 severity = "unsound"             # "incomplete" is recorded but never revokes
-fixed_by = "https://github.com/deanberris/pia-lang/pull/496"
+fixed_by = "https://github.com/pia-language/pia-lang/pull/496"
 ```
 
 A certificate **matches** when its `prover` falls in the piac range, from `introduced` up to but not including `fixed`, or one of its `solver` lines falls in that solver's range. An advisory that names `engines` matches only certificates whose `engines` line includes one of them. piac lists, in a fixed order, `intervals` (interval analysis), `z3`, `int-blast` ([ADR 0066](adr/0066-int-blasting-for-nonlinear-goals.md)), `proof-cache` (a goal answered by `--proof-cache`), `generic` (an instance proved by its generic's proof over sorts, [ADR 0043](adr/0043-generic-definitions-proved-once.md)), `lean`, and `theory:<name>` for each library theory whose axioms a proof used. A certificate with no `engines` line, from a piac before this list, could have used any engine, so it matches too. piac versions are compared by their commit count on `main` (`0.1.0+512.9f3c2e1a7b04` is commit 512), so every build on `main` has its place in a range. An unstamped piac records `dev`, which no range covers.

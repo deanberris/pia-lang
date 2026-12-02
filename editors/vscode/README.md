@@ -1,6 +1,6 @@
 # Pia for VS Code
 
-Editor support for [Pia](https://github.com/deanberris/pia-lang), from the `pia-lsp` language server ([ADR 0021](../../docs/adr/0021-language-server.md)):
+Editor support for [Pia](https://github.com/pia-language/pia-lang), from the `pia-lsp` language server ([ADR 0021](../../docs/adr/0021-language-server.md)):
 
 - **Proofs in the editor.** When you open or save a file, the verifier runs in the background. A goal it cannot prove is an error on the expression that raised it, with the counterexample: `not proved: '+' does not overflow u8, counterexample: a = 248, b = 248, result = 496`. Skipped goals show as information.
 - **Hover** on a name shows its definition with its contracts. Hover on an operator, call or index shows each goal there and how it was proved (`intervals`, `presburger`, `smt`).

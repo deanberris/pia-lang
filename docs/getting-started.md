@@ -13,7 +13,7 @@ Pia is developed on Apple silicon Macs, and builds, proves, compiles and runs on
 ## Build
 
 ```sh
-git clone https://github.com/deanberris/pia-lang.git
+git clone https://github.com/pia-language/pia-lang.git
 cd pia-lang
 bazel build //tools/piac //tools/pia-lsp
 ```
@@ -219,7 +219,7 @@ The exit status is 0 on success, 1 when the program has an error or a goal fails
 
 ## VS Code
 
-The VS Code extension in [`editors/vscode`](https://github.com/deanberris/pia-lang/tree/main/editors/vscode) runs `pia-lsp`, Pia's language server. It shows failed goals with their counterexamples as errors in the editor, the proofs of each expression on hover, syntax errors as you type, go to definition, an outline and completion.
+The VS Code extension in [`editors/vscode`](https://github.com/pia-language/pia-lang/tree/main/editors/vscode) runs `pia-lsp`, Pia's language server. It shows failed goals with their counterexamples as errors in the editor, the proofs of each expression on hover, syntax errors as you type, go to definition, an outline and completion.
 
 ```sh
 bazel build //tools/pia-lsp
@@ -235,7 +235,7 @@ Then point the extension at the server in VS Code's settings:
 "pia.server.path": "/path/to/pia-lang/bazel-bin/tools/pia-lsp/pia-lsp"
 ```
 
-By default it verifies when you save. Set `"pia.verify.on": "change"` to verify as you type. The [extension's README](https://github.com/deanberris/pia-lang/blob/main/editors/vscode/README.md) lists the settings and how to use `pia-lsp` from Neovim, Helix, Emacs, Zed or Sublime Text.
+By default it verifies when you save. Set `"pia.verify.on": "change"` to verify as you type. The [extension's README](https://github.com/pia-language/pia-lang/blob/main/editors/vscode/README.md) lists the settings and how to use `pia-lsp` from Neovim, Helix, Emacs, Zed or Sublime Text.
 
 ## Next
 

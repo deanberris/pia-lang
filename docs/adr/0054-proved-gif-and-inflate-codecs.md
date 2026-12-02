@@ -6,13 +6,13 @@ Status: Accepted (Dean, 2026-11-23), with his answers to both questions, recorde
 
 ## Context
 
-Dean asked (2026-11-23) for proved image codecs, "so we don't have the rendering related bugs that other shaders and renderers have encountered". [ADR 0016](0016-stream-delineation-flagship-demo.md) already puts image I/O on the path of the flagship demo. M13 ([#14](https://github.com/deanberris/pia-lang/issues/14)) is the image I/O milestone, and [stdlib.md](../stdlib.md) lists `Image.Gif`, with "GIF LZW", as one of the library's stress tests.
+Dean asked (2026-11-23) for proved image codecs, "so we don't have the rendering related bugs that other shaders and renderers have encountered". [ADR 0016](0016-stream-delineation-flagship-demo.md) already puts image I/O on the path of the flagship demo. M13 ([#14](https://github.com/pia-language/pia-lang/issues/14)) is the image I/O milestone, and [stdlib.md](../stdlib.md) lists `Image.Gif`, with "GIF LZW", as one of the library's stress tests.
 
 Dean also decided three things on 2026-11-23:
 
 - **The codecs run in parallel with the GPU work.** They are pure Pia over byte buffers. This was decided in the survey of the path to the GPU demo.
 - **GIF comes first, then inflate.** Inflate (RFC 1951) is here because PNG and the Copernicus GeoTIFF elevation tiles both need it later.
-- **JPEG is deferred entirely.** It is complicated, and it may be patent encumbered. Issue [#313](https://github.com/deanberris/pia-lang/issues/313) holds it, with the design that the first draft of this ADR worked out.
+- **JPEG is deferred entirely.** It is complicated, and it may be patent encumbered. Issue [#313](https://github.com/pia-language/pia-lang/issues/313) holds it, with the design that the first draft of this ADR worked out.
 
 Image and compression decoders are among the most attacked code there is, because their input arrives from anywhere and is decoded before anyone looks at it. The bugs fall into a few classes, and the verifier can already state a goal that rules out each one:
 
@@ -32,7 +32,7 @@ The renderer bugs Dean mentions are one step further on, in code that consumes t
 What the compiler can do today shapes the plan:
 
 - **Integers only.** Neither codec needs floats, which are not compiled yet (M11).
-- **Products of header values.** `width * height * channels` meets verifier issue [#45](https://github.com/deanberris/pia-lang/issues/45) (multiplication). It goes through lemmas in the style of `index_2d_lt` from [stdlib.md](../stdlib.md), with each dimension capped at 65535 as GIF's 16-bit fields already cap it.
+- **Products of header values.** `width * height * channels` meets verifier issue [#45](https://github.com/pia-language/pia-lang/issues/45) (multiplication). It goes through lemmas in the style of `index_2d_lt` from [stdlib.md](../stdlib.md), with each dimension capped at 65535 as GIF's 16-bit fields already cap it.
 - **No `Pia.Mem` module yet.** Allocators, `box` and `vec` are prototyped as tests ([CODEMAP.md](../../CODEMAP.md), section 3), so the codecs should not need to allocate.
 - **The pattern exists.** `Pia.Core.Utf8` proves both round trips of a codec, and `Pia.Text.Json` proves a tokenizer against a grammar written as spec functions ([ADR 0045](0045-json-derived-codecs-and-conforming-dom.md)). The codecs take the same shape: a `Spec` module that says what the bytes mean, and code proved equal to it, function by function.
 
@@ -54,7 +54,7 @@ Each codec function has up to four levels of guarantee. The first two hold for e
 | GIF decode | GIF87a and GIF89a; global and local colour tables; LZW code sizes 2 to 12; interlacing; transparency and disposal from the Graphic Control Extension; every frame of an animation, with its delay; the NETSCAPE2.0 application extension's loop count; other extensions, skipped by their length | nothing: every valid GIF decodes |
 | GIF encode | indexed images with a palette of up to 256 colours, interlaced or not, with a dictionary reset when it fills; animations with one global palette shared by every frame (a local palette only where a frame asks for one), a delay, disposal method and transparent index per frame, a loop count (the NETSCAPE2.0 extension), and frames that cover only the changed rectangle of the screen | colour quantisation from RGB, which is a separate function (section 5) |
 | Inflate | every RFC 1951 stream (stored, fixed Huffman and dynamic Huffman blocks) into a caller's buffer whose length bounds the output; zlib (RFC 1950) framing, checked with its Adler-32 | deflate (compression), which comes with PNG encode in a later ADR; gzip framing until something needs it |
-| JPEG | none | all of it, deferred to [#313](https://github.com/deanberris/pia-lang/issues/313) |
+| JPEG | none | all of it, deferred to [#313](https://github.com/pia-language/pia-lang/issues/313) |
 
 ### 3. Modules
 

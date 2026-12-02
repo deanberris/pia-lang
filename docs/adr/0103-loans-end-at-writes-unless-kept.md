@@ -28,7 +28,7 @@ let f (x : u8) : u8 =
   t.n
 ```
 
-A hash map makes the gap concrete. If `find` returned a view of one value slot borrowed from the map, `insert` could grow the table and move every entry to new storage, and `erase` shifts the entries after the hole back by one. A view taken before either would see the wrong entry, or freed memory once [ADR 0100](https://github.com/deanberris/pia-lang/pull/734)'s freeing allocators give the old buffers back. C++ says which `unordered_map` operations invalidate references in prose, and Rust's borrow checker forbids every write while a reference lives. Neither proves which writes are safe.
+A hash map makes the gap concrete. If `find` returned a view of one value slot borrowed from the map, `insert` could grow the table and move every entry to new storage, and `erase` shifts the entries after the hole back by one. A view taken before either would see the wrong entry, or freed memory once [ADR 0100](https://github.com/pia-language/pia-lang/pull/734)'s freeing allocators give the old buffers back. C++ says which `unordered_map` operations invalidate references in prose, and Rust's borrow checker forbids every write while a reference lives. Neither proves which writes are safe.
 
 Prior art: Rust rejects any `&mut` use of a lender while a shared loan is live, with no exception a callee can earn. C++'s standard library lists invalidation rules per container in prose. Prusti and Creusot prove Rust code against a model of each loan, the "prophecy" of the value it will have when the loan ends.
 

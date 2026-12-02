@@ -20,7 +20,7 @@ These were checked with the `latest` prebuilt piac in a cloud session on 2026-12
 
 | Assumption | What happens when it is wrong | Checked today |
 | --- | --- | --- |
-| **A model's carrier types have values.** SMT sorts are never empty, so a theory's axioms are asserted over a sort with at least one element. | A model whose sort is an empty type (a record whose invariant cannot hold) meets any axioms, contradictory ones included. A function that returns 3 then proves `ensures result = 9`, with `0 trusted items`, and `--check-vacuity` says nothing, since nothing is trusted. The compiled program returns 3. [#741](https://github.com/deanberris/pia-lang/issues/741). | No. This is a soundness hole. |
+| **A model's carrier types have values.** SMT sorts are never empty, so a theory's axioms are asserted over a sort with at least one element. | A model whose sort is an empty type (a record whose invariant cannot hold) meets any axioms, contradictory ones included. A function that returns 3 then proves `ensures result = 9`, with `0 trusted items`, and `--check-vacuity` says nothing, since nothing is trusted. The compiled program returns 3. [#741](https://github.com/pia-language/pia-lang/issues/741). | No. This is a soundness hole. |
 | **Each axiom can apply.** | `axiom a (x : s) requires f x > 10 && f x < 5 ensures ...` is met by every model, because its `requires` never holds. Usually it is a typo (`>` for `<`), and the fact the author meant is missing. | No: the model check reports `proved: the model 'm' meets the axiom 'T.a'`. |
 | **The theory says enough.** | A theory of stacks whose `size_push` says `size (push s v) <= size s + 1` is met by a model where every stack is the same value and every size is 0. The lemma `size (push empty v) = 1` then fails with `counterexample in the model 'flat'`, which reads as a bug in the lemma, not in the theory. | No. |
 | **The model means what the theory's names say.** | The Lean model of `RealTrig` is proved with `rsin := Real.sin` and `rcos := Real.cos`, but the statement `piac --emit=lean` generates, and the receipt hashes, is `Nonempty RealTrig`: that *some* functions meet the axioms. That Pia's `sin` is close to Mathlib's `Real.sin` is in the proof script, not in anything the certificate records. A later proof could use other functions and still be accepted. | Consistency only. |
@@ -30,7 +30,7 @@ These were checked with the `latest` prebuilt piac in a cloud session on 2026-12
 | **The translations are right.** | Every proof goes through piac's encoding of Pia into SMT, and every Lean fact through `--emit=lean`. A wrong translation proves a different statement. | By hand-written examples. |
 | **A trusted theory is consistent.** | A theory with no model in a `@trusted` file is checked for satisfiability once; `unknown` leaves it unchecked. | Partly, as ADR 0036 designed. |
 
-The first row is a bug in what exists and is fixed now, as [#741](https://github.com/deanberris/pia-lang/issues/741) for 0.1.1. The rest is what this ADR designs for 0.2.0.
+The first row is a bug in what exists and is fixed now, as [#741](https://github.com/pia-language/pia-lang/issues/741) for 0.1.1. The rest is what this ADR designs for 0.2.0.
 
 ## Decision
 
@@ -139,14 +139,14 @@ Sections 1 and 2 reject source that piac accepts today: a model with an empty ca
 
 Each is one issue, labelled `release: 0.2.0` except the first, and one PR with its tests, its docs on pia-lang.dev (`verifier.md`'s theories section and `theories.md`) and its skills (`pia-contracts`, `pia-lean`, `pia-idioms` for the opt-outs).
 
-1. **Inhabited carriers**, [#741](https://github.com/deanberris/pia-lang/issues/741), for 0.1.1, since it is a soundness hole: the obligation of section 1, witnesses, `@witness`.
-2. **Axioms that can apply** ([#751](https://github.com/deanberris/pia-lang/issues/751)), for models and trusted theories (section 2), with the instances kept.
-3. **`trivial_model` and `@refutable`** ([#752](https://github.com/deanberris/pia-lang/issues/752)) (section 3).
-4. **Pinned Lean models** ([#753](https://github.com/deanberris/pia-lang/issues/753)) (section 4): `with f = "Term"`, the statement and certificate, the `unpinned_model` error and its `@allow`, `Pia.Float.Trig` and `Pia.Float.Exp` moved; and `@reference` on Pia models.
-5. **`@refines` and `@implements`** ([#754](https://github.com/deanberris/pia-lang/issues/754)) (section 5): generated commuting squares, and the trust report's refinement lines.
-6. **Target conformance and recurring litmus runs** ([#755](https://github.com/deanberris/pia-lang/issues/755)) (section 7).
-7. **Differential tests of the translations** ([#756](https://github.com/deanberris/pia-lang/issues/756)) (section 7): compiled Pia, Z3's evaluation and Lean's on sampled inputs. Needs ADR 0101's step 1.
-8. **Foreign implementations tested against their theory** ([#757](https://github.com/deanberris/pia-lang/issues/757)) (section 6), with test evidence in the trust report and the certificate. Needs ADR 0101's steps 3 and 7.
+1. **Inhabited carriers**, [#741](https://github.com/pia-language/pia-lang/issues/741), for 0.1.1, since it is a soundness hole: the obligation of section 1, witnesses, `@witness`.
+2. **Axioms that can apply** ([#751](https://github.com/pia-language/pia-lang/issues/751)), for models and trusted theories (section 2), with the instances kept.
+3. **`trivial_model` and `@refutable`** ([#752](https://github.com/pia-language/pia-lang/issues/752)) (section 3).
+4. **Pinned Lean models** ([#753](https://github.com/pia-language/pia-lang/issues/753)) (section 4): `with f = "Term"`, the statement and certificate, the `unpinned_model` error and its `@allow`, `Pia.Float.Trig` and `Pia.Float.Exp` moved; and `@reference` on Pia models.
+5. **`@refines` and `@implements`** ([#754](https://github.com/pia-language/pia-lang/issues/754)) (section 5): generated commuting squares, and the trust report's refinement lines.
+6. **Target conformance and recurring litmus runs** ([#755](https://github.com/pia-language/pia-lang/issues/755)) (section 7).
+7. **Differential tests of the translations** ([#756](https://github.com/pia-language/pia-lang/issues/756)) (section 7): compiled Pia, Z3's evaluation and Lean's on sampled inputs. Needs ADR 0101's step 1.
+8. **Foreign implementations tested against their theory** ([#757](https://github.com/pia-language/pia-lang/issues/757)) (section 6), with test evidence in the trust report and the certificate. Needs ADR 0101's steps 3 and 7.
 
 ## Consequences
 

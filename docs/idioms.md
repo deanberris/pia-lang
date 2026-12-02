@@ -64,7 +64,7 @@ Two things change with the type, and the warning says when either applies:
 - **Storage.** A range type is stored in the smallest machine integer that holds it, so `(x : u32)` bounded by `x <= 1000` becomes a `u16`, which changes the C signature of an exported function.
 - **Arithmetic with nothing wider expected.** Arithmetic happens at the join of its operand types and the type its context expects. `x - 1` returned as a `u8` is computed in `u8`, but `let d = x - 1 in` with `x : int{1..64}` is computed in `int{1..64}`, and fails when `x` is 1. Give the `let` a type, `let d : u8 = x - 1 in`, or compare in a wider type.
 
-A one-sided bound on a wide type, such as `w >= 3` on a `usize`, stays a contract for now: as a type it would read `int{3..18446744073709551615}`. Ranges with an open side are a planned follow-up ([#153](https://github.com/deanberris/pia-lang/issues/153)).
+A one-sided bound on a wide type, such as `w >= 3` on a `usize`, stays a contract for now: as a type it would read `int{3..18446744073709551615}`. Ranges with an open side are a planned follow-up ([#153](https://github.com/pia-language/pia-lang/issues/153)).
 
 ### A constant bound on the result is a range return type
 

@@ -12,7 +12,7 @@ CrowdStrike's [root cause analysis][rca] traces it to a count: a template
 that defined 21 input fields, fed by code that supplied 20.
 
 This page is a literate Pia file,
-[`docs/cases/crowdstrike.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/crowdstrike.pia.md).
+[`docs/cases/crowdstrike.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/crowdstrike.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -178,7 +178,7 @@ The real interpreter matches strings against regular expressions, and the
 template's field count comes from a definitions file rather than the type
 of an array. Pia's verifier handles neither yet. The count can still be
 checked at compile time once modules export interfaces with contracts
-([M8](https://github.com/deanberris/pia-lang/issues/9)): the Template Type
+([M8](https://github.com/pia-language/pia-lang/issues/9)): the Template Type
 would be an exported symbol whose field count is a constant, and the
 sensor would be proved against it.
 

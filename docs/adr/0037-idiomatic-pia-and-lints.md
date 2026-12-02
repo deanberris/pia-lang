@@ -82,7 +82,7 @@ The page also states how to keep each query small, since every goal is its own q
 
 These would make the types-first opinion cheaper to follow, and are tracked as issues:
 
-- **Arithmetic on ranges at an exact range.** ([#151](https://github.com/deanberris/pia-lang/issues/151)) An operation on range-typed operands with nothing wider expected could produce the exact interval of its result (`x - 1 : int{0..63}` for `x : int{1..64}`), which intervals already compute, and a literal could take its own value's range. Then a range type would never make code that was proved fail.
-- **Intervals for preconditions.** ([#152](https://github.com/deanberris/pia-lang/issues/152)) A callee's precondition that only bounds a parameter by constants could be discharged by the argument's range, as narrowing already is, without a solver query.
-- **Ranges with an open side,** ([#153](https://github.com/deanberris/pia-lang/issues/153)) such as `u32{1..}` or `usize{3..}`, so one-sided bounds on wide types can be types too.
+- **Arithmetic on ranges at an exact range.** ([#151](https://github.com/pia-language/pia-lang/issues/151)) An operation on range-typed operands with nothing wider expected could produce the exact interval of its result (`x - 1 : int{0..63}` for `x : int{1..64}`), which intervals already compute, and a literal could take its own value's range. Then a range type would never make code that was proved fail.
+- **Intervals for preconditions.** ([#152](https://github.com/pia-language/pia-lang/issues/152)) A callee's precondition that only bounds a parameter by constants could be discharged by the argument's range, as narrowing already is, without a solver query.
+- **Ranges with an open side,** ([#153](https://github.com/pia-language/pia-lang/issues/153)) such as `u32{1..}` or `usize{3..}`, so one-sided bounds on wide types can be types too.
 - **More type-level facts:** record `where` invariants and refinement types, which would let the lints move relational facts, such as `lo <= hi` on a record, into types as well.

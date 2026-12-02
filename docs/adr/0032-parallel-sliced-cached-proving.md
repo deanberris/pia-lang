@@ -10,7 +10,7 @@ Build time is a benchmark Pia always watches. Every build proves every goal, so 
 
 The verifier (`src/verify/Verifier.cpp`, [docs/verifier.md](../verifier.md)) already decides each goal in its own query, with its own `z3::context`, and calls use the callee's contract rather than its body. But it solved the queries one after another on one thread. Each query held everything before its goal (every parameter's range, every op, every earlier goal as an assumption) whether the goal needed it or not. There was no way to prove one function or one goal on its own, and an unchanged goal was proved again on every run. The Presburger stage of [ADR 0020](0020-presburger-for-affine-goals.md) is not implemented yet.
 
-[PR #108](https://github.com/deanberris/pia-lang/pull/108) made `pia_object` decide goals by Z3's deterministic resource limit (`--solver-rlimit`) instead of the wall clock, so a goal's result no longer depends on load. That is what makes parallel proving safe: running many queries at once can no longer turn a proof into a timeout.
+[PR #108](https://github.com/pia-language/pia-lang/pull/108) made `pia_object` decide goals by Z3's deterministic resource limit (`--solver-rlimit`) instead of the wall clock, so a goal's result no longer depends on load. That is what makes parallel proving safe: running many queries at once can no longer turn a proof into a timeout.
 
 ## Decision
 

@@ -68,8 +68,7 @@ let fits (s : rect) (w : u32) : bool requires w > 0 = s.w <= w
 // CHECK-LABEL: define {{.*}}@known(
 // CHECK-NOT: load ptr
 // CHECK-NOT: call {{.*}} %
-// CHECK: phi i32 [ 49,
-// CHECK: ret i32
+// CHECK: ret i32 49
 *)
 let known (sq : borrowed mutable [square]) : u32
 = let m : mutable bump square = { mem = sq; used = 0 } in

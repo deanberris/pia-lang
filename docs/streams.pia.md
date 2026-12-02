@@ -11,7 +11,7 @@ half moves sediment down those streams, with the total mass proved to stay
 the same exactly ([sediment.pia.md](sediment.pia.md)).
 
 This page is the program. It is a literate Pia file,
-[`docs/streams.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/streams.pia.md):
+[`docs/streams.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/streams.pia.md):
 the prose is Markdown, the fenced `pia` blocks are the code, and `piac`
 reads the whole file, attaching each paragraph to the function after it
 ([ADR 0029](adr/0029-comments-as-syntax-and-literate-pia.md)). The build
@@ -109,7 +109,7 @@ eight neighbours of an interior cell are in bounds.
 
 The program never multiplies. A module that multiplies is encoded with much
 wider bit-vectors, and loop proofs then time out
-([issue #45](https://github.com/deanberris/pia-lang/issues/45)), so it adds
+([issue #45](https://github.com/pia-language/pia-lang/issues/45)), so it adds
 instead: row offsets grow by `w`, and `3 * i` is `i + i + i`.
 
 The file is one module, `Streams` ([ADR 0039](adr/0039-module-and-interface-syntax.md)).
@@ -820,11 +820,11 @@ gets its directions. The row loop counts up to the last interior row
 rather than testing for room below, as the others do: with the downhill
 `forall` in its invariant, the solver could not see the subtraction in that
 test was safe within its timeout
-([issue #96](https://github.com/deanberris/pia-lang/issues/96)), and
+([issue #96](https://github.com/pia-language/pia-lang/issues/96)), and
 comparisons with `last` need no subtraction. The postcondition is the second theorem. Unlike
 filling, each cell's direction depends only on `fill`, so the rows are
 independent; once `spread` is compiled
-([M12](https://github.com/deanberris/pia-lang/issues/13)) they can run in
+([M12](https://github.com/pia-language/pia-lang/issues/13)) they can run in
 parallel.
 
 ```pia
@@ -911,7 +911,7 @@ contract of the one before, not its code.
 The cost is the total length of all the paths, which is fine for maps of a
 few million cells. A faster method visits each cell once in topological
 order, but needs a queue the size of the map, and Pia cannot allocate one
-yet ([issue #86](https://github.com/deanberris/pia-lang/issues/86)).
+yet ([issue #86](https://github.com/pia-language/pia-lang/issues/86)).
 
 ```pia
 let accumulate (fill : [u16]) (down : [usize]) (acc : out mutable [u32])
@@ -1233,31 +1233,31 @@ steepest, rather than just downhill. None of these affect safety or termination.
 
 The demo works around parts of Pia that are not built yet:
 
-- **Image I/O.** Pia has no I/O, so [`main.c`](https://github.com/deanberris/pia-lang/blob/main/examples/streams/main.c)
+- **Image I/O.** Pia has no I/O, so [`main.c`](https://github.com/pia-language/pia-lang/blob/main/examples/streams/main.c)
   reads and writes images with macOS's ImageIO and hands Pia the heights.
   PNG and GIF codecs written in Pia are
-  [M13](https://github.com/deanberris/pia-lang/issues/14), on top of the
+  [M13](https://github.com/pia-language/pia-lang/issues/14), on top of the
   minimal core ([ADR 0023](adr/0023-minimal-core-self-hosted-stdlib.md)).
 - **Allocation.** The caller passes every buffer. With the memory module
-  ([issue #86](https://github.com/deanberris/pia-lang/issues/86)),
+  ([issue #86](https://github.com/pia-language/pia-lang/issues/86)),
   `delineate` could allocate its own and use a queue for a linear-time
   accumulation.
 - **Multiplication in loops** makes proofs time out
-  ([issue #45](https://github.com/deanberris/pia-lang/issues/45)), so the
+  ([issue #45](https://github.com/pia-language/pia-lang/issues/45)), so the
   code adds instead, and the slope weights are `tenfold` and `sevenfold`.
-- **Floats** ([M11](https://github.com/deanberris/pia-lang/issues/12))
+- **Floats** ([M11](https://github.com/pia-language/pia-lang/issues/12))
   would give true slopes in place of the 10:7 weights.
 - **Vectorisation and parallelism.** Today LLVM vectorises only the
   simple loops: the copies in `clear_flood` and `down.[i] <- i` in
   `directions` become NEON loads, stores and adds. The stencil kernels
   (`settle`, `steepest`) and the walks are scalar. `steepest` and `paint`
   are branch-free enough to vectorise once proved facts drive it
-  ([M10](https://github.com/deanberris/pia-lang/issues/11)), and
+  ([M10](https://github.com/pia-language/pia-lang/issues/11)), and
   `directions` and `render` are independent per row and per cell, so
-  `spread` ([M12](https://github.com/deanberris/pia-lang/issues/13)) can
+  `spread` ([M12](https://github.com/pia-language/pia-lang/issues/13)) can
   run them across cores. Priority-flood fills in height order, so it stays
   sequential.
 - **Solver robustness.** Goals beside a `forall` are slow for the solver,
   and some slices' element ranges are lost inside quantifiers
-  ([issue #96](https://github.com/deanberris/pia-lang/issues/96)); the
+  ([issue #96](https://github.com/pia-language/pia-lang/issues/96)); the
   code is shaped around both, as noted where it matters.

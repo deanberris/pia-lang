@@ -1,6 +1,6 @@
 # Codegen v0
 
-Status: implemented in M6 ([#7](https://github.com/deanberris/pia-lang/issues/7)).
+Status: implemented in M6 ([#7](https://github.com/pia-language/pia-lang/issues/7)).
 
 `piac --emit=obj -o file.o file.pia` verifies a program ([verifier.md](verifier.md)) and compiles it to an object file for Apple silicon (Mach-O) or Linux x86_64 (ELF) ([ADR 0049](adr/0049-targets-are-theories.md)). The result links with C. The other outputs stop earlier in the pipeline:
 
@@ -12,7 +12,7 @@ Status: implemented in M6 ([#7](https://github.com/deanberris/pia-lang/issues/7)
 | `--emit=msl` | the Metal Shading Language source of each spread placed on the GPU, without compiling it for Metal, so it works on any host |
 | `--emit=obj` | an object file, written to `-o` |
 
-`--target=<triple>` and `--cpu=<name>` choose the machine: `arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`. With neither, `piac` builds for the machine it runs on: the host's target and its own CPU, as LLVM names it (`apple-m3`, `znver4`), so the code uses every feature that machine has. Naming a target or a CPU is how to cross-compile, or build for older machines than the one you're on. `x86-64-v3` is also the oldest x86_64 CPU `piac` accepts: a `--cpu` without AVX2, BMI1, BMI2, F16C, FMA, LZCNT and MOVBE is an error ([ADR 0049](adr/0049-targets-are-theories.md)). Bazel always passes both, for the platform it builds for ([tools/piac/targets.bzl](https://github.com/deanberris/pia-lang/blob/main/tools/piac/targets.bzl)). `-O0` to `-O3` set the optimisation level, which defaults to `-O3`.
+`--target=<triple>` and `--cpu=<name>` choose the machine: `arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`. With neither, `piac` builds for the machine it runs on: the host's target and its own CPU, as LLVM names it (`apple-m3`, `znver4`), so the code uses every feature that machine has. Naming a target or a CPU is how to cross-compile, or build for older machines than the one you're on. `x86-64-v3` is also the oldest x86_64 CPU `piac` accepts: a `--cpu` without AVX2, BMI1, BMI2, F16C, FMA, LZCNT and MOVBE is an error ([ADR 0049](adr/0049-targets-are-theories.md)). Bazel always passes both, for the platform it builds for ([tools/piac/targets.bzl](https://github.com/pia-language/pia-lang/blob/main/tools/piac/targets.bzl)). `-O0` to `-O3` set the optimisation level, which defaults to `-O3`.
 
 ## Verification comes first
 
@@ -178,6 +178,20 @@ let find (xs : [i32]) (x : i32) : usize =
 ```
 
 What keeps `willreturn` off a function is anything the proof does not cover: a call of a foreign function or through a function reference, an `abort`, inline assembly, a compare-and-swap (whose retry loop ends only when no other thread wins the race), a lowering's MLIR unless it ends by its shape (no `scf.while`, branch or call), and a function with a goal that was not proved, such as one accepted with `--allow-unproved`, since that goal may be the one that shows a loop ends. That is the function's `ends` fact, which rests on every goal in it, so a goal whose proof used a trusted item, such as an extern's contract, makes it a trusted fact, used only with `--optimise-from=trusted` ([ADR 0098](adr/0098-optimising-from-proved-facts.md)) and is listed in `pia.resolved_facts` with the others; a goal accepted in one function leaves the others' facts alone. A function's own mark, `pia-ends` in the object's IR, is kept in the bitcode `piac --link` reads, so in a program linked as one unit a call into another Pia module returns when its callee does. LLVM works out `memory`, `nofree` and the rest from each body itself (`tests/codegen/effects.pia`, `tests/codegen/effects_unproved.pia`).
+
+## What LLVM may assume inside a function
+
+A contract also says things about a function's values that LLVM cannot find again from the code, such as that a length is a multiple of the vector width, or that a loop runs at least once. Codegen hands LLVM those conjuncts of a `requires` or a loop invariant as `llvm.assume`, where the contract stands (#682). Only the ones that help are given: a conjunct that names a parameter or the length of a buffer the function was given, and that code can compute as written, from parameters, lengths, constants, comparisons, and division or remainder by a nonzero constant. A conjunct that loads, calls or is spec-only is not, and neither is one about a loop's own variable, which LLVM reads from the loop itself; an invariant that repeats a `requires` is assumed once. Here the length is a multiple of 64, so at `-O3` the vectorised loop needs no scalar remainder after it, and `halve` is less than a third of the code it was:
+
+```ocaml
+let halve (xs : [u32]) (dst : out mutable [u32]) : unit
+  requires len xs % 64 = 0 && len dst = len xs
+= for i in 0 .. len xs
+    invariant len dst = len xs
+  do dst.[i] <- xs.[i] / 2 done
+```
+
+Each assume is a fact ([ADR 0098](adr/0098-optimising-from-proved-facts.md)), listed in `pia.resolved_facts`. An invariant's rests on its own goal. A `requires` rests on the goals that prove it at each call in the module, so one proved from a trusted item, such as an extern's contract, is a trusted fact, used only with `--optimise-from=trusted`. A C caller makes the same promise a Pia caller proves, as it does for [buffers that overlap](#c-abi): calling a Pia function, or a reference to one, outside its `requires` is undefined. An assume never reaches GPU code, and MLIR's loop fusion looks past it (`tests/codegen/assumes.pia`).
 
 ## Foreign functions
 

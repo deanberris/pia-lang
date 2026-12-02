@@ -47,7 +47,7 @@ end
 
 The pieces of [sediment.pia.md](sediment.pia.md) this page needs, copied
 because a module cannot yet export lemmas over buffers
-([#327](https://github.com/deanberris/pia-lang/issues/327)): the sum and
+([#327](https://github.com/pia-language/pia-lang/issues/327)): the sum and
 its point update, one cell's erosion or deposition, and the arithmetic
 that chains them.
 

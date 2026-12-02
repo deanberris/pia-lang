@@ -86,7 +86,7 @@ The language is C++17 (`.bazelrc`).
 
 ### Formatting
 
-Formatting is whatever `clang-format` produces with the repository's [`.clang-format`](https://github.com/deanberris/pia-lang/blob/main/.clang-format), which is LLVM style: two-space indentation, 80 columns, and `&` and `*` next to the name (`const Node &n`).
+Formatting is whatever `clang-format` produces with the repository's [`.clang-format`](https://github.com/pia-language/pia-lang/blob/main/.clang-format), which is LLVM style: two-space indentation, 80 columns, and `&` and `*` next to the name (`const Node &n`).
 
 ```console
 $ pip install clang-format==18.1.8
@@ -97,7 +97,7 @@ The first line installs the same `clang-format` that CI uses, since versions dif
 
 A table laid out by hand, such as the X-macro list of token kinds in [`src/syntax/Token.h`](../src/syntax/Token.h), goes between `// clang-format off` and `// clang-format on`, with a comment saying why. clang-format would otherwise reflow it, and not always the same way twice.
 
-CI checks the lines a pull request changes with `git clang-format --diff` ([`.github/workflows/style.yml`](https://github.com/deanberris/pia-lang/blob/main/.github/workflows/style.yml)). Lines you did not touch are not checked.
+CI checks the lines a pull request changes with `git clang-format --diff` ([`.github/workflows/style.yml`](https://github.com/pia-language/pia-lang/blob/main/.github/workflows/style.yml)). Lines you did not touch are not checked.
 
 ### Naming
 
@@ -135,7 +135,7 @@ The code is built on MLIR and calls its APIs everywhere, so following MLIR keeps
 
 ### clang-tidy
 
-The repository's [`.clang-tidy`](https://github.com/deanberris/pia-lang/blob/main/.clang-tidy) turns on a small set of checks that match the rules on this page, including `readability-else-after-return`, `readability-identifier-naming` and LLVM's own checks. Editors that use `clangd` pick it up. It is advice for now: CI does not run it, because it needs the whole build's compile commands.
+The repository's [`.clang-tidy`](https://github.com/pia-language/pia-lang/blob/main/.clang-tidy) turns on a small set of checks that match the rules on this page, including `readability-else-after-return`, `readability-identifier-naming` and LLVM's own checks. Editors that use `clangd` pick it up. It is advice for now: CI does not run it, because it needs the whole build's compile commands.
 
 ## Python
 

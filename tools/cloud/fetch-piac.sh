@@ -20,7 +20,7 @@
 # branch's failing proofs ran with. Neither has `pia`.
 set -eu
 
-repo=deanberris/pia-lang
+repo=pia-language/pia-lang
 branch=
 while [ $# -gt 0 ]; do
   case "$1" in
