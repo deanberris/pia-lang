@@ -133,6 +133,7 @@ average_fixed.pia:2:3: proved: the postcondition holds [smt]
 - [Demo: stream delineation](streams.pia.md): a literate Pia program that finds the streams and watersheds in a terrain, with every step proved
 - [A tour of Pia](tour.md): the language as it is today, every example tested
 - [How verification works](verification.md): goals, intervals, Z3 and counterexamples
+- [Build times](build-times.md): how long the demos and benchmarks take to prove and compile, beside C, C++, Rust and Zig
 - [Status and roadmap](status.md): what works, what does not yet, and what is next
 - [Roadmap to 1.0](roadmap.md): the releases to 1.0 and the demo that completes each
 - [Language design](design.md): the whole language as designed

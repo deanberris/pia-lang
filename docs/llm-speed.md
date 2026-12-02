@@ -21,6 +21,21 @@ Before commit `bd89d24a`, `stories` timed the whole run, loading included, so pa
 
 We also ran a 4-core Intel Xeon cloud container between rounds, to check each change before it went to the M3. Its numbers are noisier, and it does not compare like with like: plain `cc -O3` on x86-64 uses only 128-bit SSE, and the Pia binary uses 256-bit AVX2. At the last commit, Pia's Xeon medians were 1.23 of `run.c` on stories260K and 1.42 on stories15M. Against `run.c` built with `-march=x86-64-v3`, which has the same vectors, they were 1.16 and 0.96, from 30 and 9 alternating runs. Only the M3 counts for the gate.
 
+## Build times
+
+Speed at run time is half of the comparison. `run.c` is one C file that clang compiles in a third of a second. `stories` is 17 Pia modules, and every goal in them is proved before any of them compiles. On the same M3, at commit `c19c258e` with the `piac` release `0.1.0+862`, one run of each step, one module at a time with `--jobs=6`:
+
+| Build | `run.c`, `cc -O3 -ffast-math` | `stories`, clean | `stories`, proofs cached |
+| --- | ---: | ---: | ---: |
+| Total | 0.36 s | 437 s | 180 s |
+| Proving (Z3) | | 257 s | 0 s |
+| Encoding goals for Z3 | | 133 s | 133 s |
+| Front end | | 6 s | 6 s |
+| Code generation, each module | | 21 s | 21 s |
+| `piac --link -O3`, and the C harness | | 20 s | 20 s |
+
+The compiler is Apple clang 21.0.0 on macOS 27.0.1; `tools/bench/build_times.py --only stories` measures it, and [build-times.md](build-times.md) explains each column and has the other demos. A rebuild after an edit proves only the goals whose query changed, so most of a rebuild is encoding: `piac` still encodes every goal to look it up in the cache, on one thread (ADR 0032). That, not Z3, is now the largest cost in a rebuild, and the next thing to make faster. A clean build is mostly two modules: `Pia.Format.Safetensors` takes 144 s, 132 of them in Z3, and `Pia.Llm.Llama` takes 76 s. Bazel builds a module as soon as the interfaces it imports exist, so on a machine with enough cores a clean build takes about as long as Safetensors. The Lean proofs of `exp` and `sin`, checked once by Bazel and kept as receipts, are not counted.
+
 ## How we got there
 
 These are the M3 rounds, in order. Each cell is Pia's rate over `run.c`'s, best and, from round 5, median in brackets. The early rounds took the best of five runs, with no median.

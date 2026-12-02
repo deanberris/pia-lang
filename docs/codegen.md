@@ -38,6 +38,8 @@ The location is written the way piac prints it. Accepted obligations are still r
 5. **Optimise the program as one unit.** `piac --emit=obj --bitcode=m.bc` also writes the module's unoptimised LLVM IR, and `piac --link -o prog.o a.bc b.bc ...` links a program's modules into one LLVM module and runs `-O3` over the whole (ADR 0076, step 6), with an inlining threshold of 1000 in place of `-O3`'s 250: a program is linked once, so a small kernel such as `exp` is inlined into the loop that calls it, where it vectorises, and the larger code is paid once. A Pia link symbol (`__pia$...`) becomes internal to the unit, so LLVM inlines a call into another module, and vectorises the loop around it, as it does within one module. C entry points and witness symbols stay external, and each module's certificate comes along, so `pia-cert check` reads the linked object as it reads the separate ones. Nothing is proved again: each module was proved when it was compiled, against its imports' contracts, and the contracts were erased before LLVM saw the code. Bazel's `pia_link` does this, and `pia_binary` uses it.
 6. **Emit.** The LLVM target machine writes the object file or the assembly.
 
+How long each stage takes, for the demos and the codegen benchmarks, is on [Build times](build-times.md).
+
 ## Types
 
 A range type is stored in the smallest machine integer that holds its range: 8, 16, 32, 64 or 128 bits. It is signed if the range contains a negative value. So `u8` and `int{0..200}` become `i8`, `i8` stays `i8`, and `int{-1..200}` becomes `i16`. `bool` is `i1`, and an index is `index`.
@@ -161,7 +163,7 @@ A parameter, local or record field whose type is spec-only (`int`, `real` or a t
 
 ## What LLVM may assume about a call
 
-Codegen tells LLVM what the proof knows about each function's effects, so that it can delete, hoist and merge calls (#683). Every Pia function is `nounwind`, and so is each foreign declaration, since neither Pia nor C unwinds; clang assumes the same when it compiles C. A function is `willreturn` when the proof shows its own loops and recursion end (every `while` has a `decreases` measure, a `for` loop always ends, [termination](verifier.md#termination)) and every function it calls returns by the same rule. LLVM cannot see that a `while` loop ends, so without `willreturn` it keeps a call of `find` below whose result is never used, and cannot move one out of a loop:
+Codegen tells LLVM what the proof knows about each function's effects, so that it can delete, hoist and merge calls (#683). Every Pia function is `nounwind`, and so is each foreign declaration, since neither Pia nor C unwinds; clang assumes the same when it compiles C. A function is `willreturn` when the proof shows its own loops and recursion end (every `while` has a `decreases` measure, a `for` loop always ends, [termination](verifier.md#termination)) and every function it calls returns by the same rule. A function whose `ends` fact holds is also `mustprogress` (#681), so LLVM may delete a loop of it that has no effect, or rotate and widen one, without first proving that it ends. LLVM cannot see that a `while` loop ends, so without `willreturn` it keeps a call of `find` below whose result is never used, and cannot move one out of a loop:
 
 ```ocaml
 let find (xs : [i32]) (x : i32) : usize =
