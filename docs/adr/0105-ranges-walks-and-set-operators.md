@@ -42,9 +42,9 @@ The walk is a loan, so `insert`, `erase`, `take`, `put` and `entry` on `m` insid
 
 - `retain m f` keeps the entries `f` accepts, in one pass. For the dense hash map it is one backward-shift sweep, not one shift per erased key.
 - `extend m v ?` inserts every entry of view `v`, reserving once from `v`'s size first, so it fails at most once, before it changes `m`.
-- `splice d s v ?` moves the entries of `v`, a view of `s`, from `s` into `d`. For node containers it relinks nodes and allocates nothing, so it cannot fail and drops the `result`. For flat ones it is `extend` then `retain`.
+- `v ~> d` splices (Dean, 2026-12-02): it moves the entries of `v`, a view of its source, out of the source and into `d`. The prelude spells `~>` as `splice v d`. It reads source to sink, so a `|>` pipeline can end in it: `(a & b) - c |> filter (let (x) => x.hot) ~> d`. It cannot fail, so it needs no `?`. Node containers relink nodes and allocate nothing. A flat destination requires `room d (len v)`, which a `reserve d n ?` before it gives, as `entry` keeps its one fallible step apart from `<-` (ADR 0103).
 
-Each states its effect on the model: `retain` keeps exactly the keys `f` accepts, and `splice` moves exactly `v`'s keys, leaving every other key of both containers as it was.
+Each states its effect on the model: `retain` keeps exactly the keys `f` accepts, and `v ~> d` moves exactly `v`'s keys, leaving every other key of both containers as it was.
 
 ### 4. Set operators are views, so they cannot fail
 
@@ -90,14 +90,13 @@ extend out hot ?
 ### 6. Open questions
 
 1. A map's union keeps one value for a key in both maps. Python's `d1 | d2` keeps `d2`'s, so the right wins. Should Pia's `a | b` follow it, or keep the left, or require the values to agree?
-2. Should splice have an operator? `d <<- v` would read as "move `v`'s entries into `d`", but it can fail for flat containers, which is the case section 4 avoids.
 
 ## Steps
 
 1. `Iterable` and `for e in v`, with `all m` for the dense hash map and set, `retain` and `extend`.
 2. Set operator views over hash sets and maps, with their model contracts.
 3. `Pia.Range`: the `View` concept, the adaptors and consumers, the theory with its model, and the showcase (section 5).
-4. With the B-tree (#661): `m.[lo .. hi]`, ordered merge views, and `splice` for node containers.
+4. With the B-tree (#661): `m.[lo .. hi]`, ordered merge views, and `~>` for node containers.
 
 ## Consequences
 
