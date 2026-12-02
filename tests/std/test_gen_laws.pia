@@ -44,8 +44,8 @@ G.laws Stack
    AST-NOT: (LetItem "Stack_push_depth_law_41"
 *)
 
-(* CHECK: proved: case 1: the axiom 'Stack.empty_depth' holds of these terms [smt]
-   CHECK: proved: case 40: the axiom 'Stack.push_depth' holds of these terms [smt]
+(* CHECK: proved: case 1: 'Stack.empty_depth' holds of these values [smt]
+   CHECK: proved: case 40: 'Stack.push_depth' holds of these values [smt]
    CHECK-NOT: failed
    CHECK: 44 proved, 0 failed, 0 skipped
 *)

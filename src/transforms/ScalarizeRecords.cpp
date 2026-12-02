@@ -93,6 +93,28 @@ unsigned leafCount(Type t) {
   return out.size();
 }
 
+// For each of `t`'s leaves, in leaves' order, the leaf whose length it
+// shares, counted from `base`, or -1: the field buffers of a buffer of
+// records share the first field's length, whether the buffer is `t`
+// itself or a field of a record `t` holds (#667).
+void leafLengthOf(Type t, unsigned base, llvm::SmallVectorImpl<int> &out) {
+  if (auto r = mlir::dyn_cast<RecordType>(t)) {
+    for (Type f : r.getFieldTypes())
+      leafLengthOf(f, base, out);
+    return;
+  }
+  if (RecordType r = elementRecord(t);
+      r && mlir::isa<SliceType>(t) && !lineWord(r)) {
+    int first = base + out.size();
+    llvm::SmallVector<Type> fields;
+    leaves(r, fields);
+    for (size_t i = 0; i < fields.size(); ++i)
+      out.push_back(i == 0 ? -1 : first);
+    return;
+  }
+  out.append(leafCount(t), -1);
+}
+
 // Which of `t`'s leaves, in leaves' order, are spec state: the leaves of
 // a spec field, at any depth (ADR 0058).
 void leafSpec(Type t, bool spec, llvm::SmallVectorImpl<bool> &out) {
@@ -790,10 +812,11 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
       std::vector<std::string> names;
       leafNames(ps[i].type, ps[i].name, names);
       // The field buffers of a slice of records share one length, which
-      // pia.length_of records for the verifier and the C entry point.
-      unsigned base = next, first = next;
-      bool slice = mlir::isa<SliceType>(ps[i].type) &&
-                   static_cast<bool>(elementRecord(ps[i].type));
+      // pia.length_of records for the verifier and the C entry point. A
+      // record's field that is a slice of records shares the same way.
+      unsigned base = next;
+      llvm::SmallVector<int> lengthOf;
+      leafLengthOf(ps[i].type, base, lengthOf);
       llvm::SmallVector<bool> spec;
       leafSpec(ps[i].type, false, spec);
       // A value of a lowered type (ADR 0074, section 3) is spliced as a
@@ -819,10 +842,11 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
                                     mlir::StringAttr::get(ctx, name),
                                     ps[i].loc));
         mlir::DictionaryAttr d = argAttrs[k][i];
-        if (slice && next != first) {
+        if (!lengthOf.empty() && lengthOf[next - base] >= 0) {
           mlir::NamedAttrList list(d);
           list.set(PiaDialect::getLengthOfAttrName(),
-                   mlir::IntegerAttr::get(mlir::IntegerType::get(ctx, 64), first));
+                   mlir::IntegerAttr::get(mlir::IntegerType::get(ctx, 64),
+                                          lengthOf[next - base]));
           d = list.getDictionary(ctx);
         }
         if (viewLeaf && next - base != *viewLeaf) {

@@ -123,6 +123,15 @@ translate(mlir::ModuleOp module, llvm::LLVMContext &llvmCtx,
 bool writeBitcode(const llvm::Module &module, const std::string &path,
                   std::string &error);
 
+// Writes the module as ThinLTO bitcode to `out` (#490): LLVM's ThinLTO
+// pre-link pipeline at `options.optLevel`, then the bitcode with its
+// module summary, as `clang -flto=thin -c` writes it, so a C program
+// linked with `-flto=thin` imports and inlines the Pia functions it
+// calls. The certificate and the witness symbols are kept (`llvm.used`).
+// Returns false and sets `error` on failure.
+bool writeThinLTOBitcode(llvm::Module &module, const Options &options,
+                         llvm::raw_ostream &out, std::string &error);
+
 // Links the bitcode of a program's Pia modules into one module and
 // optimises it as one unit (ADR 0076, step 6): LLVM inlines and vectorises
 // across module boundaries. A Pia link symbol (`__pia$...`) is internal to
