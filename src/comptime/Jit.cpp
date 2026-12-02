@@ -43,13 +43,19 @@ hostEngine(mlir::ModuleOp module, std::vector<syntax::EmbeddedBlob> embeds,
   cg.cpu = llvm::sys::getHostCPUName().str();
   cg.embeds = std::move(embeds);
   std::string translateError;
-  mlir::ExecutionEngineOptions eo;
-  eo.llvmModuleBuilder = [&](mlir::Operation *op, llvm::LLVMContext &ctx) {
+  // The options hold function_refs, which only point at their callables,
+  // so the lambdas are named locals that outlive ExecutionEngine::create.
+  // Lambdas assigned straight into the options die at the end of each
+  // assignment, before create calls them.
+  auto buildModule = [&](mlir::Operation *op, llvm::LLVMContext &ctx) {
     return codegen::translate(mlir::cast<mlir::ModuleOp>(op), ctx, cg,
                               translateError);
   };
   // translate has optimised the module already.
-  eo.transformer = [](llvm::Module *) { return llvm::Error::success(); };
+  auto keepModule = [](llvm::Module *) { return llvm::Error::success(); };
+  mlir::ExecutionEngineOptions eo;
+  eo.llvmModuleBuilder = buildModule;
+  eo.transformer = keepModule;
   eo.enableGDBNotificationListener = false;
   eo.enablePerfNotificationListener = false;
   llvm::Expected<std::unique_ptr<mlir::ExecutionEngine>> created =
