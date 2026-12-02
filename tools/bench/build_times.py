@@ -159,7 +159,11 @@ def build_pia(args, config, modules, deps, work, tag):
         def interface():
             shutil.rmtree(iface[path], ignore_errors=True)
             os.makedirs(iface[path])
-            return timed([args.piac, "--emit=interface", "-o", iface[path], src])
+            # With its imports' interfaces, as Bazel writes it: the marks an
+            # interface carries (ADR 0098, #684) depend on them, and so does
+            # the hash an importer's object links against.
+            return timed([args.piac, "--emit=interface", "-o", iface[path]] +
+                         iface_args + [src])
 
         def cold():
             cache = tempfile.mkdtemp(dir=work)

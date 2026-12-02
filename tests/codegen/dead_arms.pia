@@ -1,0 +1,54 @@
+(* A `match` arm or error handler the proof shows cannot run is dropped
+   (#685). When compiling at -O1 and above, the verifier asks, for each arm
+   that tests a variant's tag, whether the arm's path condition can hold,
+   on a small budget of its own. If not, the arm is a fact, `unreachable`,
+   resting on every goal in the function as its `ends` fact does (ADR
+   0098), and codegen makes its `if` take the other arm. `size` requires a
+   `Small` shape, so its `Big` arm, and the multiply in it, are gone;
+   `f` can see either, so both arms stay. A probe is not a goal: it is not
+   reported or counted, and at -O0 none is asked.
+// RUN: piac --emit=core --no-lint %s | FileCheck %s
+// RUN: piac --emit=core --no-lint -O0 %s | FileCheck %s --check-prefix=O0
+// RUN: piac --emit=core --no-lint --verify-stats %s 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
+// RUN: piac --verify --no-lint %s 2>&1 | FileCheck %s --check-prefix=REPORT
+*)
+module Dead : I
+
+interface I @abi(c) = sig
+  let f : (x : u8) -> u32
+end
+
+let shape = type | Small of u8 | Big of u32
+
+let classify (x : u8) : shape
+= if x < 100 then Small x else Big 7
+
+let size (s : shape) : u32
+  requires (match s with | Small _ -> true | Big _ -> false)
+= match s with
+  | Small n -> n
+  | Big m -> m * 1000
+
+let f (x : u8) : u32
+= let s = classify x in
+  match s with
+  | Small n -> size s
+  | Big m -> m
+
+(*
+// CHECK: pia.resolved_facts = [
+// CHECK-SAME: {class = "proved", function = "size", goals = ["size/0"], kept = true, kind = "unreachable", loc = #loc{{[0-9]*}}}
+// CHECK-LABEL: func.func @size(
+// CHECK-NOT: muli
+// CHECK: return
+// CHECK-LABEL: func.func @f(
+// CHECK: scf.if
+
+// O0-LABEL: func.func @size(
+// O0: muli
+
+// STATS: verify-stats-probes: probes={{[0-9]+}} dead=1
+
+// REPORT-NOT: the arm can run
+// REPORT: 2 proved, 0 failed, 0 skipped
+*)

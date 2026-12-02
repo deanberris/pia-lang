@@ -97,6 +97,8 @@ def measure(args, problems):
             continue
         entry = {"args": problem["args"], "count_args": problem["count_args"],
                  "reference": problem["reference"], "programs": {}}
+        if problem.get("demo"):
+            entry["demo"] = True
         for program in problem["programs"]:
             path = os.path.join(args.bazel_bin, "bench", "codegen", name,
                                 "%s_%s" % (name, program))
@@ -150,7 +152,7 @@ def summary(report, baseline):
             count = row.get("instructions")
             count_ratio = ratio(report["problems"], name, program, "instructions")
             wall_ratio = ratio(report["problems"], name, program, "wall_s")
-            if program == "pia":
+            if program == "pia" and not entry.get("demo"):
                 same = "control" if "control" in entry["programs"] else None
                 codegen = (ratio(report["problems"], name, "pia", "instructions", same)
                            or ratio(report["problems"], name, "pia", "wall_s", same))
@@ -169,7 +171,9 @@ def summary(report, baseline):
         mean = math.exp(sum(math.log(r) for r in pia_ratios) / len(pia_ratios))
         lines += ["", "Codegen: the geometric mean of Pia against the same "
                   "algorithm in C (the control where there is one) is %.3f, "
-                  "over %d problems." % (mean, len(pia_ratios))]
+                  "over %d problems. The demos (llama, streams) are not in "
+                  "it: they track the demos' own speed from PR to PR." %
+                  (mean, len(pia_ratios))]
     lines += ["", "Report only: nothing gates until wave 1 is complete."]
     return "\n".join(lines) + "\n"
 

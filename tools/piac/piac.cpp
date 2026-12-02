@@ -26,7 +26,8 @@
 //                                   sources or objects, or only written to
 //                                   --harness=FILE with the object to
 //                                   --test-object=FILE; --dump-cases lists
-//                                   the cases and their inputs
+//                                   the cases and their inputs; --seed=N
+//                                   mixes N into every sampled row's seed
 //   piac --allow-unproved=SPEC ...  let --verify and codegen accept unproved
 //                                   obligations:
 //                                   all of them in function SPEC, or the ones
@@ -207,7 +208,7 @@ int usage() {
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
          "[--lean-receipt=<file>]...\n"
          "             [--report=<file>] <file.pia>\n"
-         "       piac --test [--run-proved] [--dump-cases] "
+         "       piac --test [--run-proved] [--dump-cases] [--seed=N] "
          "[--harness=<out.c> --test-object=<out.o>]\n"
          "             [--test-link=<file.c|file.o>]... <file.pia>, with "
          "--verify's options\n"
@@ -679,6 +680,10 @@ void printStats(const pia::verify::Stats &st) {
     std::cerr << "verify-stats-vacuity: checks=" << st.vacuityChecks
               << " vacuous=" << st.vacuous << " unknown=" << st.vacuityUnknown
               << " cost=" << st.vacuityCost << "\n";
+  // The reachability probes on match arms (#685), likewise.
+  if (st.probes)
+    std::cerr << "verify-stats-probes: probes=" << st.probes
+              << " dead=" << st.deadArms << " cost=" << st.probeCost << "\n";
   for (const auto &[axiom, triggers] : st.triggers) {
     std::cerr << "verify-stats-axiom: " << axiom << " triggers=";
     for (size_t i = 0; i < triggers.size(); ++i)
@@ -1773,6 +1778,14 @@ int main(int argc, char **argv) {
       if (*end != '\0' || n < 1 || n > (1LL << 20))
         return usage();
       metaMemoryMiB = static_cast<uint64_t>(n);
+    } else if (arg.rfind("--seed=", 0) == 0) {
+      // Mixed into every seed the test generators sample with (ADR 0093,
+      // section 4), so CI can explore with the run's number.
+      char *end = nullptr;
+      unsigned long long n = std::strtoull(arg.c_str() + 7, &end, 10);
+      if (*end != '\0' || arg.size() == 7)
+        return usage();
+      meta.testSeed = static_cast<uint64_t>(n);
     } else if (arg.rfind("--meta-cycles=", 0) == 0) {
       char *end = nullptr;
       long n = std::strtol(arg.c_str() + 14, &end, 10);
@@ -2177,6 +2190,9 @@ int main(int argc, char **argv) {
       options.presburgerCheck = presburgerCheck;
       options.only = verifyOnly;
       options.checkVacuity = checkVacuity;
+      // A build that optimises drops the match arms and error handlers a
+      // proof shows cannot run (#685), so it asks which those are.
+      options.probeArms = codegen && cg.optLevel > 0;
       options.leanProofs =
           checkLean(lean, receipts, pia::irgen::isTrustedFile(*tree));
       // Which axioms each proof used is only reported by these, and kept

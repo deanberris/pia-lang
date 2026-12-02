@@ -1,6 +1,7 @@
 #include "comptime/Comptime.h"
 
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -185,6 +186,26 @@ std::string typeText(mlir::Type t) {
 }
 
 const Node &bodyOf(const Node &item) { return *item.kids[3]; }
+
+// The name codegen gives a function's entry point, as its cName does: an
+// imported function's definition, `M.f`, is `M_f`.
+std::string entryName(const std::string &name) {
+  std::string out;
+  bool gap = false;
+  for (char c : name) {
+    if (c == '\'') {
+      out += "_prime";
+    } else if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+      if (gap)
+        out += '_';
+      gap = false;
+      out += c;
+    } else {
+      gap = true;
+    }
+  }
+  return out;
+}
 
 bool isImported(const Node &item) {
   return item.flags.find("import") != std::string::npos;
@@ -533,11 +554,16 @@ private:
 
     // A scalar result, or a record that flattens to one, comes back in the
     // result slot; any other record through a pointer, the last argument.
+    // An array result is an output buffer after the parameters, which
+    // codegen makes of it (src/codegen/ArrayResults.cpp).
     std::vector<unsigned char> out;
     unsigned char *resultSlot = nullptr;
     if (f.result) {
       const Shape &r = *f.result;
-      if (r.scalar() || flatOne(r)) {
+      if (r.kind == Shape::Kind::Array) {
+        out.assign(std::max<size_t>(1, r.length * r.parts[0].bytes), 0);
+        cargs.pointer(out.data());
+      } else if (r.scalar() || flatOne(r)) {
         resultSlot = cargs.slot();
       } else {
         out.assign(std::max<size_t>(1, r.size()), 0);
@@ -552,6 +578,14 @@ private:
       return readScalar(r, resultSlot);
     if (resultSlot)
       return readScalar(*leafOf(r), resultSlot);
+    if (r.kind == Shape::Kind::Array) {
+      meta::Value l;
+      l.kind = K::List;
+      const Shape &e = r.parts[0];
+      for (uint64_t i = 0; i < r.length; ++i)
+        l.list.push_back(readScalar(e, out.data() + i * e.bytes));
+      return std::make_shared<const meta::Value>(std::move(l));
+    }
     return readRecord(r, out.data());
   }
 
@@ -609,11 +643,29 @@ private:
       error = std::move(why);
       return nullptr;
     };
+    // An imported function whose module's artifact carries its definition
+    // for compile-time calls (`@comptime`) runs that definition, with the
+    // module's items it reaches, in place of its declaration.
+    std::map<std::string, const Node *> carried;
+    std::map<std::string, std::string> moduleOf;
+    for (const auto &[module, defs] : syntax::comptimeDefinitions())
+      for (const NodePtr &d : defs) {
+        carried.emplace(d->text, d.get());
+        moduleOf[d->text] = module;
+      }
+    auto replaced = [&](const Node &item) {
+      return item.kind == NodeKind::LetItem && isImported(item) &&
+             carried.count(item.text);
+    };
+
     // A name's overloads are all walked.
     std::multimap<std::string, const Node *> lets;
     for (const Node *item : in.listing())
-      if (item->kind == NodeKind::LetItem)
+      if (item->kind == NodeKind::LetItem && !replaced(*item))
         lets.emplace(item->text, item);
+    for (const auto &[name, d] : carried)
+      if (!lets.count(name) || replaced(*lets.find(name)->second))
+        lets.emplace(name, d);
 
     // Everything the root's code and contracts name, transitively: the
     // functions, constants, spec functions and lemmas its proof needs.
@@ -637,10 +689,21 @@ private:
     // The program without its expansions, and with only the `let`s the
     // root needs, expanded and generated on its own.
     auto program = syntax::makeNode(NodeKind::Program, in.site());
+    std::set<std::string> placed;
     for (const Node *item : in.listing()) {
       if (item->kind == NodeKind::ExprItem ||
           (item->kind == NodeKind::Theory && item->flags == "call"))
         continue;
+      // A carried definition goes where the declaration it replaces was,
+      // and with it the rest of its module's that the root reaches.
+      if (replaced(*item)) {
+        const std::string &module = moduleOf[item->text];
+        if (placed.insert(module).second)
+          for (const NodePtr &d : syntax::comptimeDefinitions()[module])
+            if (keep.count(d->text))
+              program->add(syntax::clone(*d));
+        continue;
+      }
       // Imported definitions stay: a generic body's concept requirements,
       // such as an allocator's `alloc`, are found by type, not by name.
       if (item->kind == NodeKind::LetItem &&
@@ -857,21 +920,30 @@ private:
           why = variantWhy(*v);
           result.reset();
         }
-      if (result && !result->scalar() && result->kind != Shape::Kind::Record)
+      if (result && !result->scalar() && result->kind != Shape::Kind::Record &&
+          result->kind != Shape::Kind::Array)
         why = "a " + result->spelling() +
               " result does not cross back to a metaprogram yet: return a "
-              "record or a scalar";
+              "record, an array or a scalar";
       else if (result)
         f.result = *result;
       if (!f.result)
         return fail("'" + root + "' returns a value, and " + why);
     }
 
-    // Proved first: every goal of what it reaches.
+    // Proved first: every goal of what it reaches. A carried definition
+    // was proved where its module was built, as every import's body is, so
+    // only the importer's own functions are proved here.
     verify::Options vo = options_.verify;
     if (mlir::failed(verify::resolveOverloads(*module, vo)))
       return fail("'" + root +
                   "' cannot be compiled at compile time: " + mlirError);
+    std::vector<std::string> own;
+    for (const std::string &n : keep)
+      if (!carried.count(n) && lets.count(n))
+        own.push_back(n);
+    // Selecting no function still runs what codegen needs of verifying.
+    vo.only = own.empty() ? std::vector<std::string>{" none"} : own;
     for (const verify::Outcome &o : verify::verifyModule(*module, vo)) {
       if (o.status == verify::Status::Proved)
         continue;
@@ -899,7 +971,8 @@ private:
                   "' cannot be compiled at compile time: " + jitError);
     // ORC compiles on the first lookup; do it now, so the time counts as
     // compiling.
-    llvm::Expected<void (*)(void **)> fn = c->code->lookupPacked(root);
+    llvm::Expected<void (*)(void **)> fn =
+        c->code->lookupPacked(entryName(root));
     if (!fn)
       return fail("'" + root + "' cannot be compiled at compile time: " +
                   llvm::toString(fn.takeError()));

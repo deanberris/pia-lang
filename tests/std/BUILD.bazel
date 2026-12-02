@@ -82,6 +82,7 @@ filegroup(
         "//lib/Pia:scalar",
         "//lib/Pia:wrap",
         "//lib/Pia/Math:log",
+        "//lib/Pia/Test:gen",
     ],
     output_group = "report",
     target_compatible_with = PIA_TARGETS,

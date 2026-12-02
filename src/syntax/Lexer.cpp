@@ -466,9 +466,11 @@ private:
   bool startsItem(TokenKind kind, std::string_view text) const {
     if (isItemStarter(kind))
       return true;
-    // `@test item` marks an item for test mode (ADR 0093). Other attributes
-    // at column 1 continue the item above, as `@allow(...)` may.
-    if (kind == TokenKind::Attr && text == "@test")
+    // `@test item` marks an item for test mode (ADR 0093), and `@comptime
+    // item` in an interface artifact one that compile-time calls compile
+    // (ADR 0097). Other attributes at column 1 continue the item above, as
+    // `@allow(...)` may.
+    if (kind == TokenKind::Attr && (text == "@test" || text == "@comptime"))
       return true;
     if (!cells_)
       return false;

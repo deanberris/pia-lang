@@ -53,6 +53,7 @@ cc_library(
         ":stories_linked",
     ],
     hdrs = ["pia_stories.h"],
+    visibility = ["//bench/codegen:__subpackages__"],
     target_compatible_with = PIA_TARGETS,
     # Pia.Llm.Llama can run its matrix-vector products on the GPU
     # (Pia.Float.MatvecGpu), which on macOS calls the Metal shim.
@@ -104,6 +105,7 @@ cc_test(
 
 exports_files([
     "fetch_stories.sh",
+    "llama_diff_test.c",
     "stories.pia",
     "stories_tok.pia",
 ])
