@@ -99,6 +99,22 @@ The map's postconditions keep what the handle refers to proved across `set`: the
 
 Today `.[ ]` is built into the syntax for slices, not an operator a library defines (ADR 0008 covers infix operators only). So `.[ ]` becomes a prelude metaprogram, as `+` is (Dean, 2026-12-02): `a.[b]` expands to `index a b`, the one requirement of a concept `Indexable c i v` with a spec `valid c i : bool`: `index (c : borrowed mutable c) (x : i) : borrowed(c) ref v requires valid c x`. A slice meets it with `valid xs i = i < len xs`, which is today's bounds goal, so `xs.[i]` means what it does now; a hash map meets it with `valid m x = has m x`. Every form above follows from `index`: `m.[k] <- v` is `index m k <- v`, which is `assign` on the proxy, and a read is the proxy read through. A key not proved present goes through `find`, whose `option` makes the miss explicit and probes once. A set's element is its key, and writing it would change its hash and so its slot, which is motion, so a set indexes read-only (Dean, 2026-12-02): `index (s : borrowed c) (x : k) : borrowed(s) k`, the stored element equivalent to `x`, with no `ref` and no `<-`. A map's key is read-only for the same reason; only its value is a `ref`. To change a set's element, `take` it and `insert` the new one. Every operation in this section is built for the hash set as well as the hash map, less those that write a value. That is its own step, after the named operations.
 
+**Upsert with `entry`.** A key that came from outside may or may not be present, and the caller wants to insert it or change it in one probe (Dean, 2026-12-02). `entry m k ?` probes once and returns a handle on `k`'s slot. On a miss it first makes room, growing the table if it must, so its one possible failure is at the `?` on the lookup and never at the write:
+
+```
+let e = entry m k ? in
+e <- v                          \ insert or overwrite; cannot fail
+
+match entry m k ? with          \ or by case
+| occupied r -> r <- r + 1      \ r : borrowed(m) ref v
+| vacant s -> s <- 1            \ s fills the slot made ready for k
+```
+
+- On a hit it allocates nothing; on a miss it allocates at most once, before it returns.
+- It takes `m` plain `inout`, since growing moves entries, so it ends earlier loans; the handle is a new loan, and while it is live `m` cannot be written except through it.
+- After `e <- v` the model has `k` with `v` and every other key as before, so a later `m.[k]` proves with no probe of its own. A `vacant` handle dropped unwritten leaves `m` without `k`: the room it made stays as capacity.
+- For a set, `entry s x ?` with `e <- ()` inserts `x` if absent.
+
 **Update in one operation.** Since a key cannot be written in place, changing one is a single operation that does the erase and the insert together (Dean, 2026-12-02). `update` takes the entry's new contents as a record, and which fields the record has chooses the overload:
 
 ```
@@ -121,6 +137,7 @@ update s x y ?                        \ a set: the element x becomes y
 | `update m k { key = k2; val = v }`, `update s x y` | erases and inserts, shifting and maybe growing | plain `inout`, returns `result unit oom` |
 | `m.[x]`, `m.[x] <- v`, `let r = m.[x]` (requires the key) | no | the write is `@keeps m`; the binding lends `borrowed(m) ref v`, a proxy |
 | `insert m x v` | may grow, so may move every entry | plain `inout` |
+| `entry m x ?` (upsert) | may grow on a miss, before it returns | plain `inout`; lends `borrowed(m)` an `occupied` or `vacant` handle |
 | `erase m x` | shifts the entries after the hole | plain `inout` |
 | `reserve m n` | may grow | plain `inout` |
 
@@ -134,7 +151,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
-3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; `slot` with `at`, `set` and `swap`; and both forms of `update`, for maps and sets. The table above goes in docs/library.md.
+3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; `slot` with `at`, `set` and `swap`; both forms of `update`; and `entry`, for maps and sets. The table above goes in docs/library.md.
 4. `.[ ]` becomes a prelude metaprogram that expands to `index` of a concept `Indexable`, slices meet it with today's meaning, and `Pia.Mem.HashMap` meets it (section 4, "Index it").
 
 ## Consequences
