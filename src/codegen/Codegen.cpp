@@ -4100,6 +4100,7 @@ bool transferable(Value v, mlir::func::FuncOp callee,
     if (!transferable(o, callee, results, names, seen))
       return false;
   return true;
+}
 
 // LLVM's `range` for a value of type `t` (#680): the bounds of a range
 // type narrower than its storage, such as `int{0..99}` in an `i8`. None
