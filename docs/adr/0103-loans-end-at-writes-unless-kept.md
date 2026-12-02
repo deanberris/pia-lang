@@ -119,6 +119,18 @@ update s x y ?                        \ a set: the element x becomes y
 - A key change erases, which shifts later entries back, and inserts, which can probe off the end of the dense table and make it grow (ADR 0092). So it takes `m` plain `inout`, ending every loan from it, and returns `result unit oom`. When `k2` lands in the same bucket as `k`, it rewrites the slot in place, with no shift and no growth. In a node container a key change relinks one node and never allocates, so there it cannot fail and drops the `result`.
 - The value-only form is what `update m x v` was, and keeps `@keeps`, so a lease or `ref` from `m` survives it.
 
+**Swap and assign whole containers.** (Dean, 2026-12-02.)
+
+```
+swap a b               \ exchange contents: O(1), no allocation
+a <- b                 \ move b into a; b is moved, a's old storage is given back
+a <- copy b ?          \ a copy allocates, so it is fallible and says so
+```
+
+- `swap (a : inout mutable c) (b : inout mutable c) : unit` exchanges the two containers' buffers and counts, and its contract exchanges their models. Both have the same type, so the same allocators and region, and each buffer goes back to the allocator that made it. It replaces buffers, so it is not `@keeps`: it ends every loan from either.
+- `a <- b` is the assignment a mutable binding already has, with `b` moved, so a later use of `b` is the moved-value error. `a`'s old buffers are dropped first, given back through its allocator (ADR 0072, ADR 0100). Assigning a lent container is already an error (section 1).
+- A copy is never implicit. `copy b ?` builds a new container of `b`'s size from `b`'s allocators, one reservation and one `?`, and `a <- copy b ?` assigns it.
+
 | Operation | Moves entries? | Signature |
 | --- | --- | --- |
 | `take m x` (requires the key), `consume m x`, `move m x d` | erases the entry, shifting later ones | plain `inout` |
@@ -127,6 +139,7 @@ update s x y ?                        \ a set: the element x becomes y
 | `update m k { key = k2; val = v }`, `update s x y` | erases and inserts, shifting and maybe growing | plain `inout`, returns `result unit oom` |
 | `m.[x]`, `m.[x] <- v`, `let r = m.[x]` (requires the key) | no | the write is `@keeps m`; the binding lends `borrowed(m) ref v`, a proxy |
 | `insert m x v` | may grow, so may move every entry | plain `inout` |
+| `swap a b`, `a <- b`, `a <- copy b ?` | replaces the storage | plain `inout`; `copy` returns `result c oom` |
 | `entry m x ?` (upsert) | may grow on a miss, before it returns | plain `inout`; lends `borrowed(m)` an `occupied` or `vacant` handle |
 | `erase m x` | shifts the entries after the hole | plain `inout` |
 | `reserve m n` | may grow | plain `inout` |
@@ -141,7 +154,7 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
-3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; both forms of `update`; and `entry`, for maps and sets. The table above goes in docs/library.md.
+3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assign` concept with `move`; `find`; both forms of `update`; `entry`; and `swap` and `copy`, for maps and sets. The table above goes in docs/library.md.
 4. `.[ ]` becomes a prelude metaprogram that expands to `index` of a concept `Indexable`, slices meet it with today's meaning, and `Pia.Mem.HashMap` meets it (section 4, "Index it").
 
 ## Consequences
