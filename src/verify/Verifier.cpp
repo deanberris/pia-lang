@@ -2383,8 +2383,15 @@ class Encoder {
   // circuit per term and lazily during the search, where the resource
   // limit does not count it: `b / 4` in a spec function under a
   // quantifier cost 150 s for 27M resource units in Pia.Format.Safetensors.
+  //
+  // Only under a quantifier. A quantifier-free goal may be int-blasted
+  // (canIntBlast), which turns each bit operation into a division and a
+  // remainder by a power of two: the bisections in Pia.Math's square
+  // roots, proved in 5 s with the division, did not finish in 20 minutes
+  // with the shift. A quantified goal is never int-blasted, and that is
+  // where the divider was bit-blasted again for every instance.
   std::optional<unsigned> powerOfTwoDivisor(Operation *op) {
-    if (!mlir::isa<DivOp, RemOp>(op))
+    if (quantifierDepth_ == 0 || !mlir::isa<DivOp, RemOp>(op))
       return std::nullopt;
     Value dividend = op->getOperand(0), divisor = op->getOperand(1);
     if (!mlir::isa<IntType>(dividend.getType()) ||
@@ -2500,10 +2507,6 @@ class Encoder {
   void divisionLemma(Operation *op, Value a, Value c, Value r) {
     using P = mlir::smt::BVCmpPredicate;
     if (quantifierDepth_ > 0 || !mlir::isa<DivOp, RemOp>(op)) return;
-    // A shift or a mask needs no facts, and the lemma's other half would
-    // bring back the division (powerOfTwoDivisor).
-    if (powerOfTwoDivisor(op))
-      return;
     bool nonNegative = true;
     for (Value operand : op->getOperands()) {
       auto t = mlir::dyn_cast<IntType>(operand.getType());

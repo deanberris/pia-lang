@@ -1,8 +1,9 @@
-(* Division and remainder of a value that is never negative by a constant
-   power of two are a shift and a mask (Verifier.cpp, powerOfTwoDivisor),
-   which Z3 reads as bit extraction instead of bit-blasting a divider for
-   each term. Under a quantifier, as in Pia.Format.Safetensors' `sized`,
-   that took a goal from 150 s to 7 s.
+(* Under a quantifier, division and remainder of a value that is never
+   negative by a constant power of two are a shift and a mask (Verifier.cpp,
+   powerOfTwoDivisor), which Z3 reads as bit extraction instead of
+   bit-blasting a divider for each term. In Pia.Format.Safetensors' `sized`
+   that took a goal from 150 s to about 15 s. Quantifier-free goals, such as
+   `halves`, keep the division for int-blasting.
 // RUN: not piac --verify %s | FileCheck %s
 *)
 let spec quarter (c : u64) (b : u64) : bool = b % 4 = 0 && b / 4 = c
