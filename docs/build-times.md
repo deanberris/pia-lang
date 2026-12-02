@@ -66,7 +66,7 @@ The flags, from `bench/codegen/flags.bzl`:
 
 A Zig clean build starts from empty caches, so it also builds Zig's runtime library, compiler_rt, which takes about 4 of its 5 seconds; its rebuild keeps that in the global cache. C, C++ and Rust keep nothing between builds.
 
-The three small problems build in under a second in Pia, a few tenths of a second more than in C. base64 takes a minute. Its 207 goals include the loop invariants that put every write of the encoder and decoder in bounds, and 40 of its 66 seconds are spent encoding those goals on one thread, which a rebuild pays again.
+The three small problems build in under a second in Pia, a few tenths of a second more than in C. base64 takes a minute. Its 207 goals include the loop invariants that put every write of the encoder and decoder in bounds, and 40 of its 66 seconds were spent encoding those goals on one thread, which a rebuild paid again. The table predates encoding on `--jobs` threads: on the same machine base64 now verifies in 22 seconds rather than 50, 7.6 of them encoding (ADR 0032, amendment of 2026-12-02).
 
 ## Demos
 
