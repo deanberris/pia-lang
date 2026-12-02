@@ -178,13 +178,18 @@ bool touchesFloat(Operation *op) {
 }
 
 // The device rules (ADR 0068, section 1), on the inlined body.
-mlir::LogicalResult checkBody(scf::ForOp f) {
-  // An `llvm.assume` from a contract (#682) is only a hint to LLVM's
-  // optimiser on the CPU; the device's code goes without it.
+// Drops each `llvm.assume` a contract left in `body` (#682): it is only a
+// hint to LLVM's optimiser on the CPU, so the device's code, and a placed
+// loop's encoding on the host, go without it.
+void dropAssumes(mlir::Block *body) {
   llvm::SmallVector<mlir::LLVM::AssumeOp> assumes;
-  f.getBody()->walk([&](mlir::LLVM::AssumeOp a) { assumes.push_back(a); });
+  body->walk([&](mlir::LLVM::AssumeOp a) { assumes.push_back(a); });
   for (mlir::LLVM::AssumeOp a : assumes)
     a.erase();
+}
+
+mlir::LogicalResult checkBody(scf::ForOp f) {
+  dropAssumes(f.getBody());
   mlir::LogicalResult result = mlir::success();
   f.getBody()->walk([&](Operation *op) {
     if (mlir::failed(result))
@@ -733,6 +738,7 @@ private:
     const char *rule = " (the host runs a for loop placed on the GPU while "
                        "it encodes the spreads' dispatches, before any runs: "
                        "ADR 0068, section 9)";
+    dropAssumes(seq.getBody());
     mlir::LogicalResult result = mlir::success();
     seq.getBody()->walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
       if (llvm::is_contained(spreads, op))
