@@ -8,7 +8,7 @@
 (*
 // CHECK-NOT: warning
 // CHECK-NOT: pia_contract
-// CHECK-LABEL: func.func @dec(%arg0: i8) -> i8
+// CHECK-LABEL: func.func @dec(%arg0: i8) -> (i8 {llvm.range = #llvm.constant_range<i8, 3, 0>})
 // CHECK: arith.subi %arg0, %{{.*}} : i8
 // CHECK-NEXT: return
 
@@ -35,7 +35,10 @@
 // LLVM-LABEL: define zeroext i16 @add_trap(i16 zeroext %0, i16 zeroext %1)
 // LLVM: call void @llvm.trap()
 // LLVM-LABEL: @digit(i8 zeroext %0, i8 zeroext %1)
-// LLVM: urem i8 %{{.*}}, 10
+// Each digit's range (#680) bounds the sum by 18, so the wrap is one
+// subtraction, not a division.
+// LLVM-NOT: urem i8
+// LLVM: icmp ult i8 %{{.*}}, 10
 // LLVM-LABEL: define zeroext i1 @less(i8 signext %0, i8 zeroext %1)
 // LLVM-LABEL: @twice(i8 zeroext %0)
 // LLVM: call i8 @llvm.uadd.sat.i8(i8 %0, i8 4)

@@ -1,0 +1,24 @@
+(* While a lease from `find` is live, a call
+   that may move the map's entries is rejected when the code is built
+   (ADR 0103); `update`, which writes in place, is not.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/HashMap.pia
+// RUN: not piac --verify --no-lint --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+(* CHECK: hash_map_lease_errors.pia:[[@LINE+4]]:{{[0-9]+}}: error: 'm' is lent to 'w', so it cannot be passed to 'Pia.Mem.HashMap.erase{{.*}}', whose 'm' is not '@keeps' and so may move what it lent, here; 'w' is used later, at {{[0-9]+:[0-9]+}}, and a borrow lasts until its last use
+*)
+let leased (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : unit =
+  match Pia.Mem.HashMap.find m 7 with
+  | Some w -> (let _ = Pia.Mem.HashMap.erase m 8 in w.[0] <- 1)
+  | None -> ()

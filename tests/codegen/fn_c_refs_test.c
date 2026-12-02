@@ -54,7 +54,10 @@ int main(void) {
            x);
     EXPECT(apply_ext(give(0), x) == (x < 100 ? x / 2 : x),
            "apply_ext(give(0), %d)", x);
-    EXPECT(give(0)(x) == x / 2, "give(0)(%d)", x);
+    // C calls `half` as its contract requires, x < 100, as a Pia caller
+    // must: piac assumes the precondition (#682).
+    if (x < 100)
+      EXPECT(give(0)(x) == x / 2, "give(0)(%d)", x);
     EXPECT(run_maybe(true, x) == (x < 100 ? x / 2 : x), "run_maybe(true, %d)",
            x);
     EXPECT(run_maybe(false, x) == (x < 100 ? 250 : x), "run_maybe(false, %d)",

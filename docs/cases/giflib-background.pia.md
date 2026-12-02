@@ -9,7 +9,7 @@ A GIF names its background colour by an index into its colour table, and
 nothing makes the index fit the table.
 
 This page is a literate Pia file,
-[`docs/cases/giflib-background.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/giflib-background.pia.md).
+[`docs/cases/giflib-background.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/giflib-background.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -107,4 +107,4 @@ every one-byte corruption of three GIFs without a crash.
 [bug]: https://sourceforge.net/p/giflib/bugs/87/
 [fix]: https://sourceforge.net/p/giflib/code/ci/ea8dbc5786862a3e16a5acfa3d24e2c2f608cd88/
 [rh]: https://bugzilla.redhat.com/show_bug.cgi?id=1325771
-[decode]: https://github.com/deanberris/pia-lang/blob/main/lib/Pia/Image/Gif/Decode.pia
+[decode]: https://github.com/pia-language/pia-lang/blob/main/lib/Pia/Image/Gif/Decode.pia

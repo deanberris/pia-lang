@@ -1,0 +1,42 @@
+(* An exported function whose contract rests on a trusted item, here a
+   foreign function's `ensures`, is marked `@trusted` in its interface
+   (ADR 0098, section 5), so its importers' facts from its `ensures` are
+   trusted too (#684): after `Hash.Fast.bucket x 16` no `llvm.assume`
+   by default, and one with `--optimise-from=trusted`. The mark is in the
+   artifact, so the certificate's interface hash covers it. Compiling the
+   exporter checks the mark against what the verifier found.
+// RUN: piac --emit=interface -o %t %S/Inputs/bucket_extern.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Hash.Fast.Buckets.piai
+// RUN: piac --emit=llvm -O0 --no-lint %S/Inputs/bucket_extern.pia > /dev/null
+// RUN: piac --emit=llvm -O0 --iface-path=%t %s | FileCheck %s
+// RUN: piac --emit=llvm -O0 --optimise-from=trusted --iface-path=%t %s | FileCheck %s --check-prefix=TRUSTED
+// RUN: piac --emit=core --iface-path=%t %s | FileCheck %s --check-prefix=LIST
+*)
+module Table : T
+
+import Hash.Fast.Buckets
+
+interface T @abi(c) = sig
+  let in_range : (x : u32) -> u8
+end
+
+let in_range (x : u32) : u8
+= let b = Hash.Fast.bucket x 16 in
+  if b < 16 then 1 else 0
+
+(*
+// IFACE: {{^}}  let bucket : (x : u32) -> (n : usize) -> usize @trusted requires n > 0 ensures result < n{{$}}
+
+// CHECK-LABEL: define {{.*}}@"__pia$Table$in_range"(
+// CHECK: call i64 @"__pia$Hash$Fast$bucket"(
+// CHECK-NOT: @llvm.assume
+// CHECK: ret i8
+
+// TRUSTED-LABEL: define {{.*}}@"__pia$Table$in_range"(
+// TRUSTED: %[[B:[0-9]+]] = call i64 @"__pia$Hash$Fast$bucket"(
+// TRUSTED: %[[LT:[0-9]+]] = icmp ult i64 %[[B]], 16
+// TRUSTED-NEXT: call void @llvm.assume(i1 %[[LT]])
+
+// LIST: pia.resolved_facts = [
+// LIST-SAME: {class = "trusted", function = "in_range", goals = [], kept = false, kind = "ensures", loc = #loc{{[0-9]*}}, trusted = ["the contract of 'Hash.Fast.bucket', trusted in its module"]}
+*)

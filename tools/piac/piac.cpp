@@ -214,7 +214,7 @@ int usage() {
          "       piac --emit=spirv -o <out.spv> <file.mlir>\n"
          "       piac --link [--emit=asm] -o <out.o> [--target=<triple>] "
          "[--cpu=<name>] [-O<n>] [-g] <module.bc>...\n"
-         "       piac --emit=(obj|asm|llvm|core|msl) [-o <out>] "
+         "       piac --emit=(obj|bc|asm|llvm|core|msl) [-o <out>] "
          "[--target=<triple>] [--cpu=<name>] [-O<n>] [-g] [--lower=on|off]\n"
          "             [--optimise-from=proved|trusted] "
          "[--allow-unproved=<function>|<file:line[:col]>]... "
@@ -592,6 +592,38 @@ std::string obligations(size_t n) {
 // Whether the box_dispatch lint is on (ADR 0046, 2026-11-30): set once
 // from the lint switches, before anything is compiled.
 bool gBoxDispatchLint = true;
+
+// The functions this module's interfaces export without `@trusted`, whose
+// contracts importers optimise from as proved (ADR 0098, section 5).
+std::set<std::string> gProvedExports;
+
+// Refuses to compile a module one of whose interfaces exports a function
+// as proved when the verifier found its proof resting on a trusted item:
+// the interface was written before proving, from the source, and must
+// never claim more than the proof gives. trustedContracts is written to be
+// conservative, so this is a check of piac itself.
+bool checkExportMarks(mlir::ModuleOp module) {
+  bool ok = true;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    llvm::StringRef name = f.getSymName().split('(').first;
+    if (!gProvedExports.count(name.str()))
+      continue;
+    mlir::ArrayAttr items = f->getAttrOfType<mlir::ArrayAttr>("pia.trusted");
+    f.walk([&](mlir::Operation *op) {
+      if (!items)
+        items = op->getAttrOfType<mlir::ArrayAttr>("pia.trusted");
+    });
+    if (!items || items.empty())
+      continue;
+    std::cerr << pia::verify::formatLoc(f.getLoc()) << ": error: the "
+              << "interface exports '" << name.str()
+              << "' as proved, but its proof rests on "
+              << mlir::cast<mlir::StringAttr>(items[0]).str()
+              << " (a piac bug: its interface should mark it @trusted)\n";
+    ok = false;
+  }
+  return ok;
+}
 
 // Chooses between overloads told apart by their preconditions, and warns
 // at each call through a box whose type is not proved, since it costs a
@@ -1059,6 +1091,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   // Only facts whose goals were proved reach LLVM, and with
   // --optimise-from=trusted those that rest on a trusted item (ADR 0098).
   pia::verify::classifyTrust(module, outcomes);
+  if (!checkExportMarks(module))
+    return 1;
   pia::codegen::resolveFacts(module, options.trustedFacts);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
@@ -1128,8 +1162,9 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
 
   std::error_code ec;
   llvm::raw_fd_ostream out(output.empty() ? "-" : output, ec,
-                           mode == "--emit=obj" ? llvm::sys::fs::OF_None
-                                                : llvm::sys::fs::OF_Text);
+                           mode == "--emit=obj" || mode == "--emit=bc"
+                               ? llvm::sys::fs::OF_None
+                               : llvm::sys::fs::OF_Text);
   if (ec) {
     std::cerr << "piac: cannot write " << output << ": " << ec.message()
               << "\n";
@@ -1161,7 +1196,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   llvm::LLVMContext llvmCtx;
   std::string error;
   std::unique_ptr<llvm::Module> llvmModule =
-      pia::codegen::translate(module, llvmCtx, options, error);
+      pia::codegen::translate(module, llvmCtx, options, error,
+                              /*optimise=*/mode != "--emit=bc");
   llvmPhase.reset();
   if (llvmModule)
     pia::piac::stats::count("llvm_ir_instructions",
@@ -1172,6 +1208,15 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   }
   if (mode == "--emit=llvm") {
     llvmModule->print(out, nullptr);
+    return 0;
+  }
+  // ThinLTO bitcode for a C or C++ link with `-flto=thin` (#490).
+  if (mode == "--emit=bc") {
+    pia::piac::stats::Phase phase("emit");
+    if (!pia::codegen::writeThinLTOBitcode(*llvmModule, options, out, error)) {
+      std::cerr << "piac: " << error << "\n";
+      return 1;
+    }
     return 0;
   }
   // The bitcode `piac --link` optimises with the program's other modules is
@@ -1551,8 +1596,9 @@ int main(int argc, char **argv) {
     if (arg == "--dump-ast" || arg == "--dump-expanded" ||
         arg == "--dump-tokens" || arg == "--check" || arg == "--emit=mlir" ||
         arg == "--emit=core" || arg == "--emit=llvm" || arg == "--emit=asm" ||
-        arg == "--emit=obj" || arg == "--emit=interface" ||
-        arg == "--emit=msl" || arg == "--emit=spirv" || arg == "--emit=lean")
+        arg == "--emit=obj" || arg == "--emit=bc" ||
+        arg == "--emit=interface" || arg == "--emit=msl" ||
+        arg == "--emit=spirv" || arg == "--emit=lean")
       mode = arg;
     else if (arg.rfind("--lean-receipt=", 0) == 0) {
       if (arg.size() == 15)
@@ -1772,20 +1818,20 @@ int main(int argc, char **argv) {
   pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
                  mode == "--emit=asm" || mode == "--emit=obj" ||
-                 mode == "--emit=msl";
+                 mode == "--emit=bc" || mode == "--emit=msl";
   // A partial proof never justifies code, so --verify-only implies --verify.
   if (codegen && verify) return usage();
   if (!allowUnproved.empty() && !codegen && !verify) return usage();
   if (!reportPath.empty() && !codegen && !verify)
     return usage();
-  if (mode == "--emit=obj" && output.empty()) return usage();
+  if ((mode == "--emit=obj" || mode == "--emit=bc") && output.empty())
+    return usage();
 #ifndef PIA_NO_MLIR
   if (!cg.bitcode.empty() && mode != "--emit=obj")
     return usage();
 #endif
   bool emitInterface = mode == "--emit=interface";
-  if (emitInterface && (output.empty() || verify || contracts ||
-                        !ifacePaths.empty()))
+  if (emitInterface && (output.empty() || verify || contracts))
     return usage();
   // With no --jobs, $PIA_JOBS caps the solver threads, so a machine running
   // many piac processes at once (a Bazel test suite, several worktrees) can
@@ -1860,10 +1906,20 @@ int main(int argc, char **argv) {
       pia::syntax::dump(std::cout, *tree, showComments);
     // An interface artifact is the interface as written (ADR 0039), so it
     // needs neither metaprograms nor the verifier.
+    // Which exported contracts may rest on a trusted item, read from the
+    // source and the imported interfaces' marks (ADR 0098, section 5), on
+    // a copy, since the program's own imports are resolved later.
+    std::map<std::string, std::string> trustedExports;
+    if (!diags.hasErrors() && !contracts && (emitInterface || codegen)) {
+      pia::syntax::NodePtr copy = pia::syntax::clone(*tree);
+      pia::syntax::Diagnostics ignored; // resolving the program reports them
+      pia::syntax::resolveImports(*copy, ifacePaths, ignored);
+      trustedExports = pia::syntax::trustedContracts(*copy);
+    }
     if (!diags.hasErrors() && emitInterface) {
       for (const pia::syntax::InterfaceArtifact &a :
            pia::syntax::interfaceArtifacts(*tree, source, literate, diags,
-                                           &embedOptions)) {
+                                           &embedOptions, &trustedExports)) {
         std::string path = output + "/" + a.fileName();
         std::ofstream out(path, std::ios::binary);
         out << a.text;
@@ -1878,7 +1934,8 @@ int main(int argc, char **argv) {
     if (!diags.hasErrors() && !contracts &&
         (mode == "--check" || mode == "--verify" || mode == "--emit=mlir" ||
          mode == "--emit=core" || mode == "--emit=llvm" ||
-         mode == "--emit=asm" || mode == "--emit=obj" || mode == "--emit=msl"))
+         mode == "--emit=asm" || mode == "--emit=obj" || mode == "--emit=bc" ||
+         mode == "--emit=msl"))
       for (const pia::syntax::Lint &l : pia::syntax::lint(*tree, source))
         if (lints.on(l.name)) pia::syntax::printLint(std::cerr, l, file, source);
     // A deprecated form still compiles for one release, with a warning
@@ -1901,8 +1958,18 @@ int main(int argc, char **argv) {
     std::vector<pia::syntax::InterfaceArtifact> provided, imported;
     if (!diags.hasErrors() && codegen) {
       pia::syntax::Diagnostics ignored; // the module check reports them
-      provided = pia::syntax::interfaceArtifacts(*tree, source, literate,
-                                                 ignored, &embedOptions);
+      provided = pia::syntax::interfaceArtifacts(
+          *tree, source, literate, ignored, &embedOptions, &trustedExports);
+#ifndef PIA_NO_MLIR
+      // The functions the interfaces export as proved, which the verifier
+      // must find proved without a trusted item (checked in generateCode).
+      for (const pia::syntax::NodePtr &item : tree->kids)
+        if (item->kind == pia::syntax::NodeKind::Interface)
+          for (const pia::syntax::NodePtr &k : item->kids)
+            if (k->kind == pia::syntax::NodeKind::SigVal &&
+                !trustedExports.count(k->text))
+              gProvedExports.insert(k->text);
+#endif
     }
     if (!diags.hasErrors() && !contracts && mode != "--dump-ast" &&
         mode != "--check" && !emitInterface)
@@ -1960,10 +2027,15 @@ int main(int argc, char **argv) {
       pia::testmode::applyTestItems(*tree, test.enabled);
       if (metaStats)
         meta.stats = &metaStatsSink;
+      std::vector<pia::syntax::Diagnostic> notes;
+      meta.notes = &notes;
       {
         pia::piac::stats::Phase phase("expand");
         pia::meta::expand(*tree, diags, meta);
       }
+      meta.notes = nullptr;
+      for (const pia::syntax::Diagnostic &n : notes)
+        pia::syntax::printDiagnostic(std::cerr, n, "note", file, source);
       // Printed even when expansion failed: a run out of steps is when the
       // numbers matter most.
       if (metaStats)

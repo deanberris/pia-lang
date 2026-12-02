@@ -36,6 +36,8 @@ It brings the REPL as a library with a C ABI and a Pia interface, with many isol
 
 Two pieces of the toolchain arrive with it, because 0.2.0's libraries sit on C and on models of protocols. Property-based tests ([ADR 0101](adr/0101-property-based-tests.md)) prove a property first and run it, on generated values of any type, only where the proof rests on something unproved, such as BoringSSL or a C host. And theories and their models are checked, not trusted ([ADR 0102](adr/0102-theories-and-models-are-checked-not-trusted.md)): every model is shown to have values and every axiom to apply, a theory proved in Lean records which Mathlib functions it means, and code that implements a theory is proved, or for foreign code tested, to refine it.
 
+The same REPL also comes to the browser: a tutorial app at `learn.pia-lang.dev` whose examples prove and run in the page, over a new `wasm64` target ([ADR 0094](adr/0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md), accepted; [design](tutorial-site.md)).
+
 ## 0.3.0: a SQL DSL and a proved embedded database
 
 Data processing at the scale of a whole machine, with the storage engine proved.
@@ -43,6 +45,8 @@ Data processing at the scale of a whole machine, with the storage engine proved.
 The demo is a small SQL server written in Pia. It takes SQL (or the same queries written in Pia), compiles each query in its own embedded REPL session, and runs it on every core, the SIMD units and the GPU, over a database whose crash safety is proved. It covers SQL:2023 without property-graph queries: selects, filters, joins and grouping, then window functions, common table expressions and `ROLLUP` and `CUBE`.
 
 A second demo follows in a 0.3.x or 0.4.x release: a small operating system written in Pia whose only job is to serve a Pia REPL over HTTP/2, which needs the raw block devices 0.3.0 builds. [ADR 0082](adr/0082-release-0-3-0-gates.md) gives the gates.
+
+The SQL server's shell is written in Pia with `Pia.Tui`, a terminal UI library whose layout rules are proved for every terminal size, over the `Pia.Ui` theory ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), accepted).
 
 ## 0.4.0: calling C++
 
@@ -56,6 +60,10 @@ The prover Pia trusts can itself be written in Pia, proved, and fast enough to r
 
 The demo is a CDCL SAT solver whose `unsat` answers carry checkable proofs, using threads, SIMD and the GPU, then an SMT layer for the theories Pia's own code uses most. Certificates name the engines that proved them, and Z3 stays alongside until after 1.0. [ADR 0084](adr/0084-release-0-5-0-gates.md) gives the gates.
 
+The same solver, compiled to WebAssembly, then runs in the browser: UI components whose layout rules are contracts in a Pia theory, proved for every screen size at compile time, solved and checked in the page, and drawn as DOM. That is a second 0.5.x demo, and it shapes the solver: an incremental interface, checked models and weighted preferences ([ADR 0095](adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md), accepted). The tutorial site's proofs move from Z3 to this solver as it covers their goals.
+
+A third 0.5.x demo uses it on the desktop: `Pia.Gui`, a GUI library that opens its windows through Wayland, X11 and AppKit, draws with Pia compute kernels on Metal (macOS) and OpenGL (Linux), and lays out from contracts with the same solver. Its demo is a proof explorer for `piac`'s output, the same on both systems. These patch releases run beside the 1.0 work and do not gate it ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), accepted).
+
 ## 1.0: Pia written in Pia
 
 Pia's front end is written in Pia, works over [Pia IR](adr/0079-pia-module-format.md), and lowers to MLIR and LLVM, so Pia keeps up with the open-source compiler state of the art.
@@ -64,7 +72,7 @@ The demo is the Pia front end compiling the standard library and every earlier d
 
 ## After 1.0
 
-A growing catalogue of theories (numerics, geometry, network protocols, storage, concurrency, graphs and more), each domain starting as trusted items and proved step by step; domain languages built as separate projects on metaprograms and `@lower`; Windows, Linux on arm64 and WebAssembly as targets; and a solver path that no longer needs Z3.
+A growing catalogue of theories (numerics, geometry, network protocols, storage, concurrency, graphs and more), each domain starting as trusted items and proved step by step; domain languages built as separate projects on metaprograms and `@lower`; Windows and Linux on arm64 as targets (WebAssembly comes with 0.2.0); and a solver path that no longer needs Z3.
 
 ## How the work is tracked
 

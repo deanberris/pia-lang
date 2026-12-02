@@ -10,7 +10,7 @@ Builds on [ADR 0007](0007-metaprogramming-fixed-point-expansion.md) (metaprogram
 
 Metaprograms run in a tree-walking interpreter (`src/meta/Interpreter.cpp`) over meta values: syntax, integers, strings, booleans, closures and immutable lists. Each run has a budget of 1,000,000 steps, which is how expansion is guaranteed to stop.
 
-The test generators of [ADR 0093](0093-theory-case-spaces-covering-arrays-and-sampling.md) showed the limit. A greedy t-wise covering array written as a metaprogram ran out of steps at five parameters with four values each, because the only collection is a list: `concat` copies it, and membership is a linear `filter`. ADR 0093 proposed `cover` and `sample` as C++ interpreter builtins. That works, but each heavy algorithm then needs its own builtin, written in C++ and not proved, which goes against the rule that new operations are Pia ([#487](https://github.com/deanberris/pia-lang/issues/487)).
+The test generators of [ADR 0093](0093-theory-case-spaces-covering-arrays-and-sampling.md) showed the limit. A greedy t-wise covering array written as a metaprogram ran out of steps at five parameters with four values each, because the only collection is a list: `concat` copies it, and membership is a linear `filter`. ADR 0093 proposed `cover` and `sample` as C++ interpreter builtins. That works, but each heavy algorithm then needs its own builtin, written in C++ and not proved, which goes against the rule that new operations are Pia ([#487](https://github.com/pia-language/pia-lang/issues/487)).
 
 Dean asked on 2026-11-30 why metaprograms would be slow, whether they could be JIT-compiled with ORC, and then whether making `Pia.Mem` work in a metaprogram would give it everything a library needs. It would, if a metaprogram can call ordinary Pia: `Pia.Mem`'s `vec`, ADR 0092's B-tree sets and maps, and any proved library function, which then gives `Pia.Test.Gen` hashed and ordered collections written and proved in Pia. Dean agreed to this direction the same day.
 
@@ -38,7 +38,7 @@ The step budget cannot see inside compiled code, so totality and cost come from 
 - Every loop and recursion in a compile-time function has a proved `decreases` measure, as [ADR 0035](0035-substitution-failure-and-total-constraints.md) asks of total metaprograms.
 - Every function a metaprogram calls carries a cost bound ([ADR 0062](0062-cost-bounds-in-contracts.md)), stated or inferred, and so does everything it calls. Before the call, the bound at the call's arguments is evaluated and charged to the metaprogram's step budget, so a run that would exceed the budget fails at the call, with the bound, and nothing runs. A function with no bound is not callable at compile time, and the error names it.
 
-So expansion keeps one budget, counted in steps, and needs no wall-clock limit. The library functions metaprograms use first, `Pia.Mem`'s `vec` and ADR 0092's sets and maps, need cost bounds before they can be called, which ADR 0062's step 3 ([#633](https://github.com/deanberris/pia-lang/pull/633)) starts for `Pia.Core.Algo`.
+So expansion keeps one budget, counted in steps, and needs no wall-clock limit. The library functions metaprograms use first, `Pia.Mem`'s `vec` and ADR 0092's sets and maps, need cost bounds before they can be called, which ADR 0062's step 3 ([#633](https://github.com/pia-language/pia-lang/pull/633)) starts for `Pia.Core.Algo`.
 
 A metaprogram that makes compile-time calls stays total in the sense of ADR 0035, so it may be used in a type, a `where` predicate, a theory builder or a tactic.
 

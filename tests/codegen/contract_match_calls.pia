@@ -1,0 +1,21 @@
+(* A branch in a contract never runs, as a quantifier never does: here a
+   postcondition's `if` calls `alike`, an ordinary function, next to
+   `old`, as Pia.Mem.HashMap's consume calls Hash's `same` in a `match`
+   on its result. The branch goes with the contract, so no `old` is left
+   for code, and `bump` keeps only its add.
+// RUN: piac --emit=core %s 2>&1 | FileCheck %s
+*)
+
+(*
+// CHECK-LABEL: func.func @bump
+// CHECK-NOT: call @alike
+// CHECK-NOT: scf.if
+// CHECK: return
+*)
+let alike (a : u32) (b : u32) : bool = a = b
+
+let bump (n : inout mutable u32) (x : u32) : bool
+  requires n < 100
+  ensures (if result then alike x x && n = old n + 1 else n = old n)
+= n <- n + 1;
+  true

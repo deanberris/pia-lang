@@ -1,0 +1,37 @@
+(* A callee's `ensures` is a fact after each call to it (#684), as
+   `llvm.assume`, so what it proved of its result reaches its callers in
+   other modules, which no inliner sees into. `Hash.Bucket.bucket` ensures
+   `result < n`, so after `bucket x 16` LLVM knows the result is below 16
+   and `in_range` folds to `ret i8 1` at -O3, with only the call left. The
+   fact rests on the callee's module's proof (ADR 0098, section 5) and is
+   listed in `pia.resolved_facts` as an `ensures` fact.
+// RUN: piac --emit=interface -o %t %S/Inputs/bucket.pia
+// RUN: piac --emit=llvm -O0 --iface-path=%t %s | FileCheck %s
+// RUN: piac --emit=llvm -O3 --iface-path=%t %s | FileCheck %s --check-prefix=O3
+// RUN: piac --emit=core --iface-path=%t %s | FileCheck %s --check-prefix=LIST
+*)
+module Table : T
+
+import Hash.Bucket.Buckets
+
+interface T @abi(c) = sig
+  let in_range : (x : u32) -> u8
+end
+
+let in_range (x : u32) : u8
+= let b = Hash.Bucket.bucket x 16 in
+  if b < 16 then 1 else 0
+
+(*
+// CHECK-LABEL: define {{.*}}@"__pia$Table$in_range"(
+// CHECK: %[[B:[0-9]+]] = call i64 @"__pia$Hash$Bucket$bucket"(
+// CHECK: %[[LT:[0-9]+]] = icmp ult i64 %[[B]], 16
+// CHECK-NEXT: call void @llvm.assume(i1 %[[LT]])
+
+// O3-LABEL: define {{.*}}@"__pia$Table$in_range"(
+// O3: call {{.*}}@"__pia$Hash$Bucket$bucket"(
+// O3-NEXT: ret i8 1
+
+// LIST: pia.resolved_facts = [
+// LIST-SAME: {class = "proved", function = "in_range", goals = [], kept = true, kind = "ensures", loc = #loc{{[0-9]*}}}
+*)

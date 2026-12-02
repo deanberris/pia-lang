@@ -14,7 +14,7 @@ analysis. The analysis just assumed the input was valid, and the code
 checked that only after it had written.
 
 This page is a literate Pia file,
-[`docs/cases/libwebp.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/libwebp.pia.md).
+[`docs/cases/libwebp.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/libwebp.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -167,7 +167,7 @@ derivation is a good stress test for the verifier, and growing the
 allocation needs the memory module
 ([ADR 0026](../adr/0026-memory-manager.md)). Pia's own image codecs, which
 will have to get exactly this right, are milestone
-[M13](https://github.com/deanberris/pia-lang/issues/14).
+[M13](https://github.com/pia-language/pia-lang/issues/14).
 
 ## Sources
 

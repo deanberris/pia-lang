@@ -10,7 +10,7 @@ Build time is a benchmark Pia always watches. Every build proves every goal, so 
 
 The verifier (`src/verify/Verifier.cpp`, [docs/verifier.md](../verifier.md)) already decides each goal in its own query, with its own `z3::context`, and calls use the callee's contract rather than its body. But it solved the queries one after another on one thread. Each query held everything before its goal (every parameter's range, every op, every earlier goal as an assumption) whether the goal needed it or not. There was no way to prove one function or one goal on its own, and an unchanged goal was proved again on every run. The Presburger stage of [ADR 0020](0020-presburger-for-affine-goals.md) is not implemented yet.
 
-[PR #108](https://github.com/deanberris/pia-lang/pull/108) made `pia_object` decide goals by Z3's deterministic resource limit (`--solver-rlimit`) instead of the wall clock, so a goal's result no longer depends on load. That is what makes parallel proving safe: running many queries at once can no longer turn a proof into a timeout.
+[PR #108](https://github.com/pia-language/pia-lang/pull/108) made `pia_object` decide goals by Z3's deterministic resource limit (`--solver-rlimit`) instead of the wall clock, so a goal's result no longer depends on load. That is what makes parallel proving safe: running many queries at once can no longer turn a proof into a timeout.
 
 ## Decision
 
@@ -51,3 +51,14 @@ People watching the project asked how long Pia programs take to build, since pro
 - Clean (cold) and rebuild (warm) are both published. For Pia, warm means every proof comes from the proof cache, which is what an edit elsewhere in a program costs. For Zig, warm means the global cache already holds compiler_rt; C, C++ and Rust have no cache between runs.
 - Lemmas proved in Lean (`by lean`) are accepted by the script, and the Lean build's time is not counted, because their receipts are built only by Bazel. A page that publishes a module with such lemmas says so.
 - The numbers are on [build-times.md](../build-times.md). A page that compares Pia's speed with another language's, such as [llm-speed.md](../llm-speed.md), gives the build times of both programs on the same machine.
+
+### Amendment, 2026-12-02: goals are encoded on `--jobs` threads
+
+Dean asked for the sequential encoding to go, since piac's own build times were holding up pull requests. Encoding had become most of a build: base64 (`bench/codegen/base64`) took 50 seconds to verify at `--jobs=4` on a 4-core container, 36 of them encoding its 117 SMT goals on one thread, and a rebuild with every proof cached still paid all 36. Each goal re-encodes its function up to that goal, so the cost grows with goals times function size, as the consequences above expected.
+
+- Goals are still listed on the main thread, in walk order, because listing decides which goals exist and which generic proofs discharge instances (ADR 0043). Each SMT goal's queries (its own, the one in its model's witness copy and the fallback with every axiom) are then built on `--jobs` threads (`encodeJobs` in `src/verify/Verifier.cpp`), before each round of solving.
+- No separate context or SMT-LIB encoder was needed. Each query is built in a scratch module of its own, and the module being verified is only read. MLIR's context locks its uniquers when it is multi-threaded, which piac's is; a context with threading off (`pia-lsp`) encodes on one thread. The one thing reading the module can write, a block's cached order of its ops, which `isBeforeInBlock` fills in lazily, is computed for every block before the threads start.
+- What used to happen inline, in walk order, still does once the queries exist: each outcome's axioms and premises, `--dump-smt`'s output and the vacuity list. So a query is the same text, and the report the same, on any number of threads, and the proof cache's keys do not change. Every `tests/verify` file prints the same `--dump-smt` at `--jobs=1` and `--jobs=4`.
+- A profile of one query's build found half of it in `interpretedSMTLIB`, which built 14 strings for every line of the query to test which declarations to drop. It now matches the declarations in place, which takes a third off each query; the rest is MLIR's SMT-LIB export.
+- base64 at `--jobs=4`, same goals (207: 90 by intervals, 117 by Z3) and the same Z3 cost (269,351,079): encoding 36.4 s to 7.6 s, the whole verify 50 s to 22 s, and a rebuild with every proof cached about 44 s to 19 s. On one thread the encoding takes 25.6 s, so the threads give 3.4 times on 4 cores.
+- Skipping the encoding of a function whose source and imports have not changed, so that a rebuild encodes nothing it does not have to, is the next step for rebuilds.

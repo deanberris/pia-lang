@@ -6,7 +6,7 @@ Status: Proposed
 
 ## Context
 
-[ADR 0013](0013-auto-vectorisation.md) auto-vectorises every loop it can prove safe and keeps `vec<T, k>` "for authors who want to fix the vector shape themselves". Milestone M10 ([#11](https://github.com/deanberris/pia-lang/issues/11)) asks for both. The first half is built: proved loops reach LLVM's loop vectoriser with no checks left in them, so elementwise kernels vectorise as written (PR #579), and float reductions vectorise under `@fp(reassoc, contract)` (ADR 0012, PR #564). On 2026-11-28 Dean chose to build the second half, the explicit vector type, for 0.1.0.
+[ADR 0013](0013-auto-vectorisation.md) auto-vectorises every loop it can prove safe and keeps `vec<T, k>` "for authors who want to fix the vector shape themselves". Milestone M10 ([#11](https://github.com/pia-language/pia-lang/issues/11)) asks for both. The first half is built: proved loops reach LLVM's loop vectoriser with no checks left in them, so elementwise kernels vectorise as written (PR #579), and float reductions vectorise under `@fp(reassoc, contract)` (ADR 0012, PR #564). On 2026-11-28 Dean chose to build the second half, the explicit vector type, for 0.1.0.
 
 The design so far is a few lines. [design.md](../design.md) says `vec<T, k>` is "an ordinary generic from the prelude" with `k * size_of t` of 64 or 128 bits, and [stdlib.md](../stdlib.md) lists its ops: `splat`, `lane`, `with_lane`, `vload`, `vstore`, lane-wise arithmetic with the usual overflow modes, comparisons and `vselect`, constant `shuffle`, widening and narrowing, and horizontal reductions, lowered to MLIR's `vector` dialect, with the verifier modelling a vector as `k` values. Since then, two rules have changed how such a type should be built:
 

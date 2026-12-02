@@ -107,13 +107,18 @@ def _pia_library_impl(ctx):
             embed_args.append("--embed=%s=%s" % (f.short_path, f.path))
 
     # The interfaces need only the source (plus `embeds` if an interface
-    # explicitly exports an `@embed` binding, ADR 0070 section 5), so
-    # importers can start on them while this module is still being proved.
+    # explicitly exports an `@embed` binding, ADR 0070 section 5), and the
+    # interfaces it imports, whose `@trusted` marks its own follow (ADR
+    # 0098, section 5), so importers can start on them while this module is
+    # still being proved.
+    imported = [dep[PiaInfo].interfaces for dep in ctx.attr.deps]
     interfaces = ctx.actions.declare_directory(ctx.label.name + ".piai")
     ctx.actions.run(
         executable = piac,
-        arguments = ["--emit=interface", "-o", interfaces.path] + embed_args + [src.path],
-        inputs = [src] + embed_files,
+        arguments = ["--emit=interface", "-o", interfaces.path] +
+                    ["--iface-path=" + d.path for d in imported] +
+                    embed_args + [src.path],
+        inputs = [src] + embed_files + imported,
         outputs = [interfaces],
         mnemonic = "PiaInterface",
         progress_message = "Writing the interfaces of %s" % src.short_path,
@@ -121,7 +126,6 @@ def _pia_library_impl(ctx):
 
     # Strict dependencies: a module sees the interfaces of the modules it
     # declares, never those they import in turn, nor any object file.
-    imported = [dep[PiaInfo].interfaces for dep in ctx.attr.deps]
     obj = ctx.actions.declare_file(ctx.label.name + ".o")
     bc = ctx.actions.declare_file(ctx.label.name + ".bc")
 
@@ -184,7 +188,8 @@ imports, so a cc_library, cc_binary or cc_test can list it in `srcs` to call
 its C entry points (docs/codegen.md, "C ABI").
 
 Importers depend only on its interface artifacts, `<name>.piai/`, which
-`piac --emit=interface` writes from the source alone. A change that leaves
+`piac --emit=interface` writes from the source and its deps' interfaces,
+without proving it. A change that leaves
 them byte-identical (a private item, a body, a comment) does not rebuild any
 importer. Each `import M.I` must be provided by a module in `deps`: the
 interfaces of modules further down are not visible (ADR 0039).

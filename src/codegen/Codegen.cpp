@@ -89,6 +89,7 @@
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/IPO/ThinLTOBitcodeWriter.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 namespace pia::codegen {
@@ -695,6 +696,11 @@ struct ConstantLowering : mlir::OpConversionPattern<ConstantOp> {
 // A fact `resolveFacts` kept (ADR 0098): codegen may tell LLVM what it
 // says. Nothing else decides whether a goal was proved.
 constexpr llvm::StringLiteral kFact = "pia.fact";
+// On a function, the fewest elements each argument's `requires` asks its
+// buffer to have (#679), 0 for none.
+constexpr llvm::StringLiteral kMinLength = "pia.min_len";
+// The range of a range type's element, on a load of one (#680).
+constexpr llvm::StringLiteral kRange = "pia.range";
 
 // The LLVM function attribute that says the proof shows a function's own
 // loops and recursion end (markEnds); markEffects reads it.
@@ -992,9 +998,14 @@ struct LoadLowering : mlir::OpConversionPattern<LoadOp> {
   LogicalResult matchAndRewrite(
       LoadOp op, OpAdaptor adaptor,
       mlir::ConversionPatternRewriter &rw) const override {
-    Value load =
-        make<mlir::memref::LoadOp>(rw, op.getLoc(), adaptor.getBuffer(),
-                                   mlir::ValueRange{adaptor.getIndex()});
+    // A load of a range type's element carries its `range` (#680) to the
+    // LLVM load, in its location, which the conversion keeps
+    // (settleRanges).
+    Location at = op.getLoc();
+    if (auto range = op->getAttrOfType<mlir::LLVM::ConstantRangeAttr>(kRange))
+      at = mlir::FusedLoc::get(rw.getContext(), {at}, range);
+    Value load = make<mlir::memref::LoadOp>(
+        rw, at, adaptor.getBuffer(), mlir::ValueRange{adaptor.getIndex()});
     Type want = getTypeConverter()->convertType(op.getType());
     // An array from a buffer of arrays is a value: a copy, on the stack,
     // of the row.
@@ -2917,10 +2928,13 @@ void eraseContracts(mlir::ModuleOp module) {
   // A quantifier, `forall` or `exists`, never runs, so nothing in it can
   // write: a call of a concept's function, such as `same x z` under a
   // postcondition's `forall`, goes with it.
+  // A branch IRGen made for a contract, such as a postcondition's
+  // `match`, never runs either.
   auto contractOp = [](mlir::Operation *op) {
-    return op->getDialect() &&
-           op->getDialect()->getNamespace() ==
-               contract::ContractDialect::getDialectNamespace();
+    return op->hasAttr("pia.in_contract") ||
+           (op->getDialect() &&
+            op->getDialect()->getNamespace() ==
+                contract::ContractDialect::getDialectNamespace());
   };
   auto writes = [&](mlir::Operation *op) {
     if (contractOp(op))
@@ -3642,6 +3656,9 @@ struct Entry {
   // is the next argument or result, or -1. C passes the pair as one
   // address, zero for the other constructor (ADR 0071).
   std::vector<int64_t> argOneAddress = {}, resultOneAddress = {};
+  // For each argument, the fewest elements a `requires` says its buffer
+  // has (#679), or 0.
+  std::vector<int64_t> minLength = {};
 };
 
 // The C types of one core argument: a buffer is its data pointer, plus its
@@ -3800,6 +3817,17 @@ LogicalResult buildEntry(mlir::ModuleOp module, const Entry &entryInfo) {
     if (auto m = mlir::dyn_cast<mlir::MemRefType>(t)) {
       // The memref descriptor: allocated and aligned pointers, offset,
       // size and stride.
+      // C passes as many elements as the type fixes, or as the
+      // `requires` asks for at least (#679), so the pointer is that many
+      // bytes that can be read, and not null.
+      int64_t least = m.isDynamicDim(0) ? e.minLength[i] : m.getDimSize(0);
+      unsigned bits = m.getElementType().isIntOrFloat()
+                          ? m.getElementType().getIntOrFloatBitWidth()
+                          : 0;
+      if (least > 0 && bits % 8 == 0 && bits > 0)
+        entry.setArgAttr(arg,
+                         mlir::LLVM::LLVMDialect::getDereferenceableAttrName(),
+                         b.getI64IntegerAttr(least * (bits / 8)));
       Value data = block->getArgument(arg++);
       Value size = e.lengthOf[i] >= 0 ? sizes[e.lengthOf[i]]
                    : m.isDynamicDim(0) ? block->getArgument(arg++)
@@ -3984,6 +4012,209 @@ const char *className(Goals::Class c) {
   return "unproved";
 }
 
+// Whether `v`, one conjunct of a `requires` or a loop invariant, can be
+// computed in code and handed to LLVM as `llvm.assume` (#682), and names a
+// length or a parameter, as a loop bound does. Only what code can compute
+// as written: lengths of buffers the function was given, parameters of
+// machine types, constants, conversions to and from
+// `index`, comparisons, and division or remainder by a nonzero constant.
+// Nothing that loads, calls or is spec-only, since a contract may evaluate
+// what code must not (eraseContracts).
+bool assumable(Value v, bool &names, llvm::DenseSet<Value> &seen) {
+  if (!seen.insert(v).second)
+    return true;
+  if (isSpecOnly(v.getType()))
+    return false;
+  // A loop's own variables are left out: LLVM finds what an invariant says
+  // of them from the loop itself, and an assume inside the loop only adds
+  // uses that get in the way of its passes.
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+    names = true;
+    return mlir::isa<IntType, mlir::IndexType>(arg.getType()) &&
+           mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp());
+  }
+  mlir::Operation *op = v.getDefiningOp();
+  if (mlir::isa<LenOp>(op)) {
+    names = true;
+    auto arg = mlir::dyn_cast<mlir::BlockArgument>(op->getOperand(0));
+    return arg && mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp());
+  }
+  if (mlir::isa<DivOp, RemOp>(op)) {
+    auto c = op->getOperand(1).getDefiningOp<ConstantOp>();
+    if (!c || c.getValue().isZero())
+      return false;
+  } else if (!mlir::isa<ConstantOp, mlir::arith::ConstantOp, ToIndexOp,
+                        FromIndexOp, CmpOp>(op)) {
+    return false;
+  }
+  for (Value o : op->getOperands())
+    if (!assumable(o, names, seen))
+      return false;
+  return true;
+}
+
+// A key equal for two conjuncts that compute the same thing, so that an
+// invariant repeating a `requires` is assumed once.
+void keyOf(Value v, llvm::raw_ostream &os) {
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+    os << "%" << arg.getArgNumber();
+    return;
+  }
+  mlir::Operation *op = v.getDefiningOp();
+  os << op->getName() << op->getAttrDictionary() << "(";
+  for (Value o : op->getOperands()) {
+    keyOf(o, os);
+    os << ",";
+  }
+  os << ")";
+}
+
+// The conjuncts of `v`, splitting `&&`.
+void conjuncts(Value v, llvm::SmallVectorImpl<Value> &out) {
+  if (auto a = v.getDefiningOp<mlir::arith::AndIOp>()) {
+    conjuncts(a.getLhs(), out);
+    conjuncts(a.getRhs(), out);
+    return;
+  }
+  out.push_back(v);
+}
+
+// Whether `v`, a part of a callee's `ensures`, can be computed at a call
+// as written once the callee's parameters are the call's arguments and its
+// result the call's (#684), and says something of a result. What it may
+// use is what `assumable` allows, with `||` and `!` besides, since an
+// `ensures` often says "or the input was empty"; a result counts as named,
+// and a parameter of a machine type or a buffer's length stands for the
+// argument.
+bool transferable(Value v, mlir::func::FuncOp callee,
+                  const llvm::DenseMap<Value, unsigned> &results, bool &names,
+                  llvm::DenseSet<Value> &seen) {
+  if (!seen.insert(v).second)
+    return true;
+  if (isSpecOnly(v.getType()))
+    return false;
+  if (results.count(v)) {
+    names = true;
+    return mlir::isa<IntType, mlir::IndexType>(v.getType());
+  }
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v))
+    return mlir::isa<IntType, mlir::IndexType>(arg.getType()) &&
+           arg.getOwner() == &callee.getBody().front();
+  mlir::Operation *op = v.getDefiningOp();
+  if (!op || op->getNumRegions() != 0)
+    return false;
+  if (mlir::isa<LenOp>(op)) {
+    auto arg = mlir::dyn_cast<mlir::BlockArgument>(op->getOperand(0));
+    return arg && arg.getOwner() == &callee.getBody().front();
+  }
+  if (mlir::isa<DivOp, RemOp>(op)) {
+    auto c = op->getOperand(1).getDefiningOp<ConstantOp>();
+    if (!c || c.getValue().isZero())
+      return false;
+  } else if (!mlir::isa<ConstantOp, mlir::arith::ConstantOp, ToIndexOp,
+                        FromIndexOp, CmpOp, mlir::arith::AndIOp,
+                        mlir::arith::OrIOp, mlir::arith::XOrIOp>(op)) {
+    return false;
+  }
+  for (Value o : op->getOperands())
+    if (!transferable(o, callee, results, names, seen))
+      return false;
+  return true;
+}
+
+// LLVM's `range` for a value of type `t` (#680): the bounds of a range
+// type narrower than its storage, such as `int{0..99}` in an `i8`. None
+// for a type that fills its storage, which says nothing LLVM does not
+// know. `lo` and `hi`, 128-bit, narrow the type's bounds.
+std::optional<mlir::LLVM::ConstantRangeAttr>
+rangeOf(Type t, std::optional<llvm::APInt> lo = std::nullopt,
+        std::optional<llvm::APInt> hi = std::nullopt) {
+  auto i = mlir::dyn_cast<IntType>(t);
+  if (!i)
+    return std::nullopt;
+  llvm::APInt low = i.getLo().sextOrTrunc(128),
+              high = i.getHi().sextOrTrunc(128);
+  if (lo && lo->sgt(low))
+    low = *lo;
+  if (hi && hi->slt(high))
+    high = *hi;
+  if (low.sgt(high))
+    return std::nullopt;
+  unsigned w = i.getStorageWidth();
+  llvm::APInt begin = low.trunc(w), end = high.trunc(w) + 1;
+  if (begin == end)
+    return std::nullopt;
+  return mlir::LLVM::ConstantRangeAttr::get(t.getContext(), begin, end);
+}
+
+// Narrows [lo, hi], 128-bit, by each conjunct of `cond` that compares `v`
+// with a constant, such as `result <= 100` (#680).
+void boundsOn(Value cond, Value v, llvm::APInt &lo, llvm::APInt &hi) {
+  llvm::SmallVector<Value> parts;
+  conjuncts(cond, parts);
+  for (Value part : parts) {
+    auto cmp = part.getDefiningOp<CmpOp>();
+    if (!cmp)
+      continue;
+    CmpPredicate p = cmp.getPredicate();
+    Value other = cmp.getRhs();
+    if (cmp.getRhs() == v) {
+      other = cmp.getLhs();
+      // `k < v` is `v > k`.
+      switch (p) {
+      case CmpPredicate::lt:
+        p = CmpPredicate::gt;
+        break;
+      case CmpPredicate::le:
+        p = CmpPredicate::ge;
+        break;
+      case CmpPredicate::gt:
+        p = CmpPredicate::lt;
+        break;
+      case CmpPredicate::ge:
+        p = CmpPredicate::le;
+        break;
+      default:
+        break;
+      }
+    } else if (cmp.getLhs() != v) {
+      continue;
+    }
+    auto k = other.getDefiningOp<ConstantOp>();
+    if (!k)
+      continue;
+    llvm::APInt c = k.getValue().sextOrTrunc(128);
+    auto atMost = [&](const llvm::APInt &x) {
+      if (x.slt(hi))
+        hi = x;
+    };
+    auto atLeast = [&](const llvm::APInt &x) {
+      if (x.sgt(lo))
+        lo = x;
+    };
+    switch (p) {
+    case CmpPredicate::lt:
+      atMost(c - 1);
+      break;
+    case CmpPredicate::le:
+      atMost(c);
+      break;
+    case CmpPredicate::gt:
+      atLeast(c + 1);
+      break;
+    case CmpPredicate::ge:
+      atLeast(c);
+      break;
+    case CmpPredicate::eq:
+      atMost(c);
+      atLeast(c);
+      break;
+    case CmpPredicate::ne:
+      break;
+    }
+  }
+}
+
 // The name a function's argument has in the source, from its location.
 std::string argName(mlir::func::FuncOp f, unsigned i) {
   if (auto n = mlir::dyn_cast<mlir::NameLoc>(f.getArgument(i).getLoc()))
@@ -4082,6 +4313,12 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
       fn->removeAttr("pia.apart");
     fn->removeAttr("pia.apart_name");
   }
+  // The calls of each function in this module, for `assume` below.
+  ctx->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  llvm::StringMap<llvm::SmallVector<mlir::Operation *>> calls;
+  module.walk([&](mlir::func::CallOp call) {
+    calls[call.getCallee()].push_back(call);
+  });
   // `ends`: every goal raised in the function was proved, so each `while`
   // loop's `decreases` goal and each recursive call's (docs/verifier.md,
   // "Termination"), and whatever invariants those proofs used; a `for`
@@ -4109,6 +4346,264 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
                              {b.getNamedAttr("kind", b.getStringAttr("ends")),
                               b.getNamedAttr("goals", b.getArrayAttr(ids))}));
     record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt);
+
+    // `assume` (#682): a conjunct of a `requires` or an invariant that names
+    // a length or a bound, such as `len xs % 4 = 0` or `n > 0`, becomes
+    // `llvm.assume` where the contract stands, for what LLVM cannot find
+    // again: a trip count's divisor, or that a loop runs at least once.
+    // An invariant rests on its own goals. A `requires` rests on the goals
+    // at each call of the function in this module, as the facts proved
+    // in its body already do for callers elsewhere.
+    llvm::SmallVector<mlir::Operation *> contracts;
+    fn.walk([&](mlir::Operation *op) {
+      if (mlir::isa<contract::RequiresOp>(op) &&
+          op->getParentOp() == fn.getOperation())
+        contracts.push_back(op);
+      else if (mlir::isa<contract::InvariantOp>(op))
+        contracts.push_back(op);
+    });
+    llvm::StringSet<> assumed;
+    // What the function's callers in this module proved of its arguments.
+    auto atCalls = [&](llvm::SmallVectorImpl<mlir::Attribute> &ids,
+                       llvm::SmallVectorImpl<mlir::Attribute> &items) {
+      Class c = Class::Proved;
+      for (mlir::Operation *call : calls.lookup(fn.getSymName())) {
+        if (call->hasAttr("pia.goal"))
+          ids.push_back(goals.id(call));
+        c = std::max(c, Goals::classOf(call, items));
+      }
+      return c;
+    };
+    for (mlir::Operation *op : contracts) {
+      llvm::SmallVector<mlir::Attribute> ids, items;
+      Class c = Class::Proved;
+      if (mlir::isa<contract::RequiresOp>(op)) {
+        c = atCalls(ids, items);
+      } else {
+        if (op->hasAttr("pia.goal"))
+          ids.push_back(goals.id(op));
+        c = Goals::classOf(op, items);
+      }
+      llvm::SmallVector<Value> parts;
+      conjuncts(op->getOperand(0), parts);
+      mlir::OpBuilder at(op);
+      at.setInsertionPointAfter(op);
+      for (Value part : parts) {
+        bool names = false;
+        llvm::DenseSet<Value> seen;
+        // An invariant often repeats a `requires`, as the same value.
+        if (!assumable(part, names, seen) || !names)
+          continue;
+        std::string key;
+        llvm::raw_string_ostream os(key);
+        keyOf(part, os);
+        if (!assumed.insert(key).second)
+          continue;
+        if (keeps(c))
+          make<mlir::LLVM::AssumeOp>(at, part.getLoc(), part);
+        record("assume", c, items, ids, part.getLoc(), fn, std::nullopt);
+      }
+    }
+
+    // `range` (#680): an argument or result of a range type narrower than
+    // its storage, such as `int{0..99}`, holds a value in the range. An
+    // argument's rests on the goals at its calls in this module, which
+    // proved each value converted into the range, as a `requires` does; a
+    // result's on every goal of the function, any of which may be the one
+    // that keeps the value in range.
+    for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+      auto range = rangeOf(fn.getArgumentTypes()[i]);
+      if (!range)
+        continue;
+      llvm::SmallVector<mlir::Attribute> argIds, argItems;
+      Class ac = atCalls(argIds, argItems);
+      if (keeps(ac))
+        fn.setArgAttr(i, mlir::LLVM::LLVMDialect::getRangeAttrName(), *range);
+      record("range", ac, argItems, argIds, fn.getArgument(i).getLoc(), fn, i);
+    }
+    // `dereferenceable` (#679): a `requires` such as `len xs >= 8` says
+    // how many elements a buffer argument has at least, which its C entry
+    // point tells LLVM. It rests on the goals at the calls in this module,
+    // as the `requires` does.
+    std::map<unsigned, llvm::APInt> least;
+    fn.walk([&](contract::RequiresOp req) {
+      if (req->getParentOp() != fn.getOperation())
+        return;
+      llvm::SmallVector<Value> parts;
+      conjuncts(req->getOperand(0), parts);
+      for (Value part : parts) {
+        auto cmp = part.getDefiningOp<CmpOp>();
+        if (!cmp)
+          continue;
+        for (Value side : {cmp.getLhs(), cmp.getRhs()}) {
+          Value of = side;
+          if (auto from = of.getDefiningOp<FromIndexOp>())
+            of = from->getOperand(0);
+          auto len = of.getDefiningOp<LenOp>();
+          auto buf =
+              len ? mlir::dyn_cast<mlir::BlockArgument>(len->getOperand(0))
+                  : nullptr;
+          if (!buf || buf.getOwner()->getParentOp() != fn.getOperation())
+            continue;
+          llvm::APInt lo(128, 0), hi = llvm::APInt::getSignedMaxValue(128);
+          auto it = least.find(buf.getArgNumber());
+          if (it != least.end())
+            lo = it->second;
+          boundsOn(part, side, lo, hi);
+          least[buf.getArgNumber()] = lo;
+        }
+      }
+    });
+    llvm::SmallVector<int64_t> minLength(fn.getNumArguments(), 0);
+    for (auto &[i, lo] : least) {
+      if (lo.isZero() || lo.getActiveBits() > 62)
+        continue;
+      llvm::SmallVector<mlir::Attribute> argIds, argItems;
+      Class ac = atCalls(argIds, argItems);
+      if (keeps(ac)) {
+        minLength[i] = lo.getZExtValue();
+        fn->setAttr(kMinLength, b.getDenseI64ArrayAttr(minLength));
+      }
+      record("dereferenceable", ac, argItems, argIds,
+             fn.getArgument(i).getLoc(), fn, i);
+    }
+
+    // A load's rests on every goal of the function too: what its value
+    // was proved to be is what the function's proofs assumed of it.
+    bool loads = false;
+    fn.walk([&](LoadOp load) {
+      auto range = rangeOf(load.getType());
+      if (!range)
+        return;
+      loads = true;
+      if (keeps(c))
+        load->setAttr(kRange, *range);
+    });
+    if (loads)
+      record("load_range", c, items, ids, fn.getLoc(), fn, std::nullopt);
+    // An `ensures` that bounds the result, such as `result <= 100`,
+    // narrows it, at every return.
+    std::optional<llvm::APInt> lo, hi;
+    if (fn.getNumResults() == 1)
+      if (auto t = mlir::dyn_cast<IntType>(fn.getResultTypes()[0])) {
+        bool first = true;
+        fn.walk([&](mlir::func::ReturnOp ret) {
+          llvm::APInt l = t.getLo().sextOrTrunc(128),
+                      h = t.getHi().sextOrTrunc(128);
+          for (mlir::Operation &op : *ret->getBlock())
+            if (auto e = mlir::dyn_cast<contract::EnsuresOp>(op))
+              boundsOn(e->getOperand(0), ret.getOperand(0), l, h);
+          lo = first || l.slt(*lo) ? l : *lo;
+          hi = first || h.sgt(*hi) ? h : *hi;
+          first = false;
+        });
+      }
+    if (fn.getNumResults() == 1)
+      if (auto range = rangeOf(fn.getResultTypes()[0], lo, hi)) {
+        if (keeps(c))
+          fn.setResultAttr(0, mlir::LLVM::LLVMDialect::getRangeAttrName(),
+                           *range);
+        record("range", c, items, ids, fn.getLoc(), fn, std::nullopt);
+      }
+  }
+  // `ensures` (#684): what a callee's `ensures` says of its result is a
+  // fact after each call, as `llvm.assume`, so a range or a relation the
+  // callee proved survives a call too big to inline, and one into another
+  // module, which no inliner sees through. Only parts that code can
+  // compute from the call's arguments and results (`transferable`). The
+  // fact rests on the callee's proof: its own goals for a function of this
+  // module, its module's for an import (ADR 0098, section 5), and is
+  // trusted for an extern's contract or a lowering not proved.
+  {
+    llvm::SmallVector<mlir::func::CallOp> sites;
+    module.walk([&](mlir::func::CallOp call) {
+      auto caller = call->getParentOfType<mlir::func::FuncOp>();
+      if (caller && !caller.isExternal() &&
+          !caller->hasAttr(PiaDialect::getImportAttrName()) &&
+          !caller->hasAttr(PiaDialect::getSpecAttrName()) &&
+          !caller->hasAttr(PiaDialect::getLemmaAttrName()) &&
+          !caller->hasAttr("pia.generic_proof"))
+        sites.push_back(call);
+    });
+    for (mlir::func::CallOp call : sites) {
+      auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+      // Only a callee whose body LLVM does not see: an import, whose code
+      // is in its own module's object, or an extern. A callee of this
+      // module is inlined or analysed whole by LLVM, which finds its
+      // result's range again, and an assume left in an inlined body only
+      // keeps LLVM from calling its caller free of side effects.
+      if (!callee || callee.isExternal() || call.getNumResults() == 0 ||
+          (!callee->hasAttr(PiaDialect::getImportAttrName()) &&
+           !callee->hasAttr("pia.extern")) ||
+          callee->hasAttr(PiaDialect::getSpecAttrName()) ||
+          callee->hasAttr(PiaDialect::getLemmaAttrName()) ||
+          callee->hasAttr(PiaDialect::getAxiomAttrName()) ||
+          callee->hasAttr("pia.import_ghost") ||
+          callee->hasAttr("pia.target_value"))
+        continue;
+      // One return, at the end of the body, whose operands are the
+      // results the `ensures` speaks of.
+      mlir::Block &entry = callee.getBody().front();
+      auto ret = mlir::dyn_cast<mlir::func::ReturnOp>(entry.getTerminator());
+      if (!ret || ret.getNumOperands() != call.getNumResults())
+        continue;
+      llvm::DenseMap<Value, unsigned> results;
+      for (auto [i, r] : llvm::enumerate(ret.getOperands()))
+        results.try_emplace(r, unsigned(i));
+      llvm::SmallVector<contract::EnsuresOp> ensures(
+          entry.getOps<contract::EnsuresOp>());
+      if (ensures.empty())
+        continue;
+      // The callee's class: an extern's contract is trusted, and so is an
+      // import's that its interface marks `@trusted`; any other import's
+      // was proved in its module, which its certificate stands for (ADR
+      // 0098, section 5).
+      llvm::SmallVector<mlir::Attribute> items, ids;
+      Class c = Class::Proved;
+      if (callee->hasAttr("pia.extern")) {
+        c = Class::Trusted;
+        items.push_back(b.getStringAttr("the contract of the extern '" +
+                                        callee.getSymName().str() + "'"));
+      } else if (callee->hasAttr("pia.trusted_contract")) {
+        c = Class::Trusted;
+        items.push_back(b.getStringAttr("the contract of '" +
+                                        callee.getSymName().str() +
+                                        "', trusted in its module"));
+      }
+      auto caller = call->getParentOfType<mlir::func::FuncOp>();
+      mlir::OpBuilder at(call);
+      at.setInsertionPointAfter(call);
+      mlir::IRMapping map;
+      for (auto [arg, operand] :
+           llvm::zip(entry.getArguments(), call.getOperands()))
+        map.map(arg, operand);
+      for (auto [r, i] : results)
+        map.map(r, call.getResult(i));
+      // Clones `v`'s ops after the call, in order, operands first.
+      std::function<Value(Value)> copy = [&](Value v) -> Value {
+        if (Value done = map.lookupOrNull(v))
+          return done;
+        mlir::Operation *op = v.getDefiningOp();
+        for (Value o : op->getOperands())
+          copy(o);
+        mlir::Operation *clone = at.clone(*op, map);
+        return clone->getResult(
+            mlir::cast<mlir::OpResult>(v).getResultNumber());
+      };
+      for (contract::EnsuresOp e : ensures) {
+        llvm::SmallVector<Value> parts;
+        conjuncts(e.getPredicate(), parts);
+        for (Value part : parts) {
+          bool names = false;
+          llvm::DenseSet<Value> seen;
+          if (!transferable(part, callee, results, names, seen) || !names)
+            continue;
+          if (keeps(c))
+            make<mlir::LLVM::AssumeOp>(at, call.getLoc(), copy(part));
+          record("ensures", c, items, ids, call.getLoc(), caller, std::nullopt);
+        }
+      }
+    }
   }
   // A module with no facts carries no list, so its core IR says nothing
   // of facts.
@@ -4146,6 +4641,56 @@ static void markNoAlias(mlir::ModuleOp module,
           lf.setArgAttr(k, mlir::LLVM::LLVMDialect::getNoAliasAttrName(),
                         b.getUnitAttr());
   }
+}
+
+// Gives each LLVM load the `range` LoadLowering put in its location, and
+// the load its own location back.
+static void settleRanges(mlir::ModuleOp module) {
+  module.walk([](mlir::LLVM::LoadOp load) {
+    auto fused = mlir::dyn_cast<mlir::FusedLoc>(load.getLoc());
+    auto range = fused ? mlir::dyn_cast_or_null<mlir::LLVM::ConstantRangeAttr>(
+                             fused.getMetadata())
+                       : nullptr;
+    if (!range || fused.getLocations().size() != 1)
+      return;
+    auto type = mlir::dyn_cast<mlir::IntegerType>(load.getType());
+    if (type && type.getWidth() == range.getLower().getBitWidth())
+      load.setRangeAttr(range);
+    load->setLoc(fused.getLocations().front());
+  });
+  // A `range` whose width is not its value's, as when a conversion
+  // changed how an argument is passed, is dropped: LLVM would reject it.
+  auto name = mlir::LLVM::LLVMDialect::getRangeAttrName();
+  auto fits = [](Type t, mlir::Attribute a) {
+    auto range = mlir::dyn_cast_or_null<mlir::LLVM::ConstantRangeAttr>(a);
+    auto type = mlir::dyn_cast<mlir::IntegerType>(t);
+    return !a ||
+           (range && type && type.getWidth() == range.getLower().getBitWidth());
+  };
+  for (auto f : module.getOps<mlir::LLVM::LLVMFuncOp>()) {
+    for (unsigned i = 0; i < f.getNumArguments(); ++i)
+      if (!fits(f.getArgumentTypes()[i], f.getArgAttr(i, name)))
+        f.removeArgAttr(i, name);
+    auto result = f.getFunctionType().getReturnType();
+    if (f.getNumResults() == 1 && !fits(result, f.getResultAttr(0, name)))
+      f.removeResultAttr(0, mlir::StringAttr::get(f.getContext(), name));
+  }
+}
+
+// Drops every argument and result attribute of `f` but LLVM's own.
+static void keepOnlyLLVMAttrs(mlir::func::FuncOp f) {
+  auto only = [&](mlir::DictionaryAttr d) {
+    llvm::SmallVector<mlir::NamedAttribute> kept;
+    if (d)
+      for (mlir::NamedAttribute a : d)
+        if (a.getName().getValue().starts_with("llvm."))
+          kept.push_back(a);
+    return mlir::DictionaryAttr::get(f.getContext(), kept);
+  };
+  for (unsigned i = 0; i < f.getNumArguments(); ++i)
+    f.setArgAttrs(i, only(f.getArgAttrDict(i)));
+  for (unsigned i = 0; i < f.getNumResults(); ++i)
+    f.setResultAttrs(i, only(f.getResultAttrDict(i)));
 }
 
 // Marks `pia-ends` each function in `ends`: its `ends` fact says the
@@ -4245,7 +4790,15 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
       auto one = f.getArgAttrOfType<mlir::IntegerAttr>(
           i, PiaDialect::getOneAddressAttrName());
       e.argOneAddress.push_back(one ? one.getInt() : -1);
+      // Only while the arguments are still the ones resolveFacts saw:
+      // splitting a slice of records into its fields renumbers them.
+      auto least = f->getAttrOfType<mlir::DenseI64ArrayAttr>(kMinLength);
+      e.minLength.push_back(least &&
+                                    least.size() == int64_t(f.getNumArguments())
+                                ? least.asArrayRef()[i]
+                                : 0);
     }
+    f->removeAttr(kMinLength);
     for (unsigned i = 0; i < f.getNumResults(); ++i) {
       e.resultErased.push_back(static_cast<bool>(f.getResultAttr(i, kErased)));
       auto one = f.getResultAttrOfType<mlir::IntegerAttr>(
@@ -4277,12 +4830,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
       f->removeAttr("pia.apart");
     }
     // Pia's own attributes have no meaning in LLVM IR. A C declaration's
-    // are LLVM's: the extensions C expects (#55).
+    // are LLVM's: the extensions C expects (#55). So are the `range`s
+    // resolveFacts kept (#680).
     if (f->hasAttr("pia.c")) {
       f->removeAttr("pia.c");
     } else {
-      f.removeArgAttrsAttr();
-      f.removeResAttrsAttr();
+      keepOnlyLLVMAttrs(f);
     }
     if (f.isExternal() || !f.isPublic()) continue;
     // A recursive value (ADR 0047) has no C type yet: a function that
@@ -4367,6 +4920,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     if (ends.contains(e.internal))
       ends.insert(e.cname);
   if (mlir::failed(pm.run(module))) return mlir::failure();
+  settleRanges(module);
   markNoAlias(module, apartByName);
   defineBoxDescriptors(module);
 
@@ -4709,6 +5263,45 @@ bool writeBitcode(const llvm::Module &module, const std::string &path,
     return false;
   }
   llvm::WriteBitcodeToFile(module, out);
+  return true;
+}
+
+bool writeThinLTOBitcode(llvm::Module &module, const Options &options,
+                         llvm::raw_ostream &out, std::string &error) {
+  std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
+  if (!tm)
+    return false;
+  // What clang does for `-flto=thin -c`: the pre-link half of the
+  // pipeline at the module's level, which simplifies but leaves inlining
+  // across modules and vectorising to the link, then the bitcode with its
+  // summary, which the linker's ThinLTO reads to import across objects.
+  llvm::OptimizationLevel level =
+      options.optLevel == 0   ? llvm::OptimizationLevel::O0
+      : options.optLevel == 1 ? llvm::OptimizationLevel::O1
+      : options.optLevel == 2 ? llvm::OptimizationLevel::O2
+                              : llvm::OptimizationLevel::O3;
+  llvm::PipelineTuningOptions tuning;
+  tuning.LoopUnrolling = true;
+  tuning.LoopInterleaving = true;
+  tuning.LoopVectorization = true;
+  tuning.SLPVectorization = true;
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+  llvm::PassBuilder pb(module.getContext(), tm.get(), tuning);
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  llvm::ModulePassManager mpm =
+      level == llvm::OptimizationLevel::O0
+          ? pb.buildO0DefaultPipeline(level,
+                                      llvm::ThinOrFullLTOPhase::ThinLTOPreLink)
+          : pb.buildThinLTOPreLinkDefaultPipeline(level);
+  mpm.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
+  mpm.run(module, mam);
   return true;
 }
 
