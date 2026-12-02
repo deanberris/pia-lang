@@ -179,9 +179,11 @@ Meltdown has no program-level fix. It is mitigated by the kernel, which
 unmaps itself from user page tables (KPTI), and by microcode. A Pia
 program can't prove that, but it can state it and check it. In ADR 0104
 the mitigation is an environment fact in the target model. A program that
-relies on it gets a start-up check, which reads Linux's
-`/sys/devices/system/cpu/vulnerabilities/` files and refuses to run where
-the mitigation is missing. The trust report names the fact. Its cousins,
+relies on it has that fact listed in its certificate and trust report, so
+it can be inspected at compile time, and `pia-cert check` compares it with
+a host's `/sys/devices/system/cpu/vulnerabilities/` files before deployment.
+The compiler never adds a start-up check that can refuse to run. A program
+that wants one calls `Pia.Hw.require` in its own code. Its cousins,
 L1TF and MDS, leak what is left in the CPU's buffers, and the part of
 their mitigation that belongs to the program is erasing secrets. A
 `secret` buffer is overwritten when it is dropped, and the post-codegen
@@ -285,11 +287,11 @@ $ piac --verify spectre-rowhammer.pia.md
 | Spectre v1 | A hand-written `Speculation` theory checks a gadget; masked reads prove | The verifier tells stable facts from control-derived ones and masks only loads that need it, where a program asks with `@harden(spectre)` and in code that handles secrets |
 | Spectre v2 and straight-line speculation | Nothing | Indirect calls devirtualised by proof; retpolines, BTI or IBT and barriers by target, checked in the object |
 | Timing leaks | Secrets as a distinct type with no operators, and branchless code with exact contracts | `secret t` with `reveal`, operations measured data-independent per core, DIT on arm64, the object checked after optimisation |
-| Meltdown, L1TF, MDS | Nothing | Environment facts checked at start-up, secrets erased on drop and the erasure checked |
+| Meltdown, L1TF, MDS | Nothing | Environment facts listed in the certificate and checked against a host before deployment, an opt-in run-time check, secrets erased on drop and the erasure checked |
 | Rowhammer | A hand-written fault model; duplicated data proved correct under it | `Pia.Fault` in the library, and a guard-row allocator over a measured DRAM map on Linux |
 
 Every hardware fact in ADR 0104 is measured on the core it describes, by
-a battery like the GPU float battery, or checked at start-up. A vendor's
+a battery like the GPU float battery, or checked against the host. A vendor's
 list says which instructions to test, and the battery decides. When an
 attack breaks a mitigation, as Branch History Injection broke eIBRS in
 2022, an advisory revokes that fact and every proof that used it.

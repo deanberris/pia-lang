@@ -26,7 +26,7 @@ Rowhammer differs. Compilers ship almost nothing for it, because it is a fault r
 - **`Pia.Leak`** gives each operation its observation on a target: a branch leaks its condition, a load or store its address, and an instruction outside the target's data-independent set its operands. **`Pia.Speculation`** extends it: a conditional branch may go either way for a bounded window, a speculated path observes like a committed one, and a barrier, a select on a value, or a data dependence on the resolved condition ends the window for what follows.
 - **`Pia.Fault`** lets a load from an exposed region return the stored word with up to `k` bits flipped.
 
-Each target model of `Pia.Target` gains what these theories need: the data-independent instruction set (Arm DIT, Intel DOIT), whether DIT also stops the data memory-dependent prefetcher (true for the M3, false for M1 and M2), which selects are not predicted, the speculation barriers, and whether the CPU's indirect predictor and return predictor are isolated. Every fact is measured (Dean, 2026-12-02, question 2). It comes from a battery run on each core, as the GPU float model comes from its litmus battery, or from the environment at start-up (section 6), and never from a vendor's word alone. A vendor's list (Arm DIT, Intel DOIT) only nominates the candidates a battery tests. The trust report lists every fact a program used, with the battery and the hardware that measured it.
+Each target model of `Pia.Target` gains what these theories need: the data-independent instruction set (Arm DIT, Intel DOIT), whether DIT also stops the data memory-dependent prefetcher (true for the M3, false for M1 and M2), which selects are not predicted, the speculation barriers, and whether the CPU's indirect predictor and return predictor are isolated. Every fact is measured (Dean, 2026-12-02, question 2). It comes from a battery run on each core, as the GPU float model comes from its litmus battery, or from the environment of the machine it runs on (section 6), and never from a vendor's word alone. A vendor's list (Arm DIT, Intel DOIT) only nominates the candidates a battery tests. The trust report lists every fact a program used, with the battery and the hardware that measured it.
 
 The batteries are these:
 
@@ -63,9 +63,16 @@ This is opt-in, for sensitive workloads (Dean, 2026-12-02, revising his answer t
 
 Calls through a function reference or a box descriptor whose targets the proof knows are lowered as compares and direct calls. The rest get a retpoline, or a plain indirect call where the model says the CPU isolates its predictor, with BTI or IBT landing pads on every address-taken function and authenticated returns on arm64. Returns are thunks where the model says the CPU predicts returns from the branch target buffer. The type system already proves an indirect call reaches a function of its arrow type, so the landing pads are a hardware backstop to a proved policy.
 
-### 6. Environment facts are checked at start-up, and broken hardware facts are revoked by advisories
+### 6. Environment facts are inspectable at compile time, a run-time refusal is explicit and opt-in, and broken hardware facts are revoked by advisories
 
-Meltdown, L1TF, MDS, speculative store bypass and the prefetcher switches are mitigated by the kernel and microcode. Each is an environment fact in the target model. A program that relies on one gets an `@init` hook ([ADR 0033](0033-module-initialisation-and-registries.md)) that reads Linux's `/sys/devices/system/cpu/vulnerabilities/` files, or the macOS equivalent, and refuses to run where the mitigation is missing.
+Meltdown, L1TF, MDS, speculative store bypass and the prefetcher switches are mitigated by the kernel and microcode. Each is an environment fact in the target model. piac never injects code that checks one at run time, and never adds a static initializer that can refuse to run. A start-up check that the compiler adds by itself would put a cost and a failure mode into every program that never asked for it, and would let an attacker who can change what the check reads, such as a container's view of `/sys`, stop the program from starting. So it would be one more way to deny service (Dean, 2026-12-02).
+
+What a program relies on is visible at compile time instead:
+
+- The certificate lists every environment fact the module's proofs used, and every function built with `@harden(spectre)` or `--harden=spectre` (section 4), the straight-line speculation barriers, retpolines and landing pads it carries, and the hardware facts their lowerings were proved against. `piac --trust-report` prints the same list.
+- `pia-cert check` compares a certificate's environment facts with a machine before deployment, reading the same files the kernel publishes (`/sys/devices/system/cpu/vulnerabilities/` on Linux), so the check runs once on the host, outside the program, and costs the program nothing.
+
+A program that wants to refuse to run on a machine without a mitigation says so in its own code, by calling `Pia.Hw.require` with the facts it needs, wherever it chooses, usually at the top of `main`. It is an ordinary function call, so it is in the source, it has a cost bound ([ADR 0062](0062-cost-bounds-in-contracts.md)) like any other function, and it is listed in the trust report as a run-time check. Nothing else makes a Pia program refuse to run.
 
 ADR 0073's advisories gain a second kind: a hardware fact, with the CPUs and microcode revisions it no longer holds on. Branch History Injection would have been one, revoking eIBRS isolation. A certificate whose proofs used a revoked fact stops verifying until the module is rebuilt against the new model.
 
@@ -83,7 +90,7 @@ Placement comes later, on Linux only (Dean, 2026-12-02, question 3). A battery m
 4. Self-composition goals for noninterference beyond the types.
 5. `Pia.Speculation`: stable and control-derived facts in the verifier, transient sources and transmitters, cut placement, the protecting lowerings, and stability in interfaces. `@harden(spectre)` and `--harden=spectre`. The proof benchmark and the codegen benchmarks measure its cost with the protection on.
 6. Indirect branches: devirtualisation by proof, landing pads, retpolines and return thunks by model, and the straight-line speculation barrier check.
-7. Environment facts with their `@init` checks, and hardware advisories.
+7. Environment facts in certificates and the trust report, `pia-cert check` against a host, the opt-in `Pia.Hw.require`, and hardware advisories.
 8. `Pia.Fault` and integrity proofs for checksummed and duplicated structures.
 9. The DRAM battery, `Pia.Dram` and the guard-row allocator on Linux.
 
@@ -91,9 +98,11 @@ Each step is its own pull request and updates the public docs and the skill pack
 
 ## Answers (Dean)
 
+
 1. **Spectre v1 protection:** opt-in for sensitive workloads, through `@harden(spectre)` or `--harden=spectre`, and always on for code that touches a secret (2026-12-02). Dean first chose all code by default, and revised it after the cost measurements below, which showed up to 22% on the benchmarks when every load is hardened.
 2. **Sources of hardware facts:** measured facts only (2026-12-02). Vendor lists nominate candidates; batteries decide (section 1).
 3. **Rowhammer:** the fault model and integrity proofs first; the guard-row allocator later, on Linux only, after the freeing allocators land (2026-12-02).
+4. **Run-time refusals** (2026-12-02, on review): any check that can stop a program from running is explicit and opt-in, and what the program relies on is inspectable at compile time. No static initializer is injected, since that would be a bottleneck and a way to deny service (section 6).
 
 ## Questions for Dean
 
@@ -115,7 +124,7 @@ Measured on 2026-12-02 in a cloud x86_64 VM (Intel Xeon at 2.3 GHz, 4 cores), on
 
 Hardening every load is the upper bound for section 4, and a fence after every load is the worst case. Section 4 protects only loads whose bound is control-derived and whose value reaches a transmitter, and it masks with a select rather than a fence. Blade reports under 20% even when it protects with fences, on cryptographic code, which is dense with such flows. matmul, whose loads feed only arithmetic, shows what most numeric Pia code should pay, which is nothing. base64's table lookups are the case that needs a mask on each lookup. These per-site costs are estimates until step 5 is built and measured on the codegen benchmarks and the stories15M speed gate. Straight-line speculation barriers are never executed, and retpolines cost only at indirect calls, and these benchmarks have none.
 
-Build time: clang's code generation took the same time with and without speculative load hardening (from 0.02 s for nqueen to 0.20 s for base64), beside piac's whole build of 0.3 s for nqueen to 44 s for base64, which is mostly proofs. The new build-time work is the provenance check of section 4, the post-optimisation object check of section 3, which is linear in the code it scans, and self-composition goals, which roughly double the proof cost of the functions that opt into them. The start-up check of section 6 read Linux's 19 vulnerability files in 2.6 ms. Measured facts cost nothing per build, because the batteries run per core, not per program.
+Build time: clang's code generation took the same time with and without speculative load hardening (from 0.02 s for nqueen to 0.20 s for base64), beside piac's whole build of 0.3 s for nqueen to 44 s for base64, which is mostly proofs. The new build-time work is the provenance check of section 4, the post-optimisation object check of section 3, which is linear in the code it scans, and self-composition goals, which roughly double the proof cost of the functions that opt into them. Reading Linux's 19 vulnerability files took 2.6 ms, which `pia-cert check` spends once per host, and a program spends only if it calls `Pia.Hw.require`. Measured facts cost nothing per build, because the batteries run per core, not per program.
 
 ## Consequences
 
