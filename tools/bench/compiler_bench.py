@@ -203,7 +203,8 @@ def main():
             json.dump(report, f, indent=2, sort_keys=True)
             f.write("\n")
     if args.write_baseline:
-        keep = {"host": report["host"], "piac": report["piac"], "inputs": {}}
+        keep = {"host": report["host"], "codegen": report["codegen"], "piac": report["piac"],
+                "inputs": {}}
         for name, row in results.items():
             keep["inputs"][name] = {k: row[k] for k in ("counts", "peak_rss_kib", "instructions")
                                     if k in row}
