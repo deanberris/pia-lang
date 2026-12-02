@@ -133,7 +133,7 @@ public:
     // variable): weaker, and the walk stays within a small stack, as in
     // tests/irgen/long_chains.pia.
     Deeper guard(depth_);
-    Dnf d = depth_ > kMaxDepth ? truth() : formulaUncached(v, pos);
+    Dnf d = tooDeep() ? truth() : formulaUncached(v, pos);
     // Replacing a subformula of the negation normal form by `true` only
     // weakens the query, so a formula too large to expand is dropped.
     if (d.size() > limits_.disjuncts)
@@ -148,7 +148,7 @@ public:
     if (auto it = terms_.find(v); it != terms_.end())
       return it->second;
     Deeper guard(depth_);
-    Lin l = depth_ > kMaxDepth ? opaque(v) : termUncached(v);
+    Lin l = tooDeep() ? opaque(v) : termUncached(v);
     terms_[v] = l;
     return l;
   }
@@ -243,7 +243,7 @@ public:
     Operation *op = v.getDefiningOp();
     Value rep = v;
     if (op && op->getNumRegions() == 0 && !mlir::isa<smt::DeclareFunOp>(op) &&
-        depth_ <= kMaxDepth) {
+        !tooDeep()) {
       std::vector<const void *> key{
           op->getName().getAsOpaquePointer(),
           op->getAttrDictionary().getAsOpaquePointer(),
@@ -629,7 +629,19 @@ private:
     return pos ? less(r, l, false) : less(l, r, true); // ge
   }
 
+  // The walk stops at this depth, or once it has used this much of the
+  // stack since the translator was made: the translation runs on encoding
+  // threads, whose stacks are small (512 KiB on macOS), and a frame's size
+  // depends on the build.
   static constexpr unsigned kMaxDepth = 96;
+  static constexpr uintptr_t kStackBudget = 64 * 1024;
+  bool tooDeep() const {
+    auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    return depth_ > kMaxDepth ||
+           (here < stackTop_ && stackTop_ - here > kStackBudget);
+  }
+  uintptr_t stackTop_ =
+      reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
   unsigned depth_ = 0;
   const Limits &limits_;
   std::vector<Atom> bounds_;
