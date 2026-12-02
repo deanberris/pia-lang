@@ -1,0 +1,140 @@
+{
+  "codegen": "--target=x86_64-unknown-linux-gnu --cpu=x86-64-v3",
+  "host": "AMD EPYC 9V74 80-Core Processor",
+  "inputs": {
+    "lambda_captures": {
+      "counts": {
+        "cached": 0,
+        "encode_ms": 508,
+        "goals": 27,
+        "llvm_ir_instructions": 0,
+        "mlir_ops_core": 176,
+        "mlir_ops_irgen": 390,
+        "object_bytes": 672,
+        "solve_ms": 46,
+        "solved": 23,
+        "solver_cost": 1255098,
+        "source_bytes": 5618
+      },
+      "instructions": {
+        "emit": 25224588,
+        "expand": 84077218,
+        "irgen": 67799586,
+        "llvm": 428191826,
+        "lower": 118231882,
+        "parse": 130904617,
+        "total": 2027206283,
+        "verify": 938968651
+      },
+      "peak_rss_kib": 404320
+    },
+    "long_body": {
+      "counts": {
+        "cached": 0,
+        "encode_ms": 321,
+        "goals": 299,
+        "llvm_ir_instructions": 6,
+        "mlir_ops_core": 6,
+        "mlir_ops_irgen": 602,
+        "object_bytes": 1016,
+        "solve_ms": 0,
+        "solved": 0,
+        "solver_cost": 0,
+        "source_bytes": 9271
+      },
+      "instructions": {
+        "emit": 171716774,
+        "expand": 115490052,
+        "irgen": 237453920,
+        "llvm": 163555764,
+        "lower": 406670573,
+        "parse": 130874315,
+        "total": 2539425778,
+        "verify": 1142801029
+      },
+      "peak_rss_kib": 178244
+    },
+    "loops": {
+      "counts": {
+        "cached": 14,
+        "encode_ms": 197,
+        "goals": 48,
+        "llvm_ir_instructions": 1134,
+        "mlir_ops_core": 103,
+        "mlir_ops_irgen": 169,
+        "object_bytes": 15112,
+        "solve_ms": 1795,
+        "solved": 18,
+        "solver_cost": 2002689,
+        "source_bytes": 1369
+      },
+      "instructions": {
+        "emit": 3610745951,
+        "expand": 82428374,
+        "irgen": 32110845,
+        "llvm": 3825129922,
+        "lower": 95157631,
+        "parse": 130900697,
+        "total": 8687551733,
+        "verify": 798051756
+      },
+      "peak_rss_kib": 184004
+    },
+    "many_functions": {
+      "counts": {
+        "cached": 0,
+        "encode_ms": 292,
+        "goals": 60,
+        "llvm_ir_instructions": 358,
+        "mlir_ops_core": 299,
+        "mlir_ops_irgen": 361,
+        "object_bytes": 6216,
+        "solve_ms": 0,
+        "solved": 0,
+        "solver_cost": 0,
+        "source_bytes": 3905
+      },
+      "instructions": {
+        "emit": 3077836716,
+        "expand": 90440728,
+        "irgen": 92385604,
+        "llvm": 1468978465,
+        "lower": 180474828,
+        "parse": 130903502,
+        "total": 6210220243,
+        "verify": 890081105
+      },
+      "peak_rss_kib": 177652
+    },
+    "nested_if": {
+      "counts": {
+        "cached": 0,
+        "encode_ms": 28,
+        "goals": 0,
+        "llvm_ir_instructions": 125,
+        "mlir_ops_core": 301,
+        "mlir_ops_irgen": 364,
+        "object_bytes": 1792,
+        "solve_ms": 0,
+        "solved": 0,
+        "solver_cost": 0,
+        "source_bytes": 1556
+      },
+      "instructions": {
+        "emit": 417244979,
+        "expand": 83992839,
+        "irgen": 99219797,
+        "llvm": 1664949998,
+        "lower": 436665704,
+        "parse": 130893620,
+        "total": 2916490769,
+        "verify": 87090395
+      },
+      "peak_rss_kib": 180400
+    }
+  },
+  "piac": {
+    "bytes": 1054977832,
+    "startup_instructions": 10778643
+  }
+}

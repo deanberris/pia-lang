@@ -1,0 +1,67 @@
+(* An interface that lists a generic function with a contract other than
+   its definition's is checked against the definition (#725), as one that
+   lists a monomorphic function is: the check is a generic lemma of its
+   own, proved once over the type parameters. A promise the definition
+   does not keep fails at the interface's clause; a weaker one, or the
+   definition's contract stated exactly, proves.
+// RUN: not piac --verify --no-lint %s | FileCheck %s
+*)
+module Gap : G
+
+interface G = sig
+  (* The definition proves result = xs.[0], not xs.[1].
+  // CHECK-DAG: generic_interface.pia:[[@LINE+4]]:5: failed: the postcondition holds [generic]
+  *)
+  let first : (t : type) -> (xs : [t]) -> t
+    requires len xs > 1
+    ensures result = xs.[1]
+  (* A weaker promise than the definition's, and a weaker precondition
+     check: the interface's requires gives the definition's.
+  // CHECK-DAG: generic_interface.pia:[[@LINE+5]]:5: proved: the postcondition holds [generic]
+  // CHECK-DAG: generic_interface.pia:{{[0-9]+}}:3: proved: the interface 'G' gives the precondition of 'last' [generic]
+  *)
+  let last : (t : type) -> (xs : [t]) -> t
+    requires len xs > 2
+    ensures result = xs.[len xs - 1] || len xs = 0
+  (* The definition's contract exactly: nothing to check. *)
+  let second : (t : type) -> (xs : [t]) -> t
+    requires len xs > 1
+    ensures result = xs.[1]
+  (* A record of t, and a lemma over it whose definition reveals an
+     opaque spec with `with`: a reveal is how the definition is proved,
+     not part of its contract, so stating the rest exactly is enough. *)
+  let cell = let (t : type) => type { v : t; n : u32 }
+  let spec small : (t : type) -> (c : cell t) -> bool
+  let lemma bounded : (t : type) -> (c : cell t) -> unit
+    requires small c
+    ensures c.n < 10
+end
+
+let cell = let (t : type) => type { v : t; n : u32 }
+
+let spec small (t : type) (c : cell t) : bool @opaque = c.n < 5
+
+let lemma bounded (t : type) (c : cell t) : unit
+  requires small c
+  ensures c.n < 10
+  with small
+= ()
+
+let first (t : type) (xs : [t]) : t
+  requires len xs > 1
+  ensures result = xs.[0]
+= xs.[0]
+
+let last (t : type) (xs : [t]) : t
+  requires len xs > 0
+  ensures result = xs.[len xs - 1]
+= xs.[len xs - 1]
+
+let second (t : type) (xs : [t]) : t
+  requires len xs > 1
+  ensures result = xs.[1]
+= xs.[1]
+
+(*
+// CHECK: proved, 1 failed, 0 skipped
+*)

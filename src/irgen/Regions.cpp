@@ -405,7 +405,11 @@ class Eraser {
       if (p->kind != NodeKind::Param || p->kids.empty()) continue;
       std::vector<std::string> m = mentions[p->text];
       markLenders(*p->kids[0], m);
-      if (!m.empty()) p->flags = "regions:" + join(m);
+      // `@keeps` stays in front of the regions (ADR 0103).
+      if (!m.empty())
+        p->flags =
+            (llvm::StringRef(p->flags).starts_with("keeps") ? "keeps;" : "") +
+            std::string("regions:") + join(m);
     }
     Node &ret = *item.kids[1];
     if (ret.kind == NodeKind::RetAnnot && !ret.kids.empty()) {

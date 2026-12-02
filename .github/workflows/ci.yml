@@ -430,6 +430,27 @@ jobs:
           path: codegen-bench.json
           if-no-files-found: ignore
 
+      # The compiler benchmark (ADR 0099, section 3): piac's own cost, per
+      # phase, on stress inputs, with this piac (it has symbols, which
+      # callgrind needs; the uploaded release piac is stripped). It reports;
+      # the quality gate in "proof benchmark (Linux)" decides.
+      - name: Compiler benchmark
+        if: steps.test.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          command -v valgrind > /dev/null || sudo apt-get install -y -qq valgrind > /dev/null
+          python3 tools/bench/compiler_bench.py --piac bazel-bin/tools/piac/piac \
+            --out compiler-bench.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the compiler benchmark
+        if: steps.test.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-bench-linux
+          path: compiler-bench.json
+          if-no-files-found: ignore
+
       # The bench job's shards prove the corpus with this piac, on runners
       # of their own, so this job is not held for the benchmark.
       - name: Keep piac for the benchmark
@@ -605,6 +626,7 @@ jobs:
           --passes "$PASSES"
           --out bench-${{ matrix.shard }}.json
           --summary "$GITHUB_STEP_SUMMARY"
+          --report-only
 
       - name: Upload the benchmark
         if: always()
@@ -619,7 +641,8 @@ jobs:
   # runs, but get one unexpanded name when it is skipped, so neither name
   # can be required. Skipped shards (nothing a gated cost depends on
   # changed) pass; a failed or cancelled shard, or a failed Linux job when
-  # the benchmark was needed, fails it.
+  # the benchmark was needed, fails it, and so does the quality gate
+  # (tools/bench/gate.py) on the shards' records.
   bench-gate:
     name: proof benchmark (Linux)
     if: always()
@@ -636,6 +659,165 @@ jobs:
           echo "benchmark needed: $NEEDED; Linux job: $LINUX; shards: $SHARDS"
           if [ "$NEEDED" != true ]; then exit 0; fi
           test "$SHARDS" = success
+
+      # The shards report and leave the decision here (ADR 0099): every
+      # shard's records against the baselines and tools/bench/gates.toml,
+      # with the PR description's perf-accept lines. tools/ci/checks.py
+      # prints its `gate:` lines; gate.json is kept as an artifact.
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.bench == 'true' || needs.linux.result == 'success'
+
+      - name: Download the shards
+        if: needs.changes.outputs.bench == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: proof-bench-linux-*
+          path: shards
+          merge-multiple: true
+
+      - name: Download the codegen benchmark
+        if: needs.changes.outputs.bench == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: codegen-bench-linux
+          path: codegen
+
+      # The compiler benchmark runs whenever the Linux job passes, since
+      # code generation moves it too, so it is gated even when the proof
+      # benchmark was not needed.
+      - name: Download the compiler benchmark
+        if: needs.linux.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: compiler-bench-linux
+          path: compiler
+
+      - name: Quality gate
+        if: needs.changes.outputs.bench == 'true' || needs.linux.result == 'success'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          # On main, a merged PR's perf-accept lines still hold for its own
+          # commit, so main is not red for a regression that was accepted.
+          if [ "$EVENT" = push ] && [ -z "$PR_BODY" ]; then
+            PR_BODY=$(gh api "repos/$REPO/commits/$GITHUB_SHA/pulls" --jq '.[].body // ""' 2>/dev/null || true)
+            export PR_BODY
+          fi
+          set --
+          if [ -d shards ]; then
+            set -- $(ls shards/bench-*.json | sed 's/^/--proof /')
+          fi
+          if [ -f codegen/codegen-bench.json ]; then
+            set -- "$@" --codegen codegen/codegen-bench.json
+          fi
+          if [ -f compiler/compiler-bench.json ]; then
+            set -- "$@" --compiler compiler/compiler-bench.json
+          fi
+          if [ $# -eq 0 ]; then echo "gate: nothing measured"; exit 0; fi
+          python3 tools/bench/gate.py "$@" --out gate.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the gate
+        if: always() && (needs.changes.outputs.bench == 'true' || needs.linux.result == 'success')
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-gate
+          path: gate.json
+          if-no-files-found: ignore
+
+  # The ratchet (ADR 0099, section 4; Dean, 2026-12-02): each night, main's
+  # numbers move the checked-in baselines, so a gain is locked in and a later
+  # PR that gives it back fails. A metric drops when main is cheaper by more
+  # than its `ratchet` in gates.toml, and rises only when a PR merged since
+  # the baselines last changed accepted it with a perf-accept line. The
+  # change goes to main as a pull request from the branch bench/ratchet, with
+  # CI dispatched on it, since a token's own pushes start no workflow.
+  ratchet:
+    name: baseline ratchet
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.linux.result == 'success' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: [changes, linux, bench, bench-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download the shards
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: proof-bench-linux-*
+          path: shards
+          merge-multiple: true
+
+      - name: Download the codegen benchmark
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: codegen-bench-linux
+          path: codegen
+
+      - name: Download the compiler benchmark
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: compiler-bench-linux
+          path: compiler
+
+      - name: Ratchet the baselines
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          since=$(git log -1 --format=%H -- tools/bench/baseline.json \
+            bench/codegen/baseline.json bench/compiler/baseline.json)
+          : > accepts.txt
+          for c in $(git log --format=%H "$since..HEAD"); do
+            gh api "repos/$REPO/commits/$c/pulls" --jq '.[].body // ""' >> accepts.txt || true
+            echo >> accepts.txt
+          done
+          set --
+          if ls shards/bench-*.json > /dev/null 2>&1; then
+            set -- $(ls shards/bench-*.json | sed 's/^/--proof /')
+          fi
+          [ -f codegen/codegen-bench.json ] && set -- "$@" --codegen codegen/codegen-bench.json
+          [ -f compiler/compiler-bench.json ] && set -- "$@" --compiler compiler/compiler-bench.json
+          if [ $# -eq 0 ]; then echo "ratchet: nothing measured"; exit 0; fi
+          python3 tools/bench/ratchet.py "$@" --accepts accepts.txt --write \
+            --out ratchet.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Open the ratchet pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if git diff --quiet; then echo "ratchet: nothing to lock in"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B bench/ratchet
+          git commit -qam "Ratchet the benchmark baselines to main at ${GITHUB_SHA::8} (ADR 0099)"
+          git push -f origin bench/ratchet
+          python3 tools/bench/ratchet.py --body ratchet.json > body.md
+          open=$(gh api "repos/$REPO/pulls?head=${REPO%%/*}:bench/ratchet&state=open" --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh api -X PATCH "repos/$REPO/pulls/$open" -F body=@body.md > /dev/null
+          else
+            gh api "repos/$REPO/pulls" -f head=bench/ratchet -f base=main \
+              -f title="Ratchet the benchmark baselines to main (ADR 0099)" -F body=@body.md > /dev/null \
+              || echo "::warning::Could not open the ratchet PR; allow GitHub Actions to create pull requests in the repository's Actions settings, or open one from bench/ratchet"
+          fi
+          gh workflow run ci.yml --ref bench/ratchet
 
   # The nightly arm64 cost check: the corpus in three shards on macos-15,
   # as the Linux bench job splits it, in one parallel pass, against the same

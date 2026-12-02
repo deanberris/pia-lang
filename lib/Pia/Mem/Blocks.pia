@@ -1,0 +1,43 @@
+(* Pia.Mem.Blocks: the protocol every freeing allocator follows, as a
+   theory (ADR 0100, ADR 0041). A block is free until `take` lends it,
+   live until `give` takes it back, and free again after: free -> live ->
+   free, one block at a time, with every other block unchanged.
+
+   - The sort `heap` is which blocks are live; `none` has none.
+   - `take h b` makes b live and `give h b` makes it free, and neither
+     touches another block. Those are the theory's three axioms, with no
+     quantifier over a heap's contents.
+
+   An allocator keeps a spec-only `heap` field, which codegen erases, and
+   proves privately that its own arrays agree with it; its contracts are
+   stated with `live`, `take` and `give`, so users prove from these axioms
+   alone (Pia.Mem.Pool, Pia.Mem.Slab).
+
+   The model is in Lean (BlocksProofs.lean, ADR 0061): a heap is a set of
+   integers, `Int -> Bool`, so the theory has no bound on the number of
+   blocks, and nothing is trusted. *)
+module Pia.Mem.Blocks : Protocol
+
+interface Protocol = sig
+  let theory Blocks
+end
+
+let theory Blocks = sig
+  let sort heap
+  let spec none : heap
+  let spec live : (h : heap) -> (b : u32) -> bool
+  let spec take : (h : heap) -> (b : u32) -> heap
+  let spec give : (h : heap) -> (b : u32) -> heap
+
+  \ No block is live in the empty heap.
+  let axiom none_live (b : u32) ensures live none b = false
+  \ take lends b, and leaves every other block as it was.
+  let axiom take_live (h : heap) (b : u32) (c : u32)
+    ensures live (take h b) c = (c = b || live h c)
+  \ give takes b back, and leaves every other block as it was.
+  let axiom give_live (h : heap) (b : u32) (c : u32)
+    ensures live (give h b) c = (c <> b && live h c)
+end
+
+\ A heap is the set of live blocks, with no bound on how many.
+let model sets : Blocks = by lean BlocksProofs.sets

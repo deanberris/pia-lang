@@ -7,6 +7,8 @@ cc_binary(
     srcs = [
         "Refine.cpp",
         "Refine.h",
+        "Stats.cpp",
+        "Stats.h",
         "TestMode.cpp",
         "TestMode.h",
         "TestRun.cpp",
@@ -19,6 +21,7 @@ cc_binary(
     deps = [
         "//src/cert",
         "//src/codegen",
+        "//src/comptime",
         "//src/dialect",
         "//src/gpu",
         "//src/irgen",

@@ -1,0 +1,35 @@
+(* A generic function that calls a generic lemma is still proved once: at
+   each instance, its call of the lemma's instance matches the proof's
+   call of the lemma, so the instance is discharged by the generic proof,
+   and so is the lemma's own instance (ADR 0043, step 2).
+// RUN: piac --verify %s | FileCheck %s
+*)
+let meta Eq (t : type) : concept = sig
+  let same : (a : t) -> (b : t) -> bool
+  let lemma reflexive (a : t) ensures same a a
+end
+
+let same (a : u32) (b : u32) : bool = a = b
+
+(* Every key is the same as itself. *)
+let lemma self (k : type where Eq k) (ks : [k]) (i : usize) : unit
+  requires i < len ks
+  ensures same ks.[i] ks.[i]
+= ()
+
+(* Writes a key back where it was, and says it is the same as itself. *)
+let keep (k : type where Eq k) (ks : borrowed inout mutable [k]) (i : usize) : unit
+  requires i < len ks
+  ensures len ks = old (len ks) && same ks.[i] ks.[i]
+= ks.[i] <- ks.[i];
+  self ks i
+
+let use (a : borrowed mutable [u32]) : unit =
+  if len a > 0 then keep a 0 else ()
+
+(*
+// CHECK-DAG: proved: 'keep<u32>' is an instance of the generic proof of 'keep' [generic]
+// CHECK-DAG: proved: 'self<u32>' is an instance of the generic proof of 'self' [generic]
+// CHECK-NOT: failed
+// CHECK: proved, 0 failed, 0 skipped
+*)

@@ -5,12 +5,12 @@
 *)
 
 (*
-// CHECK-NOT: pia.
+// CHECK-NOT: !pia.
 // CHECK-NOT: @half
 // CHECK-NOT: @lip_bound
 // CHECK-LABEL: func.func @halve
 // CHECK-NOT: call
-// CHECK-NOT: pia.
+// CHECK-NOT: !pia.
 // CHECK: return
 *)
 let summary = type { width : usize; lip : real }

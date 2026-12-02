@@ -149,7 +149,7 @@ theorem exps : reals.exps :=
   ⟨{ rate := Real.exp, rate_pos := fun x => Real.exp_pos x }⟩
 ```
 
-A theory modelled in Lean must be in the same file, and its functions take and give its sorts, `int`, `real` and `bool`. Its axioms may call the file's spec functions, which are translated as `def`s. Keep the axioms the Z3 side needs small and give each a trigger that mentions all its parameters. If Z3 has to multiply out a spec function such as a polynomial, mark it `@opaque` and reveal it `with f` only where it must unfold. `lib/Pia/Float/Exp.pia` with `ExpProofs.lean` is the worked example: exp proved within 1e-7 of `Real.exp`.
+A theory modelled in Lean must be in the same file, and its functions take and give its sorts, `int`, `real` and `bool`. They may also take machine integers, as `Int`: the axioms' binders carry the ranges, and a model defined on every `Int` is defined on the range (`lib/Pia/Mem/Blocks.pia` takes `u32` block numbers, so its users' goals need no conversion to `int`, which Z3 handles badly under a quantifier). A function cannot give back a machine integer yet. Its axioms may call the file's spec functions, which are translated as `def`s. Keep the axioms the Z3 side needs small and give each a trigger that mentions all its parameters. If Z3 has to multiply out a spec function such as a polynomial, mark it `@opaque` and reveal it `with f` only where it must unfold. `lib/Pia/Float/Exp.pia` with `ExpProofs.lean` is the worked example: exp proved within 1e-7 of `Real.exp`.
 
 For Mathlib, set `mathlib = "@mathlib//:oleans"` on the `pia_lean_proof`. The receipt's toolchain then names the Mathlib commit. A `pia_library` takes the receipts as `lean_receipts = [":exp_proof"]`.
 

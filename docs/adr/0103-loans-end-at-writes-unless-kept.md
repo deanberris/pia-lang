@@ -1,0 +1,93 @@
+# 103. A write to a lender ends its loans, unless the callee proves it keeps them
+
+Date: 2026-12-01
+
+Status: Accepted (Dean, 2026-12-01). As built in step 1, `@keeps` is checked structurally in IRGen rather than by a verifier goal (section 2): a buffer can only move by being replaced, and every way to replace one is rejected.
+
+Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee is the default), [ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md) (loans end at their last use) and [ADR 0092](0092-maps-and-sets.md) (maps and sets, whose dense tables move their entries).
+
+## Context
+
+Dean (2026-12-01), on the hash tables of ADR 0092: "Can we not have a theory for hashes and collision resolution and prove that? Likewise for elements in a hash map, that their motion invalidates references, and that the protocol is sound and provable at build time."
+
+The first half is built. `Hash`'s law, the `table` invariant and the `stored`/`paired` model prove that a search misses nothing and that growth and backward-shift erase keep every entry ([ADR 0092, amendment](0092-maps-and-sets.md#amendment-2026-12-01-the-dense-tables-as-built-step-4)). The second half is not, because of one rule of today's borrow checker (docs/irgen.md, "Writable loans"):
+
+> A lender may be passed `inout` while it is lent, as `alloc` updates its allocator: the callee's contract is what keeps the earlier loans valid. Passing it `out` makes it anew, so that is an error while it is lent.
+
+Nothing checks that the callee's contract says so. This program is accepted today:
+
+```
+let ticket = type { n : u8 }
+let lend (p : borrowed pool) : borrowed(p) ticket = { n = p.cap }
+let bump (p : inout mutable pool) : unit = p.cap <- 1
+
+let f (x : u8) : u8 =
+  let p : mutable pool = { cap = x } in
+  let t = lend p in
+  bump p;          \ accepted: 't' is still live
+  t.n
+```
+
+A hash map makes the gap concrete. If `find` returned a view of one value slot borrowed from the map, `insert` could grow the table and move every entry to new storage, and `erase` shifts the entries after the hole back by one. A view taken before either would see the wrong entry, or freed memory once [ADR 0100](https://github.com/deanberris/pia-lang/pull/734)'s freeing allocators give the old buffers back. C++ says which `unordered_map` operations invalidate references in prose, and Rust's borrow checker forbids every write while a reference lives. Neither proves which writes are safe.
+
+Prior art: Rust rejects any `&mut` use of a lender while a shared loan is live, with no exception a callee can earn. C++'s standard library lists invalidation rules per container in prose. Prusti and Creusot prove Rust code against a model of each loan, the "prophecy" of the value it will have when the loan ends.
+
+## Decision
+
+### 1. A write ends the lender's loans by default
+
+Passing a lent value `inout` is an error, as passing it `out`, moving it or assigning it already is. The error names the live loan and its later use, as today's errors do:
+
+```
+error: 'p' is lent to 't', so it cannot be passed to 'bump', which may move what 't' views, here; 't' is used later, at 9:3, and a borrow lasts until its last use
+```
+
+This is the strongest guarantee, so it is the default (ADR 0004).
+
+### 2. `@keeps` is the opt-in, and the callee proves it
+
+An `inout` parameter marked `@keeps` promises that every loan taken from the argument before the call is still valid after it: `(@keeps m : inout mutable hash_map k v r)`. A lent value may be passed to such a parameter.
+
+The promise is checked, not trusted. A buffer moves only when something replaces it: an assignment to a field that holds one, an assignment to the whole value, or passing the value to a parameter that may do either, an `out` one or an `inout` one that is not `@keeps`. A slice cannot be assigned whole. So IRGen rejects each of these when its target is a `@keeps` parameter, or a part of one, and holds a buffer at any depth (a slice field, or a region field such as `vs : borrowed(r) mutable [v]`). Writing elements in place, and assigning fields that hold no buffer, stay allowed. A callee that only writes in place passes with no annotations, and one that reallocates or swaps in a new buffer is an error that names the field. The rule is checked when the function is built, so the storage it keeps costs no goal.
+
+An interface carries `@keeps` with the function, so a caller in another module relies on the proof made in the module that defines it ([ADR 0039](0039-module-and-interface-syntax.md)).
+
+### 3. What a kept loan sees afterwards is ordinary contracts
+
+`@keeps` says the storage stayed put, not that its contents did. A view is modelled as its lender and an offset, so a read through a view after a call reads the lender's current elements. What the caller then knows about them is what the callee's postconditions say, as for any `inout` argument. A function that changes one slot says so: `ensures forall (j in 0 .. len m.vs). j = i || m.vs.[j] = (old m).vs.[j]`.
+
+Today a write through a view does not reach the lender's elements in the verifier's model (docs/irgen.md, "Writable loans"). This change closes that gap as well.
+
+### 4. The hash map protocol
+
+`Pia.Mem.HashMap` gets references on these rules. Each is proved against the `table` invariant:
+
+| Operation | Moves entries? | Signature |
+| --- | --- | --- |
+| `find m x` | no | returns `option (borrowed(m) mutable [v])`, a view of one value slot |
+| `update m x v` (a present key's value) | no | `@keeps m` |
+| `insert m x v` | may grow, so may move every entry | plain `inout` |
+| `erase m x` | shifts the entries after the hole | plain `inout` |
+| `reserve m n` | may grow | plain `inout` |
+
+So a view taken by `find` stays usable across `update` and is rejected across `insert`, `erase` and `reserve`, at build time. A caller that needs both holds the key and calls `find` again. The node `hash_map`, whose entries live in a pool and never move, will give `@keeps` to `insert` and `erase` too, which is the reason to choose it.
+
+### 5. Migration
+
+Source that passes a lent value `inout` is rejected after this change. A migration rule, `keeps-loans` ([ADR 0073](0073-prover-identity-abi-version-and-advisories.md)), adds `@keeps` to each `inout` parameter that its function's result or another of its parameters borrows from, as in `take (p : inout mutable pool) : borrowed(p) ticket` or `push (v : borrowed(m) inout mutable vec) (m : inout mutable bump)`. That is the callee its callers pass a lender to while a loan is live. piac then checks that it keeps its loans, or rejects it and shows where the old program was unsound. A call the rule does not cover is reported by piac, naming the parameter to mark.
+
+## Steps
+
+1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
+2. Views read through to their lender (section 3).
+3. `find` and `update` in `Pia.Mem.HashMap`, with the table above in docs/library.md.
+
+## Consequences
+
+- A loan's validity across a call is proved, so no program can read through a view after its storage moved.
+- A callee that only writes in place pays nothing at proof time: the check is structural, made when the function is built.
+- The attribute is one more thing to learn. It appears only on functions that are called while their argument is lent. Allocators lend through regions, not through the allocator itself, so they need none; step 1 counts the rest across the library and tests.
+
+## Dean's answer (2026-12-01)
+
+1. Should a write end loans by default, with `@keeps` as the proved opt-in? Yes.

@@ -477,6 +477,10 @@ struct Param {
   // `(spec ref : inout [u8; 4096])`: spec state the caller and the callee
   // share (ADR 0058). Code passes it and writes it, and codegen erases it.
   bool spec = false;
+  // `(@keeps m : inout mutable t)`: every loan taken from the argument
+  // before the call is still valid after it, which the callee proves
+  // (ADR 0103). A lent value may be passed only to such a parameter.
+  bool keeps = false;
 };
 
 struct FuncSig {

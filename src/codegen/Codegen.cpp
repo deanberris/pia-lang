@@ -1,6 +1,7 @@
 // Codegen v0 (milestone M6). docs/codegen.md describes the lowering.
 
 #include "codegen/Codegen.h"
+#include "codegen/Affine.h"
 #include "codegen/ArrayResults.h"
 #include "codegen/DebugInfo.h"
 #include "codegen/Lowerings.h"
@@ -64,9 +65,13 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
@@ -690,6 +695,10 @@ struct ConstantLowering : mlir::OpConversionPattern<ConstantOp> {
 // A fact `resolveFacts` kept (ADR 0098): codegen may tell LLVM what it
 // says. Nothing else decides whether a goal was proved.
 constexpr llvm::StringLiteral kFact = "pia.fact";
+
+// The LLVM function attribute that says the proof shows a function's own
+// loops and recursion end (markEnds); markEffects reads it.
+constexpr llvm::StringLiteral kEnds = "pia-ends";
 
 template <typename OpTy, Arith kind>
 struct ArithLowering : mlir::OpConversionPattern<OpTy> {
@@ -2905,15 +2914,28 @@ void eraseContracts(mlir::ModuleOp module) {
   // slice) or is inside a loop or branch being erased with it, unless it
   // calls a spec function. A loop whose results only a contract reads,
   // such as an insertion sort's inner loop, still moves elements.
+  // A quantifier, `forall` or `exists`, never runs, so nothing in it can
+  // write: a call of a concept's function, such as `same x z` under a
+  // postcondition's `forall`, goes with it.
+  auto contractOp = [](mlir::Operation *op) {
+    return op->getDialect() &&
+           op->getDialect()->getNamespace() ==
+               contract::ContractDialect::getDialectNamespace();
+  };
   auto writes = [&](mlir::Operation *op) {
+    if (contractOp(op))
+      return false;
     bool w = false;
-    op->walk([&](mlir::Operation *in) {
+    op->walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation *in) {
+      if (in != op && contractOp(in))
+        return mlir::WalkResult::skip();
       if (auto e = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(in))
         if (e.hasEffect<mlir::MemoryEffects::Write>() ||
             e.hasEffect<mlir::MemoryEffects::Allocate>() ||
             e.hasEffect<mlir::MemoryEffects::Free>())
           w = true;
-      if (mlir::isa<StoreOp>(in)) w = true;
+      if (mlir::isa<StoreOp>(in))
+        w = true;
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(in)) {
         auto f = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
         bool spec = f && (f->hasAttr(PiaDialect::getSpecAttrName()) ||
@@ -2921,8 +2943,10 @@ void eraseContracts(mlir::ModuleOp module) {
         bool buffers = llvm::any_of(call.getOperandTypes(), [](Type t) {
           return mlir::isa<ArrayType, SliceType>(t);
         });
-        if (!spec && (in != op || buffers)) w = true;
+        if (!spec && (in != op || buffers))
+          w = true;
       }
+      return mlir::WalkResult::advance();
     });
     return w;
   };
@@ -3925,13 +3949,40 @@ struct Goals {
                  std::to_string(i.getInt()));
   }
 
-  // Whether the goals `op` raised were proved. An op that raised none
-  // (the verifier's own instance of a generic proof, or one made by a
-  // lowering) rests on no goal of its own.
-  static bool proved(mlir::Operation *op) {
-    return !op->hasAttr("pia.goal") || op->hasAttr("pia.proved");
+  // What the goals `op` raised rest on (ADR 0098, section 2). An op that
+  // raised none (one made by a lowering, or in an instance discharged by
+  // a generic's proof) rests on its function's proof as a whole.
+  enum class Class { Proved, Trusted, Unproved };
+  static Class classOf(mlir::Operation *op,
+                       llvm::SmallVectorImpl<mlir::Attribute> &items) {
+    auto take = [&](mlir::Operation *on) {
+      if (auto t = on->getAttrOfType<mlir::ArrayAttr>("pia.trusted")) {
+        items.append(t.begin(), t.end());
+        return true;
+      }
+      return false;
+    };
+    if (op->hasAttr("pia.goal")) {
+      if (!op->hasAttr("pia.proved"))
+        return Class::Unproved;
+      return take(op) ? Class::Trusted : Class::Proved;
+    }
+    auto fn = op->getParentOfType<mlir::func::FuncOp>();
+    return fn && take(fn) ? Class::Trusted : Class::Proved;
   }
 };
+
+const char *className(Goals::Class c) {
+  switch (c) {
+  case Goals::Class::Proved:
+    return "proved";
+  case Goals::Class::Trusted:
+    return "trusted";
+  case Goals::Class::Unproved:
+    return "unproved";
+  }
+  return "unproved";
+}
 
 // The name a function's argument has in the source, from its location.
 std::string argName(mlir::func::FuncOp f, unsigned i) {
@@ -3942,20 +3993,28 @@ std::string argName(mlir::func::FuncOp f, unsigned i) {
 
 } // namespace
 
-void resolveFacts(mlir::ModuleOp module) {
+void resolveFacts(mlir::ModuleOp module, bool trusted) {
   mlir::MLIRContext *ctx = module.getContext();
   Goals goals{ctx};
   mlir::Builder b(ctx);
   llvm::SmallVector<mlir::Attribute> resolved;
-  auto record = [&](llvm::StringRef kind, bool kept,
+  using Class = Goals::Class;
+  auto keeps = [&](Class c) {
+    return c == Class::Proved || (c == Class::Trusted && trusted);
+  };
+  auto record = [&](llvm::StringRef kind, Class c,
+                    llvm::ArrayRef<mlir::Attribute> items,
                     llvm::ArrayRef<mlir::Attribute> ids, Location loc,
                     mlir::func::FuncOp fn, std::optional<unsigned> arg) {
     llvm::SmallVector<mlir::NamedAttribute> e{
         b.getNamedAttr("kind", b.getStringAttr(kind)),
-        b.getNamedAttr("class", b.getStringAttr(kept ? "proved" : "unproved")),
+        b.getNamedAttr("class", b.getStringAttr(className(c))),
+        b.getNamedAttr("kept", b.getBoolAttr(keeps(c))),
         b.getNamedAttr("goals", b.getArrayAttr(ids)),
         b.getNamedAttr("loc", loc),
         b.getNamedAttr("function", b.getStringAttr(fn.getSymName()))};
+    if (!items.empty())
+      e.push_back(b.getNamedAttr("trusted", b.getArrayAttr(items)));
     if (arg) {
       e.push_back(b.getNamedAttr("arg", b.getI64IntegerAttr(*arg)));
       e.push_back(b.getNamedAttr("name", b.getStringAttr(argName(fn, *arg))));
@@ -3989,37 +4048,67 @@ void resolveFacts(mlir::ModuleOp module) {
         return;
       if (mode != OverflowMode::proof)
         return;
-      llvm::SmallVector<mlir::Attribute> ids;
+      llvm::SmallVector<mlir::Attribute> ids, items;
       if (op->hasAttr("pia.goal"))
         ids.push_back(goals.id(op));
-      bool kept = Goals::proved(op);
-      if (kept)
+      Class c = Goals::classOf(op, items);
+      if (keeps(c))
         op->setAttr(kFact,
                     b.getDictionaryAttr(
                         {b.getNamedAttr("kind", b.getStringAttr("nowrap")),
                          b.getNamedAttr("goals", b.getArrayAttr(ids))}));
-      record("nowrap", kept, ids, op->getLoc(), fn, std::nullopt);
+      record("nowrap", c, items, ids, op->getLoc(), fn, std::nullopt);
     });
     // `apart`: every call proved the marked buffers apart.
     auto marks = fn->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.apart");
     auto name = fn->getAttrOfType<mlir::StringAttr>("pia.apart_name");
     if (!marks)
       continue;
-    llvm::SmallVector<mlir::Attribute> ids;
-    bool kept = static_cast<bool>(name);
+    // The weakest class among the goals at its calls.
+    llvm::SmallVector<mlir::Attribute> ids, items;
+    Class c = name ? Class::Proved : Class::Unproved;
     if (name)
       for (mlir::Operation *o : overlaps.lookup(name.getValue())) {
         if (o->hasAttr("pia.goal"))
           ids.push_back(goals.id(o));
-        kept &= Goals::proved(o);
+        c = std::max(c, Goals::classOf(o, items));
       }
     llvm::ArrayRef<int64_t> m = marks.asArrayRef();
     for (int64_t i : m.drop_front())
       if (i >= 0 && i < int64_t(fn.getNumArguments()))
-        record("apart", kept, ids, fn.getArgument(i).getLoc(), fn, unsigned(i));
-    if (!kept)
+        record("apart", c, items, ids, fn.getArgument(i).getLoc(), fn,
+               unsigned(i));
+    if (!keeps(c))
       fn->removeAttr("pia.apart");
     fn->removeAttr("pia.apart_name");
+  }
+  // `ends`: every goal raised in the function was proved, so each `while`
+  // loop's `decreases` goal and each recursive call's (docs/verifier.md,
+  // "Termination"), and whatever invariants those proofs used; a `for`
+  // loop always ends. A loop with no measure has a skipped goal, which
+  // drops the fact. Listed after the facts above.
+  for (auto fn : module.getOps<mlir::func::FuncOp>()) {
+    // Spec functions, lemmas and axioms never run (eraseContracts).
+    if (fn.isExternal() || fn->hasAttr(PiaDialect::getSpecAttrName()) ||
+        fn->hasAttr(PiaDialect::getLemmaAttrName()) ||
+        fn->hasAttr(PiaDialect::getAxiomAttrName()))
+      continue;
+    llvm::SmallVector<mlir::Attribute> ids, items;
+    // The weakest class among every op the verifier raised a goal at:
+    // obligations, and the loops, measures and calls that termination
+    // goals are raised at.
+    Class c = Class::Proved;
+    fn.walk([&](mlir::Operation *op) {
+      if (op == fn.getOperation() || !op->hasAttr("pia.goal"))
+        return;
+      ids.push_back(goals.id(op));
+      c = std::max(c, Goals::classOf(op, items));
+    });
+    if (keeps(c))
+      fn->setAttr(kFact, b.getDictionaryAttr(
+                             {b.getNamedAttr("kind", b.getStringAttr("ends")),
+                              b.getNamedAttr("goals", b.getArrayAttr(ids))}));
+    record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt);
   }
   // A module with no facts carries no list, so its core IR says nothing
   // of facts.
@@ -4059,6 +4148,24 @@ static void markNoAlias(mlir::ModuleOp module,
   }
 }
 
+// Marks `pia-ends` each function in `ends`: its `ends` fact says the
+// proof shows its own loops and recursion end (resolveFacts). What it calls
+// is for markEffects, which follows calls across modules when a program is
+// linked as one unit, so the mark is kept in bitcode.
+static void markEnds(mlir::ModuleOp module, const llvm::StringSet<> &ends) {
+  mlir::MLIRContext *ctx = module.getContext();
+  auto mark = mlir::StringAttr::get(ctx, kEnds);
+  for (auto f : module.getOps<mlir::LLVM::LLVMFuncOp>()) {
+    if (f.isExternal() || !ends.contains(f.getSymName()))
+      continue;
+    llvm::SmallVector<mlir::Attribute> through;
+    if (mlir::ArrayAttr old = f.getPassthroughAttr())
+      through.append(old.begin(), old.end());
+    through.push_back(mark);
+    f.setPassthroughAttr(mlir::ArrayAttr::get(ctx, through));
+  }
+}
+
 std::string hostCpu() {
   llvm::StringRef name = llvm::sys::getHostCPUName();
   if (name.empty() || name == "generic")
@@ -4075,6 +4182,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   // compiles every body (ADR 0065).
   if (mlir::failed(applyLowerings(module, /*enabled=*/false)))
     return mlir::failure();
+  markLoweringsThatMayNotEnd(module);
   lowerLibCalls(module);
   bool lowered = takeLoweredMark(module);
   // Loops that are elementwise maps become linalg ops (#676), which the
@@ -4082,6 +4190,9 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   if (optLevel > 0 && vectorBits > 0) {
     loadLoweringDialects(*ctx);
     if (raiseLoops(module) > 0)
+      lowered = true;
+    // Nests of loops that are affine take MLIR's affine path (#675).
+    if (vectorizeAffine(module, vectorBits) > 0)
       lowered = true;
   }
 
@@ -4243,6 +4354,18 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
   for (Apart &a : apart)
     apartByName.push_back({a.f.getSymName().str(), std::move(a)});
   apart.clear();
+  // The functions whose `ends` fact `resolveFacts` kept and whose body no
+  // lowering may keep from ending, by the names they now have, with the C
+  // entry point of each, which only calls it.
+  llvm::StringSet<> ends;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    bool mayNotEnd = static_cast<bool>(f->removeAttr(kMayNotEnd));
+    if (f->removeAttr(kFact) && !mayNotEnd)
+      ends.insert(f.getSymName());
+  }
+  for (const Entry &e : entries)
+    if (ends.contains(e.internal))
+      ends.insert(e.cname);
   if (mlir::failed(pm.run(module))) return mlir::failure();
   markNoAlias(module, apartByName);
   defineBoxDescriptors(module);
@@ -4276,6 +4399,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     internal.setLinkage(mlir::LLVM::Linkage::Internal);
     internal.setSymVisibility(std::nullopt);
   }
+  markEnds(module, ends);
   // Last, once every function exists and has its final linkage.
   if (debugInfo)
     addDebugScopes(module, optLevel > 0);
@@ -4445,6 +4569,69 @@ void addEmbeds(llvm::Module &m, const Options &options) {
 
 } // namespace
 
+// What LLVM may assume about every function of a Pia module, before it
+// optimises:
+//
+// - `mustprogress`, for a function marked `pia-ends`: its loops end.
+// - `nounwind`. Pia has no exceptions, and its foreign functions are C
+//   functions, which do not unwind either, as clang assumes when it
+//   compiles C.
+// - `willreturn`, for a function marked `pia-ends` whose calls all return:
+//   each callee is marked `pia-ends` and returns by the same rule, or LLVM
+//   knows it returns, as it knows an intrinsic such as `llvm.memcpy` does.
+//   A call through a function reference, an extern, an `abort` (a trap),
+//   inline assembly, or a compare-and-swap, whose retry loop ends only
+//   when no other thread wins the race, keeps it off. LLVM may then delete
+//   a call whose result is unused and hoist one out of a loop, which it
+//   cannot for a function with a loop, since it cannot prove the loop ends.
+//
+// LLVM works out `memory`, `nofree` and the rest from each body itself.
+// When a program is linked as one unit, every Pia callee is defined, so
+// `willreturn` follows calls across modules (#683).
+static void markEffects(llvm::Module &m) {
+  llvm::SmallPtrSet<llvm::Function *, 32> ends;
+  for (llvm::Function &f : m) {
+    if (f.isIntrinsic())
+      continue;
+    f.setDoesNotThrow();
+    if (f.isDeclaration() || !f.hasFnAttribute(kEnds))
+      continue;
+    // Every loop of the function ends, so each makes progress (#681), and
+    // LLVM may delete one that has no effect, or rotate and widen it
+    // without proving it ends first.
+    f.addFnAttr(llvm::Attribute::MustProgress);
+    ends.insert(&f);
+  }
+  auto returns = [&](llvm::Function &f) {
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      if (llvm::isa<llvm::AtomicCmpXchgInst>(i))
+        return false;
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&i);
+      if (!call)
+        continue;
+      llvm::Function *callee = call->getCalledFunction();
+      if (call->isInlineAsm() || !callee)
+        return false;
+      if (!ends.contains(callee) && !callee->willReturn())
+        return false;
+    }
+    return true;
+  };
+  // The largest set whose members return: remove each function that calls
+  // one outside it until none does.
+  for (bool changed = true; changed;) {
+    changed = false;
+    llvm::SmallVector<llvm::Function *> out;
+    for (llvm::Function *f : ends)
+      if (!returns(*f))
+        out.push_back(f);
+    for (llvm::Function *f : out)
+      changed |= ends.erase(f);
+  }
+  for (llvm::Function *f : ends)
+    f->setWillReturn();
+}
+
 // LLVM's per-module pipeline at `optLevel`, with every loop and SLP
 // transform on. `inlineThreshold`, when positive, replaces the level's
 // inlining threshold.
@@ -4504,6 +4691,7 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   }
   m->setTargetTriple(tm->getTargetTriple());
   m->setDataLayout(tm->createDataLayout());
+  markEffects(*m);
   finishDebugInfo(*m, tm->getTargetTriple());
   if (optimise)
     runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
@@ -4558,6 +4746,7 @@ std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
   for (llvm::GlobalValue &g : unit->global_values())
     if (!g.isDeclaration() && g.getName().starts_with("__pia$"))
       g.setLinkage(llvm::GlobalValue::InternalLinkage);
+  markEffects(*unit);
   runPipeline(*unit, tm.get(), options.optLevel, kUnitInlineThreshold);
   return unit;
 }

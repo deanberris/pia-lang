@@ -31,6 +31,12 @@
 //                                   obligations:
 //                                   all of them in function SPEC, or the ones
 //                                   at SPEC = file:line or file:line:col
+//   piac --optimise-from=trusted    let codegen also use facts whose
+//                                   proofs rest on a trusted item (an
+//                                   extern's contract, an `assume`, an
+//                                   unmodelled axiom), each listed in the
+//                                   trust report; =proved, the default,
+//                                   uses only proved facts (ADR 0098)
 //   piac --solver-timeout=MS ...    give Z3 MS milliseconds per obligation
 //                                   (default 600000, a safety net only)
 //   piac --solver-rlimit=N ...      give Z3 a deterministic resource limit
@@ -96,6 +102,12 @@
 //   piac --dump-ast file.pia        print the syntax tree
 //   piac --dump-expanded file.pia   print it after metaprograms run (M7)
 //   piac --meta-cycles=N ...        cap metaprogram expansion at N passes
+//   piac --meta-stats ...           print each metaprogram's runs, steps
+//                                   and time to stderr (ADR 0097)
+//   piac --stats=<file> ...         write each phase's time, the IR and goal
+//                                   counts and peak RSS as JSON (ADR 0099)
+//   piac --meta-memory=MiB ...      the arena a compile-time call that
+//                                   allocates gets (default 256)
 //   piac --dump-tokens file.pia     print the token stream
 //   piac --check file.pia           parse and report errors only
 //   piac --fragment=contracts ...   parse a file of contract clauses
@@ -126,6 +138,7 @@
 #include <string_view>
 #include <vector>
 
+#include "Stats.h"
 #include "TestMode.h"
 #include "TestRun.h"
 #include "meta/Expand.h"
@@ -145,6 +158,7 @@
 #include "cert/Certificate.h"
 #include "codegen/Codegen.h"
 #include "codegen/Lowerings.h"
+#include "comptime/Comptime.h"
 #include "dialect/PiaDialect.h"
 #include "gpu/Place.h"
 #include "gpu/Spirv.h"
@@ -173,7 +187,8 @@ int usage() {
   std::cerr
       << "usage: piac (--verify | --emit=mlir | --dump-ast | "
          "--dump-expanded | --dump-tokens | --check) "
-         "[--fragment=contracts] [--meta-cycles=N]\n"
+         "[--fragment=contracts] [--meta-cycles=N] [--meta-stats] "
+         "[--meta-memory=MiB]\n"
          "             [--literate] [--comments] [--solver-timeout=<ms>]\n"
          "             [--solver-rlimit=<n>] [--solver-cost] [--goal-times] "
          "[--jobs=<n>]\n"
@@ -181,7 +196,8 @@ int usage() {
          "[--verify-only=<function>|<file.pia>|<file:line[:col]>]...\n"
          "             [--proof-cache=<dir>] [--slice | --no-slice] "
          "[--no-int-blast] "
-         "[--verify-stats] [--trust-report [--why]] [--check-vacuity]\n"
+         "[--verify-stats] [--stats=<file>] [--trust-report [--why]] "
+         "[--check-vacuity]\n"
          "             [--explain-overloads=<file:line>]\n"
          "             [--no-lint[=<name>]]... [--costly-goal=<n>]\n"
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
@@ -200,7 +216,8 @@ int usage() {
          "[--cpu=<name>] [-O<n>] [-g] <module.bc>...\n"
          "       piac --emit=(obj|asm|llvm|core|msl) [-o <out>] "
          "[--target=<triple>] [--cpu=<name>] [-O<n>] [-g] [--lower=on|off]\n"
-         "             [--allow-unproved=<function>|<file:line[:col]>]... "
+         "             [--optimise-from=proved|trusted] "
+         "[--allow-unproved=<function>|<file:line[:col]>]... "
          "[--report=<file>] [--bitcode=<out.bc>] <file.pia>\n"
          "       Every mode but --emit=interface takes "
          "[--iface-path=<dir>]... [--embed-path=<dir>]... "
@@ -678,7 +695,7 @@ void printTrustReport(
     mlir::ModuleOp module, const pia::verify::Stats &stats,
     const std::vector<pia::verify::Outcome> &outcomes,
     const std::map<std::string, pia::verify::Options::LeanProof> &leanProofs,
-    bool why, bool lower, std::ostream &os) {
+    bool why, bool lower, bool trustedFacts, std::ostream &os) {
   // Each trusted theory's consistency check.
   std::map<std::string, const pia::verify::TheoryCheck *> checks;
   for (const pia::verify::TheoryCheck &c : stats.theories) {
@@ -868,6 +885,39 @@ void printTrustReport(
     ++n;
   }
   os << n << (n == 1 ? " trusted item\n" : " trusted items\n");
+  // The facts the optimiser could use whose goals rest on a trusted item,
+  // which only --optimise-from=trusted lets it use (ADR 0098, section 2).
+  // They are worked out on a copy, since codegen resolves them again.
+  {
+    mlir::OwningOpRef<mlir::ModuleOp> copy(module.clone());
+    pia::verify::classifyTrust(*copy, outcomes);
+    pia::codegen::resolveFacts(*copy, trustedFacts);
+    unsigned facts = 0;
+    if (auto list =
+            (*copy)->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts"))
+      for (auto e : list.getAsRange<mlir::DictionaryAttr>()) {
+        auto cls = e.getAs<mlir::StringAttr>("class");
+        if (!cls || cls.getValue() != "trusted")
+          continue;
+        os << pia::verify::formatLoc(mlir::cast<mlir::Location>(e.get("loc")))
+           << ": trusted fact: '"
+           << e.getAs<mlir::StringAttr>("kind").getValue().str() << "'";
+        if (auto name = e.getAs<mlir::StringAttr>("name"))
+          os << " of '" << name.getValue().str() << "'";
+        os << " in '" << e.getAs<mlir::StringAttr>("function").getValue().str()
+           << "' rests on ";
+        auto items = e.getAs<mlir::ArrayAttr>("trusted");
+        for (size_t i = 0; items && i < items.size(); ++i)
+          os << (i ? ", " : "")
+             << mlir::cast<mlir::StringAttr>(items[i]).getValue().str();
+        os << (trustedFacts ? "; used, by --optimise-from=trusted\n"
+                            : "; not used without --optimise-from=trusted\n");
+        ++facts;
+      }
+    if (facts)
+      os << facts << (facts == 1 ? " fact rests" : " facts rest")
+         << " on a trusted item\n";
+  }
   for (auto [f, p] : leanFacts) {
     os << pia::verify::formatLoc(f.getLoc()) << ": lean: '"
        << f->getAttrOfType<mlir::StringAttr>("pia.lean_lemma").getValue().str()
@@ -976,13 +1026,40 @@ using Refiner = std::function<bool(mlir::ModuleOp, pia::verify::Stats &,
 
 // Compiles a proved module to `mode`'s output, `output`. `outcomes` and
 // `stats` are its proof's, which the certificate records.
+// The counts `--stats` gates on (ADR 0099): they move only when the IR
+// does, so a pass that makes more of it shows up whatever the machine.
+uint64_t countOps(mlir::ModuleOp module) {
+  uint64_t n = 0;
+  module.walk([&](mlir::Operation *) { ++n; });
+  return n;
+}
+
+uint64_t countInstructions(const llvm::Module &module) {
+  uint64_t n = 0;
+  for (const llvm::Function &f : module)
+    n += f.getInstructionCount();
+  return n;
+}
+
+void recordVerify(const pia::verify::Stats &st) {
+  namespace stats = pia::piac::stats;
+  stats::count("goals", st.goals);
+  stats::count("solved", st.solved);
+  stats::count("cached", st.cached);
+  stats::count("solver_cost", st.cost);
+  stats::count("encode_ms", static_cast<uint64_t>(st.encodeMs));
+  stats::count("solve_ms", static_cast<uint64_t>(st.solveMs));
+}
+
 int generateCode(mlir::ModuleOp module, const std::string &mode,
                  const std::string &output, pia::codegen::Options options,
                  const pia::verify::Options &verifyOptions, bool lower,
                  const std::vector<pia::verify::Outcome> &outcomes,
                  const pia::verify::Stats &stats) {
-  // Only facts whose goals were proved reach LLVM (ADR 0098).
-  pia::codegen::resolveFacts(module);
+  // Only facts whose goals were proved reach LLVM, and with
+  // --optimise-from=trusted those that rest on a trusted item (ADR 0098).
+  pia::verify::classifyTrust(module, outcomes);
+  pia::codegen::resolveFacts(module, options.trustedFacts);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -990,6 +1067,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   std::string msl;
   if (mode == "--emit=msl")
     pia::gpu::collectMsl(&msl);
+  std::optional<pia::piac::stats::Phase> lowerPhase;
+  lowerPhase.emplace("lower");
   if (mlir::failed(pia::codegen::lowerToCore(module))) return 1;
   if (mode == "--emit=msl") {
     pia::gpu::collectMsl(nullptr);
@@ -1009,6 +1088,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   std::vector<pia::codegen::Lowering> lowerings;
   if (mlir::failed(pia::codegen::applyLowerings(module, lower, &lowerings)))
     return 1;
+  lowerPhase.reset();
+  pia::piac::stats::count("mlir_ops_core", countOps(module));
   // A lemma proved in Lean is listed with its receipt (ADR 0061, section
   // 4), and one whose proof trusts Lean's compiler is a trusted item too.
   bool anyLean = false;
@@ -1071,6 +1152,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
     if (std::optional<int64_t> bits =
             pia::irgen::targetModelValue(options.triple, "masked_bits"))
       maskedBits = unsigned(*bits);
+  std::optional<pia::piac::stats::Phase> llvmPhase;
+  llvmPhase.emplace("llvm");
   if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
                                              options.optLevel, vectorBits,
                                              maskedBits, options.debugInfo)))
@@ -1079,6 +1162,10 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   std::string error;
   std::unique_ptr<llvm::Module> llvmModule =
       pia::codegen::translate(module, llvmCtx, options, error);
+  llvmPhase.reset();
+  if (llvmModule)
+    pia::piac::stats::count("llvm_ir_instructions",
+                            countInstructions(*llvmModule));
   if (!llvmModule) {
     std::cerr << "piac: " << error << "\n";
     return 1;
@@ -1099,11 +1186,15 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
       return 1;
     }
   }
-  if (!pia::codegen::emitObject(*llvmModule, options, out, error,
-                                mode == "--emit=asm")) {
-    std::cerr << "piac: " << error << "\n";
-    return 1;
+  {
+    pia::piac::stats::Phase phase("emit");
+    if (!pia::codegen::emitObject(*llvmModule, options, out, error,
+                                  mode == "--emit=asm")) {
+      std::cerr << "piac: " << error << "\n";
+      return 1;
+    }
   }
+  pia::piac::stats::count("object_bytes", out.tell());
   return 0;
 }
 
@@ -1122,10 +1213,14 @@ int compile(mlir::ModuleOp module, const std::string &mode,
   // A lowering's MLIR is checked before anything is proved (ADR 0065).
   if (mlir::failed(pia::codegen::checkLowerings(module)))
     return 1;
-  std::vector<Outcome> outcomes =
-      pia::verify::verifyModule(module, verifyOptions, &stats);
-  if (!refine(module, stats, outcomes))
-    return 1;
+  std::vector<Outcome> outcomes;
+  {
+    pia::piac::stats::Phase phase("verify");
+    outcomes = pia::verify::verifyModule(module, verifyOptions, &stats);
+    if (!refine(module, stats, outcomes))
+      return 1;
+  }
+  recordVerify(stats);
   if (verifyStats) {
     printStats(stats);
     printGoalAxioms(outcomes);
@@ -1414,6 +1509,11 @@ int main(int argc, char **argv) {
   bool contracts = false, verify = false, dumpSmt = false;
   bool literate = false, showComments = false;
   pia::meta::Options meta;
+  bool metaStats = false;
+  // The arena a compile-time call that allocates gets (ADR 0097).
+  uint64_t metaMemoryMiB = 256;
+  pia::meta::MetaStats metaStatsSink;
+  std::string statsPath; // --stats: where to write what this run cost
   // Whether a goal is proved must not depend on load: since goals are
   // solved on every core, a wall-clock limit would turn proofs into
   // timeouts on a busy machine. So the deterministic rlimit decides, as in
@@ -1490,6 +1590,10 @@ int main(int argc, char **argv) {
       cg.optLevel = arg[2] - '0';
     else if (arg == "-g")
       cg.debugInfo = true;
+    else if (arg == "--optimise-from=proved")
+      cg.trustedFacts = false;
+    else if (arg == "--optimise-from=trusted")
+      cg.trustedFacts = true;
 #endif
     else if (arg.rfind("--allow-unproved=", 0) == 0) {
       if (arg.size() == 17) return usage();
@@ -1599,13 +1703,22 @@ int main(int argc, char **argv) {
       literate = true;
     else if (arg == "--comments")
       showComments = true;
-    else if (arg.rfind("--meta-cycles=", 0) == 0) {
+    else if (arg == "--meta-stats")
+      metaStats = true;
+    else if (arg.rfind("--stats=", 0) == 0 && arg.size() > 8)
+      statsPath = arg.substr(8);
+    else if (arg.rfind("--meta-memory=", 0) == 0) {
+      char *end = nullptr;
+      long long n = std::strtoll(arg.c_str() + 14, &end, 10);
+      if (*end != '\0' || n < 1 || n > (1LL << 20))
+        return usage();
+      metaMemoryMiB = static_cast<uint64_t>(n);
+    } else if (arg.rfind("--meta-cycles=", 0) == 0) {
       char *end = nullptr;
       long n = std::strtol(arg.c_str() + 14, &end, 10);
       if (*end != '\0' || n < 0) return usage();
       meta.maxCycles = static_cast<unsigned>(n);
-    }
-    else if (!arg.empty() && arg[0] == '-')
+    } else if (!arg.empty() && arg[0] == '-')
       return usage();
     else if (!file.empty()) {
       // A second input would silently replace the first, and an argument
@@ -1628,6 +1741,11 @@ int main(int argc, char **argv) {
     } else
       file = arg;
   }
+  // From here every return writes the --stats file, failed runs included:
+  // a run that ran out of memory or steps is when the numbers matter.
+  pia::piac::stats::Writer statsWriter;
+  if (!statsPath.empty())
+    pia::piac::stats::enable(statsPath);
   if (verify && mode.empty()) mode = "--verify";
   if (verify && mode != "--verify" && mode != "--emit=mlir") return usage();
   if (mode.empty() || file.empty()) return usage();
@@ -1731,9 +1849,13 @@ int main(int argc, char **argv) {
       std::cout << "\n";
     }
   } else {
-    pia::syntax::NodePtr tree =
-        contracts ? pia::syntax::parseContractFragment(source, diags)
-                  : pia::syntax::parseProgram(source, diags, literate);
+    pia::syntax::NodePtr tree;
+    {
+      pia::piac::stats::Phase phase("parse");
+      tree = contracts ? pia::syntax::parseContractFragment(source, diags)
+                       : pia::syntax::parseProgram(source, diags, literate);
+    }
+    pia::piac::stats::count("source_bytes", source.size());
     if (!diags.hasErrors() && mode == "--dump-ast")
       pia::syntax::dump(std::cout, *tree, showComments);
     // An interface artifact is the interface as written (ADR 0039), so it
@@ -1820,8 +1942,33 @@ int main(int argc, char **argv) {
         return pia::irgen::targetModelValue(cg.triple, name);
       };
 #endif
+#ifndef PIA_NO_MLIR
+      // A metaprogram may call a proved, ordinary function, which runs
+      // compiled (ADR 0097). It is proved first, as the program will be.
+      pia::comptime::Options ct;
+      ct.file = file;
+      ct.source = source;
+      ct.verify.timeoutMs = solverTimeoutMs;
+      ct.verify.rlimit = solverRlimit;
+      ct.verify.jobs = jobs;
+      ct.verify.intBlast = intBlast;
+      ct.verify.cacheDir = proofCache;
+      ct.meta = meta;
+      ct.memoryMiB = metaMemoryMiB;
+      meta.comptime = pia::comptime::makeHost(std::move(ct));
+#endif
       pia::testmode::applyTestItems(*tree, test.enabled);
-      pia::meta::expand(*tree, diags, meta);
+      if (metaStats)
+        meta.stats = &metaStatsSink;
+      {
+        pia::piac::stats::Phase phase("expand");
+        pia::meta::expand(*tree, diags, meta);
+      }
+      // Printed even when expansion failed: a run out of steps is when the
+      // numbers matter most.
+      if (metaStats)
+        metaStatsSink.print(std::cerr);
+      meta.stats = nullptr;
       // A definition that states no contract takes its interface's (ADR
       // 0077) before the Lean statements are made from it. IRGen does the
       // same for the REPL and the language server; doing it twice changes
@@ -1875,6 +2022,7 @@ int main(int argc, char **argv) {
       irgenOptions.triple = cg.triple;
       irgenOptions.embeds = embedOptions;
       irgenOptions.resolvedEmbeds = &cg.embeds;
+      irgenOptions.debugNames = cg.debugInfo;
       if (test.enabled)
         irgenOptions.entryPoints = pia::testmode::callers(runCases);
       std::vector<pia::syntax::Diagnostic> explanations;
@@ -1889,7 +2037,13 @@ int main(int argc, char **argv) {
         irgenOptions.explainLine = explainLine;
         irgenOptions.explanations = &explanations;
       }
-      auto module = pia::irgen::generate(*tree, file, ctx, diags, irgenOptions);
+      mlir::OwningOpRef<mlir::ModuleOp> module;
+      {
+        pia::piac::stats::Phase phase("irgen");
+        module = pia::irgen::generate(*tree, file, ctx, diags, irgenOptions);
+      }
+      if (module)
+        pia::piac::stats::count("mlir_ops_irgen", countOps(*module));
       for (const pia::syntax::Diagnostic &d : explanations)
         std::cerr << file << ":" << d.loc.line << ":" << d.loc.column
                   << ": note: " << d.message << "\n";
@@ -2084,17 +2238,21 @@ int main(int argc, char **argv) {
         // every mode (ADR 0065, step 2).
         if (mlir::failed(pia::codegen::checkLowerings(*module)))
           return 1;
-        std::vector<pia::verify::Outcome> outcomes =
-            pia::verify::verifyModule(*module, options, &stats);
-        if (!refine(*module, stats, outcomes))
-          return 1;
+        std::vector<pia::verify::Outcome> outcomes;
+        {
+          pia::piac::stats::Phase phase("verify");
+          outcomes = pia::verify::verifyModule(*module, options, &stats);
+          if (!refine(*module, stats, outcomes))
+            return 1;
+        }
+        recordVerify(stats);
         if (verifyStats) {
           printStats(stats);
           printGoalAxioms(outcomes);
         }
         if (trustReport)
           printTrustReport(*module, stats, outcomes, options.leanProofs,
-                           trustWhy, lower, std::cout);
+                           trustWhy, lower, cg.trustedFacts, std::cout);
         if (checkVacuity && stats.vacuityUnknown)
           std::cerr << "piac: note: --check-vacuity could not decide "
                     << stats.vacuityUnknown << " of " << stats.vacuityChecks
