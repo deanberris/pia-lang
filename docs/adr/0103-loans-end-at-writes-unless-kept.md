@@ -81,6 +81,8 @@ Both erase the entry, which shifts the entries after it, so they take `m` as pla
 - `set m h v` writes, and is `@keeps`.
 - `swap m h d` exchanges the value with `d`.
 
+The handle's operations are named functions. Dean (2026-12-02): "Yes, named operations. Some of them could even be actual operators like `<-` calling an `assign` function." So `d <- v` on a container that meets `Assign` could call `assign d v`, as `<-` on a mutable binding assigns it today. That is left for a later step, after the named operations are built.
+
 The map's postconditions keep what the handle refers to proved across `set`: the slot still holds the key it was found for, and every other slot is unchanged. So a caller can read, write and read again with every fact intact, which a lease cannot do until views read through (section 3). The same build-time rule applies as for a lease: a live handle rejects every operation that moves entries.
 
 | Operation | Moves entries? | Signature |
