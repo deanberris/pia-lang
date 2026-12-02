@@ -634,7 +634,7 @@ private:
   // threads, whose stacks are small (512 KiB on macOS), and a frame's size
   // depends on the build.
   static constexpr unsigned kMaxDepth = 96;
-  static constexpr uintptr_t kStackBudget = 64 * 1024;
+  static constexpr uintptr_t kStackBudget = 256 * 1024;
   bool tooDeep() const {
     auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
     return depth_ > kMaxDepth ||
