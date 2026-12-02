@@ -680,7 +680,7 @@ alloc.pia:18:5: proved: the model 'bits' meets the axiom 'Alloc.apart' [smt]
 
 `fresh_apart` and `reuse` prove from the axioms alone, with no quantifier in sight, and `use_after_give` fails: using a block after giving it back is the use-after-free the theory exists to rule out. In the counterexample, `h` is `0xAAAA...AAAA`, whose bit 2 is clear, so block 2 is dead after the give. The `bits` model proves every axiom, so nothing is trusted.
 
-A running allocator follows the theory through spec-only state ([ADR 0041](adr/0041-allocator-semantics-as-a-theory.md)): a field of a spec-only type, such as `heap : Alloc.heap`, which the verifier sees and codegen erases, with no new keyword. [tests/verify/pool_alloc.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/pool_alloc.pia) is the pool with such a field. Its `take_slot` sets `p.heap <- Alloc.take p.heap s` and ensures `p.heap = Alloc.take (old p.heap) b.i` and `Alloc.live (old p.heap) b.i = false`; its `give_slot` requires `Alloc.live p.heap b.i`. The pool proves once, in the spec `ok`, that its arrays match the heap: a slot is live in the heap exactly when it sits at or above the free stack's top. Its users prove from `Alloc`'s axioms alone, as `reuse` there does. Each pool also has a spec-only `id`, and each block a spec-only `owner`: `give_slot` requires `b.owner = p.id`, so a block goes back only to the pool that handed it out, at no run-time cost (tests/verify/pool_owner_errors.pia shows the failure). Size classes compose pools: in [tests/verify/size_classes.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/size_classes.pia), `general` holds a 16-byte and a 64-byte pool, `alloc n` takes from the smallest class that holds `n` bytes, and `free` gives the block back to the pool of its class. Generic code reaches an allocator through the `Allocator` concept, whose requirements are stated with the theory: in [tests/verify/vec_allocator.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/vec_allocator.pia), `Allocator a t r` requires `held : a -> Alloc.heap` and an `alloc` that leaves the heap unchanged when it fails, and a vector that stores an allocator of any such type proves that a failed `push` leaves the allocator's heap alone.
+A running allocator follows the theory through spec-only state ([ADR 0041](adr/0041-allocator-semantics-as-a-theory.md)): a field of a spec-only type, such as `heap : Alloc.heap`, which the verifier sees and codegen erases, with no new keyword. [tests/verify/pool_alloc.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/pool_alloc.pia) is the pool with such a field. Its `take_slot` sets `p.heap <- Alloc.take p.heap s` and ensures `p.heap = Alloc.take (old p.heap) b.i` and `Alloc.live (old p.heap) b.i = false`; its `give_slot` requires `Alloc.live p.heap b.i`. The pool proves once, in the spec `ok`, that its arrays match the heap: a slot is live in the heap exactly when it sits at or above the free stack's top. Its users prove from `Alloc`'s axioms alone, as `reuse` there does. Each pool also has a spec-only `id`, and each block a spec-only `owner`: `give_slot` requires `b.owner = p.id`, so a block goes back only to the pool that handed it out, at no run-time cost (tests/verify/pool_owner_errors.pia shows the failure). Size classes compose pools: in [tests/verify/size_classes.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/size_classes.pia), `general` holds a 16-byte and a 64-byte pool, `alloc n` takes from the smallest class that holds `n` bytes, and `free` gives the block back to the pool of its class. Generic code reaches an allocator through the `Allocator` concept, whose requirements are stated with the theory: in [tests/verify/vec_allocator.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/vec_allocator.pia), `Allocator a t r` requires `held : a -> Alloc.heap` and an `alloc` that leaves the heap unchanged when it fails, and a vector that stores an allocator of any such type proves that a failed `push` leaves the allocator's heap alone. The library's freeing allocators follow the same plan with a theory of their own, [`Pia.Mem.Blocks`](library.md#memory), whose heap is modelled in Lean by a set of block numbers and so has no bound ([ADR 0100](adr/0100-freeing-allocators.md)).
 
 ## The target
 
@@ -841,6 +841,43 @@ A modelled theory needs nothing more: its axioms are facts a model proved, and t
 A theory built by a metaprogram crosses modules as the exported metaprogram (`let meta gen : list`), which each importer applies with `let theory T = M.gen args` (ADR 0088, section 3). The importer gets both the theory and its model and proves the model's obligations itself, so nothing is trusted. The generated instance is named canonically after the metaprogram and its arguments, `M.gen<args>`, wherever it is built, so two modules that build the same instance share its sorts, abstract functions and SMT symbols and their proofs combine. A generic type can attach a theory-building metaprogram with `with`, as in `let pack = let (t : type) (k : usize) => type { lanes : [t; k] } with lane_theory t k`: each concrete instance of the type builds the corresponding `M.lane_theory<t, k>` instance once per module, and functions generic over the type can refer to `M.lane_theory<t, k>.vec` and `M.lane_theory<t, k>.at` for their instance's `t` and `k` ([tests/modules/theory_instances.pia](../tests/modules/theory_instances.pia)).
 
 A generated model whose sort is a fixed array, `let sort vec = [$t; $k]`, builds its operations' results with a spec comprehension, `let spec plus ($a : [$t; $k]) ($b : [$t; $k]) : [$t; $k] = [$a.[j] +| $b.[j] for j < $k]` (ADR 0088, section 5), and each instance's model is proved to meet the axioms at its own `k` ([tests/verify/array_for.pia](../tests/verify/array_for.pia)).
+
+## Testing a theory
+
+A theory's sorts give a case space ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md)). `G.laws T`, from `Pia.Test.Gen`, builds the terms of each sort of `T` from its constructors, which are its spec functions that return the sort. It instantiates each axiom at every combination of those terms and its other parameters' boundary values, and writes one lemma per combination:
+
+<!-- untested: needs Pia.Test.Gen's interface artifact; tests/std/test_gen_laws.pia proves it -->
+```ocaml
+import Pia.Test.Gen.Gen as G
+
+let theory Stack = sig
+  let sort stack
+  let spec empty : stack
+  let spec push : (s : stack) -> (x : u8) -> stack
+  let spec depth : (s : stack) -> u8
+  let axiom empty_depth ensures depth empty = 0
+  let axiom push_depth (s : stack) (x : u8)
+    requires depth s < 255
+    ensures depth (push s x) = depth s + 1
+end
+
+let small = type { n : u8 }
+
+let model counts : Stack = struct
+  let sort stack = small
+  let spec empty : small = { n = 0 }
+  let spec push (s : small) (x : u8) : small = { n = if s.n < 255 then s.n + 1 else 255 }
+  let spec depth (s : small) : u8 = s.n
+end
+
+G.laws Stack
+```
+
+- **Terms.** `G.terms T depth doms` gives the terms of each sort. Depth 1 is the sort's variable, which stands for any value of the sort, and the constructors that take no sort, such as `Stack.empty`. Each further depth applies every constructor to the terms so far, such as `Stack.push Stack.empty 255`. A constructor's other parameters take the values that `doms` gives their type, as `[["u8"; [0; 7]]]`, or else their edges. Terms that are the same code are kept once. Each constructor makes at most 16 terms per depth.
+- **Rows.** `G.laws` uses depth 2 and gives each axiom's other parameters their edges. It combines the parameters as `G.cases` combines a function's, within 256 rows. `G.laws_with T depth doms budget` sets each of these.
+- **Lemmas.** Row `k` of the axiom `push_depth` is the lemma `Stack_push_depth_law_k`, tagged `@case(law, Stack.push_depth, k)`. In the lemma, each sort parameter is replaced by its term, and each other parameter is pinned to its value. When a term is the sort's variable, that variable becomes the lemma's parameter. `Stack.push_depth`'s rows above give 40 lemmas, and each one reports as `case 7: the axiom 'Stack.push_depth' holds of these terms`.
+
+With a proved model, every instance is proved. A theory whose model is trusted or foreign (its spec functions are `extern`) is refused for now. Its instances are meant to run against the implementation as run cases ([meta](meta.md#run-cases)), and that is not built yet ([#766](https://github.com/deanberris/pia-lang/issues/766)).
 
 ## Writing a theory
 

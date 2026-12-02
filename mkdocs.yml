@@ -222,5 +222,6 @@ nav:
       - adr/0097-metaprograms-call-proved-library-code.md
       - adr/0098-optimising-from-proved-facts.md
       - adr/0099-continuous-performance-and-quality-gates.md
+      - adr/0100-freeing-allocators.md
       - adr/0103-loans-end-at-writes-unless-kept.md
       - adr/0104-hardware-attacks-are-theories.md

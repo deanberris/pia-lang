@@ -649,19 +649,23 @@ private:
     sorts_.clear();
     fields_.clear();
     realFns_.clear();
-    // A function's types are the theory's sorts, int, real and bool; a
-    // machine integer would need the range of each value as a field too.
-    auto plain = [&](const Node &t) {
+    // A function's types are the theory's sorts, int, real and bool. It
+    // may also take a machine integer, as an Int: a model defined on every
+    // Int is defined on the range, and the axioms' binders carry their
+    // ranges. Giving one back would need the range of each value as a
+    // field too.
+    auto plain = [&](const Node &t, bool param) {
       const Node *n = &t;
       if (n->kind == N::Annot && n->kids.size() > 1)
         n = n->kids[1].get();
       if (n->kind == N::TypeName &&
           (sorts_.count(n->text) || n->text == "int" || n->text == "real" ||
-           n->text == "bool"))
+           n->text == "bool" || (param && machineRange(n->text))))
         return type(*n);
-      fail(t.loc, "a function of a theory modelled in Lean takes and gives "
-                  "its sorts, int, real and bool, not this type yet (ADR "
-                  "0061, section 2)");
+      fail(t.loc, "a function of a theory modelled in Lean takes its sorts, "
+                  "int, real, bool and machine integers, and gives its "
+                  "sorts, int, real and bool, not this type yet (ADR 0061, "
+                  "section 2)");
       return std::string("Int");
     };
     std::string out = "/-- The Pia theory `" + theory.text +
@@ -690,12 +694,12 @@ private:
           t = t->kids[1].get();
         std::string arrow;
         while (t->kind == N::ArrowType) {
-          arrow += plain(*t->kids[0]->kids[1]) + " → ";
+          arrow += plain(*t->kids[0]->kids[1], true) + " → ";
           t = t->kids[1].get();
         }
         if (isRealType(*t))
           realFns_.insert(k->text);
-        out += "  " + ident(k->text) + " : " + arrow + plain(*t) + "\n";
+        out += "  " + ident(k->text) + " : " + arrow + plain(*t, false) + "\n";
         fields_[k->text] = ident(k->text);
         continue;
       }
@@ -853,6 +857,10 @@ private:
 
   std::string name(const Node &n) {
     if (auto it = locals_.find(n.text); it != locals_.end())
+      return it->second;
+    // A constant of the theory a Lean model gives, such as an empty heap:
+    // the structure's field of that name, as a call of a function is.
+    if (auto it = fields_.find(n.text); it != fields_.end())
       return it->second;
     if (auto c = ctor(n.text, n.loc))
       return *c;
