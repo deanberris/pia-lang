@@ -35,6 +35,16 @@ interface Vectors = sig
   let spec phi : (n : usize) -> (c : usize) -> usize
     ensures result <= n
     ensures n = 0 ==> result = 0
+  (** `phi`'s facts that `push` uses: full, after a growth, and after
+      a push into room. *)
+  let lemma phi_full : (n : usize) -> unit
+    ensures phi n n = n
+  let lemma phi_grown : (n : usize) -> unit
+    requires n <= 1000000
+    ensures phi (n + 1) (2 * n + 1) = 1
+  let lemma phi_step : (n : usize) -> (c : usize) -> unit
+    requires n < c
+    ensures phi (n + 1) c <= phi n c + 2
   (** An empty vector with room for `n`, over `m`. *)
   let with_capacity : (t : type) -> (r : region) -> (a : type where Pia.Mem.Alloc.Allocator a t r) -> (m : a) -> (n : usize) -> result (vec t a r) Pia.Mem.Alloc.oom
     ensures (match result with | Ok v -> v.len = 0 && len v.buf = n | Err _ -> true)
@@ -84,6 +94,22 @@ let spec phi (n : usize) (c : usize) : usize @opaque
   ensures n = 0 ==> result = 0
 = if n <= c then (if c - n <= n then n - (c - n) else 0) else 0
 
+(* The facts about `phi` that `push` uses, each with the interface's
+   contract and `phi` revealed here only, so `push` states the same
+   contract as its interface (#725) and its goals see `phi` as three
+   facts, not its definition. *)
+let lemma phi_full (n : usize) : unit
+  with phi
+= ()
+
+let lemma phi_grown (n : usize) : unit
+  with phi
+= ()
+
+let lemma phi_step (n : usize) (c : usize) : unit
+  with phi
+= ()
+
 let with_capacity (t : type) (r : region) (a : type where Pia.Mem.Alloc.Allocator a t r) (m : a) (n : usize) : result (vec t a r) Pia.Mem.Alloc.oom
   ensures (match result with | Ok v -> v.len = 0 && len v.buf = n | Err _ -> true)
   costs alloc <= 1
@@ -105,7 +131,6 @@ let push (t : type) (r : region) (a : type where Pia.Mem.Alloc.Allocator a t r) 
   costs alloc <= 1
   costs calls <= 1
   costs iterations <= 2 + phi (old v.len) (old (len v.buf)) - phi v.len (len v.buf)
-  with phi
 = if v.len = len v.buf then
     (let cap = len v.buf in
      if cap > 1000000 then Err OutOfMemory
@@ -116,15 +141,16 @@ let push (t : type) (r : region) (a : type where Pia.Mem.Alloc.Allocator a t r) 
           invariant forall (j in 0 .. i). nb.[j] = old_buf.[j]
           invariant spent iterations <= i && spent alloc <= 1 && spent calls <= 1
         do nb.[i] <- old_buf.[i] done;
-        assert phi v.len cap = v.len;
-        assert phi (v.len + 1) (2 * cap + 1) = 1;
+        phi_full v.len;
+        phi_grown v.len;
         nb.[v.len] <- x;
         v.buf <- nb;
         v.len <- v.len + 1;
+        assert phi v.len (len v.buf) = 1 && spent iterations < v.len;
         Ok ()))
   else
     (let b = v.buf in
-     assert phi (v.len + 1) (len b) <= phi v.len (len b) + 2;
+     phi_step v.len (len b);
      b.[v.len] <- x;
      v.len <- v.len + 1;
      Ok ())
