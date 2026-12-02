@@ -13,6 +13,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "meta/Interpreter.h"
 #include "meta/Stats.h"
@@ -42,6 +43,10 @@ struct Options {
   // Where `piac --meta-stats` counts each metaprogram's runs, steps and
   // time (ADR 0097, section 7); null counts nothing.
   MetaStats *stats = nullptr;
+  // Where `note at s` in a metaprogram puts its notes, such as the
+  // comparisons a generator's cases never decide (ADR 0093); null drops
+  // them.
+  std::vector<syntax::Diagnostic> *notes = nullptr;
   // Runs the ordinary functions metaprograms call, compiled (ADR 0097).
   // piac sets it when built with MLIR; unset, such a call is an error.
   ComptimeHost comptime;
