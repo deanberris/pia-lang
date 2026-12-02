@@ -4326,14 +4326,21 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
           entry.getOps<contract::EnsuresOp>());
       if (ensures.empty())
         continue;
-      // The callee's class: an extern's contract is trusted, and an import
-      // counts as proved by its module (ADR 0098, step 2).
+      // The callee's class: an extern's contract is trusted, and so is an
+      // import's that its interface marks `@trusted`; any other import's
+      // was proved in its module, which its certificate stands for (ADR
+      // 0098, section 5).
       llvm::SmallVector<mlir::Attribute> items, ids;
       Class c = Class::Proved;
       if (callee->hasAttr("pia.extern")) {
         c = Class::Trusted;
         items.push_back(b.getStringAttr("the contract of the extern '" +
                                         callee.getSymName().str() + "'"));
+      } else if (callee->hasAttr("pia.trusted_contract")) {
+        c = Class::Trusted;
+        items.push_back(b.getStringAttr("the contract of '" +
+                                        callee.getSymName().str() +
+                                        "', trusted in its module"));
       }
       auto caller = call->getParentOfType<mlir::func::FuncOp>();
       mlir::OpBuilder at(call);

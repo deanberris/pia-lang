@@ -2646,9 +2646,15 @@ class Gen {
     std::string from;
     llvm::SmallVector<llvm::StringRef> words;
     llvm::StringRef(item.flags).split(words, ' ', -1, false);
-    for (llvm::StringRef w : words)
+    bool trusted = false;
+    for (llvm::StringRef w : words) {
       if (w.consume_front("from:")) from = w.str();
+      // Its interface marks its contract `@trusted` (ADR 0098, section 5).
+      trusted |= w == "trusted";
+    }
     fn->setAttr(PiaDialect::getImportAttrName(), b_.getStringAttr(from));
+    if (trusted)
+      fn->setAttr("pia.trusted_contract", b_.getUnitAttr());
     fn.setPrivate();
     const Node &contracts = *item.kids[2];
     for (const syntax::NodePtr &c : contracts.kids) {
@@ -12842,8 +12848,12 @@ class Gen {
     if (!p)
       return false;
     Location l = loc(at);
+    // A box that holds an object is full by the language's own rules,
+    // which the ownership checker enforces: a fact of the compiler, not a
+    // trusted `assume` of the program's (ADR 0023, ADR 0098).
     if (assume) {
-      create<contract::AssumeOp>(l, p->value);
+      create<contract::AssumeOp>(l, p->value)
+          ->setAttr("pia.derived", b_.getUnitAttr());
       return true;
     }
     auto a = create<contract::AssertOp>(l, p->value);

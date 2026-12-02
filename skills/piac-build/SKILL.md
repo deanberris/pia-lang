@@ -23,7 +23,7 @@ piac=bazel-bin/tools/piac/piac
 | `piac --emit=msl f.pia` | the proof, then the Metal source of each `@place(gpu)` spread, with no Metal toolchain needed; a strict f32 `+` or `-` shows as `spvFAdd` or `spvFSub`, which the Metal compiler may not fuse with a product |
 | `piac --emit=core\|llvm\|asm f.pia` | the proof, then the core MLIR dialects, LLVM IR or assembly |
 | `piac --emit=obj -o f.o f.pia` | the proof, then an object file |
-| `piac --emit=interface -o DIR m.pia` | a module's interface artifacts (`.piai`), from the source alone, with no proof |
+| `piac --emit=interface -o DIR m.pia` | a module's interface artifacts (`.piai`), from the source and any `--iface-path` interfaces, with no proof |
 
 A `.pia.md` file is literate (only its ` ```pia ` blocks are code); `--literate` forces that for another name. `--fragment=contracts` parses a file of contract clauses alone.
 
@@ -64,7 +64,7 @@ piac --emit=interface -o ifaces dep.pia
 piac --verify --iface-path=ifaces main.pia
 ```
 
-Importers are checked against the interfaces' contracts, never the bodies, so a change to a body or a private item leaves the `.piai` files byte-identical and rebuilds nothing downstream.
+Importers are checked against the interfaces' contracts, never the bodies, so a change to a body or a private item leaves the `.piai` files byte-identical and rebuilds nothing downstream. An export whose contract may rest on a trusted item (an `assume`, an extern, an unmodelled theory's axiom, or a `@trusted` import) is marked `@trusted` in its `.piai`, and importers then use its `ensures` as an optimisation fact only with `--optimise-from=trusted`. Give `--emit=interface` the same `--iface-path` as the compile of that module (as `pia_library` does), since the mark follows the imported interfaces' marks. Never write `@trusted` on an interface entry yourself; piac records it.
 
 ## Bazel rules
 

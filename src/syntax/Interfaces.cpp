@@ -347,9 +347,14 @@ NodePtr importedFunction(const Node &val, const std::string &module,
   // their arguments and run it once for the spread (ADR 0086).
   Node *attrs = ret->add(makeNode(N::Attrs, at));
   if (val.kids.size() > 1 && val.kids[1]->kind == N::Attrs)
-    for (const NodePtr &a : val.kids[1]->kids)
+    for (const NodePtr &a : val.kids[1]->kids) {
       if (a->kind == N::Attribute && a->text == "collective")
         attrs->add(clone(*a));
+      // `@trusted`: its module's proof of its contract may rest on a
+      // trusted item, so callers' facts from it are trusted (ADR 0098).
+      else if (a->kind == N::Attribute && a->text == "trusted")
+        item->flags += " trusted";
+    }
   qualify(*params, module, members, names);
   qualify(*ret, module, members, names);
   NodePtr contracts = clone(*val.kids[2]);
@@ -595,9 +600,96 @@ std::string canonicalItem(const std::vector<Token> &tokens, uint32_t start,
 
 }  // namespace
 
+std::map<std::string, std::string> trustedContracts(const Node &resolved) {
+  // The theories whose axioms no model proved: a local one with axioms and
+  // no `let model`, or an import its interface marks `@trusted`.
+  std::set<std::string> theories;
+  for (const NodePtr &item : resolved.kids) {
+    if (item->kind != N::Theory)
+      continue;
+    if (hasWord(item->flags, "imported")) {
+      if (hasWord(item->flags, "trusted"))
+        theories.insert(item->text);
+      continue;
+    }
+    bool axioms = false, modelled = false;
+    for (const NodePtr &m : item->kids)
+      if (m->kind == N::LetItem && hasWord(m->flags, "axiom"))
+        axioms = true;
+    for (const NodePtr &other : resolved.kids)
+      if (other->kind == N::Model && !other->kids.empty() &&
+          other->kids[0]->text == item->text)
+        modelled = true;
+    if (axioms && !modelled)
+      theories.insert(item->text);
+  }
+  auto ofTheory = [&](const std::string &name) -> const std::string * {
+    for (const std::string &t : theories)
+      if (name == t ||
+          (name.size() > t.size() && name.compare(0, t.size(), t) == 0 &&
+           name[t.size()] == '.'))
+        return &t;
+    return nullptr;
+  };
+  // Each function's own trusted item, and the names it uses. Overloads
+  // share a name, so one trusted overload marks them all.
+  std::map<std::string, std::string> why;
+  std::map<std::string, std::set<std::string>> uses;
+  for (const NodePtr &item : resolved.kids) {
+    if (item->kind != N::LetItem)
+      continue;
+    std::string &w = why[item->text];
+    if (w.empty() && hasWord(item->flags, "trusted"))
+      w = "the contract of '" + item->text + "', which its module trusts";
+    if (w.empty() && item->kids.size() > 3) {
+      const Node &body = *item->kids[3];
+      if (body.kind == N::Apply && !body.kids.empty() &&
+          body.kids[0]->kind == N::Name && body.kids[0]->text == "extern")
+        w = "the extern '" + item->text + "'";
+    }
+    preorder(*item, [&](const Node &n) {
+      if (!w.empty())
+        return false;
+      if (n.kind == N::Assume) {
+        w = "the 'assume' at line " + std::to_string(n.loc.line);
+        return false;
+      }
+      if (auto d = dotted(n))
+        if (const std::string *t = ofTheory(*d)) {
+          w = "the theory '" + *t + "', which no model proved";
+          return false;
+        }
+      return true;
+    });
+    namesIn(*item, uses[item->text]);
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto &[name, used] : uses) {
+      std::string &w = why[name];
+      if (!w.empty())
+        continue;
+      for (const std::string &u : used) {
+        auto it = why.find(u);
+        if (u == name || it == why.end() || it->second.empty())
+          continue;
+        w = "the contract of '" + u + "'";
+        changed = true;
+        break;
+      }
+    }
+  }
+  std::map<std::string, std::string> out;
+  for (auto &[name, w] : why)
+    if (!w.empty())
+      out.emplace(name, w);
+  return out;
+}
+
 std::vector<InterfaceArtifact>
 interfaceArtifacts(const Node &program, std::string_view source, bool literate,
-                   Diagnostics &diags, const EmbedOptions *embeds) {
+                   Diagnostics &diags, const EmbedOptions *embeds,
+                   const std::map<std::string, std::string> *trusted) {
   std::vector<InterfaceArtifact> out;
   const Node *header = nullptr;
   for (const NodePtr &item : program.kids)
@@ -671,6 +763,50 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
         rep += ", symbol = \"" + spec->symbol + "\"";
       rep += ")";
       embedReplacements[sigAttr->loc.offset] = std::move(rep);
+    }
+    // An exported function whose contract may rest on a trusted item is
+    // marked `@trusted`, after its type, so an importer optimises from its
+    // `ensures` only when asked to (ADR 0098, section 5). The mark is part
+    // of the artifact, so the certificates' interface hashes tie what an
+    // importer saw to the object that provides it.
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != N::SigVal || k->flags == "meta" || k->flags == "spec" ||
+          findSigEmbedAttr(*k) || inlinedSig(*k))
+        continue;
+      if (k->kids.size() > 1 && k->kids[1]->kind == N::Attrs)
+        for (const NodePtr &a : k->kids[1]->kids)
+          if (a->kind == N::Attribute && a->text == "trusted")
+            diags.error(a->loc, "in an interface, write 'let " + k->text +
+                                    "' without @trusted; piac "
+                                    "--emit=interface records whether its "
+                                    "contract is proved or trusted");
+      if (!trusted || !trusted->count(k->text))
+        continue;
+      // The mark goes after the last token of the type and its attributes:
+      // the one before the first contract, or before the next entry.
+      size_t i = 0;
+      while (i < tokens.size() && tokens[i].loc.offset <= k->loc.offset)
+        ++i;
+      int parens = 0;
+      size_t last = i;
+      for (; i < tokens.size() && tokens[i].kind != K::Eof; ++i) {
+        const Token &t = tokens[i];
+        if (t.kind == K::Sep)
+          continue;
+        if (parens == 0 &&
+            (t.kind == K::Requires || t.kind == K::Ensures ||
+             t.kind == K::Reads || t.kind == K::End ||
+             (t.kind == K::Let &&
+              !(i + 1 < tokens.size() && tokens[i + 1].kind == K::LParen))))
+          break;
+        if (t.kind == K::LParen || t.kind == K::LBracket)
+          ++parens;
+        if ((t.kind == K::RParen || t.kind == K::RBracket) && parens > 0)
+          --parens;
+        last = i;
+      }
+      embedReplacements[tokens[last].loc.offset] =
+          std::string(tokens[last].text) + " @trusted";
     }
     // An exported theory goes into the artifact with its declaration, and
     // its entry gets the status importers trust it by (ADR 0088).

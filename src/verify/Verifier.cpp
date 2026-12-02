@@ -1913,6 +1913,12 @@ class Encoder {
       return true;
     }
     if (auto a = mlir::dyn_cast<contract::AssumeOp>(op)) {
+      // A fact IRGen derives from the language's rules, such as that a box
+      // just made is full, is no premise anyone trusts.
+      if (a->hasAttr("pia.derived")) {
+        assume(term(a.getPredicate()));
+        return true;
+      }
       // An `assume` is trusted (ADR 0023). Its assertion is tracked like
       // an axiom's, `assume file:line:col`, so that the unsat core says
       // which goals rest on it; `#k` keeps two encodings of it apart.
@@ -8152,6 +8158,9 @@ void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
         out.insert("the lowering of '" + callee + "'");
       else if (trusted.count(callee))
         out.insert("the contract of '" + callee + "'");
+      // An import whose interface marks it trusted in its own module.
+      else if (f && f->hasAttr("pia.trusted_contract"))
+        out.insert("the contract of '" + callee + "', trusted in its module");
     }
     // An instance discharged by a generic's proof is as good as that proof.
     if (o.goal < 0)
