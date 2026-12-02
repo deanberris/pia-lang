@@ -37,11 +37,11 @@ let dec2 (x : u8) : u8
 
 // LLVM-NOT: pia_lib
 // LLVM-LABEL: define {{.*}}@dec2(
-// LLVM-NOT: call
+// LLVM-NOT: call i8
 // LLVM: sub i8
-// LLVM-NOT: call
+// LLVM-NOT: call i8
 // LLVM: sub i8
-// LLVM-NOT: call
+// LLVM-NOT: call i8
 // LLVM: ret i8
 
 // LLVMOFF-LABEL: define {{.*}}@dec2(

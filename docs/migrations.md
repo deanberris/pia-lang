@@ -23,7 +23,7 @@ When an old form still parses for one release after its change, every build repo
 | `keeps-loans` | `0.0.0+883` ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md)) | a lent value could be passed `inout`, and nothing checked that the callee kept its loans; now only a `@keeps` parameter may take it | Adds `@keeps` to each `inout` parameter that its function's result or another of its parameters borrows from, as in `take (p : inout mutable pool) : borrowed(p) ticket` or `push (v : borrowed(m) inout mutable vec) (m : inout mutable bump)`, since callers pass it while a loan from it is live; piac then checks that the body replaces no buffer the parameter holds, so `piac migrate` applies it. A call the rule does not cover is reported by piac with the parameter to mark. Only `piac migrate` runs it: a build reports the call as an error. |
 | `type-makes-distinct` | `0.0.0+634` ([ADR 0064](adr/0064-distinct-types.md)) | `let blk = type int{0..63}` used to be another name for `int{0..63}`; it is now a new type, and another name is `let blk = int{0..63}` | Suggests dropping `type` where you meant another name, as a quick fix. A record, a variant or a refinement after `type` was always a new type, so it is not flagged. Only `piac migrate` runs it, since in a build it would flag every distinct type. |
 
-Its test is [tests/migrate/type_makes_distinct.pia](https://github.com/deanberris/pia-lang/blob/main/tests/migrate/type_makes_distinct.pia).
+Its test is [tests/migrate/type_makes_distinct.pia](https://github.com/pia-language/pia-lang/blob/main/tests/migrate/type_makes_distinct.pia).
 
 ## In CI
 

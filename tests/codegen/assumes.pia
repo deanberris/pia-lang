@@ -1,0 +1,97 @@
+(* A `requires` or loop invariant tells LLVM what it cannot find again
+   (#682): each conjunct that names a parameter or a buffer's length, and
+   that code can compute, becomes `llvm.assume` where the contract stands.
+   `halve`'s length is a multiple of 64, so at -O3 its vector loop needs no
+   scalar remainder. `fill`'s invariant repeats its `requires`, and is
+   assumed once; `i <= n` names the loop's own variable, which LLVM reads
+   from the loop itself, so it is not assumed. A `requires` rests on the
+   goals at the calls in this module: `bump`'s is proved at its one call
+   from the contract of the extern `pick`, so it is a trusted fact, kept
+   only with `--optimise-from=trusted` (ADR 0098). `guess`'s invariant
+   rests on its own goal.
+// RUN: piac --emit=llvm -O0 --no-lint %s 2>/dev/null | FileCheck %s
+// RUN: piac --emit=llvm -O0 --no-lint --optimise-from=trusted %s 2>/dev/null | FileCheck %s --check-prefix=TRUSTED
+// RUN: piac --emit=llvm -O3 --no-lint %s 2>/dev/null | FileCheck %s --check-prefix=O3
+// RUN: piac --emit=core --no-lint %s 2>/dev/null | FileCheck %s --check-prefix=LIST
+*)
+
+module Assumes : Kernels
+
+interface Kernels @abi(c) = sig
+  let halve : (xs : [u32]) -> (dst : out mutable [u32]) -> unit
+    requires len xs % 64 = 0 && len dst = len xs
+  let fill : (dst : out mutable [u8]) -> (n : usize) -> unit
+    requires n > 0 && n <= len dst
+  let guess : (n : u32) -> u32
+end
+
+let halve (xs : [u32]) (dst : out mutable [u32]) : unit =
+  for i in 0 .. len xs
+    invariant len dst = len xs
+  do dst.[i] <- xs.[i] / 2 done
+
+let fill (dst : out mutable [u8]) (n : usize) : unit =
+  let i : mutable usize = 0 in
+  while i < n
+    invariant i <= n && n <= len dst
+    decreases n - i
+  do
+    dst.[i] <- 7;
+    i <- i + 1
+  done
+
+let pick (n : u32) : usize ensures result > 0 && result <= 16 = extern "pick"
+
+let bump (xs : inout mutable [u8]) (k : usize) : unit
+  requires k > 0 && k <= len xs
+= for i in 0 .. k do xs.[i] <- 1 done
+
+let poke (xs : inout mutable [u8]) : unit
+  requires len xs >= 16
+= bump xs (pick 0)
+
+let guess (n : u32) : u32 =
+  let i : mutable u32 = 0 in
+  while i < 10
+    invariant i <= 10 && n / 2 <= n
+    decreases 10 - i
+  do i <- i + 1 done;
+  i
+
+(* CHECK-LABEL: define void @"__pia$Assumes$halve"(
+   CHECK: %[[REM:[0-9]+]] = urem i64 %{{[0-9]+}}, 64
+   CHECK: %[[MUL:[0-9]+]] = icmp eq i64 %[[REM]], 0
+   CHECK: %[[SAME:[0-9]+]] = icmp eq i64 %{{[0-9]+}}, %{{[0-9]+}}
+   CHECK-NEXT: call void @llvm.assume(i1 %[[MUL]])
+   CHECK-NEXT: call void @llvm.assume(i1 %[[SAME]])
+   CHECK-NOT: @llvm.assume
+   CHECK-LABEL: define void @"__pia$Assumes$fill"(
+   CHECK: %[[SOME:[0-9]+]] = icmp ugt i64 %{{[0-9]+}}, 0
+   CHECK: %[[FITS:[0-9]+]] = icmp ule i64 %{{[0-9]+}}, %{{[0-9]+}}
+   CHECK-NEXT: call void @llvm.assume(i1 %[[SOME]])
+   CHECK-NEXT: call void @llvm.assume(i1 %[[FITS]])
+   CHECK-NOT: @llvm.assume
+   CHECK-LABEL: define internal void @bump(
+   CHECK-NOT: @llvm.assume
+   CHECK-LABEL: define internal void @poke(
+   CHECK: call void @llvm.assume(
+   CHECK-NOT: @llvm.assume
+   CHECK-LABEL: define i32 @"__pia$Assumes$guess"(
+   CHECK: %[[HALF:[0-9]+]] = icmp ule i32 %{{[0-9]+}}, %0
+   CHECK-NEXT: call void @llvm.assume(i1 %[[HALF]])
+
+   TRUSTED-LABEL: define internal void @bump(
+   TRUSTED: icmp ugt i64 %5, 0
+   TRUSTED: call void @llvm.assume(
+   TRUSTED: call void @llvm.assume(
+   TRUSTED-LABEL: define internal void @poke(
+
+   O3-LABEL: define void @"__pia$Assumes$halve"(
+   O3-NOT: load i32
+   O3: ret void
+
+   LIST: pia.resolved_facts = [
+   LIST-SAME: {class = "proved", function = "halve", goals = ["Assumes.Kernels.halve.contract/0"], kept = true, kind = "assume", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {class = "trusted", function = "bump", goals = ["poke/0"], kept = false, kind = "assume", loc = #loc{{[0-9]*}}, trusted = ["the contract of the extern 'pick'"]}
+   LIST-SAME: {class = "proved", function = "guess", goals = ["guess/0"], kept = true, kind = "assume", loc = #loc{{[0-9]*}}}
+*)

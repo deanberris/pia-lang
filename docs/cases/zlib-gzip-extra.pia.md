@@ -11,7 +11,7 @@ it tags as an exploit.
 The bug is one subtraction whose operands were assumed to be in order.
 
 This page is a literate Pia file,
-[`docs/cases/zlib-gzip-extra.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/zlib-gzip-extra.pia.md).
+[`docs/cases/zlib-gzip-extra.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/zlib-gzip-extra.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -129,5 +129,5 @@ extra field will be one more copy that has to prove the same thing.
 [fix]: https://github.com/madler/zlib/commit/eff308af425b67093bab25f80f1ae950166bece1
 [fix2]: https://github.com/madler/zlib/commit/1eb7682f845ac9e9bf9ae35bbfb3bad5dacbd91d
 [curl]: https://github.com/curl/curl/issues/9271
-[inflate]: https://github.com/deanberris/pia-lang/blob/main/lib/Pia/Compress/Inflate.pia
-[zlib]: https://github.com/deanberris/pia-lang/blob/main/lib/Pia/Compress/Zlib.pia
+[inflate]: https://github.com/pia-language/pia-lang/blob/main/lib/Pia/Compress/Inflate.pia
+[zlib]: https://github.com/pia-language/pia-lang/blob/main/lib/Pia/Compress/Zlib.pia

@@ -6,7 +6,7 @@ Status: Accepted (Dean, 2026-11-22)
 
 ## Context
 
-[ADR 0009](0009-generics-concepts-adapters.md) decided that constraints on type parameters are concepts: checked metaprograms that can state laws, which every instance proves, with adapters for types that do not meet them. Generic types and generic functions landed in [PR #137](https://github.com/deanberris/pia-lang/pull/137), but without constraints. A generic body can use any operation, and an instance only fails when it is generated. The standard library needs concepts before it can be written generically: `Eq`, `Ord` and `Hash` for containers, `Numeric` for reductions, and `Allocator` for `Pia.Mem` ([ADR 0026](0026-memory-manager.md)).
+[ADR 0009](0009-generics-concepts-adapters.md) decided that constraints on type parameters are concepts: checked metaprograms that can state laws, which every instance proves, with adapters for types that do not meet them. Generic types and generic functions landed in [PR #137](https://github.com/pia-language/pia-lang/pull/137), but without constraints. A generic body can use any operation, and an instance only fails when it is generated. The standard library needs concepts before it can be written generically: `Eq`, `Ord` and `Hash` for containers, `Numeric` for reductions, and `Allocator` for `Pia.Mem` ([ADR 0026](0026-memory-manager.md)).
 
 Dean asked for concept-based overload resolution as the step after concepts, because it is what lets a library offer one name with several implementations, and lets the most specific one win. He also asked that constraints, specifications and contracts disambiguate by what they say, not only by named subsumption. Examples: a `sort` for any `Ord t` and a faster one for `Radix t`, or a `copy` that becomes a `memcpy` when its buffers are proved disjoint.
 
@@ -16,7 +16,7 @@ The existing sketches disagree on syntax. design.md writes a concept as a metapr
 
 ### Concepts
 
-A concept is a metaprogram that takes types and returns a signature, the same `sig ... end` that interfaces use. Each requirement is a function with a type and, optionally, a contract. A law is a `lemma`, as in the spec functions of [PR #133](https://github.com/deanberris/pia-lang/pull/133), and `include` brings in another concept's requirements:
+A concept is a metaprogram that takes types and returns a signature, the same `sig ... end` that interfaces use. Each requirement is a function with a type and, optionally, a contract. A law is a `lemma`, as in the spec functions of [PR #133](https://github.com/pia-language/pia-lang/pull/133), and `include` brings in another concept's requirements:
 
 ```ocaml
 let meta Eq (t : type) : concept = sig

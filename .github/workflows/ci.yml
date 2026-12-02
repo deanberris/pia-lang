@@ -24,7 +24,7 @@
 # platforms pass on `main`, `publish-latest` also updates the moving `latest`
 # GitHub prerelease (`pia-linux-x86_64.tar.gz`, `pia-macos-arm64.tar.gz`, and
 # `SHA256SUMS.txt`) so sessions and users can fetch them with
-# `gh release download latest -R deanberris/pia-lang --pattern 'pia-linux-x86_64.tar.gz'`
+# `gh release download latest -R pia-language/pia-lang --pattern 'pia-linux-x86_64.tar.gz'`
 # (or `pia-macos-arm64.tar.gz`, or the GitHub Releases URL) without building
 # LLVM, MLIR and Z3.
 name: CI
@@ -701,11 +701,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           REPO: ${{ github.repository }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           # On main, a merged PR's perf-accept lines still hold for its own
           # commit, so main is not red for a regression that was accepted.
           if [ "$EVENT" = push ] && [ -z "$PR_BODY" ]; then
             PR_BODY=$(gh api "repos/$REPO/commits/$GITHUB_SHA/pulls" --jq '.[].body // ""' 2>/dev/null || true)
+            export PR_BODY
+          fi
+          # A merge queue group has no PR description of its own, so it
+          # takes the descriptions of the PRs it squashes, named `(#N)` at
+          # the end of each commit's subject, or an accepted regression
+          # would block the queue.
+          if [ "$EVENT" = merge_group ]; then
+            prs=$(gh api "repos/$REPO/compare/$QUEUE_BASE...$GITHUB_SHA" \
+              --jq '.commits[].commit.message | split("\n")[0]' \
+              | sed -n 's/.*(#\([0-9]*\))$/\1/p')
+            PR_BODY=$(for n in $prs; do gh api "repos/$REPO/pulls/$n" --jq '.body // ""'; done)
             export PR_BODY
           fi
           set --

@@ -12,7 +12,7 @@ The bug is one line, and it is not in the logic of the search. It is in
 the arithmetic.
 
 This page is a literate Pia file,
-[`docs/cases/binary-search.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/binary-search.pia.md).
+[`docs/cases/binary-search.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/binary-search.pia.md).
 The `pia` blocks are the fixed search, which the test suite proves, and the
 other code blocks are the broken versions, each checked to fail exactly as
 shown.

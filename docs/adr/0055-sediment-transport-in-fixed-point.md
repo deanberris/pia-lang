@@ -6,7 +6,7 @@ Status: Accepted
 
 ## Context
 
-[ADR 0016](0016-stream-delineation-flagship-demo.md) makes sediment transport, with a proved conservation law, the second half of the flagship demo. [docs/design.md](../design.md#stress-test-stream-delineation) states the law "within the chosen float tolerance", which ties the stage to floats (M11, [#12](https://github.com/deanberris/pia-lang/issues/12)) and to [ADR 0038](0038-float-kernels-against-real-theories.md)'s rounding bounds. Neither is built.
+[ADR 0016](0016-stream-delineation-flagship-demo.md) makes sediment transport, with a proved conservation law, the second half of the flagship demo. [docs/design.md](../design.md#stress-test-stream-delineation) states the law "within the chosen float tolerance", which ties the stage to floats (M11, [#12](https://github.com/pia-language/pia-lang/issues/12)) and to [ADR 0038](0038-float-kernels-against-real-theories.md)'s rounding bounds. Neither is built.
 
 Dean decided (2026-11-23, on the [survey of the path to the GPU demo](https://claude.ai/artifact/GNhoJ74ocgLnBPzE5kUcFA)) to build sediment transport now, in fixed point, without waiting for floats.
 
@@ -36,7 +36,7 @@ Each cell has a transport **capacity**, how much the water leaving it can carry.
 capacity c = min cap_max (scale (acc.[c]) (drop c))
 ```
 
-`scale` is chosen to keep the proof linear: shifts and additions, or a widening `u64` product whose bound intervals settle without Z3, never a product of two variables inside a quantified goal ([#45](https://github.com/deanberris/pia-lang/issues/45)). The conservation proof does not depend on the formula at all, only on its result being a `u32`, so the formula can be tuned later without touching the proof.
+`scale` is chosen to keep the proof linear: shifts and additions, or a widening `u64` product whose bound intervals settle without Z3, never a product of two variables inside a quantified goal ([#45](https://github.com/pia-language/pia-lang/issues/45)). The conservation proof does not depend on the formula at all, only on its result being a `u32`, so the formula can be tuned later without touching the proof.
 
 A cell receives `inflow`, the loads of the cells that drain into it. Then:
 
@@ -53,7 +53,7 @@ The order is a buffer of cell indices, sorted once per map with `Pia.Core.Algo.S
 
 ### 4. The proof is a sum and a point-update lemma
 
-`sum` is a spec function over a slice, with one lemma proved by induction: writing `v` at index `i` changes the sum by `v - a.[i]`. Every transfer in a step is a pair of such writes, one down and one up by the same amount, so the loop invariant is the conservation equation itself, and each iteration preserves it by two uses of the lemma. Nothing is nonlinear and no quantifier holds a product, which keeps the goals out of [#96](https://github.com/deanberris/pia-lang/issues/96)'s slow cases.
+`sum` is a spec function over a slice, with one lemma proved by induction: writing `v` at index `i` changes the sum by `v - a.[i]`. Every transfer in a step is a pair of such writes, one down and one up by the same amount, so the loop invariant is the conservation equation itself, and each iteration preserves it by two uses of the lemma. Nothing is nonlinear and no quantifier holds a product, which keeps the goals out of [#96](https://github.com/pia-language/pia-lang/issues/96)'s slow cases.
 
 The other theorems of the stage:
 

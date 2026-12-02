@@ -18,24 +18,29 @@ const char *tokenKindName(TokenKind kind) {
   return "?";
 }
 
+void printDiagnostic(std::ostream &os, const Diagnostic &d,
+                     std::string_view severity, std::string_view filename,
+                     std::string_view source) {
+  os << filename << ":" << d.loc.line << ":" << d.loc.column << ": " << severity
+     << ": " << d.message << "\n";
+  size_t start = d.loc.offset;
+  while (start > 0 && start <= source.size() && source[start - 1] != '\n')
+    --start;
+  size_t end = source.find('\n', start);
+  if (end == std::string_view::npos)
+    end = source.size();
+  if (start > source.size())
+    return;
+  os << "  " << source.substr(start, end - start) << "\n  ";
+  for (uint32_t i = 1; i < d.loc.column; ++i)
+    os << ' ';
+  os << "^\n";
+}
+
 void Diagnostics::print(std::ostream &os, std::string_view filename,
                         std::string_view source) const {
-  for (const Diagnostic &d : errors_) {
-    os << filename << ":" << d.loc.line << ":" << d.loc.column
-       << ": error: " << d.message << "\n";
-    size_t start = d.loc.offset;
-    while (start > 0 && start <= source.size() && source[start - 1] != '\n')
-      --start;
-    size_t end = source.find('\n', start);
-    if (end == std::string_view::npos)
-      end = source.size();
-    if (start <= source.size()) {
-      os << "  " << source.substr(start, end - start) << "\n  ";
-      for (uint32_t i = 1; i < d.loc.column; ++i)
-        os << ' ';
-      os << "^\n";
-    }
-  }
+  for (const Diagnostic &d : errors_)
+    printDiagnostic(os, d, "error", filename, source);
 }
 
 namespace {

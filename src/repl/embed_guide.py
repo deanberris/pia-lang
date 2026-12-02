@@ -59,7 +59,7 @@ SKIPPED = {
 }
 
 SITE = "https://pia-lang.dev/"
-REPO = "https://github.com/deanberris/pia-lang/blob/main/"
+REPO = "https://github.com/pia-language/pia-lang/blob/main/"
 DELIM = "PIA_GUIDE"
 
 

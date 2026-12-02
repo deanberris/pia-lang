@@ -1,0 +1,47 @@
+(* What a range type or an `ensures` says of a value reaches LLVM as
+   `range` (#680): on an argument or result whose type is narrower than
+   its storage, such as `int{0..100}` in an `i8`, on a result an
+   `ensures` bounds by constants, and on a load of a range type's
+   element. An argument's range rests on the goals at its calls in the
+   module; a result's or a load's on every goal of its function, so
+   `spin`, whose loop is only accepted as ending, gets none (ADR 0098).
+// RUN: piac --emit=llvm -O0 --no-lint --allow-unproved=spin %s 2>/dev/null | FileCheck %s
+// RUN: piac --emit=core --no-lint --allow-unproved=spin %s 2>/dev/null | FileCheck %s --check-prefix=LIST
+*)
+
+let scale (p : int{0..100}) (x : u32) : u32 ensures result <= x =
+  if x <= 40000000 then x * p / 100 else x
+
+let percent (x : u32) : int{0..100} = if x > 100 then 100 else x
+
+let small (x : i8) : int{-5..5} = if x < -5 then -5 else if x > 5 then 5 else x
+
+let cap (x : u32) : u32 ensures result <= 1000 && 3 <= result =
+  if x > 1000 then 1000 else if x < 3 then 3 else x
+
+let sum (xs : [int{0..100}]) : u32
+  requires len xs <= 1000
+= let s : mutable u32 = 0 in
+  for i in 0 .. len xs invariant s <= 100 * i do s <- s + xs.[i] done;
+  s
+
+let spin (x : u32) : int{0..9} =
+  let i : mutable u32 = x in
+  while i > 9 do i <- i - 1 done;
+  i
+
+(* CHECK-LABEL: define internal i32 @scale(i8 range(i8 0, 101) %0, i32 %1)
+   CHECK-LABEL: define internal range(i8 0, 101) i8 @percent(i32 %0)
+   CHECK-LABEL: define internal range(i8 -5, 6) i8 @small(i8 %0)
+   CHECK-LABEL: define internal range(i32 3, 1001) i32 @cap(i32 %0)
+   CHECK-LABEL: define internal i32 @sum(
+   CHECK: load i8, ptr %{{[0-9]+}}, align 1, !range ![[PCT:[0-9]+]]
+   CHECK-LABEL: define internal i8 @spin(i32 %0)
+   CHECK: ![[PCT]] = !{i8 0, i8 101}
+
+   LIST: pia.resolved_facts = [
+   LIST-SAME: {arg = 0 : i64, class = "proved", function = "scale", goals = [], kept = true, kind = "range", loc = #loc{{[0-9]*}}, name = "p"}
+   LIST-SAME: {class = "proved", function = "percent", goals = ["percent/0"], kept = true, kind = "range", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {class = "proved", function = "sum", goals = [{{.*}}], kept = true, kind = "load_range", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {class = "unproved", function = "spin", goals = [{{.*}}], kept = false, kind = "range", loc = #loc{{[0-9]*}}}
+*)

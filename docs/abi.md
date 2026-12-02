@@ -257,7 +257,7 @@ An importer records, per type, the weakest hash it actually used. A library can 
 
 A tagged pointer keeps extra information in pointer bits that are always zero for valid addresses. Pia allows it under these rules, each checked by the compiler:
 
-1. **Low bits only.** A pointer may carry `k` tag bits only in bits `0 .. k-1`, and only if every pointer of that type is proved to be aligned to at least `2^k`. The proof comes from the pointer's provenance. `Pia.Mem.alloc` guarantees alignment of at least `max 16 (align_of t)` in its `ensures` (ADR 0026, [PR #65](https://github.com/deanberris/pia-lang/pull/65)), so any pointer from `Pia.Mem` has at least 4 free low bits. Static data gets the alignment codegen gives it. A pointer from an `extern` call has only the alignment its contract states.
+1. **Low bits only.** A pointer may carry `k` tag bits only in bits `0 .. k-1`, and only if every pointer of that type is proved to be aligned to at least `2^k`. The proof comes from the pointer's provenance. `Pia.Mem.alloc` guarantees alignment of at least `max 16 (align_of t)` in its `ensures` (ADR 0026, [PR #65](https://github.com/pia-language/pia-lang/pull/65)), so any pointer from `Pia.Mem` has at least 4 free low bits. Static data gets the alignment codegen gives it. A pointer from an `extern` call has only the alignment its contract states.
 2. **Never the high bits.** On Apple Silicon the top bits belong to pointer authentication (arm64e), memory tagging (MTE) and top-byte-ignore, and which of these apply varies by process and OS release. Pia does not tag there.
 3. **More tag bits mean more alignment.** A layout that wants `k > 4` tag bits raises the pointee's alignment to `2^k`. That alignment is part of the pointee's shape, so it changes the shape hash and is visible to every importer.
 4. **The tag encoding belongs to the containing type.** Which bits are used and what each value means is in the descriptor of the type that holds the pointer, so changing it changes that type's layout hash.
@@ -266,7 +266,7 @@ A tagged pointer keeps extra information in pointer bits that are always zero fo
 
 ### Free-list reuse
 
-Free lists are where a layout disagreement does the most damage, so they get explicit rules. `Pia.Mem` ([ADR 0026](https://github.com/deanberris/pia-lang/pull/65)) keeps its free lists as side metadata keyed by size class, so the allocator itself only ever sees sizes and alignments, never layouts.
+Free lists are where a layout disagreement does the most damage, so they get explicit rules. `Pia.Mem` ([ADR 0026](https://github.com/pia-language/pia-lang/pull/65)) keeps its free lists as side metadata keyed by size class, so the allocator itself only ever sees sizes and alignments, never layouts.
 
 - **Both sides of a free use the same size.** Allocation sizes come from `size_of t`, folded at codegen. If `libA` allocates a `t` and `B` frees it, both must agree on `size_of t`, or the block goes back into the wrong size class and a later allocation overlaps a live object. Both bind the same shape or layout witness for `t`, so dyld refuses the program before that can happen.
 - **Typed pools compose.** `pool<t>` slabs are sized by `t`'s layout, and `pool<t>`'s own layout hash includes `t`'s. Code that shares a pool across a boundary binds one witness for both.
@@ -316,23 +316,23 @@ The standard library ([docs/stdlib.md](stdlib.md) and [ADR 0023](adr/0023-minima
 
 ## Implementation plan
 
-Each step is a GitHub issue, tracked from M8 ([#9](https://github.com/deanberris/pia-lang/issues/9)) and the follow-up milestones.
+Each step is a GitHub issue, tracked from M8 ([#9](https://github.com/pia-language/pia-lang/issues/9)) and the follow-up milestones.
 
-1. Canonical interface serialisation and the interface and inline surface hashes ([#40](https://github.com/deanberris/pia-lang/issues/40)).
-2. The certificate format: a small C++ reader and writer, and `pia-cert dump` ([#41](https://github.com/deanberris/pia-lang/issues/41)). Format 1 is implemented in `src/cert`, with a text body that holds the module, provides and requires. Format 2 adds `trusted` lines, so far only for lowerings (`trusted lowering matmul <hash> linalg.matmul,memref.expand_shape`), and `trusted native_decide <lemma> <hash> <axioms>` for a Lean proof that trusts Lean's compiler. Format 3 adds the lemmas proved in Lean, `proved lean sum_nonneg <hash> Proofs.sum_nonneg leanprover/lean4:v4.36.0 propext` ([ADR 0061](adr/0061-lean-proved-facts.md)). piac writes the oldest format that holds what an object lists, so most objects stay format 1; `pia-cert dump` prints every line. The other fields, and the other kinds of trusted item, come later.
-3. Emit `__pia_cert` and `__pia_iface` in objects and merge them into image certificates at link ([#42](https://github.com/deanberris/pia-lang/issues/42)).
-4. Witness symbols: export them from libraries and reference them from importers ([#43](https://github.com/deanberris/pia-lang/issues/43)). Implemented for objects: the hash is over the whole `.piai` text until the inline surface gets its own hash, and the module path is spelled with `$`, as in `pia$w$Image$Pixels$Ops$<hash>`.
-5. The link checker for objects and `.dylib` inputs, including `--trust-report` ([#44](https://github.com/deanberris/pia-lang/issues/44)). `pia-cert check` checks objects, and `pia_library` runs it as a validation action; `.dylib` inputs and the trust report come later.
-6. Pia images without static initializers, the runtime's launch check, and `Pia.Dl.open` ([#46](https://github.com/deanberris/pia-lang/issues/46)).
-7. ABI baselines and refinement proofs ([#49](https://github.com/deanberris/pia-lang/issues/49)).
-8. `pia-cert audit`: recompute, re-prove refinements, replay proof bundles ([#51](https://github.com/deanberris/pia-lang/issues/51)).
-9. The ELF port ([#53](https://github.com/deanberris/pia-lang/issues/53)).
-10. Layout descriptors, shape and layout hashes, `__pia_layout` ([#89](https://github.com/deanberris/pia-lang/issues/89)).
-11. Layout-independent verification and relink without re-proof ([#90](https://github.com/deanberris/pia-lang/issues/90)).
-12. The `@layout(auto)` optimiser and the `c`, `packed` and `frozen` policies ([#91](https://github.com/deanberris/pia-lang/issues/91)).
-13. Verified pointer tagging ([#92](https://github.com/deanberris/pia-lang/issues/92)).
-14. Layout witnesses and the relink failure path ([#93](https://github.com/deanberris/pia-lang/issues/93)).
-15. Free-list reuse across a library boundary ([#94](https://github.com/deanberris/pia-lang/issues/94)).
+1. Canonical interface serialisation and the interface and inline surface hashes ([#40](https://github.com/pia-language/pia-lang/issues/40)).
+2. The certificate format: a small C++ reader and writer, and `pia-cert dump` ([#41](https://github.com/pia-language/pia-lang/issues/41)). Format 1 is implemented in `src/cert`, with a text body that holds the module, provides and requires. Format 2 adds `trusted` lines, so far only for lowerings (`trusted lowering matmul <hash> linalg.matmul,memref.expand_shape`), and `trusted native_decide <lemma> <hash> <axioms>` for a Lean proof that trusts Lean's compiler. Format 3 adds the lemmas proved in Lean, `proved lean sum_nonneg <hash> Proofs.sum_nonneg leanprover/lean4:v4.36.0 propext` ([ADR 0061](adr/0061-lean-proved-facts.md)). piac writes the oldest format that holds what an object lists, so most objects stay format 1; `pia-cert dump` prints every line. The other fields, and the other kinds of trusted item, come later.
+3. Emit `__pia_cert` and `__pia_iface` in objects and merge them into image certificates at link ([#42](https://github.com/pia-language/pia-lang/issues/42)).
+4. Witness symbols: export them from libraries and reference them from importers ([#43](https://github.com/pia-language/pia-lang/issues/43)). Implemented for objects: the hash is over the whole `.piai` text until the inline surface gets its own hash, and the module path is spelled with `$`, as in `pia$w$Image$Pixels$Ops$<hash>`.
+5. The link checker for objects and `.dylib` inputs, including `--trust-report` ([#44](https://github.com/pia-language/pia-lang/issues/44)). `pia-cert check` checks objects, and `pia_library` runs it as a validation action; `.dylib` inputs and the trust report come later.
+6. Pia images without static initializers, the runtime's launch check, and `Pia.Dl.open` ([#46](https://github.com/pia-language/pia-lang/issues/46)).
+7. ABI baselines and refinement proofs ([#49](https://github.com/pia-language/pia-lang/issues/49)).
+8. `pia-cert audit`: recompute, re-prove refinements, replay proof bundles ([#51](https://github.com/pia-language/pia-lang/issues/51)).
+9. The ELF port ([#53](https://github.com/pia-language/pia-lang/issues/53)).
+10. Layout descriptors, shape and layout hashes, `__pia_layout` ([#89](https://github.com/pia-language/pia-lang/issues/89)).
+11. Layout-independent verification and relink without re-proof ([#90](https://github.com/pia-language/pia-lang/issues/90)).
+12. The `@layout(auto)` optimiser and the `c`, `packed` and `frozen` policies ([#91](https://github.com/pia-language/pia-lang/issues/91)).
+13. Verified pointer tagging ([#92](https://github.com/pia-language/pia-lang/issues/92)).
+14. Layout witnesses and the relink failure path ([#93](https://github.com/pia-language/pia-lang/issues/93)).
+15. Free-list reuse across a library boundary ([#94](https://github.com/pia-language/pia-lang/issues/94)).
 
 ## References
 

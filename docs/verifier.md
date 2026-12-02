@@ -1,6 +1,6 @@
 # Verifier v0
 
-Status: implemented in M5 ([#6](https://github.com/deanberris/pia-lang/issues/6)).
+Status: implemented in M5 ([#6](https://github.com/pia-language/pia-lang/issues/6)).
 
 `piac --verify file.pia` lowers a program ([irgen.md](irgen.md)) and tries to prove every goal in it. It prints one line per goal and a summary, and exits with status 1 if any goal fails, or is skipped without `--allow-unproved` accepting it (the same flag as codegen, [codegen.md](codegen.md)):
 
