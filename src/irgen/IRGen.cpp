@@ -5650,6 +5650,11 @@ class Gen {
     op.getThenRegion().push_back(thenBlock.release());
     op.getElseRegion().getBlocks().clear();
     op.getElseRegion().push_back(elseBlock.release());
+    // A branch in a contract, such as a postcondition's `match`, never
+    // runs: codegen erases it with its contract even when it calls a
+    // function it cannot see is pure, such as a concept's `same`.
+    if (contract_)
+      op->setAttr("pia.in_contract", b_.getUnitAttr());
     return op;
   }
 

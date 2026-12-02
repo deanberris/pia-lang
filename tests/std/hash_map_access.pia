@@ -40,6 +40,24 @@ let writes (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Allo
      9)
   else 0
 
+(* A key cannot be written in place, since it hashes to its slot: update
+   with a new key inserts it and takes the old one, and when the
+   allocation fails, every key stays as it was. *)
+let rekeys (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
+  requires Pia.Mem.HashMap.valid m && Pia.Mem.HashMap.stored m.keys m.tags 7 && Pia.Mem.HashMap.stored m.keys m.tags 8 = false
+  ensures (match result with
+           | Ok -> Pia.Mem.HashMap.stored m.keys m.tags 8 && Pia.Mem.HashMap.stored m.keys m.tags 7 = false
+           | Err _ -> Pia.Mem.HashMap.stored m.keys m.tags 7 && Pia.Mem.HashMap.stored m.keys m.tags 8 = false)
+= Pia.Mem.HashMap.update m 7 { key = 8; val = 3 }
+
+(* A set's element changes the same way. *)
+let rekeys_set (s : inout mutable Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
+  requires Pia.Mem.HashMap.valid s && Pia.Mem.HashMap.stored s.keys s.tags 7 && Pia.Mem.HashMap.stored s.keys s.tags 8 = false
+  ensures (match result with
+           | Ok -> Pia.Mem.HashMap.stored s.keys s.tags 8 && Pia.Mem.HashMap.stored s.keys s.tags 7 = false
+           | Err _ -> Pia.Mem.HashMap.stored s.keys s.tags 7)
+= Pia.Mem.HashMap.update s 7 8
+
 (*
 // CHECK: 0 failed, 0 skipped
 *)

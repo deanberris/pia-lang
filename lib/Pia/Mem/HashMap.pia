@@ -212,6 +212,8 @@ interface HashMaps = sig
   let find : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> borrowed(m) mutable Pia.Core.Option.option [v]
   (** Writes e.val as x's value, in place: no entry moves, so every loan from the map is kept, though what a lease knew of the value is forgotten (ADR 0103). The key must be there. *)
   let update : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (e : Pia.Mem.Map.new_val v) -> unit
+  (** Moves x's entry to the key e.key with the value e.val, in one operation: a key cannot be written in place, since it hashes to its slot (ADR 0103). x must be there, and e.key must not be another key the map has. A key the same as x keeps the stored one and writes the value in place. Otherwise e.key is inserted first, so a failed allocation leaves every key as it was, and then x is taken. *)
+  let update : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (e : Pia.Mem.Map.new_entry k v) -> result unit Pia.Mem.Alloc.oom
   (** Every key of xs.[0 .. i] that the table ks0, tags0 stored, the table ks, tags, which stores all that one did, stores too. *)
   let lemma kept_keys : (k : type where Pia.Core.Hash.Hash k) -> (ks0 : [k]) -> (tags0 : [u8]) -> (ks : [k]) -> (tags : [u8]) -> (xs : [k]) -> (i : usize) -> unit
   (** kept_keys, for the keys of entries. *)
@@ -250,6 +252,8 @@ interface HashMaps = sig
   let consume : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> Pia.Core.Option.option k
   (** The stored key the same as x, read-only, or None when the set has none: useful where the same keys are not identical, as in interning. *)
   let find : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> Pia.Core.Option.option k
+  (** Replaces the element x with y, in one operation: an element cannot be written in place, since it hashes to its slot (ADR 0103). x must be there, and y must not be another element the set has. y is inserted first, so a failed allocation leaves every element as it was, and then x is taken. An element the same as x stays as it is. *)
+  let update : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> (y : k) -> result unit Pia.Mem.Alloc.oom
   (** Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
   let absorb : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (xs : [k]) -> (i : usize) -> bool
   (** A set of xs's keys. *)
@@ -1197,6 +1201,27 @@ let update (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : ty
   vs.[p] <- e.val;
   paired_at m.keys m.vals m.tags p x
 
+(* Moves x's entry to the key e.key with the value e.val, in one
+   operation: a key cannot be written in place, since it hashes to its
+   slot (ADR 0103). x must be there, and e.key must not be another key
+   the map has. A key the same as x keeps the stored one and writes the
+   value in place. Otherwise e.key is inserted first, so a failed
+   allocation leaves every key as it was, and then x is taken. *)
+let update (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) (e : Pia.Mem.Map.new_entry k v) : result unit Pia.Mem.Alloc.oom
+  requires valid m && stored m.keys m.tags x
+  requires stored m.keys m.tags e.key = false || same e.key x
+  ensures valid m
+  ensures (match result with
+           | Ok -> stored m.keys m.tags e.key && (same e.key x || stored m.keys m.tags x = false) && m.len = old m.len
+           | Err _ -> forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z)
+  ensures forall (z : k). stored (old m.keys) (old m.tags) z && same x z = false ==> stored m.keys m.tags z
+  ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || same e.key z
+= if same e.key x then (update m x { val = e.val }; Ok ())
+  else
+    (let added = insert m e.key e.val? in
+     let y = take m x in
+     Ok ())
+
 (* Every key of xs.[0 .. i] that the table ks0, tags0 stored, the table
    ks, tags, which stores all that one did, stores too. *)
 let lemma kept_keys (k : type where Pia.Core.Hash.Hash k) (ks0 : [k]) (tags0 : [u8]) (ks : [k]) (tags : [u8]) (xs : [k]) (i : usize) : unit
@@ -1448,6 +1473,26 @@ let find (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : regi
   if p < len s.keys && s.tags.[p] <> 0 then (stored_by s.keys s.tags p; Some s.keys.[p])
   else (stored_none s.keys s.tags x; None)
 
+(* Replaces the element x with y, in one operation: an element cannot
+   be written in place, since it hashes to its slot (ADR 0103). x must
+   be there, and y must not be another element the set has. y is
+   inserted first, so a failed allocation leaves every element as it
+   was, and then x is taken. An element the same as x stays as it is. *)
+let update (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (s : inout mutable flat_hash_set k ka ga r) (x : k) (y : k) : result unit Pia.Mem.Alloc.oom
+  requires valid s && stored s.keys s.tags x
+  requires stored s.keys s.tags y = false || same y x
+  ensures valid s
+  ensures (match result with
+           | Ok -> stored s.keys s.tags y && (same y x || stored s.keys s.tags x = false) && s.len = old s.len
+           | Err _ -> forall (z : k). stored s.keys s.tags z = stored (old s.keys) (old s.tags) z)
+  ensures forall (z : k). stored (old s.keys) (old s.tags) z && same x z = false ==> stored s.keys s.tags z
+  ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || same y z
+= if same y x then Ok ()
+  else
+    (let added = insert s y? in
+     let z = take s x in
+     Ok ())
+
 (* Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when
    an allocation failed. *)
 let absorb (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (s : inout mutable flat_hash_set k ka ga r) (xs : [k]) (i : usize) : bool
@@ -1502,15 +1547,19 @@ let check_map_access (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bum
   let o = (match find m 1 with | Some w -> w.[0] | None -> 0) in
   o / 2
 
-let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : u64
+let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : result u64 Pia.Mem.Alloc.oom
   requires valid m
 = let q = (match consume m 1 with | Some y -> y | None -> 0) in
   let w = (if contains m 2 then take m 2 else 0) in
-  q / 2 + w / 2
+  let changed = (if contains m 3 && contains m 4 = false then update m 3 { key = 4; val = 40 } else Ok ()) in
+  changed?;
+  Ok (q / 2 + w / 2)
 
-let check_set_access (t : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : u32
+let check_set_access (t : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : result u32 Pia.Mem.Alloc.oom
   requires valid t
 = let j = (match find t 6 with | Some y -> y | None -> 0) in
   let l = (match consume t 7 with | Some y -> y | None -> 0) in
   let x = (if contains t 6 then take t 6 else 0) in
-  j / 4 + l / 4 + x / 4
+  let changed = (if contains t 5 && contains t 9 = false then update t 5 9 else Ok ()) in
+  changed?;
+  Ok (j / 4 + l / 4 + x / 4)

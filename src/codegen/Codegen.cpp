@@ -2917,10 +2917,13 @@ void eraseContracts(mlir::ModuleOp module) {
   // A quantifier, `forall` or `exists`, never runs, so nothing in it can
   // write: a call of a concept's function, such as `same x z` under a
   // postcondition's `forall`, goes with it.
+  // A branch IRGen made for a contract, such as a postcondition's
+  // `match`, never runs either.
   auto contractOp = [](mlir::Operation *op) {
-    return op->getDialect() &&
-           op->getDialect()->getNamespace() ==
-               contract::ContractDialect::getDialectNamespace();
+    return op->hasAttr("pia.in_contract") ||
+           (op->getDialect() &&
+            op->getDialect()->getNamespace() ==
+                contract::ContractDialect::getDialectNamespace());
   };
   auto writes = [&](mlir::Operation *op) {
     if (contractOp(op))
