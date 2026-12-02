@@ -6469,7 +6469,7 @@ struct Job {
 struct JobStats {
   bool solved = false, cached = false, sliced = false, unsliced = false;
   bool intBlasted = false;
-  bool presburger = false;  // FPL proved it (ADR 0020)
+  bool presburger = false; // FPL proved it (ADR 0020)
   unsigned long long cost = 0;
 };
 
@@ -7286,9 +7286,9 @@ void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
   auto encode = [&](const PendingJob &p) {
     Job &job = jobs[p.job];
     std::vector<Goal> unused;
-    job.query = buildQuery(module, p.fn, p.width, static_cast<int>(p.goal),
-                           unused, /*allAxioms=*/false, /*vacuity=*/false,
-                           options.presburger);
+    job.query =
+        buildQuery(module, p.fn, p.width, static_cast<int>(p.goal), unused,
+                   /*allAxioms=*/false, /*vacuity=*/false, options.presburger);
     job.script = scriptOf(job.query.smtlib);
     if (!job.query.theories)
       return;
@@ -8242,8 +8242,10 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   for (size_t i = 0; i < outcomes.size(); ++i) {
     auto [it, fresh] = proved.try_emplace(opOf[i], OpState{});
     if (fresh) order.push_back(opOf[i]);
-    if (outcomes[i].status != Status::Proved) it->second.all = false;
-    if (outcomes[i].method == "smt") it->second.engine = Smt;
+    if (outcomes[i].status != Status::Proved)
+      it->second.all = false;
+    if (outcomes[i].method == "smt")
+      it->second.engine = Smt;
     if (outcomes[i].method == "presburger")
       it->second.engine = std::max(it->second.engine, Presburger);
   }

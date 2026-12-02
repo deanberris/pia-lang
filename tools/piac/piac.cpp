@@ -670,8 +670,8 @@ void printStats(const pia::verify::Stats &st) {
             << " contract_smt=" << st.contractSmt
             << " contract_cost=" << st.contractCost
             << " generic=" << st.genericGoals << " instances=" << st.instances
-            << " intblast=" << st.intBlasted
-            << " presburger=" << st.presburger << "\n";
+            << " intblast=" << st.intBlasted << " presburger=" << st.presburger
+            << "\n";
   // Theories (ADR 0036): each axiom's triggers. Their own prefix keeps the
   // line above the only `verify-stats:` line.
   // --check-vacuity's extra queries, on a line of their own.
@@ -1586,7 +1586,7 @@ int main(int argc, char **argv) {
   std::string proofCache;
   int slice = 0;  // 0 automatic, 1 --slice, -1 --no-slice
   bool intBlast = true; // --no-int-blast turns it off (ADR 0066)
-  bool presburger = true; // --no-presburger turns it off (ADR 0020)
+  bool presburger = true;       // --no-presburger turns it off (ADR 0020)
   bool presburgerCheck = false; // --presburger-check: Z3 checks FPL's proofs
   bool verifyStats = false;
   bool checkVacuity = false;

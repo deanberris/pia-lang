@@ -38,15 +38,15 @@ struct Limits {
 
 struct Result {
   enum class Kind {
-    Proved,   // the query is unsatisfiable: the goal holds
-    Open,     // FPL found an integer point; Z3 decides (and explains) it
-    Outside,  // the goal is outside the fragment, or a limit was hit
+    Proved,  // the query is unsatisfiable: the goal holds
+    Open,    // FPL found an integer point; Z3 decides (and explains) it
+    Outside, // the goal is outside the fragment, or a limit was hit
   };
   Kind kind = Kind::Outside;
-  unsigned variables = 0;  // in the cone, for --verify-stats and tests
-  unsigned disjuncts = 0;  // integer emptiness checks
-  unsigned checks = 0;     // rational emptiness checks
-  std::string why;         // for Outside: what stopped it
+  unsigned variables = 0; // in the cone, for --verify-stats and tests
+  unsigned disjuncts = 0; // integer emptiness checks
+  unsigned checks = 0;    // rational emptiness checks
+  std::string why;        // for Outside: what stopped it
 };
 
 // Decides whether the assertions of `block`, the body of an smt.solver op
@@ -74,7 +74,6 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block,
                                        const Limits &limits = {});
 Result solve(const Problem &problem);
 
+} // namespace pia::verify::presburger
 
-}  // namespace pia::verify::presburger
-
-#endif  // PIA_VERIFY_PRESBURGER_H
+#endif // PIA_VERIFY_PRESBURGER_H

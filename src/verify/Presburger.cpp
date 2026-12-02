@@ -16,14 +16,14 @@
 #include <set>
 #include <vector>
 
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/Support/raw_ostream.h"
-#include "llvm/ADT/DynamicAPInt.h"
 #include "mlir/Analysis/Presburger/IntegerRelation.h"
 #include "mlir/Analysis/Presburger/PresburgerSpace.h"
 #include "mlir/Analysis/Presburger/Simplex.h"
 #include "mlir/Dialect/SMT/IR/SMTOps.h"
 #include "mlir/Dialect/SMT/IR/SMTTypes.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DynamicAPInt.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace pia::verify::presburger {
 namespace detail {
@@ -53,7 +53,8 @@ struct Lin {
     for (const auto &[v, a] : o.coef) {
       DynamicAPInt &x = coef[v];
       x += k * a;
-      if (x == 0) coef.erase(v);
+      if (x == 0)
+        coef.erase(v);
     }
     c += k * o.c;
     return *this;
@@ -93,7 +94,8 @@ Dnf atom(Atom a) {
 
 DynamicAPInt pow2(unsigned w) {
   DynamicAPInt r(1);
-  for (unsigned i = 0; i < w; ++i) r *= DynamicAPInt(2);
+  for (unsigned i = 0; i < w; ++i)
+    r *= DynamicAPInt(2);
   return r;
 }
 
@@ -125,7 +127,8 @@ public:
   Dnf formula(Value v, bool pos) {
     v = canon(v);
     auto key = std::make_pair(v.getAsOpaquePointer(), pos);
-    if (auto it = formulas_.find(key); it != formulas_.end()) return it->second;
+    if (auto it = formulas_.find(key); it != formulas_.end())
+      return it->second;
     // A term nested deeper than this is read as `true` (or, below, a free
     // variable): weaker, and the walk stays within a small stack, as in
     // tests/irgen/long_chains.pia.
@@ -133,7 +136,8 @@ public:
     Dnf d = depth_ > kMaxDepth ? truth() : formulaUncached(v, pos);
     // Replacing a subformula of the negation normal form by `true` only
     // weakens the query, so a formula too large to expand is dropped.
-    if (d.size() > limits_.disjuncts) d = truth();
+    if (d.size() > limits_.disjuncts)
+      d = truth();
     formulas_[key] = d;
     return d;
   }
@@ -141,7 +145,8 @@ public:
   // The integer that a bit-vector or Int term stands for.
   Lin term(Value v) {
     v = canon(v);
-    if (auto it = terms_.find(v); it != terms_.end()) return it->second;
+    if (auto it = terms_.find(v); it != terms_.end())
+      return it->second;
     Deeper guard(depth_);
     Lin l = depth_ > kMaxDepth ? opaque(v) : termUncached(v);
     terms_[v] = l;
@@ -154,8 +159,14 @@ public:
       const Range &x = vars[v].range;
       const std::optional<DynamicAPInt> &lo = a > 0 ? x.lo : x.hi;
       const std::optional<DynamicAPInt> &hi = a > 0 ? x.hi : x.lo;
-      if (r.lo && lo) *r.lo += a * *lo; else r.lo.reset();
-      if (r.hi && hi) *r.hi += a * *hi; else r.hi.reset();
+      if (r.lo && lo)
+        *r.lo += a * *lo;
+      else
+        r.lo.reset();
+      if (r.hi && hi)
+        *r.hi += a * *hi;
+      else
+        r.hi.reset();
     }
     return r;
   }
@@ -175,7 +186,8 @@ public:
       if (!isSigned(c.getPred()) || !leaf(c.getLhs()) || !leaf(c.getRhs()))
         return;
       Dnf d = compare(c.getPred(), term(c.getLhs()), term(c.getRhs()), true);
-      if (d.size() == 1) bounds_.insert(bounds_.end(), d[0].begin(), d[0].end());
+      if (d.size() == 1)
+        bounds_.insert(bounds_.end(), d[0].begin(), d[0].end());
       return;
     }
     if (auto e = v.getDefiningOp<smt::EqOp>()) {
@@ -183,7 +195,8 @@ public:
           !mlir::isa<smt::BitVectorType>(e.getInputs()[0].getType()) ||
           !leaf(e.getInputs()[0]) || !leaf(e.getInputs()[1]))
         return;
-      bounds_.push_back({minus(term(e.getInputs()[0]), term(e.getInputs()[1])), true});
+      bounds_.push_back(
+          {minus(term(e.getInputs()[0]), term(e.getInputs()[1])), true});
     }
   }
 
@@ -193,25 +206,30 @@ public:
       bool changed = false;
       for (const Atom &a : bounds_)
         for (int sign : {1, -1}) {
-          if (sign < 0 && !a.eq) break;
-          Lin e = a.e.scaled(DynamicAPInt(sign));  // e >= 0
+          if (sign < 0 && !a.eq)
+            break;
+          Lin e = a.e.scaled(DynamicAPInt(sign)); // e >= 0
           for (const auto &[x, k] : e.coef) {
             // k x >= -(rest), with rest = e - k x.
             Lin rest = e;
             rest.coef.erase(x);
             Range rr = rangeOf(rest);
-            if (!rr.hi) continue;
+            if (!rr.hi)
+              continue;
             Range &rg = vars[x].range;
             if (k > 0) {
               DynamicAPInt lo = llvm::ceilDiv(-*rr.hi, k);
-              if (!rg.lo || *rg.lo < lo) rg.lo = lo, changed = true;
+              if (!rg.lo || *rg.lo < lo)
+                rg.lo = lo, changed = true;
             } else {
               DynamicAPInt hi = llvm::floorDiv(*rr.hi, -k);
-              if (!rg.hi || *rg.hi > hi) rg.hi = hi, changed = true;
+              if (!rg.hi || *rg.hi > hi)
+                rg.hi = hi, changed = true;
             }
           }
         }
-      if (!changed) break;
+      if (!changed)
+        break;
     }
   }
 
@@ -219,18 +237,19 @@ public:
   // term again in each assertion that uses it, such as `select a i`, and
   // they must be one variable for the facts about them to meet.
   Value canon(Value v) {
-    if (auto it = canon_.find(v); it != canon_.end()) return it->second;
+    if (auto it = canon_.find(v); it != canon_.end())
+      return it->second;
     Deeper guard(depth_);
     Operation *op = v.getDefiningOp();
     Value rep = v;
     if (op && op->getNumRegions() == 0 && !mlir::isa<smt::DeclareFunOp>(op) &&
         depth_ <= kMaxDepth) {
-      std::vector<const void *> key{op->getName().getAsOpaquePointer(),
-                                    op->getAttrDictionary().getAsOpaquePointer(),
-                                    v.getType().getAsOpaquePointer(),
-                                    reinterpret_cast<const void *>(
-                                        uintptr_t(mlir::cast<mlir::OpResult>(v)
-                                                      .getResultNumber()))};
+      std::vector<const void *> key{
+          op->getName().getAsOpaquePointer(),
+          op->getAttrDictionary().getAsOpaquePointer(),
+          v.getType().getAsOpaquePointer(),
+          reinterpret_cast<const void *>(
+              uintptr_t(mlir::cast<mlir::OpResult>(v).getResultNumber()))};
       for (Value x : op->getOperands())
         key.push_back(canon(x).getAsOpaquePointer());
       rep = shapes_.try_emplace(std::move(key), v).first->second;
@@ -255,7 +274,8 @@ private:
       DynamicAPInt half = pow2(bv.getWidth() - 1);
       return {-half, half - 1};
     }
-    if (mlir::isa<smt::BoolType>(t)) return {DynamicAPInt(0), DynamicAPInt(1)};
+    if (mlir::isa<smt::BoolType>(t))
+      return {DynamicAPInt(0), DynamicAPInt(1)};
     return {};
   }
 
@@ -264,7 +284,8 @@ private:
   Lin opaque(Value v) {
     v = canon(v);
     auto it = opaque_.find(v);
-    if (it != opaque_.end()) return Lin::var(it->second);
+    if (it != opaque_.end())
+      return Lin::var(it->second);
     unsigned x = fresh(rangeOfType(v.getType()));
     opaque_[v] = x;
     return Lin::var(x);
@@ -275,15 +296,19 @@ private:
   Lin wrap(Lin e, unsigned w) {
     DynamicAPInt half = pow2(w - 1), mod = pow2(w);
     Range r = rangeOf(e);
-    if (r.lo && r.hi && *r.lo >= -half && *r.hi <= half - 1) return e;
+    if (r.lo && r.hi && *r.lo >= -half && *r.hi <= half - 1)
+      return e;
     unsigned t = fresh({-half, half - 1});
     Range kr;
-    // k = (e - t) / 2^w, so floor((lo - max) / 2^w) <= k <= ceil((hi - min) / 2^w).
-    if (r.lo) kr.lo = floorDiv(*r.lo - (half - 1), mod);
-    if (r.hi) kr.hi = ceilDiv(*r.hi + half, mod);
+    // k = (e - t) / 2^w, so floor((lo - max) / 2^w) <= k <= ceil((hi - min) /
+    // 2^w).
+    if (r.lo)
+      kr.lo = floorDiv(*r.lo - (half - 1), mod);
+    if (r.hi)
+      kr.hi = ceilDiv(*r.hi + half, mod);
     unsigned k = fresh(kr);
     Lin def = minus(Lin::var(t), e);
-    def.add(Lin::var(k), mod);  // t - e + 2^w k = 0
+    def.add(Lin::var(k), mod); // t - e + 2^w k = 0
     defs.push_back(atom({def, true}));
     return Lin::var(t);
   }
@@ -300,19 +325,22 @@ private:
   Lin divide(const Lin &a, const DynamicAPInt &d, bool rem) {
     Range ar = rangeOf(a);
     Range qr, rr{DynamicAPInt(0), d - 1};
-    if (ar.lo) qr.lo = floorDiv(*ar.lo, d);
-    if (ar.hi) qr.hi = floorDiv(*ar.hi, d);
+    if (ar.lo)
+      qr.lo = floorDiv(*ar.lo, d);
+    if (ar.hi)
+      qr.hi = floorDiv(*ar.hi, d);
     unsigned q = fresh(qr), r = fresh(rr);
     Lin def = a;
     def.add(Lin::var(q), -d);
-    def.add(Lin::var(r), DynamicAPInt(-1));  // a - d q - r = 0
+    def.add(Lin::var(r), DynamicAPInt(-1)); // a - d q - r = 0
     defs.push_back(atom({def, true}));
     return Lin::var(rem ? r : q);
   }
 
   Lin termUncached(Value v) {
     Operation *op = v.getDefiningOp();
-    if (!op) return opaque(v);
+    if (!op)
+      return opaque(v);
     if (auto c = mlir::dyn_cast<smt::BVConstantOp>(op))
       return Lin::constant(DynamicAPInt(c.getValue().getValue()));
     if (auto c = mlir::dyn_cast<smt::IntConstantOp>(op))
@@ -321,7 +349,8 @@ private:
       if (!mlir::isa<smt::BitVectorType, smt::IntType>(d.getType()))
         return opaque(v);
       auto it = declared_.find(v);
-      if (it != declared_.end()) return Lin::var(it->second);
+      if (it != declared_.end())
+        return Lin::var(it->second);
       unsigned x = fresh(rangeOfType(d.getType()));
       declared_[v] = x;
       return Lin::var(x);
@@ -338,14 +367,16 @@ private:
       return wrap(term(n.getInput()).scaled(DynamicAPInt(-1)), bvWidth());
     if (auto m = mlir::dyn_cast<smt::BVMulOp>(op)) {
       Lin l = term(m.getLhs()), r = term(m.getRhs());
-      if (l.isConstant()) return wrap(r.scaled(l.c), bvWidth());
-      if (r.isConstant()) return wrap(l.scaled(r.c), bvWidth());
+      if (l.isConstant())
+        return wrap(r.scaled(l.c), bvWidth());
+      if (r.isConstant())
+        return wrap(l.scaled(r.c), bvWidth());
       return opaque(v);
     }
     // Division and remainder of a non-negative value by a positive
     // constant: signed and unsigned agree there, and both are floor's.
-    if (mlir::isa<smt::BVSDivOp, smt::BVUDivOp, smt::BVSRemOp,
-                  smt::BVURemOp>(op)) {
+    if (mlir::isa<smt::BVSDivOp, smt::BVUDivOp, smt::BVSRemOp, smt::BVURemOp>(
+            op)) {
       Lin a = term(op->getOperand(0)), d = term(op->getOperand(1));
       Range ar = rangeOf(a);
       if (d.isConstant() && d.c > 0 && ar.lo && *ar.lo >= 0)
@@ -354,7 +385,8 @@ private:
     }
     if (auto a = mlir::dyn_cast<smt::IntAddOp>(op)) {
       Lin e;
-      for (Value x : a.getInputs()) e.add(term(x), DynamicAPInt(1));
+      for (Value x : a.getInputs())
+        e.add(term(x), DynamicAPInt(1));
       return e;
     }
     if (auto s = mlir::dyn_cast<smt::IntSubOp>(op))
@@ -378,11 +410,14 @@ private:
     if (mlir::isa<smt::IntDivOp, smt::IntModOp>(op)) {
       Lin a = term(op->getOperand(0)), d = term(op->getOperand(1));
       // SMT-LIB's div and mod are Euclidean: for d > 0, floor's, at any a.
-      if (!d.isConstant() || d.c <= 0) return opaque(v);
+      if (!d.isConstant() || d.c <= 0)
+        return opaque(v);
       Range ar = rangeOf(a);
       Range qr, rr{DynamicAPInt(0), d.c - 1};
-      if (ar.lo) qr.lo = floorDiv(*ar.lo, d.c);
-      if (ar.hi) qr.hi = floorDiv(*ar.hi, d.c);
+      if (ar.lo)
+        qr.lo = floorDiv(*ar.lo, d.c);
+      if (ar.hi)
+        qr.hi = floorDiv(*ar.hi, d.c);
       unsigned q = fresh(qr), r = fresh(rr);
       Lin def = a;
       def.add(Lin::var(q), -d.c);
@@ -399,7 +434,8 @@ private:
       Dnf no = conjoin(formula(ite.getCond(), false),
                        atom({minus(Lin::var(t), b), true}));
       yes.insert(yes.end(), no.begin(), no.end());
-      if (yes.size() <= limits_.disjuncts) defs.push_back(std::move(yes));
+      if (yes.size() <= limits_.disjuncts)
+        defs.push_back(std::move(yes));
       // Otherwise t is only known to lie in its sort's range: weaker, sound.
       return Lin::var(t);
     }
@@ -420,17 +456,21 @@ public:
 
 private:
   Dnf conjoinCapped(const Dnf &a, const Dnf &b) {
-    if (a.size() * b.size() > limits_.disjuncts) return truth();
+    if (a.size() * b.size() > limits_.disjuncts)
+      return truth();
     return conjoin(a, b);
   }
 
   // `l < r`, `l <= r` and so on, as atoms.
   static Dnf less(const Lin &l, const Lin &r, bool strict) {
     Lin d = minus(r, l);
-    if (strict) d.c -= 1;
+    if (strict)
+      d.c -= 1;
     return atom({d, false});
   }
-  static Dnf equal(const Lin &l, const Lin &r) { return atom({minus(l, r), true}); }
+  static Dnf equal(const Lin &l, const Lin &r) {
+    return atom({minus(l, r), true});
+  }
   static Dnf unequal(const Lin &l, const Lin &r) {
     Dnf d = less(l, r, true), g = less(r, l, true);
     d.insert(d.end(), g.begin(), g.end());
@@ -451,10 +491,12 @@ private:
 
   Dnf formulaUncached(Value v, bool pos) {
     Operation *op = v.getDefiningOp();
-    if (!op) return unknown(v, pos);
+    if (!op)
+      return unknown(v, pos);
     if (auto c = mlir::dyn_cast<smt::BoolConstantOp>(op))
       return c.getValue() == pos ? truth() : Dnf{};
-    if (auto n = mlir::dyn_cast<smt::NotOp>(op)) return formula(n.getInput(), !pos);
+    if (auto n = mlir::dyn_cast<smt::NotOp>(op))
+      return formula(n.getInput(), !pos);
     bool isAnd = mlir::isa<smt::AndOp>(op), isOr = mlir::isa<smt::OrOp>(op);
     if (isAnd || isOr) {
       // A conjunction when `and` is asserted or `or` denied.
@@ -462,7 +504,8 @@ private:
         Dnf acc = truth();
         for (Value x : op->getOperands()) {
           acc = conjoinCapped(acc, formula(x, pos));
-          if (acc.empty()) break;
+          if (acc.empty())
+            break;
         }
         return acc;
       }
@@ -479,10 +522,12 @@ private:
         a.insert(a.end(), b.begin(), b.end());
         return a;
       }
-      return conjoinCapped(formula(i.getLhs(), true), formula(i.getRhs(), false));
+      return conjoinCapped(formula(i.getLhs(), true),
+                           formula(i.getRhs(), false));
     }
     if (auto ite = mlir::dyn_cast<smt::IteOp>(op)) {
-      if (!mlir::isa<smt::BoolType>(v.getType())) return unknown(v, pos);
+      if (!mlir::isa<smt::BoolType>(v.getType()))
+        return unknown(v, pos);
       Dnf a = conjoinCapped(formula(ite.getCond(), true),
                             formula(ite.getThenValue(), pos));
       Dnf b = conjoinCapped(formula(ite.getCond(), false),
@@ -498,7 +543,8 @@ private:
       return x;
     };
     if (auto x = mlir::dyn_cast<smt::XOrOp>(op)) {
-      if (x.getInputs().size() != 2) return unknown(v, pos);
+      if (x.getInputs().size() != 2)
+        return unknown(v, pos);
       return iff(x.getInputs()[0], x.getInputs()[1], !pos);
     }
     if (mlir::isa<smt::EqOp, smt::DistinctOp>(op)) {
@@ -506,12 +552,15 @@ private:
       auto in = op->getOperands();
       mlir::Type t = in[0].getType();
       if (mlir::isa<smt::BoolType>(t)) {
-        if (in.size() != 2) return unknown(v, pos);
+        if (in.size() != 2)
+          return unknown(v, pos);
         return iff(in[0], in[1], eq == pos);
       }
-      if (!numeric(t)) return unknown(v, pos);
+      if (!numeric(t))
+        return unknown(v, pos);
       std::vector<Lin> ls;
-      for (Value x : in) ls.push_back(term(x));
+      for (Value x : in)
+        ls.push_back(term(x));
       if (eq) {
         if (pos) {
           Dnf acc = truth();
@@ -545,17 +594,22 @@ private:
       if (!isSigned(p)) {
         // Unsigned order is signed order where both sides are non-negative.
         Range lr = rangeOf(l), rr = rangeOf(r);
-        if (!lr.lo || *lr.lo < 0 || !rr.lo || *rr.lo < 0) return unknown(v, pos);
+        if (!lr.lo || *lr.lo < 0 || !rr.lo || *rr.lo < 0)
+          return unknown(v, pos);
       }
       return compare(p, l, r, pos);
     }
     if (auto c = mlir::dyn_cast<smt::IntCmpOp>(op)) {
       Lin l = term(c.getLhs()), r = term(c.getRhs());
       switch (c.getPred()) {
-      case smt::IntPredicate::lt: return pos ? less(l, r, true) : less(r, l, false);
-      case smt::IntPredicate::le: return pos ? less(l, r, false) : less(r, l, true);
-      case smt::IntPredicate::gt: return pos ? less(r, l, true) : less(l, r, false);
-      case smt::IntPredicate::ge: return pos ? less(r, l, false) : less(l, r, true);
+      case smt::IntPredicate::lt:
+        return pos ? less(l, r, true) : less(r, l, false);
+      case smt::IntPredicate::le:
+        return pos ? less(l, r, false) : less(r, l, true);
+      case smt::IntPredicate::gt:
+        return pos ? less(r, l, true) : less(l, r, false);
+      case smt::IntPredicate::ge:
+        return pos ? less(r, l, false) : less(l, r, true);
       }
     }
     return unknown(v, pos);
@@ -566,10 +620,13 @@ private:
     using P = smt::BVCmpPredicate;
     bool lt = p == P::slt || p == P::ult, le = p == P::sle || p == P::ule;
     bool gt = p == P::sgt || p == P::ugt;
-    if (lt) return pos ? less(l, r, true) : less(r, l, false);
-    if (le) return pos ? less(l, r, false) : less(r, l, true);
-    if (gt) return pos ? less(r, l, true) : less(l, r, false);
-    return pos ? less(r, l, false) : less(l, r, true);  // ge
+    if (lt)
+      return pos ? less(l, r, true) : less(r, l, false);
+    if (le)
+      return pos ? less(l, r, false) : less(r, l, true);
+    if (gt)
+      return pos ? less(r, l, true) : less(l, r, false);
+    return pos ? less(r, l, false) : less(l, r, true); // ge
   }
 
   static constexpr unsigned kMaxDepth = 96;
@@ -584,11 +641,11 @@ private:
 };
 
 // The polyhedron's row for `e` over the cone's variables, renumbered.
-llvm::SmallVector<DynamicAPInt, 8> row(const Lin &e,
-                                       const llvm::DenseMap<unsigned, unsigned> &at,
-                                       unsigned n) {
+llvm::SmallVector<DynamicAPInt, 8>
+row(const Lin &e, const llvm::DenseMap<unsigned, unsigned> &at, unsigned n) {
   llvm::SmallVector<DynamicAPInt, 8> r(n + 1, DynamicAPInt(0));
-  for (const auto &[v, a] : e.coef) r[at.lookup(v)] = a;
+  for (const auto &[v, a] : e.coef)
+    r[at.lookup(v)] = a;
   r[n] = e.c;
   return r;
 }
@@ -605,17 +662,18 @@ void addAtom(fpl::IntegerPolyhedron &p, const Atom &a,
 void varsOf(const Dnf &d, std::set<unsigned> &out) {
   for (const Conj &c : d)
     for (const Atom &a : c)
-      for (const auto &[v, k] : a.e.coef) out.insert(v);
+      for (const auto &[v, k] : a.e.coef)
+        out.insert(v);
 }
 
-}  // namespace detail
+} // namespace detail
 using namespace detail;
 
 // A goal's query, translated: the atoms that always hold (ranges and
 // unit facts) and the facts with a choice of disjuncts.
 struct Problem {
   unsigned n = 0;
-  llvm::DenseMap<unsigned, unsigned> at;  // a variable's column
+  llvm::DenseMap<unsigned, unsigned> at; // a variable's column
   std::vector<Atom> base;
   std::vector<Dnf> branch;
   Limits limits;
@@ -627,7 +685,8 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
   Translator tr(limits);
   std::vector<smt::AssertOp> asserts;
   for (Operation &op : block)
-    if (auto a = mlir::dyn_cast<smt::AssertOp>(op)) asserts.push_back(a);
+    if (auto a = mlir::dyn_cast<smt::AssertOp>(op))
+      asserts.push_back(a);
   // Ranges first, from the top-level facts between symbols, so a sum that
   // cannot wrap gets no wrap-around variable.
   for (smt::AssertOp a : asserts) {
@@ -644,7 +703,8 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
   std::vector<Dnf> facts;
   size_t goalAt = asserts.size();
   for (size_t i = 0; i < asserts.size(); ++i) {
-    if (asserts[i] == goal) goalAt = facts.size();
+    if (asserts[i] == goal)
+      goalAt = facts.size();
     facts.push_back(tr.formula(asserts[i].getInput(), true));
   }
   if (goalAt == asserts.size()) {
@@ -652,14 +712,15 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
     return nullptr;
   }
   if (facts[goalAt].empty()) {
-    res.kind = Result::Kind::Proved;  // the negation is false outright
+    res.kind = Result::Kind::Proved; // the negation is false outright
     return nullptr;
   }
   facts.insert(facts.end(), tr.defs.begin(), tr.defs.end());
   // The cone of influence: the facts that share a variable with the goal,
   // directly or through other facts.
   std::vector<std::set<unsigned>> varsOfFact(facts.size());
-  for (size_t i = 0; i < facts.size(); ++i) varsOf(facts[i], varsOfFact[i]);
+  for (size_t i = 0; i < facts.size(); ++i)
+    varsOf(facts[i], varsOfFact[i]);
   std::set<unsigned> cone = varsOfFact[goalAt];
   // A breadth-first walk, so each fact's distance from the goal orders
   // the search below: the facts near the goal are branched on first.
@@ -670,7 +731,8 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
     grew = 0;
     std::set<unsigned> next = cone;
     for (size_t i = 0; i < facts.size(); ++i) {
-      if (dist[i] != kOut) continue;
+      if (dist[i] != kOut)
+        continue;
       // A fact that is false outright is in every cone.
       bool touches = facts[i].empty();
       for (unsigned v : varsOfFact[i])
@@ -678,7 +740,8 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
           touches = true;
           break;
         }
-      if (!touches) continue;
+      if (!touches)
+        continue;
       dist[i] = d + 1;
       grew = 1;
       next.insert(varsOfFact[i].begin(), varsOfFact[i].end());
@@ -696,17 +759,19 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
   }
   llvm::DenseMap<unsigned, unsigned> at;
   unsigned n = 0;
-  for (unsigned v : cone) at[v] = n++;
+  for (unsigned v : cone)
+    at[v] = n++;
   std::vector<const Dnf *> chosen;
   std::map<const Dnf *, unsigned> distOf;
   for (size_t i = 0; i < facts.size(); ++i)
     if (dist[i] != kOut) {
       distOf[&facts[i]] = dist[i];
-      if (facts[i].empty()) {  // a hypothesis that is false
+      if (facts[i].empty()) { // a hypothesis that is false
         res.kind = Result::Kind::Proved;
         return nullptr;
       }
-      if (facts[i].size() == 1 && facts[i][0].empty()) continue;  // true
+      if (facts[i].size() == 1 && facts[i][0].empty())
+        continue; // true
       chosen.push_back(&facts[i]);
     }
   // Units first; then the facts nearest the goal, which a contradiction
@@ -714,8 +779,10 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
   std::stable_sort(chosen.begin(), chosen.end(),
                    [&](const Dnf *a, const Dnf *b) {
                      bool ua = a->size() == 1, ub = b->size() == 1;
-                     if (ua != ub) return ua;
-                     if (distOf[a] != distOf[b]) return distOf[a] < distOf[b];
+                     if (ua != ub)
+                       return ua;
+                     if (distOf[a] != distOf[b])
+                       return distOf[a] < distOf[b];
                      return a->size() < b->size();
                    });
   auto prob = std::make_shared<Problem>();
@@ -726,8 +793,10 @@ std::shared_ptr<const Problem> prepare(mlir::Block &block, smt::AssertOp goal,
   for (unsigned v : cone) {
     const Range &r = tr.vars[v].range;
     Lin x = Lin::var(v);
-    if (r.lo) prob->base.push_back({minus(x, Lin::constant(*r.lo)), false});
-    if (r.hi) prob->base.push_back({minus(Lin::constant(*r.hi), x), false});
+    if (r.lo)
+      prob->base.push_back({minus(x, Lin::constant(*r.lo)), false});
+    if (r.hi)
+      prob->base.push_back({minus(Lin::constant(*r.hi), x), false});
   }
   for (const Dnf *d : chosen) {
     if (d->size() == 1)
@@ -757,7 +826,8 @@ Result solve(const Problem &prob) {
       simplex.addInequality(r);
     path.push_back(a);
   };
-  for (const Atom &a : prob.base) add(a);
+  for (const Atom &a : prob.base)
+    add(a);
   unsigned checks = 1;
   if (simplex.isEmpty()) {
     res.kind = Result::Kind::Proved;
@@ -768,7 +838,8 @@ Result solve(const Problem &prob) {
   // integer point. Integer emptiness (generalised basis reduction) can be
   // slow on wide ranges, so it is only asked of small polyhedra.
   auto integerEmpty = [&]() {
-    if (n > limits.integerVariables) return false;
+    if (n > limits.integerVariables)
+      return false;
     for (const Atom &a : path) {
       if (a.e.c > limits.integerMagnitude || a.e.c < -limits.integerMagnitude)
         return false;
@@ -777,35 +848,43 @@ Result solve(const Problem &prob) {
           return false;
     }
     fpl::IntegerPolyhedron p(fpl::PresburgerSpace::getSetSpace(n));
-    for (const Atom &a : path) addAtom(p, a, at, n);
+    for (const Atom &a : path)
+      addAtom(p, a, at, n);
     ++res.disjuncts;
     return p.isIntegerEmpty();
   };
   const std::vector<Dnf> &branch = prob.branch;
   std::function<Leaf(size_t)> search = [&](size_t i) -> Leaf {
-    if (i == branch.size()) return integerEmpty() ? Leaf::Empty : Leaf::Open;
+    if (i == branch.size())
+      return integerEmpty() ? Leaf::Empty : Leaf::Open;
     // A fact one of whose single-atom disjuncts the path already implies
     // holds wherever the path does: no branch on it.
     for (const Conj &c : branch[i]) {
-      if (c.size() != 1 || c[0].eq) continue;
-      if (++checks > limits.checks) return Leaf::Limit;
+      if (c.size() != 1 || c[0].eq)
+        continue;
+      if (++checks > limits.checks)
+        return Leaf::Limit;
       unsigned snap = simplex.getSnapshot();
       Lin neg = c[0].e.scaled(DynamicAPInt(-1));
-      neg.c -= 1;  // e <= -1
+      neg.c -= 1; // e <= -1
       simplex.addInequality(row(neg, at, n));
       bool implied = simplex.isEmpty();
       simplex.rollback(snap);
-      if (implied) return search(i + 1);
+      if (implied)
+        return search(i + 1);
     }
     for (const Conj &c : branch[i]) {
-      if (++checks > limits.checks) return Leaf::Limit;
+      if (++checks > limits.checks)
+        return Leaf::Limit;
       unsigned snap = simplex.getSnapshot();
       size_t depth = path.size();
-      for (const Atom &a : c) add(a);
+      for (const Atom &a : c)
+        add(a);
       Leaf r = simplex.isEmpty() ? Leaf::Empty : search(i + 1);
       simplex.rollback(snap);
       path.resize(depth);
-      if (r != Leaf::Empty) return r;
+      if (r != Leaf::Empty)
+        return r;
     }
     return Leaf::Empty;
   };
@@ -831,4 +910,4 @@ Result decide(mlir::Block &block, smt::AssertOp goal, const Limits &limits) {
   return p ? solve(*p) : early;
 }
 
-}  // namespace pia::verify::presburger
+} // namespace pia::verify::presburger
