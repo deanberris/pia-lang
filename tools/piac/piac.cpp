@@ -214,7 +214,7 @@ int usage() {
          "       piac --emit=spirv -o <out.spv> <file.mlir>\n"
          "       piac --link [--emit=asm] -o <out.o> [--target=<triple>] "
          "[--cpu=<name>] [-O<n>] [-g] <module.bc>...\n"
-         "       piac --emit=(obj|asm|llvm|core|msl) [-o <out>] "
+         "       piac --emit=(obj|bc|asm|llvm|core|msl) [-o <out>] "
          "[--target=<triple>] [--cpu=<name>] [-O<n>] [-g] [--lower=on|off]\n"
          "             [--optimise-from=proved|trusted] "
          "[--allow-unproved=<function>|<file:line[:col]>]... "
@@ -1128,8 +1128,9 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
 
   std::error_code ec;
   llvm::raw_fd_ostream out(output.empty() ? "-" : output, ec,
-                           mode == "--emit=obj" ? llvm::sys::fs::OF_None
-                                                : llvm::sys::fs::OF_Text);
+                           mode == "--emit=obj" || mode == "--emit=bc"
+                               ? llvm::sys::fs::OF_None
+                               : llvm::sys::fs::OF_Text);
   if (ec) {
     std::cerr << "piac: cannot write " << output << ": " << ec.message()
               << "\n";
@@ -1161,7 +1162,8 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   llvm::LLVMContext llvmCtx;
   std::string error;
   std::unique_ptr<llvm::Module> llvmModule =
-      pia::codegen::translate(module, llvmCtx, options, error);
+      pia::codegen::translate(module, llvmCtx, options, error,
+                              /*optimise=*/mode != "--emit=bc");
   llvmPhase.reset();
   if (llvmModule)
     pia::piac::stats::count("llvm_ir_instructions",
@@ -1172,6 +1174,15 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   }
   if (mode == "--emit=llvm") {
     llvmModule->print(out, nullptr);
+    return 0;
+  }
+  // ThinLTO bitcode for a C or C++ link with `-flto=thin` (#490).
+  if (mode == "--emit=bc") {
+    pia::piac::stats::Phase phase("emit");
+    if (!pia::codegen::writeThinLTOBitcode(*llvmModule, options, out, error)) {
+      std::cerr << "piac: " << error << "\n";
+      return 1;
+    }
     return 0;
   }
   // The bitcode `piac --link` optimises with the program's other modules is
@@ -1551,8 +1562,9 @@ int main(int argc, char **argv) {
     if (arg == "--dump-ast" || arg == "--dump-expanded" ||
         arg == "--dump-tokens" || arg == "--check" || arg == "--emit=mlir" ||
         arg == "--emit=core" || arg == "--emit=llvm" || arg == "--emit=asm" ||
-        arg == "--emit=obj" || arg == "--emit=interface" ||
-        arg == "--emit=msl" || arg == "--emit=spirv" || arg == "--emit=lean")
+        arg == "--emit=obj" || arg == "--emit=bc" ||
+        arg == "--emit=interface" || arg == "--emit=msl" ||
+        arg == "--emit=spirv" || arg == "--emit=lean")
       mode = arg;
     else if (arg.rfind("--lean-receipt=", 0) == 0) {
       if (arg.size() == 15)
@@ -1772,13 +1784,14 @@ int main(int argc, char **argv) {
   pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
                  mode == "--emit=asm" || mode == "--emit=obj" ||
-                 mode == "--emit=msl";
+                 mode == "--emit=bc" || mode == "--emit=msl";
   // A partial proof never justifies code, so --verify-only implies --verify.
   if (codegen && verify) return usage();
   if (!allowUnproved.empty() && !codegen && !verify) return usage();
   if (!reportPath.empty() && !codegen && !verify)
     return usage();
-  if (mode == "--emit=obj" && output.empty()) return usage();
+  if ((mode == "--emit=obj" || mode == "--emit=bc") && output.empty())
+    return usage();
 #ifndef PIA_NO_MLIR
   if (!cg.bitcode.empty() && mode != "--emit=obj")
     return usage();
@@ -1878,7 +1891,8 @@ int main(int argc, char **argv) {
     if (!diags.hasErrors() && !contracts &&
         (mode == "--check" || mode == "--verify" || mode == "--emit=mlir" ||
          mode == "--emit=core" || mode == "--emit=llvm" ||
-         mode == "--emit=asm" || mode == "--emit=obj" || mode == "--emit=msl"))
+         mode == "--emit=asm" || mode == "--emit=obj" || mode == "--emit=bc" ||
+         mode == "--emit=msl"))
       for (const pia::syntax::Lint &l : pia::syntax::lint(*tree, source))
         if (lints.on(l.name)) pia::syntax::printLint(std::cerr, l, file, source);
     // A deprecated form still compiles for one release, with a warning
@@ -1960,10 +1974,15 @@ int main(int argc, char **argv) {
       pia::testmode::applyTestItems(*tree, test.enabled);
       if (metaStats)
         meta.stats = &metaStatsSink;
+      std::vector<pia::syntax::Diagnostic> notes;
+      meta.notes = &notes;
       {
         pia::piac::stats::Phase phase("expand");
         pia::meta::expand(*tree, diags, meta);
       }
+      meta.notes = nullptr;
+      for (const pia::syntax::Diagnostic &n : notes)
+        pia::syntax::printDiagnostic(std::cerr, n, "note", file, source);
       // Printed even when expansion failed: a run out of steps is when the
       // numbers matter most.
       if (metaStats)
