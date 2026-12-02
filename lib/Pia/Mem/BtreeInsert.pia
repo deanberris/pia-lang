@@ -1182,6 +1182,7 @@ let pool_init (k : type where Pia.Core.Order.Ord k) (seps : borrowed inout mutab
   cnt.[0] <- 0;
   llop.[0] <- true;
   lhop.[0] <- true;
+  (with Pia.Mem.Btree.span in assert (Pia.Mem.Btree.span llop.[0] llo.[0] lhop.[0] lhi.[0]));
   Pia.Mem.Btree.leaf_by keys cnt llo llop lhi lhop 0;
   (with Pia.Mem.Btree.disjoint in assert (Pia.Mem.Btree.disjoint llo llop lhi lhop llive));
   Pia.Mem.Btree.leaves_by keys cnt lpar llo llop lhi lhop llive;
