@@ -1,0 +1,49 @@
+(* The three ways to reach a hash map's entry (ADR 0103, section 4), from
+   the interface alone: move a value out with `take`, whose key must be
+   there, or `consume`; lease it with `find` and write it in place; or
+   hold a `slot` handle that `at` reads and `set` and `swap` write, which
+   keep every loan. A set lends its keys only to read.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/HashMap.pia
+// RUN: piac --verify --no-lint --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+(* A key put in is there to take, once, and gone after. *)
+let moves (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : u8
+  requires Pia.Mem.HashMap.valid m && Pia.Mem.HashMap.stored m.keys m.tags 7
+  ensures Pia.Mem.HashMap.stored m.keys m.tags 7 = false
+= let y = Pia.Mem.HashMap.take m 7 in
+  (match Pia.Mem.HashMap.consume m 7 with
+   | Some _ -> abort ()
+   | None -> y)
+
+(* A lease writes in place, and a handle reads back what set wrote. *)
+let writes (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : u8
+  requires Pia.Mem.HashMap.valid m
+= (match Pia.Mem.HashMap.find m 7 with
+   | Some w -> w.[0] <- 1
+   | None -> ());
+  match Pia.Mem.HashMap.slot m 7 with
+  | Some h ->
+      (Pia.Mem.HashMap.set m h 9;
+       let x = Pia.Mem.HashMap.at m h in
+       assert x = 9;
+       let d : mutable u8 = 4 in
+       Pia.Mem.HashMap.swap m h d;
+       assert d = 9 && Pia.Mem.HashMap.at m h = 4;
+       x)
+  | None -> 0
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

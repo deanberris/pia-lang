@@ -1974,6 +1974,15 @@ class Gen {
                              typeName(body->type) + "'");
           return;
         }
+        // `: borrowed(m) [v]` of a view into `m`'s buffers from the region
+        // `r`: the loan is narrowed to `m`, which lives within `r`, so a
+        // call that may move `m`'s buffers ends it.
+        if (l->region && l->regionOf.empty() && !sig.resultLender.empty() &&
+            llvm::any_of(sig.params, [&](const sema::Param &p) {
+              return p.name == sig.resultLender &&
+                     llvm::is_contained(p.regions, l->name);
+            }))
+          continue;
         if (l->region && !llvm::is_contained(sig.resultRegions, l->name)) {
           fail(bodyNode, "'" + name + "' returns a value borrowed from the "
                              "region '" + l->name + "'; say so in its result "
@@ -4950,6 +4959,7 @@ class Gen {
       }
       auto p = create<RecPayloadOp>(l, mlir::TypeRange{c->payload}, b->value,
                                     b_.getStringAttr(c->name));
+      passPayloadLenders(n, *b);
       return stored(n, TV{p->getResult(0), c->payload});
     }
     auto rt = mlir::cast<RecordType>(b->type);
@@ -4964,7 +4974,19 @@ class Gen {
     }
     Value v = create<FieldOp>(l, c->payload, b->value,
                               b_.getStringAttr(c->name));
+    passPayloadLenders(n, *b);
     return stored(n, TV{v, c->payload});
+  }
+
+  // A payload is lent from whatever its variant was, so `match find m x
+  // with Some w -> ...` keeps `m` lent while `w` is live, as binding the
+  // option with `let` first does.
+  void passPayloadLenders(const Node &n, const Binding &b) {
+    if (contract_ || ghost_ || b.lenders.empty())
+      return;
+    lent_[&n] = b.lenders;
+    if (writableValue(b))
+      writable_.insert(&n);
   }
 
   // `abort ()`: proved unreachable. In a context that wants a value it has
@@ -8448,7 +8470,7 @@ class Gen {
         callable[i] = callableOf(*args[i]);
       if (callable[i])
         continue;
-      if (!isLiteral(*args[i])) {
+      if (!isLiteral(*args[i]) && !untypedRecord(*args[i])) {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
@@ -8482,8 +8504,10 @@ class Gen {
     auto argTypes = [&] {
       std::string out = "(";
       for (size_t i = 0; i < args.size(); ++i)
-        out += (i ? ", " : "") +
-               (early[i] ? typeName(early[i]->type) : "an integer literal");
+        out += (i ? ", " : "") + (early[i] ? typeName(early[i]->type)
+                                  : untypedRecord(*args[i])
+                                      ? "a record literal"
+                                      : "an integer literal");
       return out + ")";
     };
     for (sema::FuncSig *cand : set) {
@@ -8562,6 +8586,8 @@ class Gen {
           score = takesBorrowed(want, callable[i], early[i]) ? 2 : 0;
         else if (callable[i])
           score = 0;
+        else if (!early[i] && untypedRecord(*args[i]))
+          score = hasExactlyFields(want, *args[i]) ? 2 : 0;
         else if (!early[i])
           score = mlir::isa<IntType>(want) ? 2 : 0;
         else if (early[i]->type == want)
@@ -10696,7 +10722,14 @@ class Gen {
     if (cur->kind == NodeKind::ArrowType) return false;
     const Node &ret = *def.kids[1];
     if (ret.kind != NodeKind::RetAnnot || ret.kids.empty() ||
-        ret.kids[0]->kids.size() < 2 || !sameTree(*ret.kids[0]->kids[1], *cur))
+        ret.kids[0]->kids.size() < 2)
+      return false;
+    // `-> borrowed(m) t`: a lent result keeps its modifiers, which say
+    // what callers' loans come from (ADR 0103).
+    if (cur->kind == NodeKind::Annot && cur->kids.size() >= 2)
+      return sameTree(*cur->kids[0], *ret.kids[0]->kids[0]) &&
+             sameTree(*cur->kids[1], *ret.kids[0]->kids[1]);
+    if (!sameTree(*ret.kids[0]->kids[1], *cur))
       return false;
     // Importers get the definition's contract with its body, so the
     // interface's copy is documentation; the artifact holds the real one.
@@ -12326,6 +12359,52 @@ class Gen {
     return TV{op.getResult(), arr};
   }
 
+  // The record types of this program whose fields are exactly those `n`,
+  // a record literal, writes.
+  std::vector<RecordType> recordsWithFields(const Node &n) {
+    std::set<std::string> written;
+    for (const syntax::NodePtr &f : n.kids)
+      written.insert(f->text);
+    std::vector<RecordType> matches;
+    for (const auto &[name, t] : types_.namedTypes()) {
+      auto r = mlir::dyn_cast<RecordType>(t);
+      if (!r || r.getName() != name || types_.isVariant(r))
+        continue;
+      std::set<std::string> fields;
+      for (mlir::StringAttr f : r.getFieldNames())
+        fields.insert(f.str());
+      if (fields == written)
+        matches.push_back(r);
+    }
+    return matches;
+  }
+
+  // A record literal no one record type names by its fields, such as `{
+  // val = v }` for a generic `just v`: an overloaded call types it from
+  // the parameter it is passed to, once the other arguments have chosen
+  // that parameter's type (ADR 0103, `update m k { val = v }`).
+  bool untypedRecord(const Node &n) {
+    if (n.kind != NodeKind::RecordLit || n.kids.empty())
+      return false;
+    for (const syntax::NodePtr &f : n.kids)
+      if (f->kind != NodeKind::FieldInit ||
+          llvm::StringRef(f->text).starts_with("raw#"))
+        return false;
+    return recordsWithFields(n).size() != 1;
+  }
+
+  // Whether `t` is a record whose fields are exactly those `n` writes.
+  bool hasExactlyFields(Type t, const Node &n) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt || types_.isVariant(rt) ||
+        rt.getFieldNames().size() != n.kids.size())
+      return false;
+    for (const syntax::NodePtr &f : n.kids)
+      if (!rt.fieldIndex(f->text))
+        return false;
+    return true;
+  }
+
   // `{ r = x; g = 0 }`: the record type comes from the context or, failing
   // that, from the one record whose fields are exactly these.
   R genRecordLit(const Node &n, Type expected) {
@@ -12334,16 +12413,7 @@ class Gen {
       return fail(n, typeName(rt) + " is a variant; build it with one of its "
                      "constructors");
     if (!rt) {
-      std::set<std::string> written;
-      for (const syntax::NodePtr &f : n.kids) written.insert(f->text);
-      std::vector<RecordType> matches;
-      for (const auto &[name, t] : types_.namedTypes()) {
-        auto r = mlir::dyn_cast<RecordType>(t);
-        if (!r || r.getName() != name || types_.isVariant(r)) continue;
-        std::set<std::string> fields;
-        for (mlir::StringAttr f : r.getFieldNames()) fields.insert(f.str());
-        if (fields == written) matches.push_back(r);
-      }
+      std::vector<RecordType> matches = recordsWithFields(n);
       if (matches.size() != 1)
         return fail(n, matches.empty()
                            ? "no record type has exactly these fields"
@@ -13794,6 +13864,7 @@ class Gen {
   // "regions:r,s" (Regions.cpp) -> {r, s}.
   static std::vector<std::string> regionsOfFlags(llvm::StringRef flags) {
     std::vector<std::string> out;
+    flags.consume_front("keeps;");
     if (!flags.consume_front("regions:")) return out;
     llvm::SmallVector<llvm::StringRef> names;
     flags.split(names, ',', -1, false);

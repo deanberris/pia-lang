@@ -337,6 +337,8 @@ let two (m : [u8]) : u8 =
   if a.n < b.n then a.n else b.n
 ```
 
+A loan follows a value wherever it goes. A payload that `match` binds is lent from what its variant was, so `match find m x with Some w -> ...` keeps `m` lent while `w` is live, just as binding the option with `let` first does. A view of a buffer that a record holds from a region may be lent from the record itself, as `find (m : borrowed t r) : borrowed(m) mutable option [v]` is, so a call that may move the record's buffers ends it. An interface lists such a result, and a `@keeps` parameter, exactly as the definition does (`tests/verify/borrow_match_lease.pia`, `tests/irgen/borrow_match_errors.pia`, `tests/verify/borrow_interface.pia`).
+
 ## Records
 
 Types are values in Pia, so a record type is bound with `let` like anything else. Records are values too: they can be built, passed, returned and copied.
@@ -350,6 +352,8 @@ let opaque (p : pixel) : pixel
 
 let luma (p : pixel) : u16 = p.r + p.g + p.b
 ```
+
+A record literal takes its type from where it goes, an annotation or a parameter, and otherwise from the one record type whose fields are exactly the ones it writes. Passed to an overloaded function, a literal that no one type names by its fields takes the type of the parameter it goes to, once the other arguments have chosen it, so `update m k { value = v }` and `update m k { key = k2; value = v }` call different overloads over generic records (`tests/verify/record_literal_overloads.pia`).
 
 `let byte = u8` gives another name to a type: a type is a value, so a `let` can name it. `type` always makes a new type, so `let length = type u32` is a type of its own, which never mixes with a `u32` or with another type over one. Every conversion is written, by applying a type to a value: `length 5` makes a length, and `u32 l` takes one apart. The bounds of the type underneath carry over, and a length proves as the number it holds, at no cost:
 
