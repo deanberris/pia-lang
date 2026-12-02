@@ -1,0 +1,72 @@
+(* Importers of Pia.Mem.BtreeMap instantiate its maps and sets at their
+   own types and prove those instances (ADR 0043), from the interfaces
+   alone: a map of u16 keys and u8 values grown from a capacity of one,
+   a key inserted twice, assigned and erased, and a set built from a slice with a
+   repeated key.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Btree.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInsert.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeErase.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.Btree.Btrees
+import Pia.Mem.BtreeSplit.Splits
+import Pia.Mem.BtreeGrow.Grows
+import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeErase.Erases
+import Pia.Mem.BtreeMap.BtreeMaps
+
+(* Three inserts into a map made for one entry: every key is there, a
+   missing one is not, and get gives a key's value. A second insert of a
+   key keeps its value; assign changes it. An erased key is gone, and
+   erasing it again finds nothing. *)
+let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let um : Pia.Mem.Alloc.bump u32 = { mem = umem; used = 0 } in
+  let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
+  let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
+  let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = Pia.Mem.BtreeMap.with_capacity<u16, u8> km vm um zm bm 1? in
+  let a = Pia.Mem.BtreeMap.insert m 20 2? in
+  let b = Pia.Mem.BtreeMap.insert m 10 1? in
+  let c = Pia.Mem.BtreeMap.insert m 30 3? in
+  assert a && b && c;
+  assert Pia.Mem.BtreeMap.contains m 10 && Pia.Mem.BtreeMap.contains m 20 && Pia.Mem.BtreeMap.contains m 30;
+  assert Pia.Mem.BtreeMap.contains m 15 = false;
+  let d = Pia.Mem.BtreeMap.insert m 20 9? in
+  assert d = false && Pia.Mem.BtreeMap.contains m 20;
+  let e = Pia.Mem.BtreeMap.assign m 20 7? in
+  assert e = false;
+  (match Pia.Mem.BtreeMap.get m 20 with
+   | Some y -> assert Pia.Mem.BtreeMap.holds_value m 20 y
+   | None -> assert false);
+  let g = Pia.Mem.BtreeMap.erase m 20 in
+  assert g && Pia.Mem.BtreeMap.contains m 20 = false && Pia.Mem.BtreeMap.contains m 10;
+  assert Pia.Mem.BtreeMap.erase m 20 = false;
+  Ok ()
+
+(* A set from a slice with a repeated key holds each key of it. *)
+let from_slice (kmem : borrowed mutable [u16]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) (xs : [u16]) : result unit Pia.Mem.Alloc.oom
+  requires len xs = 3 && xs.[0] = 5 && xs.[1] = 2 && xs.[2] = 5
+= let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let um : Pia.Mem.Alloc.bump u32 = { mem = umem; used = 0 } in
+  let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
+  let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
+  let s = Pia.Mem.BtreeMap.from_keys<u16> km um zm bm xs? in
+  assert Pia.Mem.BtreeMap.contains s 5 && Pia.Mem.BtreeMap.contains s 2;
+  Ok ()
+
+(*
+// CHECK-NOT: failed
+// CHECK: proved, 0 failed, 0 skipped
+*)

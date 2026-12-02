@@ -7627,26 +7627,36 @@ constexpr unsigned kProbeBudget = 20'000;
 // earlier goals give, so it rests on those goals as codegen's `ends` fact
 // does; one whose query was given an `assume`, a theory axiom or a
 // contract with no proof behind it marks nothing.
+//
+// Each probe's query is as costly to build as a goal's, so the probes are
+// encoded and solved on --jobs threads, as the goals are (encodeJobs):
+// one at a time they took most of a large module's build. Each writes only
+// its own slot, so the arms marked are the same whatever the schedule.
 void probeArms(mlir::ModuleOp module, const std::vector<Probe> &probes,
                const Options &options, Stats &st) {
-  llvm::DenseMap<Operation *, llvm::SmallVector<int64_t, 2>> dead;
-  for (const Probe &pr : probes) {
+  if (probes.empty())
+    return;
+  // Whether each probe was asked, showed its arm cannot run, and its cost.
+  struct Result {
+    bool asked = false;
+    bool dead = false;
+    unsigned long long cost = 0;
+  };
+  std::vector<Result> results(probes.size());
+  auto probe = [&](const Probe &pr, Result &res) {
     std::vector<Goal> unused;
     Query q =
         buildQuery(module, pr.fn, pr.width, static_cast<int>(pr.goal), unused);
     if (q.smtlib.empty() || !q.reached || !q.assumes.empty() ||
         !q.axioms.empty())
-      continue;
-    bool trustedCallee = false;
+      return;
     for (const std::string &c : q.contracts) {
       auto f = module.lookupSymbol<mlir::func::FuncOp>(c);
       if (!f || f->hasAttr("pia.extern") ||
           (f->hasAttr("pia.lower") && !f->hasAttr("pia.lower_proved")))
-        trustedCallee = true;
+        return;
     }
-    if (trustedCallee)
-      continue;
-    ++st.probes;
+    res.asked = true;
     z3::context ctx;
     z3::params p(ctx);
     p.set("timeout", options.timeoutMs);
@@ -7660,14 +7670,40 @@ void probeArms(mlir::ModuleOp module, const std::vector<Probe> &probes,
       s.from_string(scriptOf(q.smtlib).c_str());
       unsigned long long before = rlimitCount(s);
       z3::check_result r = s.check();
-      st.probeCost += rlimitCount(s) - before;
-      if (r != z3::unsat)
-        continue;
+      res.cost = rlimitCount(s) - before;
+      res.dead = r == z3::unsat;
     } catch (const z3::exception &) {
-      continue;
     }
+  };
+  unsigned threads = options.jobs
+                         ? options.jobs
+                         : std::max(1u, std::thread::hardware_concurrency());
+  // The MLIR context's uniquers lock only when it is multi-threaded.
+  if (!module.getContext()->isMultithreadingEnabled())
+    threads = 1;
+  threads = std::min<size_t>(threads, probes.size());
+  if (threads > 1)
+    module->walk([](mlir::Block *block) { block->recomputeOpOrder(); });
+  std::atomic<size_t> next{0};
+  auto worker = [&] {
+    for (size_t k; (k = next.fetch_add(1)) < probes.size();)
+      probe(probes[k], results[k]);
+  };
+  std::vector<std::thread> pool;
+  for (unsigned t = 1; t < threads; ++t)
+    pool.emplace_back(worker);
+  worker();
+  for (std::thread &t : pool)
+    t.join();
+  llvm::DenseMap<Operation *, llvm::SmallVector<int64_t, 2>> dead;
+  for (size_t k = 0; k < probes.size(); ++k) {
+    const Result &res = results[k];
+    st.probes += res.asked;
+    st.probeCost += res.cost;
+    if (!res.dead)
+      continue;
     ++st.deadArms;
-    dead[pr.op].push_back(pr.arm);
+    dead[probes[k].op].push_back(probes[k].arm);
   }
   for (auto &[op, arms] : dead)
     op->setAttr("pia.dead_arms",
