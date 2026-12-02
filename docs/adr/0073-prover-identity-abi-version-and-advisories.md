@@ -67,7 +67,7 @@ engines = ["intervals"]          # optional: only modules whose certificates nam
 solver = {}                      # or { z3 = { introduced = "4.15.0", fixed = "4.15.2" } }
 lean = []                        # or receipt hashes of individual Lean proofs
 severity = "unsound"             # unsound: a proved goal may be false; incomplete: never revokes
-fixed_by = "https://github.com/deanberris/pia-lang/pull/530"
+fixed_by = "https://github.com/pia-language/pia-lang/pull/530"
 ```
 
 A certificate **matches** an advisory when its `prover` is in the advisory's piac range (or its `solver` in the solver range, or one of its Lean receipts is listed), and, if the advisory names engines, the certificate's `engines` contains one of them. An advisory with no engines matches every certificate in its range: that is the right answer when we do not know which rule was at fault.

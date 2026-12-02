@@ -1,6 +1,6 @@
 # Metaprograms
 
-Status: implemented in M7 ([#8](https://github.com/deanberris/pia-lang/issues/8)). Decisions: [ADR 0007](adr/0007-metaprogramming-fixed-point-expansion.md) and [ADR 0008](adr/0008-operators-via-metaprograms.md).
+Status: implemented in M7 ([#8](https://github.com/pia-language/pia-lang/issues/8)). Decisions: [ADR 0007](adr/0007-metaprogramming-fixed-point-expansion.md) and [ADR 0008](adr/0008-operators-via-metaprograms.md).
 
 A metaprogram is a `let meta` function that runs at compile time. It takes and returns values, and syntax is one kind of value. `src/meta` holds the engine: a tree-walking interpreter (`Interpreter.cpp`) and the expansion loop (`Expand.cpp`). Expansion runs after parsing and before Sema, so everything a metaprogram produces is type checked and proved like hand-written code.
 
@@ -248,7 +248,7 @@ The goal is the lemma, as written, before its operators expand:
 | --- | --- |
 | `hypotheses g` | the goal's `requires` clauses, as a list of syntax |
 | `conclusion g` | its `ensures` clauses, joined by `&&` (`true` when there are none) |
-| `params g` | its parameters' names, as strings |
+| `params g` | its parameters' names, as strings; of a concept, its type parameters |
 | `name g` | the lemma's name |
 | `children x` | the parts of the syntax `x`, as a list: an operator's two operands, a call's function and arguments, an `if`'s condition and branches |
 | `op x` | an operator's spelling (`"&&"`), the name a call applies, a name's text, or `""` |
@@ -284,9 +284,10 @@ Comments are syntax ([ADR 0029](adr/0029-comments-as-syntax-and-literate-pia.md)
 | `text c` | a comment's text (also a string literal's value) |
 | `style c` | `"line"`, `"block"`, `"doc"` or `"prose"` |
 | `place c` | `"leading"`, `"trailing"` or `"detached"` |
-| `kind x` | the kind of a syntax value, such as `"LetItem"`, `"Apply"` or `"Comment"`, or `"Unit"` for unit, as `variants` gives for a constructor with no payload |
+| `kind x` | the kind of a syntax value, such as `"LetItem"`, `"Apply"` or `"Comment"`, or `"Unit"` for unit, as `variants` gives for a constructor with no payload; of any other value, `"int"`, `"bool"`, `"string"`, `"list"`, `"bytes"`, `"type"` or `"function"` |
 | `with_doc s x` | a copy of the syntax `x` (or the first of a list of items) with a leading doc comment `s` |
 | `fail s` | stop with the error `s`, reported at the expansion site |
+| `note at s` | print the note `s` and go on, at the syntax `at` (or, given `()`, at the expansion site), as a generator reports a comparison its cases never decide both ways |
 
 In the REPL, metaprograms can also change definitions that already exist, through `Pia.Live` ([ADR 0031](adr/0031-verified-repl-and-live-environment.md)). `listing ()` there lists the whole environment.
 
@@ -305,7 +306,7 @@ Comments survive everything expansion does:
 
 A comment can be read but not spliced into code. To document generated code, use `with_doc`, as the prelude's `derive_eq` does, so `eq_pixel` reads "Field-by-field equality for pixel, made by @derive(eq)." on hover.
 
-`tests/meta/doc_lint.pia` walks `listing ()` and fails on an undocumented function, and `tests/meta/literate.pia.md` is a literate program that `piac --verify` proves. Rendering listings to LaTeX, HTML, SVG and DOT ([#63](https://github.com/deanberris/pia-lang/issues/63)) and a Jupyter kernel ([#64](https://github.com/deanberris/pia-lang/issues/64)) build on these.
+`tests/meta/doc_lint.pia` walks `listing ()` and fails on an undocumented function, and `tests/meta/literate.pia.md` is a literate program that `piac --verify` proves. Rendering listings to LaTeX, HTML, SVG and DOT ([#63](https://github.com/pia-language/pia-lang/issues/63)) and a Jupyter kernel ([#64](https://github.com/pia-language/pia-lang/issues/64)) build on these.
 
 ## Derives
 
@@ -514,6 +515,16 @@ reflect Gauge
 ```
 
 `G.terms` and `G.laws` in `Pia.Test.Gen` are built on these: they test a theory's axioms over the terms its constructors build ([theories.md](theories.md#testing-a-theory)). `tests/meta/generators.pia` reads `Gauge`'s signatures and its model `levels` (`reading` is `level`, proved), and the concept `Ord`, whose members include `Same`'s.
+
+### Options, concept laws and atom coverage
+
+Step 6 of [ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md) adds the rest of `Pia.Test.Gen`'s surface:
+
+- **`G.cases_with f opts`** is `G.cases` with options. `G.over "p" dom` gives the parameter `p` the values `dom` in place of its edges. When `dom` is a theory's terms, `G.terms T depth doms`, `p` gets the closed terms of the sort its type names, so a function over a sort is tested on the values the theory builds. `G.budget n` keeps `n` rows instead of 64. `G.cases f` is `G.cases_with f []`.
+- **`G.laws_at C t`** proves each law of the concept `C` at the type `t`, over `t`'s edges. The concept's requirements resolve to `t`'s functions where each lemma lands. `G.laws_at_with C t doms budget` sets the domains and rows.
+- **Atom coverage.** Each comparison in `f`'s `requires` and `ensures` that the rows' constants decide should be true in some row and false in another. When a pairwise covering array kept only some rows of a product of at most 512, a comparison left one way gets a row of the product that makes it the other way. A comparison no row decides both ways is reported with `note`, at the comparison: `note: no case of 'bump' makes this comparison false`.
+
+A law's lemma is tagged `@case(law, C.law, k)` and reports as `case k: 'Same.reflexive' holds of these values` (`tests/std/test_gen_over.pia`).
 
 ## Top-level calls
 

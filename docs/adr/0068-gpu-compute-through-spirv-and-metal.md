@@ -10,7 +10,7 @@ Status: Accepted (2026-11-25, with Dean's answers below). Section 9 and step 4b,
 
 - **The flagship demo** ([ADR 0016](0016-stream-delineation-flagship-demo.md), [ADR 0055](0055-sediment-transport-in-fixed-point.md) section 6). D8 directions, rendering and the pull form of the sediment step all write one cell per iteration. On a real SRTM tile (13.0M cells, PR #422) the CPU pipeline takes 3.7 s.
 - **Lowerings written in Pia** ([ADR 0065](0065-lowerings-written-in-pia.md) section 6). That ADR takes a `linalg` kernel down to a `spirv.module` and defers the host side, the Metal shim and `@place(gpu)` to "the GPU ADR". This is that ADR.
-- **Release 0.1.0** ([ADR 0067](https://github.com/deanberris/pia-lang/pull/424), Proposed). Its milestone is a proved small Llama model on the M3, which needs f32 matrix-vector products on the GPU, with weights kept on the GPU across tokens.
+- **Release 0.1.0** ([ADR 0067](https://github.com/pia-language/pia-lang/pull/424), Proposed). Its milestone is a proved small Llama model on the M3, which needs f32 matrix-vector products on the GPU, with weights kept on the GPU across tokens.
 
 Dean decided on 2026-11-23 (on the [survey](https://claude.ai/artifact/GNhoJ74ocgLnBPzE5kUcFA)) that the GPU path is **SPIR-V**, so that AMD, Intel and NVIDIA can come later through Vulkan, with **SPIRV-Cross translating it to MSL** for Metal now.
 

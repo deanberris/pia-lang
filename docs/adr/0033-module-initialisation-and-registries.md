@@ -22,7 +22,7 @@ C++ static initialization has an unspecified cross-unit order, lets one initiali
 
 ## Implementation
 
-Issues: registries and `@register` ([#100](https://github.com/deanberris/pia-lang/issues/100)); `@init`, `initialised M` and the init order ([#101](https://github.com/deanberris/pia-lang/issues/101)); `__pia_init`/`__pia_reg` and the launch sequence in `Pia.Rt` ([#102](https://github.com/deanberris/pia-lang/issues/102)); `Pia.Dyn` with registration functions, `open` and `close` ([#103](https://github.com/deanberris/pia-lang/issues/103)); typed `bind`, `find` and `eval` with eval adapters ([#104](https://github.com/deanberris/pia-lang/issues/104)).
+Issues: registries and `@register` ([#100](https://github.com/pia-language/pia-lang/issues/100)); `@init`, `initialised M` and the init order ([#101](https://github.com/pia-language/pia-lang/issues/101)); `__pia_init`/`__pia_reg` and the launch sequence in `Pia.Rt` ([#102](https://github.com/pia-language/pia-lang/issues/102)); `Pia.Dyn` with registration functions, `open` and `close` ([#103](https://github.com/pia-language/pia-lang/issues/103)); typed `bind`, `find` and `eval` with eval adapters ([#104](https://github.com/pia-language/pia-lang/issues/104)).
 
 ## Consequences
 

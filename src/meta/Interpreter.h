@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "meta/Stats.h"
+#include "syntax/Diagnostics.h"
 #include "syntax/Embeds.h"
 #include "syntax/Syntax.h"
 
@@ -265,6 +266,8 @@ class Interpreter {
   // Counts runs, steps and time per metaprogram into `stats`
   // (`piac --meta-stats`, ADR 0097); null, the default, counts nothing.
   void setStats(MetaStats *stats) { stats_ = stats; }
+  // Where `note` puts what it reports; null drops it.
+  void setNotes(std::vector<syntax::Diagnostic> *notes) { notes_ = notes; }
 
 private:
   ValuePtr eval(const syntax::Node &n, const EnvPtr &env);
@@ -302,6 +305,7 @@ private:
   std::map<std::string, const syntax::Node *> pins_;
   std::map<std::string, std::vector<syntax::NodePtr>> settled_;
   const syntax::Node *program_ = nullptr;
+  std::vector<syntax::Diagnostic> *notes_ = nullptr;
   bool live_ = false;
   const syntax::EmbedOptions *embedOptions_ = nullptr;
   std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>>

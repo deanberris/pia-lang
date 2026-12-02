@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 
-Status: Proposed (Dean answered its three questions on 2026-12-02, recorded under "Answers")
+Status: Accepted (Dean, 2026-12-02, with his answers to its questions and his review, recorded under "Answers")
 
 Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee by default), [ADR 0036](0036-library-theories.md) (theories), [ADR 0049](0049-targets-are-theories.md) (targets as models of `Pia.Target`, and the post-optimisation check of atomics), [ADR 0064](0064-distinct-types.md) (distinct types), [ADR 0065](0065-lowerings-written-in-pia.md) (`@lower`), [ADR 0068](0068-gpu-compute-through-spirv-and-metal.md) (a measured hardware model and its litmus battery), [ADR 0073](0073-prover-identity-abi-version-and-advisories.md) (advisories) and [ADR 0098](0098-optimising-from-proved-facts.md) (proved facts only). The survey and the design in full are in [docs/hardware-attacks.md](../hardware-attacks.md).
 

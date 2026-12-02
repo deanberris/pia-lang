@@ -455,7 +455,7 @@ The proof has a shape worth noting. Each height gets a bucket of places in
 `order`. Placing a cell needs its bucket's next place to be free, which
 needs the buckets not to overlap; said directly, that compares every pair
 of buckets, and the solver does not settle it
-([#336](https://github.com/deanberris/pia-lang/issues/336)). So `owners`
+([#336](https://github.com/pia-language/pia-lang/issues/336)). So `owners`
 writes, for every place, the height whose bucket holds it. A place has one
 owner, so buckets cannot overlap, and no goal compares two of them.
 

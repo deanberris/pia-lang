@@ -3,6 +3,7 @@
 // all run on both targets. Each output has guard values past its end.
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,10 @@ void window(const int32_t *xs, size_t n, size_t lo, size_t hi, int32_t *dst,
             size_t m);
 void diff(const int32_t *xs, size_t n, int32_t *dst, size_t m);
 int32_t total(const int32_t *xs, size_t n);
+size_t bytes(const uint8_t *xs, size_t n);
+int32_t peak(const int32_t *xs, size_t n);
+float dot(const float *xs, size_t n, const float *ys, size_t m);
+float dot_strict(const float *xs, size_t n, const float *ys, size_t m);
 
 enum { Max = 70, Guard = 16 };
 
@@ -93,6 +98,32 @@ static void run(size_t n) {
     sum += (uint32_t)ix[i];
   if (total(ix, n) != (int32_t)sum)
     fail("total", n, 0);
+
+  uint8_t bx[Max];
+  size_t bsum = 0;
+  for (size_t i = 0; i < n; ++i)
+    bsum += bx[i] = (uint8_t)rand();
+  if (bytes(bx, n) != bsum)
+    fail("bytes", n, 0);
+
+  int32_t m = INT32_MIN;
+  for (size_t i = 0; i < n; ++i)
+    m = ix[i] > m ? ix[i] : m;
+  if (peak(ix, n) != m)
+    fail("peak", n, 0);
+
+  // In order, so the strict sum agrees bit for bit. The licensed one may
+  // add in any order: it is within the bound for every order of n terms
+  // of at most 50 * 50 each, n * 2500 * n * 2^-24 with room to spare.
+  float s = 0.0f;
+  for (size_t i = 0; i < n; ++i)
+    s = s + xs[i] * before[i];
+  if (!sameFloat(dot_strict(xs, n, before, n), s))
+    fail("dot_strict", n, 0);
+  float d = dot(xs, n, before, n);
+  float bound = (float)n * (float)n * 2500.0f * 0x1p-22f;
+  if (!(d - s <= bound && s - d <= bound))
+    fail("dot", n, 0);
 }
 
 int main(void) {

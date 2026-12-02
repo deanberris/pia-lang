@@ -157,7 +157,7 @@ const std::map<std::string, size_t> &metaBuiltins() {
       // Comments and literate programs (ADR 0029).
       {"listing", 1}, {"comments", 1}, {"doc", 1},   {"text", 1},
       {"style", 1},   {"place", 1},    {"kind", 1},  {"with_doc", 2},
-      {"fail", 1},
+      {"fail", 1}, {"note", 2},
       // Tactics (ADR 0036, step 6): a goal and the syntax of its terms.
       {"hypotheses", 1}, {"conclusion", 1}, {"params", 1},
       {"children", 1},   {"op", 1},         {"make_call", 2},
@@ -1416,6 +1416,20 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
                              ? syntax::nodeKindName(v.syntax->kind)
                              : kindName(v.kind))};
   }
+  // `note at s`: a note the compiler prints, at the syntax `at` or, given
+  // unit, at the expansion site, for what a metaprogram reports without
+  // failing.
+  if (name == "note") {
+    if (args[1]->kind != K::Str)
+      throw MetaError{site_, std::string("'note' needs a message, found ") +
+                                 kindName(args[1]->kind)};
+    syntax::SourceLoc at = site_;
+    if (args[0]->kind == K::Syntax && args[0]->syntax)
+      at = args[0]->syntax->loc;
+    if (notes_)
+      notes_->push_back({at, args[1]->s});
+    return unitValue();
+  }
   if (isReflectBuiltin(name))
     return reflect(name, args, listing_, site_);
   if (name == "concat") {
@@ -1473,16 +1487,43 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
   if (name == "kind") {
     // Unit, as `variants` gives for a constructor with no payload.
     if (args[0]->kind == K::Unit) return strValue("Unit");
+    // A value that is not syntax says which kind of value it is, so a
+    // generator can tell a list of values from a list of terms (ADR 0093).
+    switch (args[0]->kind) {
+    case K::Int:
+      return strValue("int");
+    case K::Bool:
+      return strValue("bool");
+    case K::Str:
+      return strValue("string");
+    case K::List:
+      return strValue("list");
+    case K::Bytes:
+      return strValue("bytes");
+    case K::Type:
+      return strValue("type");
+    case K::Closure:
+    case K::Builtin:
+      return strValue("function");
+    default:
+      break;
+    }
     return strValue(syntax::nodeKindName(needSyntax(args[0]).kind));
   }
   // A goal is the lemma it is the goal of (ADR 0036, step 6): its
   // hypotheses are its `requires`, its conclusion its `ensures`.
   auto needGoal = [&](const ValuePtr &v) -> const Node & {
     const Node &n = needSyntax(v);
+    // A concept's law is a goal too: Params, then Contracts (ADR 0093).
+    if (n.kind == NodeKind::SigLemma && n.kids.size() >= 2)
+      return n;
     if (n.kind != NodeKind::LetItem || n.kids.size() < 3)
       throw MetaError{site_, "'" + name + "' needs a goal, found " +
                                  syntax::nodeKindName(n.kind)};
     return n;
+  };
+  auto contractsOf = [](const Node &g) -> const Node & {
+    return g.kind == NodeKind::SigLemma ? *g.kids[1] : *g.kids[2];
   };
   if (name == "hypotheses" || name == "conclusion") {
     const Node &g = needGoal(args[0]);
@@ -1493,8 +1534,9 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     // (a tactic's goal) that is the operator `&&`; once operators have
     // expanded (an item from `listing`) it is a call of `and`, so code
     // that walks the conclusion sees one form throughout.
-    bool expanded = !hasBinary(*g.kids[2]) && hasPreludeCall(*g.kids[2]);
-    for (const NodePtr &c : g.kids[2]->kids) {
+    const Node &contracts = contractsOf(g);
+    bool expanded = !hasBinary(contracts) && hasPreludeCall(contracts);
+    for (const NodePtr &c : contracts.kids) {
       if (c->kind != want || c->kids.empty()) continue;
       out.push_back(syntaxValue(clone(*c->kids[0])));
       if (!all) {
@@ -1518,6 +1560,13 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
   }
   if (name == "params") {
     std::vector<ValuePtr> out;
+    // A concept, as an argument, is its metaprogram: its type parameters
+    // (ADR 0093).
+    if (args[0]->kind == K::Closure) {
+      for (const std::string &p : args[0]->params)
+        out.push_back(strValue(p));
+      return listValue(std::move(out));
+    }
     for (const NodePtr &p : needGoal(args[0]).kids[0]->kids)
       if (p->kind == NodeKind::Param) out.push_back(strValue(p->text));
     return listValue(std::move(out));

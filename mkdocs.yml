@@ -6,8 +6,8 @@
 site_name: Pia
 site_description: A programming language whose compiler proves your code correct before it runs.
 site_url: https://pia-lang.dev/
-repo_url: https://github.com/deanberris/pia-lang
-repo_name: deanberris/pia-lang
+repo_url: https://github.com/pia-language/pia-lang
+repo_name: pia-language/pia-lang
 edit_uri: edit/main/docs/
 docs_dir: docs
 strict: true
@@ -20,6 +20,8 @@ hooks:
 
 theme:
   name: material
+  logo: images/brand/logo-white.svg
+  favicon: images/brand/favicon.svg
   features:
     - navigation.sections
     - navigation.top
@@ -29,18 +31,21 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: indigo
-      accent: teal
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-night
         name: Dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: indigo
-      accent: teal
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-sunny
         name: Light mode
+
+extra_css:
+  - stylesheets/pia.css
 
 markdown_extensions:
   - admonition

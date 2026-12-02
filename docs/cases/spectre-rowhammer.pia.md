@@ -23,7 +23,7 @@ Written as theories, they let a program be checked against the attack at
 compile time.
 
 This page is a literate Pia file,
-[`docs/cases/spectre-rowhammer.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/spectre-rowhammer.pia.md).
+[`docs/cases/spectre-rowhammer.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/spectre-rowhammer.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown. Everything on this page proves with today's piac. The
