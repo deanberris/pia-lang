@@ -53,6 +53,26 @@ let fills (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls 
   assert f && g = false && Pia.Mem.SparseHash.size s = 1 && Pia.Mem.SparseHash.contains s 9;
   Ok ()
 
+(* Indexing (ADR 0103): `m.[k]` reads the value, `m.[k] <- v` writes it
+   in place with no second search, and `let r = m.[k]` lends a ref, which
+   reads through to the value and `r <- v` writes. *)
+let indexes (m : inout mutable Pia.Mem.SparseHash.flat_sparse_hash_map u16 u8 (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32)) : u8
+  requires Pia.Mem.SparseHash.valid m && Pia.Mem.SparseHash.keyed m.keys m.bits m.ids 7
+  ensures Pia.Mem.SparseHash.pairs m.keys m.vals m.bits m.ids 7 result
+= m.[7] <- 3;
+  assert m.[7] = 3;
+  let r = m.[7] in
+  r <- r + 1;
+  r <- 9;
+  Pia.Mem.Map.drop r;
+  m.[7]
+
+(* A set's element is read-only: `s.[x]` is the stored element the same
+   as x. *)
+let elements (s : borrowed Pia.Mem.SparseHash.flat_sparse_hash_set u16 (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32)) : u16
+  requires Pia.Mem.SparseHash.valid s && Pia.Mem.SparseHash.holds s 7
+= s.[7] / 2
+
 (*
 // CHECK-NOT: failed
 // CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
