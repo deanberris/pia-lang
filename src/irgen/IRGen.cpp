@@ -3650,7 +3650,8 @@ class Gen {
     if (n.flags.empty())
       if (BindingPtr b = lookup(n.text)) {
         if (!usable(b, n)) return std::nullopt;
-        if (!contract_ && !ghost_ && !inFieldChain_ && !matchSource_)
+        if (!parts_.empty() && !contract_ && !ghost_ && !inFieldChain_ &&
+            !matchSource_)
           if (!wholeUsable(b, {}, n))
             return std::nullopt;
         if (b->spec && !contract_ && !ghost_)
@@ -13435,7 +13436,7 @@ class Gen {
                      expected);
     // `p.1` after `let moved a, _ = p`: the read checks its whole path
     // against the parts moved out of `p` (ADR 0112, section 2).
-    if (!inFieldChain_ && !contract_ && !ghost_) {
+    if (!parts_.empty() && !inFieldChain_ && !contract_ && !ghost_) {
       std::vector<std::string> path;
       if (BindingPtr r = placeOf(n, path))
         if (!wholeUsable(r, path, n))
@@ -15328,7 +15329,8 @@ class Gen {
         if (x != b && name.find('#') == std::string::npos &&
             (std::any_of(x->refs.begin(), x->refs.end(),
                          [&](const auto &r) { return r.second == b; }) ||
-             (x->refMode == "inout" && llvm::is_contained(x->lenders, b))))
+             (!x->refMode.empty() && x->refMode == "inout" &&
+              llvm::is_contained(x->lenders, b))))
           if (const Node *use = usedAfter(x, at)) return {x, use};
     return {nullptr, nullptr};
   }
