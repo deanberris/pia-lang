@@ -115,4 +115,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) | A model trained to relax Pia contracts, from the verifier's own verdicts, and run by Pia | Accepted |
 | [0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) | Fine-tune an open coding model to port C, C++ and Rust to Pia, checked by piac and by differential tests | Proposed |
 | [0111](0111-signed-provenance-for-modules.md) | Modules carry signed provenance: who vouches for them, which measured compiler built them, and who rebuilt them | Accepted |
-| [0112](0112-count-the-clauses-z3-makes.md) | Proof cost also counts the clauses Z3 makes, so goals that bit-blast slowly are seen | Proposed |
+| [0113](0113-count-the-clauses-z3-makes.md) | Proof cost also counts the clauses Z3 makes, so goals that bit-blast slowly are seen | Proposed |

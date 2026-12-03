@@ -1,4 +1,4 @@
-# 112. Proof cost also counts the clauses Z3 makes, so goals that bit-blast slowly are seen
+# 113. Proof cost also counts the clauses Z3 makes, so goals that bit-blast slowly are seen
 
 Date: 2026-12-03
 
