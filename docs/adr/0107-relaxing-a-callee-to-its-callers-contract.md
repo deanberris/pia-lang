@@ -44,7 +44,7 @@ For a call from `b` to `a`, a relaxation is a contract `D` that `a`'s contract r
 
 The clone's result need not meet `a`'s `ensures` (`stale_fact`). So the facts codegen emits after the call, from #684 and ADR 0076 section 6, come from `D`, and every ADR 0098 fact in `b` that rests on a goal proved again names the new goal. An `llvm.assume` of `a`'s `ensures` after a call to the clone would be undefined behaviour.
 
-### 4. Invisible relaxations are on by default; visible ones need the caller's licence
+### 4. Invisible relaxations are on by default; visible ones need `@relax` on the caller (Dean, 2026-12-03)
 
 Two kinds of relaxation change nothing anyone can observe:
 
@@ -53,13 +53,13 @@ Two kinds of relaxation change nothing anyone can observe:
 
 These are optimisations in the ordinary sense and are on at `-O1` and above.
 
-Any other relaxation can change what `b` returns, within its contract (`relax_visible`). For floats that is the usual case: a reassociated sum has other bits. ADR 0004 makes strict IEEE the default and requires a weaker guarantee to be asked for in the source. So a visible relaxation needs an opt-in, and the proposal is the licence Pia already has: **`@fp(reassoc, contract)` on `b` licenses relaxed clones of `b`'s callees at `b`'s calls**, as well as `b`'s own operations, wherever `b`'s proof still holds. `dot` stays strict for its strict callers, and vectorises inside `score`. No new keyword is needed.
+Any other relaxation can change what `b` returns, within its contract (`relax_visible`). For floats that is the usual case: a reassociated sum has other bits. ADR 0004 makes strict IEEE the default and requires a weaker guarantee to be asked for in the source. So a visible relaxation needs an opt-in. Dean chose (2026-12-03) a new attribute on the caller: **`@relax` on `b` lets the compiler use relaxed clones of `b`'s callees at `b`'s calls**, wherever `b`'s proof still holds. It is separate from `@fp`: `@relax` changes only the callees' clones, and `b`'s own operations stay strict unless `b` also carries `@fp`. A licensed clone is compiled under `@fp(reassoc, contract)`, because `@relax` on its caller allows it, not because the caller is licensed. `dot` stays strict for its strict callers, and vectorises inside a `score` marked `@relax`. Like `@fp`, the attribute goes after the result type, and it is shown in `b`'s interface, because it says `b`'s results may differ between builds within its contract; it is not part of what callers prove against, so it does not change the interface hash's meaning for them.
 
 ### 5. Candidates are tried in a fixed order, and the first that proves is kept
 
 For each call, in program order, the compiler tries candidate clones, cheapest first, and keeps the first whose goals prove, under a probe budget like #685's:
 
-1. a licensed clone, under the caller's `@fp` and with the context clone's `requires`, whose `D` replaces each float `ensures` with the bound the verifier derives for the licensed body (ADR 0038, F6);
+1. a licensed clone, allowed by the caller's `@relax`, compiled under `@fp(reassoc, contract)` and with the context clone's `requires`, whose `D` replaces each float `ensures` with the bound the verifier derives for the licensed body (ADR 0038, F6);
 2. a context clone;
 3. `a` itself.
 
@@ -80,12 +80,12 @@ A clone needs `a`'s body and the verifier. So relaxation runs within a module; a
 - Proving costs more. Each candidate costs the goals after the call in `b` and the clone's goals. The budget caps it, the cache keeps it, and ADR 0099's counters measure it on every PR.
 - Code grows by one clone for each relaxed call. A clone that is identical to an earlier one for the same `D` is shared.
 - `b`'s object depends on `a`'s body as well as its contract, as an inlined body does. Within a module they are rebuilt together; across modules the body is already in the interface hash.
-- Results under `@fp` callers change when a callee is relaxed. That is what the licence says, and the trust report shows where.
+- Results of a `@relax` caller change when a callee is relaxed. That is what the attribute says, and the trust report shows where.
 
 ## Steps
 
 1. **Context clones** within a module, on acyclic call edges, with facts and probes inside the clone. Tests: an arm of `a` that `b`'s context rules out is gone in `b`'s clone and kept in `a`; `a`'s other callers are unchanged.
-2. **Licensed clones** under the caller's `@fp`, with the subsumption goal and the derived bound, and the #627 fence dropped where the goal proves. Tests: a strict `dot` called from a licensed `score` vectorises in `score`'s clone and stays in order in `dot`; a caller whose tolerance is too tight keeps `dot`; a codegen benchmark run.
+2. **`@relax` and licensed clones**: the attribute in the parser and the interface, the keyword in the `pia-language` skill and the docs, with the subsumption goal and the derived bound, and the #627 fence dropped where the goal proves. Tests: a strict `dot` called from a `@relax` `score` vectorises in `score`'s clone and stays in order in `dot`; a caller whose tolerance is too tight keeps `dot`; a codegen benchmark run.
 3. **Functional callers**, `ensures result = e`, with pruned clones.
 4. **Across modules**, through transparent exports and `--whole-program`, and demand propagated from the roots of the call graph down.
 5. **Library alternatives** of a weaker contract, chosen by entailment (ADR 0034). Its own ADR first.
@@ -94,5 +94,4 @@ Each step updates `docs/codegen.md`, `docs/relaxation.md` and the `piac-build` s
 
 ## Open questions
 
-1. **The opt-in for visible relaxations** (section 4): the caller's `@fp` licence, as proposed; a separate attribute on the caller; or a build flag.
-2. **Recognising a functional caller** by the form `ensures result = e` only, or by a goal asking whether two results can differ.
+1. **Recognising a functional caller** by the form `ensures result = e` only, or by a goal asking whether two results can differ.
