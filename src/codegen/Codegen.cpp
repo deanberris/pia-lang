@@ -72,6 +72,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
@@ -90,6 +91,7 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/IPO/ThinLTOBitcodeWriter.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 namespace pia::codegen {
@@ -4347,6 +4349,32 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
                               b.getNamedAttr("goals", b.getArrayAttr(ids))}));
     record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt);
 
+    // `unreachable` (#685): a `match` arm or error handler the verifier's
+    // probe showed cannot run, from the function's code, contracts and
+    // earlier goals, so on every goal in it as `ends` is. Its `if` takes
+    // the other arm, and the arm folds away.
+    llvm::SmallVector<mlir::scf::IfOp> marked;
+    fn.walk([&](mlir::scf::IfOp op) {
+      if (op->hasAttr("pia.dead_arms"))
+        marked.push_back(op);
+    });
+    for (mlir::scf::IfOp op : marked) {
+      llvm::ArrayRef<int64_t> arms =
+          op->getAttrOfType<mlir::DenseI64ArrayAttr>("pia.dead_arms")
+              .asArrayRef();
+      op->removeAttr("pia.dead_arms");
+      // Both arms dead: the `if` itself cannot run, which its caller's
+      // facts already say; nothing to choose.
+      if (arms.size() != 1 || (arms[0] == 1 && op.getElseRegion().empty()))
+        continue;
+      if (keeps(c)) {
+        mlir::OpBuilder at(op);
+        op.getConditionMutable().assign(make<mlir::arith::ConstantOp>(
+            at, op.getLoc(), at.getBoolAttr(arms[0] == 1)));
+      }
+      record("unreachable", c, items, ids, op.getLoc(), fn, std::nullopt);
+    }
+
     // `assume` (#682): a conjunct of a `requires` or an invariant that names
     // a length or a bound, such as `len xs % 4 = 0` or `n > 0`, becomes
     // `llvm.assume` where the contract stands, for what LLVM cannot find
@@ -5305,6 +5333,53 @@ bool writeThinLTOBitcode(llvm::Module &module, const Options &options,
   return true;
 }
 
+// Whether `cond`, an `llvm.assume`'s condition, bounds a value above by a
+// constant, such as `len x <= 65536`, or says a remainder is zero, such as
+// `n % 4 = 0`: what keeps index arithmetic from wrapping, and a trip
+// count's divisor (#682).
+static bool boundsOrDivides(llvm::Value *cond) {
+  auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(cond);
+  if (!cmp)
+    return false;
+  llvm::Value *a = cmp->getOperand(0), *b = cmp->getOperand(1);
+  if (cmp->isEquality()) {
+    auto rem = [](llvm::Value *v) {
+      auto *op = llvm::dyn_cast<llvm::BinaryOperator>(v);
+      return op && (op->getOpcode() == llvm::Instruction::URem ||
+                    op->getOpcode() == llvm::Instruction::SRem);
+    };
+    return cmp->getPredicate() == llvm::CmpInst::ICMP_EQ && (rem(a) || rem(b));
+  }
+  llvm::CmpInst::Predicate p = cmp->getPredicate();
+  if (llvm::isa<llvm::Constant>(a))
+    p = llvm::CmpInst::getSwappedPredicate(p);
+  else if (!llvm::isa<llvm::Constant>(b))
+    return false;
+  return llvm::ICmpInst::isLT(p) || llvm::ICmpInst::isLE(p);
+}
+
+// Drops the assumes of a program's modules that do not bound or divide
+// (boundsOrDivides) before the unit is optimised as one: equalities and
+// orders of two values, such as a kernel's `len y = len x`, and lower
+// bounds. Inlined from every kernel into its caller, they let GVN and LICM
+// merge and hoist values across the whole of it, and those values stay
+// live through the hot loops, which spill: Llama's forward pass, with every
+// kernel inlined, kept matvec's row loop bounds in stack slots (#682). A
+// module compiled alone keeps them, since there they reach one kernel.
+static void keepBoundingAssumes(llvm::Module &module) {
+  llvm::SmallVector<llvm::AssumeInst *> drop;
+  for (llvm::Function &f : module)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *a = llvm::dyn_cast<llvm::AssumeInst>(&i))
+        if (!boundsOrDivides(a->getArgOperand(0)))
+          drop.push_back(a);
+  for (llvm::AssumeInst *a : drop) {
+    llvm::Value *cond = a->getArgOperand(0);
+    a->eraseFromParent();
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(cond);
+  }
+}
+
 std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
                                           llvm::LLVMContext &llvmCtx,
                                           const Options &options,
@@ -5340,8 +5415,29 @@ std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
     if (!g.isDeclaration() && g.getName().starts_with("__pia$"))
       g.setLinkage(llvm::GlobalValue::InternalLinkage);
   markEffects(*unit);
+  keepBoundingAssumes(*unit);
   runPipeline(*unit, tm.get(), options.optLevel, kUnitInlineThreshold);
   return unit;
+}
+
+// Drops every `llvm.assume`, and what computed only its condition, once
+// the optimiser is done with them (#682). Instruction selection ignores
+// them, but loop strength reduction, which runs before it, counts the
+// compare an assume reads as a use of the loop's induction variable: an
+// assume from a callee's `requires`, inlined into a loop, makes it keep a
+// second form of the variable live, and on x86-64 the loop spills
+// (Llama's forward pass, +0.6% instructions).
+static void dropAssumes(llvm::Module &module) {
+  llvm::SmallVector<llvm::AssumeInst *> assumes;
+  for (llvm::Function &f : module)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *a = llvm::dyn_cast<llvm::AssumeInst>(&i))
+        assumes.push_back(a);
+  for (llvm::AssumeInst *a : assumes) {
+    llvm::Value *cond = a->getArgOperand(0);
+    a->eraseFromParent();
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(cond);
+  }
 }
 
 bool emitObject(llvm::Module &module, const Options &options,
@@ -5349,6 +5445,7 @@ bool emitObject(llvm::Module &module, const Options &options,
                 bool assembly) {
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm) return false;
+  dropAssumes(module);
   llvm::legacy::PassManager pm;
   if (tm->addPassesToEmitFile(pm, os, nullptr,
                               assembly ? llvm::CodeGenFileType::AssemblyFile

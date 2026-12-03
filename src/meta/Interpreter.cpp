@@ -158,6 +158,8 @@ const std::map<std::string, size_t> &metaBuiltins() {
       {"listing", 1}, {"comments", 1}, {"doc", 1},   {"text", 1},
       {"style", 1},   {"place", 1},    {"kind", 1},  {"with_doc", 2},
       {"fail", 1}, {"note", 2},
+      // `piac --seed=N`, for sampled test cases (ADR 0093, section 4).
+      {"test_seed", 1},
       // Tactics (ADR 0036, step 6): a goal and the syntax of its terms.
       {"hypotheses", 1}, {"conclusion", 1}, {"params", 1},
       {"children", 1},   {"op", 1},         {"make_call", 2},
@@ -1419,6 +1421,8 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
   // `note at s`: a note the compiler prints, at the syntax `at` or, given
   // unit, at the expansion site, for what a metaprogram reports without
   // failing.
+  if (name == "test_seed")
+    return intValue(static_cast<MetaInt>(testSeed_));
   if (name == "note") {
     if (args[1]->kind != K::Str)
       throw MetaError{site_, std::string("'note' needs a message, found ") +

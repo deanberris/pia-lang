@@ -77,6 +77,8 @@ Each is one issue labelled `release: 0.1.1` and P1, and one PR with tests, docs 
 4. **Cost bounds on `Pia.Mem`'s `vec` and ADR 0092's sets and maps**, so generators can call them, and the compiled-code cache.
 5. **`cover`, `sample` and `hash` in `Pia.Test.Gen`** on ADR 0092's sets once they land, replacing ADR 0093's builtins (ADR 0093, step 3).
 
+*As built (step 5):* `cover`, `sample` and `hash` keep their state in the arena, not ADR 0092's sets, so step 4 was not needed first. A module's exported metaprogram calls the module's ordinary functions: the interface lists the ones it calls, and its artifact carries their definitions, with the module's functions they reach, as `@comptime` items, which an importer compiles but does not prove again, as it does not prove any import's body. A fixed-size array `[t; n]` now comes back to a metaprogram as a list, and the meta builtin `test_seed ()` gives `piac --seed=N`'s `N`.
+
 ## Consequences
 
 - Metaprograms get the standard library's data structures at native speed, written and proved once, and each heavy generator needs no C++ builtin.

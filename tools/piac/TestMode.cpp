@@ -391,6 +391,9 @@ std::vector<RunCase> runCases(const Node &program, syntax::Diagnostics &diags,
       continue;
     }
     c.number = static_cast<int>(k);
+    __int128 s;
+    if (a->kids.size() >= 4 && literal(*a->kids[3], s))
+      c.seed = a->kids[3]->text;
     std::string what =
         c.label() + " " + std::to_string(c.number) + " of '" + c.function + "'";
     // The lemma states the call: f's parameters with their types, then

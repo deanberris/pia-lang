@@ -1,0 +1,23 @@
+load("//tools/piac:pia.bzl", "pia_library")
+load("//tools/piac:targets.bzl", "PIA_TARGETS")
+
+# Pia.Linalg's f32 ops (issue #672): each one's contract over `bounded`,
+# proved from the kernels of Pia.Float. Pia.Llm.Llama's forward pass is
+# written with them. tests/std/linalg_float.pia checks its goals.
+
+package(default_visibility = ["//visibility:public"])
+
+# Its tests read the source, to prove it and to write its interface.
+exports_files(["Float.pia"])
+
+pia_library(
+    name = "float",
+    src = "Float.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Float:attention",
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Float:matvec",
+        "//lib/Pia/Float:nn",
+    ],
+)

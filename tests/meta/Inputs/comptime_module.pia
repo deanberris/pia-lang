@@ -1,0 +1,24 @@
+(* The module tests/meta/comptime_modules.pia imports: two metaprograms
+   that call its ordinary functions at expansion time. The interface lists
+   `twice` and `triple`, so it carries them, and `helper`, which `twice`
+   calls, as `@comptime` items. *)
+module M : I
+
+interface I = sig
+  let meta k : list
+  let meta arr : list
+  let twice : (x : u8) -> u16
+  let triple : (x : u8) -> [u16; 3]
+end
+
+let helper (x : u8) : u16 = x + 1
+
+let twice (x : u8) : u16 = helper x * 2 - 2
+
+let triple (x : u8) : [u16; 3] =
+  let a : mutable [u16; 3] = zeros in
+  a.[0] <- x; a.[1] <- x + x; a.[2] <- x + x + x;
+  a
+
+let meta k (name : string) (v : int) : item = `( let $name : i64 = $(twice v) )
+let meta arr (name : string) (v : int) : item = `( let $name : i64 = $(nth (triple v) 2) )

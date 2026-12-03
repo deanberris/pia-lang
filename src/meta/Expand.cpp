@@ -169,6 +169,7 @@ class Expander {
     interp_.setLive(options.live);
     interp_.setStats(options.stats);
     interp_.setNotes(options.notes);
+    interp_.setTestSeed(options.testSeed);
     interp_.setComptime(options.comptime);
     interp_.setEmbedOptions(&options_.embeds);
     if (options_.target) {

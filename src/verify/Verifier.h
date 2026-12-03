@@ -117,6 +117,9 @@ struct Options {
   // trusted axiom or an `assume` again, without its negation, and fail it
   // if its hypotheses alone are unsatisfiable.
   bool checkVacuity = false;
+  // Probe each match arm and error handler for whether it can run, and mark
+  // those that cannot for codegen to drop (#685). Set when compiling.
+  bool probeArms = false;
   // Solve each proof over theory axioms again, tracked, to report which
   // axioms it used (ADR 0036): for --verify-stats, --trust-report,
   // --check-vacuity and the proof cache, which keeps each core. That
@@ -151,6 +154,10 @@ struct Stats {
   // those the check's budget could not decide, and Z3's resource count.
   unsigned vacuityChecks = 0, vacuous = 0, vacuityUnknown = 0;
   unsigned long long vacuityCost = 0;
+  // Reachability probes on match arms (#685): those solved, the arms they
+  // showed cannot run, and Z3's resource count.
+  unsigned probes = 0, deadArms = 0;
+  unsigned long long probeCost = 0;
   unsigned sliced = 0;       // queries slicing made smaller
   unsigned unsliced = 0;     // sliced queries solved again in full
   unsigned intBlasted = 0;   // goals int-blasting proved (ADR 0066)

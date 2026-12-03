@@ -33,10 +33,20 @@ nothing accepted unproved and no trusted items.
 - **Every token is valid.** `generate` proves every token id it emits is
   below the model's vocabulary size.
 
+`forward` is written with the ops of
+[`Pia.Linalg.Float`](library.md): `matvec`, `rmsnorm`, `swiglu`, the
+residual adds (`accumulate`), `rope`, the KV cache stores
+(`store_column`) and grouped-query `attention`. Each op states its
+contract over one opaque fact, `bounded xs b` (every element finite and
+within `b` of 0), so a layer's goals see one fact per buffer. The ops are
+proved from the kernels below, and only the products on the GPU call a
+kernel directly.
+
 The kernels underneath carry their own proved contracts:
 
 | Module | What it proves |
 | --- | --- |
+| [`Pia.Linalg.Float`](library.md) | A transformer layer's `f32` ops, each with its outputs proved finite and bounded, over the kernels below |
 | [`Pia.Float.Error`](library.md) | Long `f32` sums and dot products, each within γₙ of the exact real result |
 | [`Pia.Float.Matvec`](library.md) | Each output of a matrix-vector product finite and within `dot`'s bound of the exact row product |
 | [`Pia.Float.Nn`](library.md) | `softmax` outputs in [0, 1] summing to within 5γₙ of 1, `silu` and `rmsnorm` finite and bounded |

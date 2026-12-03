@@ -49,6 +49,10 @@
 
 namespace pia::verify {
 
+// Set on a module while it is verified with reachability probes (#685), so
+// every query of a function raises them and its goals keep their indices.
+constexpr llvm::StringLiteral kProbeArms = "pia.probe_arms";
+
 using contract::ObligationKind;
 using llvm::APInt;
 using mlir::Location;
@@ -216,6 +220,10 @@ struct Goal {
   bool skipped = false;
   std::string reason = {};     // why it was skipped
   bool byIntervals = false;    // the operand types already prove it
+  // A reachability probe (#685): which arm of the `scf.if` at `op` (0 for
+  // then, 1 for else) the goal `false` stands at. Proving it shows the arm
+  // cannot run. It is never assumed, reported or counted.
+  int probeArm = -1;
 };
 
 std::string opSpelling(Operation *op) {
@@ -759,6 +767,7 @@ class Encoder {
   bool truncated() const { return truncated_; }
   const std::set<std::string> &opaqueHidden() const { return opaqueHidden_; }
   void setVacuity(bool v) { vacuity_ = v; }
+  void setProbes(bool v) { probes_ = v; }
 
   // The consistency check of a trusted theory (ADR 0036): every axiom of
   // `theory`, and, by the relevance closure, the axioms of the theories
@@ -1551,19 +1560,25 @@ class Encoder {
   // Registers goal number `counter_`. In the listing walk it records the
   // goal; in a query it asserts the negation at the target and assumes
   // the goal everywhere before it.
-  void goal(ObligationKind kind, Operation *op, std::string claim,
-            Value term, bool byIntervals,
-            std::vector<std::pair<std::string, Value>> witnesses = {}) {
+  void goal(ObligationKind kind, Operation *op, std::string claim, Value term,
+            bool byIntervals,
+            std::vector<std::pair<std::string, Value>> witnesses = {},
+            int probeArm = -1) {
     int index = counter_++;
+    // A probe's `false` is what is asked, never what holds.
+    bool probe = probeArm >= 0;
     if (target_ < 0) {
       Goal g{kind, op, std::move(claim)};
       g.byIntervals = byIntervals;
+      g.probeArm = probeArm;
       goals_.push_back(std::move(g));
-      assume(assumeAs_ ? assumeAs_ : term);
+      if (!probe)
+        assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     if (index != target_) {
-      assume(assumeAs_ ? assumeAs_ : term);
+      if (!probe)
+        assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     for (auto &[label, value] : witnesses) {
@@ -3868,6 +3883,20 @@ class Encoder {
     return false;
   }
 
+  // Whether `c` tests a variant's tag, as a `match` arm or an error
+  // handler does (`#is v C`, which IRGen marks).
+  static bool isTagTest(Value c) {
+    Operation *op = c.getDefiningOp();
+    return op && op->hasAttr("pia.tag_test");
+  }
+
+  // A probe at the start of an arm (#685): the goal `false` under the
+  // arm's path condition, proved exactly when the arm cannot run.
+  void probeArm(mlir::scf::IfOp ifOp, int arm) {
+    goal(ObligationKind::assert_, ifOp.getOperation(), "the arm can run",
+         boolConst(false), false, {}, arm);
+  }
+
   bool stepIf(mlir::scf::IfOp ifOp) {
     Value c = term(ifOp.getCondition());
     if (!c) {
@@ -3893,7 +3922,10 @@ class Encoder {
     // value is an expression, whose calls are terms on every path.
     unsigned statement = ifOp.getNumResults() == 0 ? 1 : 0;
     statementGuards_ += statement;
+    bool arms = probes_ && isTagTest(ifOp.getCondition());
     pc_.push_back(c);
+    if (arms)
+      probeArm(ifOp, 0);
     bool ok = walkBlock(ifOp.getThenRegion().front(), &thenYields);
     pc_.pop_back();
     statementGuards_ -= statement;
@@ -3906,6 +3938,8 @@ class Encoder {
     if (!ifOp.getElseRegion().empty()) {
       statementGuards_ += statement;
       pc_.push_back(notOf(c));
+      if (arms)
+        probeArm(ifOp, 1);
       ok = walkBlock(ifOp.getElseRegion().front(), &elseYields);
       pc_.pop_back();
       statementGuards_ -= statement;
@@ -6047,6 +6081,7 @@ class Encoder {
   };
   std::vector<Hidden> hiddenCalls_;
   std::set<std::string> opaqueHidden_;
+  bool probes_ = false;   // reachability probes on match arms (#685)
   bool vacuity_ = false;  // the target's hypotheses, without its negation
 };
 
@@ -6297,6 +6332,10 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
   b.setInsertionPointToEnd(block);
   Encoder enc(module, fn, width, target, b, goals);
   enc.setVacuity(vacuity);
+  // Every query of a function raises the same goals, probes included, so
+  // a goal's index means the same in each (#685).
+  enc.setProbes(module->hasAttr(kProbeArms));
+
   enc.run();
   if (target >= 0) enc.addAxioms(allAxioms);
   b.setInsertionPointToEnd(block);
@@ -7466,6 +7505,110 @@ mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
   return mlir::success();
 }
 
+// A reachability probe (#685): the arm `arm` of the `scf.if` `op`, whose
+// goal `false` is number `goal` of `fn`.
+struct Probe {
+  mlir::func::FuncOp fn;
+  size_t goal;
+  unsigned width;
+  Operation *op;
+  int arm;
+};
+
+// What a probe may spend. An arm that cannot run is usually shown so
+// quickly; one that can may take a long search for a model, which is not
+// worth having, so `unknown` within the budget leaves the arm as it is.
+constexpr unsigned kProbeBudget = 20'000;
+
+// Solves each probe and marks each arm it shows cannot run on its `if`,
+// as `pia.dead_arms`, for codegen to drop (#685). A probe asks only for
+// the arm's path condition, under what its function's code, contracts and
+// earlier goals give, so it rests on those goals as codegen's `ends` fact
+// does; one whose query was given an `assume`, a theory axiom or a
+// contract with no proof behind it marks nothing.
+//
+// Each probe's query is as costly to build as a goal's, so the probes are
+// encoded and solved on --jobs threads, as the goals are (encodeJobs):
+// one at a time they took most of a large module's build. Each writes only
+// its own slot, so the arms marked are the same whatever the schedule.
+void probeArms(mlir::ModuleOp module, const std::vector<Probe> &probes,
+               const Options &options, Stats &st) {
+  if (probes.empty())
+    return;
+  // Whether each probe was asked, showed its arm cannot run, and its cost.
+  struct Result {
+    bool asked = false;
+    bool dead = false;
+    unsigned long long cost = 0;
+  };
+  std::vector<Result> results(probes.size());
+  auto probe = [&](const Probe &pr, Result &res) {
+    std::vector<Goal> unused;
+    Query q =
+        buildQuery(module, pr.fn, pr.width, static_cast<int>(pr.goal), unused);
+    if (q.smtlib.empty() || !q.reached || !q.assumes.empty() ||
+        !q.axioms.empty())
+      return;
+    for (const std::string &c : q.contracts) {
+      auto f = module.lookupSymbol<mlir::func::FuncOp>(c);
+      if (!f || f->hasAttr("pia.extern") ||
+          (f->hasAttr("pia.lower") && !f->hasAttr("pia.lower_proved")))
+        return;
+    }
+    res.asked = true;
+    z3::context ctx;
+    z3::params p(ctx);
+    p.set("timeout", options.timeoutMs);
+    unsigned budget = kProbeBudget;
+    if (options.rlimit)
+      budget = std::min(budget, options.rlimit);
+    p.set("rlimit", budget);
+    z3::solver s(ctx);
+    s.set(p);
+    try {
+      s.from_string(scriptOf(q.smtlib).c_str());
+      unsigned long long before = rlimitCount(s);
+      z3::check_result r = s.check();
+      res.cost = rlimitCount(s) - before;
+      res.dead = r == z3::unsat;
+    } catch (const z3::exception &) {
+    }
+  };
+  unsigned threads = options.jobs
+                         ? options.jobs
+                         : std::max(1u, std::thread::hardware_concurrency());
+  // The MLIR context's uniquers lock only when it is multi-threaded.
+  if (!module.getContext()->isMultithreadingEnabled())
+    threads = 1;
+  threads = std::min<size_t>(threads, probes.size());
+  if (threads > 1)
+    module->walk([](mlir::Block *block) { block->recomputeOpOrder(); });
+  std::atomic<size_t> next{0};
+  auto worker = [&] {
+    for (size_t k; (k = next.fetch_add(1)) < probes.size();)
+      probe(probes[k], results[k]);
+  };
+  std::vector<std::thread> pool;
+  for (unsigned t = 1; t < threads; ++t)
+    pool.emplace_back(worker);
+  worker();
+  for (std::thread &t : pool)
+    t.join();
+  llvm::DenseMap<Operation *, llvm::SmallVector<int64_t, 2>> dead;
+  for (size_t k = 0; k < probes.size(); ++k) {
+    const Result &res = results[k];
+    st.probes += res.asked;
+    st.probeCost += res.cost;
+    if (!res.dead)
+      continue;
+    ++st.deadArms;
+    dead[probes[k].op].push_back(probes[k].arm);
+  }
+  for (auto &[op, arms] : dead)
+    op->setAttr("pia.dead_arms",
+                mlir::DenseI64ArrayAttr::get(module.getContext(), arms));
+}
+
 // `--check-vacuity` (ADR 0036, step 7): a goal proved with a trusted
 // axiom or an `assume` is solved again with its hypotheses only, without
 // the negated goal. If they are unsatisfiable on their own, the goal was
@@ -7751,6 +7894,9 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     unsigned width;
   };
   std::vector<Proof> proofs;
+  std::vector<Probe> probes;
+  if (options.probeArms)
+    module->setAttr(kProbeArms, mlir::UnitAttr::get(module.getContext()));
   // Each function's witness copy in a model (ADR 0036), and its goals.
   std::map<std::string, mlir::func::FuncOp> witnessOf;
   for (auto fn : module.getOps<mlir::func::FuncOp>())
@@ -8083,6 +8229,12 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     buildQuery(module, fn, width, -1, goals);
     for (size_t i = 0; i < goals.size(); ++i) {
       Goal &g = goals[i];
+      // A probe is solved after the proofs, on its own budget, and only
+      // marks its arm: it is not an outcome (#685).
+      if (g.probeArm >= 0) {
+        probes.push_back({fn, i, width, g.op, g.probeArm});
+        continue;
+      }
       Outcome out;
       out.kind = g.kind;
       out.where = formatLoc(g.op->getLoc());
@@ -8121,6 +8273,7 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
             buildQuery(module, wf, wwidth, -1, wgoals);
           for (size_t k = 0; k < wgoals.size(); ++k)
             if (wgoals[k].kind == g.kind && !wgoals[k].skipped &&
+                wgoals[k].probeArm == g.probeArm &&
                 wgoals[k].op->getLoc() == g.op->getLoc()) {
               p.witnessFn = wf;
               p.witnessGoal = static_cast<int>(k);
@@ -8170,6 +8323,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       outcomes[i].hint = h.getValue().str();
   }
   if (options.checkVacuity) checkVacuity(module, proofs, outcomes, opOf, options, st);
+  probeArms(module, probes, options, st);
+  module->removeAttr(kProbeArms);
   // Per op: whether every goal it raises holds, and how.
   llvm::DenseMap<Operation *, std::pair<bool, bool>> proved;  // all, smt
   llvm::SmallVector<Operation *> order;

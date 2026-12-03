@@ -1,0 +1,32 @@
+(* Compile-time calls across modules (ADR 0097, used by ADR 0093 step 3).
+   An imported metaprogram calls its module's ordinary functions: the
+   interface carries the ones it lists, and what they call, as `@comptime`
+   items, which the importer proves and compiles to run them. A function
+   may return an array, which comes back as a list. `test_seed ()` is
+   `piac --seed=N`'s N, or 0.
+// RUN: mkdir -p %t && piac --emit=interface -o %t %S/Inputs/comptime_module.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/M.I.piai
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+// RUN: piac --dump-expanded --iface-path=%t %s | FileCheck --check-prefix=AST %s
+// RUN: piac --dump-expanded --seed=7 --iface-path=%t %s | FileCheck --check-prefix=SEED %s
+*)
+import M.I
+
+M.k "a" 21
+M.arr "b" 5
+
+let meta seeded (name : string) : item = `( let $name : i64 = $(test_seed ()) )
+seeded "s"
+
+let check () : unit ensures a = 42 && b = 15 = ()
+
+(* IFACE: @comptime let helper
+   IFACE: @comptime let twice
+   IFACE: @comptime let triple
+   CHECK: proved: the postcondition holds
+   CHECK: 1 proved, 0 failed, 0 skipped
+   AST: (LetItem "s"
+   AST: (IntLit "0")
+   SEED: (LetItem "s"
+   SEED: (IntLit "7")
+*)

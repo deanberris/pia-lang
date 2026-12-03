@@ -2481,7 +2481,10 @@ class Gen {
         types_.replaceTypeScopes({});
     if (!sig.typeArgs.empty())
       types_.pushTypeScope(sig.typeArgs);
+    const Node *savedCallee = calleeBound_;
+    calleeBound_ = clause.kids[0].get();
     R v = genBound(*clause.kids[0]);
+    calleeBound_ = savedCallee;
     types_.replaceTypeScopes(std::move(savedTypes));
     scopes_ = std::move(savedScopes);
     if (!v)
@@ -3061,21 +3064,27 @@ class Gen {
   // says so rather than letting the case pass from a contradiction.
   bool genCase(const Node &a, bool isLemma, mlir::func::FuncOp fn) {
     const char *usage = "@case takes spec, oracle or law, the function (or "
-                        "the axiom) and the case's number, as in "
-                        "@case(spec, clamp, 3)";
+                        "the axiom), the case's number and, for a sampled "
+                        "row, its seed, as in @case(spec, clamp, 3)";
     if (!isLemma) {
       fail(a, "@case applies only to a lemma");
       return false;
     }
-    if (a.kids.size() != 3 || a.kids[0]->kind != NodeKind::Name ||
+    // A sampled row's seed comes fourth (ADR 0093, section 4).
+    if ((a.kids.size() != 3 && a.kids.size() != 4) ||
+        a.kids[0]->kind != NodeKind::Name ||
         a.kids[1]->kind != NodeKind::Name ||
-        a.kids[2]->kind != NodeKind::IntLit) {
+        a.kids[2]->kind != NodeKind::IntLit ||
+        (a.kids.size() == 4 && a.kids[3]->kind != NodeKind::IntLit)) {
       fail(a, usage);
       return false;
     }
     const std::string &what = a.kids[0]->text;
     std::string f = "'" + a.kids[1]->text + "'";
-    std::string k = "case " + a.kids[2]->text + ": ";
+    std::string k = "case " + a.kids[2]->text +
+                    (a.kids.size() == 4 ? " (seed " + a.kids[3]->text + ")"
+                                        : std::string()) +
+                    ": ";
     std::string claim, hint;
     if (what == "spec") {
       claim = k + "some result can meet the ensures of " + f;
@@ -4961,7 +4970,7 @@ class Gen {
             l, tt,
             b_.getIntegerAttr(b_.getIntegerType(kWidth),
                               llvm::APInt(kWidth, c->tag)));
-        return TV{cmp(l, CmpPredicate::eq, tag, k), boolType()};
+        return TV{tagTest(cmp(l, CmpPredicate::eq, tag, k)), boolType()};
       }
       auto p = create<RecPayloadOp>(l, mlir::TypeRange{c->payload}, b->value,
                                     b_.getStringAttr(c->name));
@@ -4976,12 +4985,21 @@ class Gen {
           l, tt,
           b_.getIntegerAttr(b_.getIntegerType(kWidth),
                             llvm::APInt(kWidth, c->tag)));
-      return TV{cmp(l, CmpPredicate::eq, tag, k), boolType()};
+      return TV{tagTest(cmp(l, CmpPredicate::eq, tag, k)), boolType()};
     }
     Value v = create<FieldOp>(l, c->payload, b->value,
                               b_.getStringAttr(c->name));
     passPayloadLenders(n, *b);
     return stored(n, TV{v, c->payload});
+  }
+
+  // Marks `c`, a test of a variant's tag (`#is`, which `match`, `?` and
+  // handlers are made of), so that the verifier asks whether each arm it
+  // guards can run (#685), however records are laid out by then.
+  Value tagTest(Value c) {
+    if (mlir::Operation *op = c.getDefiningOp())
+      op->setAttr("pia.tag_test", b_.getUnitAttr());
+    return c;
   }
 
   // A payload is lent from whatever its variant was, so `match find m x
@@ -6144,6 +6162,12 @@ class Gen {
         R v = genExpr(*n.kids[1], Type());
         for (auto &[b, value] : saved) b->value = value;
         if (!v) return v;
+        // A callee's amortised bound at a call (boundAt): its parameters'
+        // entry values are the call's operands already, so the value is
+        // the state before the call. `old` there would read the caller's
+        // own entry state instead, which a buffer argument makes differ.
+        if (calleeBound_ && within(*calleeBound_, &n))
+          return v;
         return TV{create<contract::OldOp>(l, v->type, v->value), v->type};
       }
       // `spent iterations`: what the function has spent so far on a
@@ -7889,14 +7913,23 @@ class Gen {
                               ? "the generic '" + name + "' at line " +
                                     std::to_string(sig->item->loc.line)
                               : "'" + sig->name + "'";
-      std::vector<const Node *> vps = valueParamsOf(*sig);
+      // A concept's requirement, `Assignable<c, v>.assign`, is declared by
+      // a signature, not a definition with parameter nodes: its parameters
+      // are those of the signature.
+      std::vector<const Node *> vps;
+      if (sig->isGeneric())
+        vps = valueParamsOf(*sig);
+      size_t arity = sig->isGeneric() ? vps.size() : sig->params.size();
+      auto paramName = [&](size_t i) {
+        return sig->isGeneric() ? vps[i]->text : sig->params[i].name;
+      };
       std::string why;
-      if (vps.size() != args.size())
-        why = "takes " + plural(vps.size(), "argument");
+      if (arity != args.size())
+        why = "takes " + plural(arity, "argument");
       std::map<std::string, Type> bound;
       for (size_t i = 0; i < args.size() && why.empty(); ++i) {
         if (isFunction(*args[i])) {
-          why = "'" + vps[i]->text + "' takes a value, and argument " +
+          why = "'" + paramName(i) + "' takes a value, and argument " +
                 std::to_string(i + 1) + " is a function";
           break;
         }
@@ -11037,6 +11070,16 @@ class Gen {
                                    "' returns a record");
         return;
       }
+      // A requirement is an uninterpreted function of the theory, which
+      // cannot write: one that writes a parameter, such as Assignable's
+      // `assign (d : inout mutable c)`, is proved at each instance.
+      for (const sema::Param &p : r.params)
+        if (sema::hasModifier(p.modifiers, "out") ||
+            sema::hasModifier(p.modifiers, "inout")) {
+          notParametric(generic, "the requirement '" + r.name +
+                                     "' writes its parameter '" + p.name + "'");
+          return;
+        }
     }
     std::vector<std::string> made = {key};
     // The instances the body made at the stand-ins are part of its proof;
@@ -17680,6 +17723,18 @@ class Gen {
   std::set<const void *> lentTypes_;  // the types borrowed results borrow
   std::set<const Node *> writable_;    // borrowed buffers that may be written
   std::vector<Value> threadedResults_;  // the last call's threaded values
+  // The callee's cost bound being generated at a call (boundAt). Only an
+  // `old` in its own syntax reads the call's operands; a generic body it
+  // makes the generator instantiate keeps its own `old`.
+  const Node *calleeBound_ = nullptr;
+  static bool within(const Node &root, const Node *n) {
+    if (&root == n)
+      return true;
+    for (const NodePtr &k : root.kids)
+      if (k && within(*k, n))
+        return true;
+    return false;
+  }
   std::set<const void *> linear_;  // the `@linear` types
   std::set<std::string> linearGenerics_;  // generic types marked `@linear`
   Type dropping_;                  // the type a `drop` being generated takes
