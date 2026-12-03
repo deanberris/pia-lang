@@ -24,6 +24,7 @@ python3 tools/codemap/outline.py --grep <word> src/irgen/IRGen.cpp
 - **Staging never hollows out a default.** If a plan or ADR defers a step and what ships without it is weaker than its name says (an allocator that never frees, a map that cannot erase, a proof that is trusted), do not decide that in the ADR. Ask Dean with a decision card, one question, with a recommendation. Until Dean answers, keep building the step.
 - **No workarounds in public APIs.** When a concept is missing, build it or ask; never thread a stand-in through a signature. Containers take their allocator once, at construction, never per call.
 - **Benchmarks do like-for-like work.** The Pia side frees what it allocates, does not presize, starts empty, and does everything the C, C++ or Rust side does. Every comparison gives build times beside run times (below).
+- **A proof that runs out of memory calls for a theory, not only a smaller goal** (Dean, 2026-12-03). When proofs exhaust memory or their queries balloon, look for one layer's internals leaking into another's goals, and write a theory that constrains and layers the checking: prove the lower layer against the theory once, and let the upper layer reason only through it.
 
 **House rules:**
 

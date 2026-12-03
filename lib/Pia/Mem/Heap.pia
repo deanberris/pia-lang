@@ -71,7 +71,7 @@ interface Heaps = sig
   let take : (t : type) -> (r : region) -> (m : inout mutable typed t r) -> (n : usize) -> result (Pia.Mem.Pool.lease t r) Pia.Mem.Alloc.oom
     requires ready m
     ensures ready m && owner m = old (owner m)
-    ensures (match result with | Ok b -> b.owner = owner m && len b.slot >= n | Err _ -> true)
+    ensures (match result with | Ok b -> b.owner = owner m && len b.slot = n | Err _ -> true)
     ensures (match result with
              | Ok b -> Pia.Mem.Blocks.Blocks.live (old (blocks m)) b.i = false && blocks m = Pia.Mem.Blocks.Blocks.take (old (blocks m)) b.i
              | Err _ -> forall (c : u32). Pia.Mem.Blocks.Blocks.live (blocks m) c = Pia.Mem.Blocks.Blocks.live (old (blocks m)) c)
@@ -308,7 +308,7 @@ let spec owner (t : type) (r : region) (m : typed t r) : int = m.bytes.id
 let take (t : type) (r : region) (m : inout mutable typed t r) (n : usize) : result (Pia.Mem.Pool.lease t r) Pia.Mem.Alloc.oom
   requires ready m
   ensures ready m && owner m = old (owner m)
-  ensures (match result with | Ok b -> b.owner = owner m && len b.slot >= n | Err _ -> true)
+  ensures (match result with | Ok b -> b.owner = owner m && len b.slot = n | Err _ -> true)
   ensures (match result with
            | Ok b -> Pia.Mem.Blocks.Blocks.live (old (blocks m)) b.i = false && blocks m = Pia.Mem.Blocks.Blocks.take (old (blocks m)) b.i
            | Err _ -> forall (c : u32). Pia.Mem.Blocks.Blocks.live (blocks m) c = Pia.Mem.Blocks.Blocks.live (old (blocks m)) c)

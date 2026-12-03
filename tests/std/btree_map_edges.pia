@@ -1,12 +1,19 @@
 (* Importers of Pia.Mem.BtreeMap instantiate its maps and sets at their
    own types and prove those instances (ADR 0043), from the interfaces
-   alone: a map of u16 keys and u8 values grown from a capacity of one,
+   alone: a map of u16 keys and u8 values on the default heaps, grown
+   from a capacity of one,
    a key inserted twice, assigned and erased, and a set built from a slice with a
    repeated key.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Blocks.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Pool.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Slab.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Sys/Gen/arm64_macos.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Sys/Pages.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Mem/Heap.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Btree.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
@@ -16,13 +23,18 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeErase.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeWalk.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRange.pia
-// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
 // RUN: piac --verify --iface-path=%t %s | FileCheck %s
 *)
 import Pia.Core.Order.Ops
 import Pia.Core.Option.Optional
 import Pia.Mem.Alloc.Allocators
 import Pia.Mem.Map.Maps
+import Pia.Mem.Blocks.Protocol
+import Pia.Mem.Pool.Pools
+import Pia.Mem.Slab.Slabs
+import Pia.Sys.Pages.Pages
+import Pia.Mem.Heap.Heaps
 import Pia.Mem.Btree.Btrees
 import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
@@ -38,40 +50,56 @@ import Pia.Mem.BtreeMap.BtreeMaps
    missing one is not, and get gives a key's value. A second insert of a
    key keeps its value; assign changes it. An erased key is gone, and
    erasing it again finds nothing. *)
-let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : result unit Pia.Mem.Alloc.oom =
-  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
-  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
-  let um : Pia.Mem.Alloc.bump u32 = { mem = umem; used = 0 } in
-  let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
-  let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
-  let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = Pia.Mem.BtreeMap.with_capacity<u16, u8> km vm um zm bm 1? in
-  let a = Pia.Mem.BtreeMap.insert m 20 2? in
-  let b = Pia.Mem.BtreeMap.insert m 10 1? in
-  let c = Pia.Mem.BtreeMap.insert m 30 3? in
-  assert a && b && c;
+let grows (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : result unit Pia.Mem.Alloc.oom =
+  let hk = Pia.Mem.Heap.make sp 0 1 1 1 1? in
+  let hv = Pia.Mem.Heap.make sp 1 1 1 1 1? in
+  let hu = Pia.Mem.Heap.make sp 2 1 1 1 1? in
+  let hz = Pia.Mem.Heap.make sp 3 1 1 1 1? in
+  let hb = Pia.Mem.Heap.make sp 4 1 1 1 1? in
+  let km : Pia.Mem.Heap.typed u16 r = { bytes = hk } in
+  let vm : Pia.Mem.Heap.typed u8 r = { bytes = hv } in
+  let um : Pia.Mem.Heap.typed u32 r = { bytes = hu } in
+  let zm : Pia.Mem.Heap.typed usize r = { bytes = hz } in
+  let bm : Pia.Mem.Heap.typed bool r = { bytes = hb } in
+  let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Heap.typed u16 r) (Pia.Mem.Heap.typed u8 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r) = Pia.Mem.BtreeMap.with_capacity<u16, u8> km vm um zm bm 1? in
+  let a = Pia.Mem.BtreeMap.insert m 20 2 in
+  let b = Pia.Mem.BtreeMap.insert m 10 1 in
+  let c = Pia.Mem.BtreeMap.insert m 30 3 in
+  match (a, b, c) with
+  | (Ok x, Ok y, Ok z) ->
+  assert x && y && z;
   assert Pia.Mem.BtreeMap.contains m 10 && Pia.Mem.BtreeMap.contains m 20 && Pia.Mem.BtreeMap.contains m 30;
   assert Pia.Mem.BtreeMap.contains m 15 = false;
-  let d = Pia.Mem.BtreeMap.insert m 20 9? in
-  assert d = false && Pia.Mem.BtreeMap.contains m 20;
-  let e = Pia.Mem.BtreeMap.assign m 20 7? in
-  assert e = false;
+  let d = Pia.Mem.BtreeMap.insert m 20 9 in
+  let e = Pia.Mem.BtreeMap.assign m 20 7 in
+  (match (d, e) with
+  | (Ok d1, Ok e1) ->
+  assert d1 = false && e1 = false && Pia.Mem.BtreeMap.contains m 20;
   (match Pia.Mem.BtreeMap.get m 20 with
    | Some y -> assert Pia.Mem.BtreeMap.holds_value m 20 y
    | None -> assert false);
   let g = Pia.Mem.BtreeMap.erase m 20 in
   assert g && Pia.Mem.BtreeMap.contains m 20 = false && Pia.Mem.BtreeMap.contains m 10;
   assert Pia.Mem.BtreeMap.erase m 20 = false;
+  Pia.Mem.BtreeMap.free m;
   Ok ()
+  | _ -> (Pia.Mem.BtreeMap.free m; Err Pia.Mem.Alloc.OutOfMemory))
+  | _ -> (Pia.Mem.BtreeMap.free m; Err Pia.Mem.Alloc.OutOfMemory)
 
 (* A set from a slice with a repeated key holds each key of it. *)
-let from_slice (kmem : borrowed mutable [u16]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) (xs : [u16]) : result unit Pia.Mem.Alloc.oom
+let from_slice (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) (xs : [u16]) : result unit Pia.Mem.Alloc.oom
   requires len xs = 3 && xs.[0] = 5 && xs.[1] = 2 && xs.[2] = 5
-= let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
-  let um : Pia.Mem.Alloc.bump u32 = { mem = umem; used = 0 } in
-  let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
-  let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
+= let hk = Pia.Mem.Heap.make sp 10 1 1 1 1? in
+  let hu = Pia.Mem.Heap.make sp 11 1 1 1 1? in
+  let hz = Pia.Mem.Heap.make sp 12 1 1 1 1? in
+  let hb = Pia.Mem.Heap.make sp 13 1 1 1 1? in
+  let km : Pia.Mem.Heap.typed u16 r = { bytes = hk } in
+  let um : Pia.Mem.Heap.typed u32 r = { bytes = hu } in
+  let zm : Pia.Mem.Heap.typed usize r = { bytes = hz } in
+  let bm : Pia.Mem.Heap.typed bool r = { bytes = hb } in
   let s = Pia.Mem.BtreeMap.from_keys<u16> km um zm bm xs? in
   assert Pia.Mem.BtreeMap.contains s 5 && Pia.Mem.BtreeMap.contains s 2;
+  Pia.Mem.BtreeMap.free s;
   Ok ()
 
 (*

@@ -6210,19 +6210,26 @@ class Gen {
         fail(f, "'with' takes the names of spec functions, as in 'with f, g'");
         return std::nullopt;
       }
+      // An overloaded name, such as a map's `valid` and a set's, reveals
+      // every overload that is opaque.
       auto set = overloadSet(f.text);
-      if (set.size() != 1 || !set[0]->item || !hasFlag(*set[0]->item, "spec")) {
+      bool specs = !set.empty();
+      for (const sema::FuncSig *s : set)
+        specs &= s->item && hasFlag(*s->item, "spec");
+      if (!specs) {
         fail(f, "'with' reveals spec functions, and '" + f.text +
                     "' is not one (ADR 0063)");
         return std::nullopt;
       }
-      if (!isOpaqueItem(*set[0]->item)) {
+      size_t before = out.size();
+      for (const sema::FuncSig *s : set)
+        if (isOpaqueItem(*s->item)) out.push_back(s->name);
+      if (out.size() == before) {
         fail(f, "'" + f.text +
                     "' is not @opaque, so its definition is "
                     "always a fact; drop it from 'with'");
         return std::nullopt;
       }
-      out.push_back(set[0]->name);
     }
     return out;
   }
@@ -8960,7 +8967,19 @@ class Gen {
         continue;
       if (!isLiteral(*args[i]) && !untypedRecord(*args[i]) &&
           valuesOf(*args[i]).empty()) {
-        early[i] = genExpr(*args[i], Type());
+        // Where every candidate takes a spec-only scalar here, such as
+        // Heap.make's `id : int`, the argument is spec, as it is once a
+        // candidate is chosen (ADR 0041).
+        Type spec;
+        bool allSpec = !set.empty();
+        for (const sema::FuncSig *cand : set) {
+          Type t = !cand->isGeneric() && i < cand->params.size()
+                       ? cand->params[i].type
+                       : Type();
+          allSpec &= t && isSpecScalar(t) && (!spec || spec == t);
+          spec = t;
+        }
+        early[i] = genExpr(*args[i], allSpec ? spec : Type());
         if (!early[i]) return std::nullopt;
       }
     }

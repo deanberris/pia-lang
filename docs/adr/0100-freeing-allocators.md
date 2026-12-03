@@ -150,6 +150,17 @@ Dean (2026-12-03): "raw mapped memory is a byte range, we need a way to alias or
 - **Typed use.** `take t n` takes `n * size_of t` bytes at `align_of t` and casts them. That is the `Freeing` instance (section 7) that `vec`, `box` and the B+ tree use. The block numbers, `base` and `size`, are also available for containers that lay out many small blocks in one buffer, such as the sparse hash groups of ADR 0092. Those containers cast one byte buffer for each element type.
 - A failed map, or a used-up reservation, is `Err OutOfMemory`.
 
+### 8b. Unwritten elements are tracked, not filled
+
+Dean (2026-12-03), on a decision card, chose tracking over the fill that was built first: a `cast` to a type whose bit patterns are not all values, such as `bool`, a ranged integer or a record holding one, costs nothing at run time, and the verifier proves that no element is read before it is written.
+
+- **`out [t]` is a slice whose elements may not hold values yet.** It is the type of such a `cast`'s view, of an `out` parameter (ADR 0005), and of a record field or result declared so. `Pia.Mem.Pool.lease t r` keeps `slot : [t]`, and `take` returns an `out` lease, so nothing a container holds can be read unwritten.
+- **The verifier keeps a spec-only `set xs i` for each tracked slice,** false everywhere after the cast or on entry to an `out` parameter. Writing element `i` makes it true; reading element `i` is a goal that it is true. Slices that are not tracked, every other slice, have `set` true everywhere and add nothing to a query.
+- **`set` is a spec function,** so contracts and invariants can say which elements hold values, as `forall (i in 0 .. n). set xs i` in a loop that writes a prefix, or as an invariant on a record whose `out [t]` field holds values below its length, as `vec`'s spare capacity does.
+- **An `out [t]` becomes a `[t]` where every element is set.** Passing it as an `in` or `inout` slice, storing it in a `[t]` field or returning it as `[t]` is a goal `forall (i in 0 .. len xs). set xs i`. Passing it as an `out` parameter is not: the callee must set every element before it returns, which is ADR 0005's rule for `out`, now proved rather than assumed, and the caller then knows every element is set.
+- **Loops** that write a tracked slice havoc its `set`, as they havoc its elements, and their invariants say what stays set.
+- **The fill goes.** `Heap.typed`'s `take` and the `cast` builtin stop writing defaults. A container that needs a whole array of values, such as the B+ tree's node pools, writes it where it already sets the array up (`pool_init`, and the new part after a `widen` copy). Code that reads an element it never wrote no longer compiles.
+
 ### 9. The default
 
 The library's containers that make their own storage take the heap when the caller names no allocator: `vec`, `box`, the hash maps and sets, and the B+ tree map and set. One `heap` per element type per region serves them. An explicit allocator stays available everywhere (ADR 0026), and the bump stays for arenas that are freed all at once. Per-task caches and `shared` stay in 0.2.0. The 0.1.1 heap is for one thread, and a heap is not `send`.
@@ -167,5 +178,6 @@ Dean (2026-12-03): "unsafe view will never allow heaps to be used in metaprogram
 5. **The `Freeing` concept** (section 7), with `pool` and `slab` proved as instances.
 6. **`Pia.Sys.map`, `cast`/`uncast` and the `Coerce` theory** (section 8), then **`Pia.Mem.Heap`** (section 8a), with tests for growth, the return of an empty span, a large block's run reused, a cast record buffer, and an importer.
 7. **Containers on the heap**: `vec` and `box` (step 3), then the B+ tree. Its node pools grow through `take` and `give`, and erase reuses dead nodes through a free stack in the pools., and the sparse hash map through block numbers. Then the other hash maps.
-8. **The heap in a compile-time call** (section 10).
-9. **The B+ tree benchmark (#666) rerun**: Pia on the default heap, from capacity 1, against `std::map` and Rust's `BTreeMap`, with build times (ADR 0032).
+8. **Unwritten elements** (section 8b): `out [t]`, the spec `set`, and the `cast` and `take` fills removed.
+9. **The heap in a compile-time call** (section 10).
+10. **The B+ tree benchmark (#666) rerun**: Pia on the default heap, from capacity 1, against `std::map` and Rust's `BTreeMap`, with build times (ADR 0032).

@@ -320,6 +320,7 @@ pia_library(
     target_compatible_with = PIA_TARGETS,
     deps = [
         ":alloc",
+        ":blocks",
         ":btree",
         ":btree_erase",
         ":btree_grow",
@@ -329,8 +330,12 @@ pia_library(
         ":btree_rebalance",
         ":btree_split",
         ":btree_walk",
+        ":heap",
         ":map",
+        ":pool",
+        ":slab",
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",
+        "//lib/Pia/Sys:pages",
     ],
 )
