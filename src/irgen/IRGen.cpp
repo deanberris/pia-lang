@@ -14373,9 +14373,10 @@ class Gen {
       return fail(a, "'size_of' takes a type, as in 'size_of u32'");
     uint64_t bytes = elementBytes(t);
     if (bytes == 0)
-      return fail(a, "'size_of " + a.text + "' is known only for integer, "
-                     "float and bool types, and at each instance of a type "
-                     "parameter");
+      return fail(a, "'size_of " + a.text +
+                         "' is known only for integer, "
+                         "float and bool types, and at each instance of a type "
+                         "parameter");
     auto lit = syntax::makeNode(NodeKind::IntLit, n.loc, std::to_string(bytes));
     return genExpr(*keep(std::move(lit)),
                    expected ? expected : Type(types_.usize()));
@@ -14423,10 +14424,12 @@ class Gen {
                        "such as '[u8]', found " +
                            typeName(b->type));
     if (fill && !contract_ && !ghost_ && !writable(arg))
-      return fail(arg, "a cast to " + typeName(sl) + " fills the view with "
-                       "the type's default, since not every bit pattern is "
-                       "a value, so the slice must be writable, as an 'out' "
-                       "or 'inout' parameter or an allocator's bytes are");
+      return fail(arg,
+                  "a cast to " + typeName(sl) +
+                      " fills the view with "
+                      "the type's default, since not every bit pattern is "
+                      "a value, so the slice must be writable, as an 'out' "
+                      "or 'inout' parameter or an allocator's bytes are");
     Location l = loc(n);
     Type usize = types_.usize();
     auto mode = OverflowModeAttr::get(&ctx_, overflow_);
