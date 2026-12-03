@@ -158,6 +158,14 @@ The four conditions are where the claim stops:
 
 So the hypothesis holds as an existence result: there is always a correctness-preserving path, and the reachable space is exactly the valid one. What is hard is finding a good point in it, which is search, not soundness. That is where an untrusted suggester checked by an oracle fits.
 
+## The idiom: state the intent at the boundary
+
+Relaxation needs a gap between what a boundary promises and what its callees do. A function whose contract restates its body has none: `B` equals `A`, and there is nothing to relax. A DSL built from Pia metaprograms always has a boundary, the function each construct expands to, with the operation-level constraints in the code below it. Whether that boundary is useful depends on what its contract says.
+
+So the idiom (ADR 0107, section 8; Dean chose an idiom with lints over a rule) is to state, at a boundary of meaning, what callers rely on and not how it is computed. A query states that its result is the same multiset of rows, not the same list in the same order. A numeric kernel states a tolerance against a real-valued spec, not the bits of one summation order. A container's `get` states the model fact `holds m k v`, not the probe sequence. A metaprogram that generates such a function generates that contract with it, and generates `@relax` where the construct's meaning allows several results.
+
+Two lints, designed with the ADR and computed from the candidates relaxation already tries, point at what the idiom would gain: `relax_candidate` at a caller whose call could be relaxed if it opted in with `@relax`, and `exact_contract` at a callee whose exact `ensures` no caller needs.
+
 ## Where it goes further
 
 Demand composes. If `b`'s callers need less than `b`'s contract, `b` can be relaxed at each of them, and the clones of `a` inside it relaxed further against the smaller demand. Applied from the roots of the call graph down, a whole program is relaxed to what its roots promise. The roots are fixed: `main`, whose trace is its I/O and must stay exactly as written, and every exported function and module-level value, whose contracts are their ABI. `relax_verified` gives a verified program each time, so the order is free; a top-down pass over the call graph's cycles, roots first, is the natural one.

@@ -73,7 +73,17 @@ A clone needs `a`'s body and the verifier. So relaxation runs within a module; a
 
 The candidates in section 5 come from the compiler, but nothing in the proof depends on that. `oracle_sound` proves that a pipeline taking candidates from any source, and keeping the first one a sound oracle accepts, keeps every contract whatever was suggested; `oracle_verified` that it leaves a verified program for the next call. `unsound_oracle_breaks` shows the oracle cannot be skipped. So the rule is fixed now, before anything else proposes relaxations: a suggester, whether a search, a profile or an LLM, is untrusted and may propose only. Only the verifier, or a proof checker for a proof the suggester supplies (ADR 0061), may accept. An accepted relaxation is recorded like any other, with its goals, whatever proposed it. Building a suggester is not part of this ADR.
 
-### 8. What it reports
+### 8. An idiom and two lints, not a rule (Dean, 2026-12-03)
+
+Relaxation is only as useful as the intent written at a boundary: a function whose contract restates its implementation leaves nothing between what it does and what its callers need. Dean asked (2026-12-03) for this to be an idiom with lints that point at the performance it leaves on the table, not a rule. A DSL built from Pia metaprograms always has a boundary, the function each construct expands to, so the idiom applies to DSLs as it does to hand-written code.
+
+- **The idiom: state the intent at the boundary.** A function that is a boundary of meaning, such as a DSL construct's expansion, a query, or a library entry point, states what its callers rely on (`same multiset`, `~= e within t`, `holds m k v`) and not how it computes it. A metaprogram that generates such a function generates that contract with it, and may generate `@relax` where the construct's meaning allows several results. It goes in `docs/idioms.md` and the `pia-idioms` skill when step 2 lands.
+- **`relax_candidate`**, at a caller: a call where a relaxed clone would prove, but only as a visible relaxation the caller has not opted into. It names the call, the clone's kind and what it would allow: "add `@relax` to `score`: `dot` could be reassociated and vectorised here".
+- **`exact_contract`**, at a callee: a function whose `ensures` fixes its result exactly, where every caller the build sees proves with something weaker. It names the weakest form the callers need, as a suggestion for the intent to state.
+
+Both need proofs, so like `costly_goal` they come from piac after verification, not from the syntax-only lints, and they run on the candidates relaxation already tries, under the same budget, so they cost nothing extra. `@allow(name)` and `--no-lint=name` silence them as any lint. The names are provisional.
+
+### 9. What it reports
 
 `--trust-report` lists each relaxed call: the caller, the callee, the clone's kind, and the licence that allowed it. `--verify-stats` counts candidates tried and kept, and their solver cost, beside #685's probes. Each clone is a function with its own DWARF entry, and `.debug_pia_facts` records the relaxation with the other facts (ADR 0098, section 6). The certificate lists the clones' goals and the subsumption goals like any others.
 
@@ -91,6 +101,7 @@ The candidates in section 5 come from the compiler, but nothing in the proof dep
 1. **Context clones** within a module, on acyclic call edges, with facts and probes inside the clone. Tests: an arm of `a` that `b`'s context rules out is gone in `b`'s clone and kept in `a`; `a`'s other callers are unchanged.
 2. **`@relax` and licensed clones**: the attribute in the parser and the interface, the keyword in the `pia-language` skill and the docs, with the subsumption goal and the derived bound, and the #627 fence dropped where the goal proves. Tests: a strict `dot` called from a `@relax` `score` vectorises in `score`'s clone and stays in order in `dot`; a caller whose tolerance is too tight keeps `dot`; a codegen benchmark run.
 3. **Functional callers**, `ensures result = e`, with pruned clones.
+3a. **The idiom and the lints** (section 8): `relax_candidate` with step 2, `exact_contract` with step 3, each in `docs/idioms.md`, the `pia-idioms` skill and `src/syntax/Lint.cpp`'s list of names.
 4. **Across modules**, through transparent exports and `--whole-program`, and demand propagated from the roots of the call graph down.
 5. **Library alternatives** of a weaker contract, chosen by entailment (ADR 0034). Its own ADR first.
 
