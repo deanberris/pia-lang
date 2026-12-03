@@ -68,6 +68,9 @@ ATTRIBUTE_EXEMPT = set()
 
 # Feature tests that test no feature of their own, and why.
 VERIFY_EXEMPT = {
+    # An IRGen regression: a call to a function that takes a function
+    # carries its `inout` argument out of a loop or branch.
+    "hof_threaded.pia",
     # A parser regression (#259): where a contract clause ends.
     "body_after_ensures.pia",
     # A solver-cost regression: a goal costs the same in a large process.

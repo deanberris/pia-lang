@@ -819,9 +819,8 @@ class Gen {
     std::set<std::string> names;
     for (const Node *n : nodes)
       if (n) {
-        collectAssigned(*n, names);
+        collectWrites(*n, names);
         collectThreaded(*n, names);
-        collectWrittenThrough(*n, names);
       }
     std::vector<BindingPtr> out;
     for (const std::string &name : names) {
@@ -836,46 +835,67 @@ class Gen {
     return out;
   }
 
-  // The containers that `m.[k] <- y`, and `r <- y` through a ref or spot
-  // bound from one, write in `n`: each is a call that rebinds the
-  // container (ADR 0103).
-  void collectWrittenThrough(const Node &root, std::set<std::string> &out) {
+  // The locals that `n` assigns (`collectAssigned`), and the containers
+  // that `m.[k] <- y`, and `r <- y` through a ref or spot bound from one,
+  // write in `n`: each is a call that rebinds the container (ADR 0103).
+  // One walk for both, since `carried` runs at every `if` and loop and so
+  // walks nested code once per level.
+  void collectWrites(const Node &root, std::set<std::string> &out) {
     // Refs and spots bound inside `root`, not bound yet, by their
-    // containers: names are never shadowed, so one map serves.
+    // containers: names are never shadowed, so one map serves. A node is
+    // seen before its kids, so a binding before the writes in its body.
     std::map<std::string, std::string> inner;
-    syntax::preorder(root, [&](const Node &n) {
+    std::vector<const Node *> todo{&root};
+    while (!todo.empty()) {
+      const Node &n = *todo.back();
+      todo.pop_back();
+      for (const syntax::NodePtr &k : n.kids)
+        todo.push_back(k.get());
       if (n.kind == NodeKind::LetIn && n.kids.size() > 3) {
         const Node &v = *n.kids[3];
         if (v.kind == NodeKind::Index && !v.kids.empty() &&
             v.kids[0]->kind == NodeKind::Name)
           inner[n.text] = v.kids[0]->text;
-        if (auto mk = entryCall(v); mk && mk->first->kind == NodeKind::Name)
+        else if (auto mk = entryCall(v);
+                 mk && mk->first->kind == NodeKind::Name)
           inner[n.text] = mk->first->text;
+        continue;
       }
       if (n.kind != NodeKind::Assign || n.kids.empty())
-        return true;
+        continue;
       const Node &place = *n.kids[0];
-      if (place.kind == NodeKind::Index && !place.kids.empty() &&
-          place.kids[0]->kind == NodeKind::Name)
+      // `p.r <- v` rebinds the record `p`, and `m.[k] <- v` the container.
+      if ((place.kind == NodeKind::Field || place.kind == NodeKind::Index) &&
+          !place.kids.empty() && place.kids[0]->kind == NodeKind::Name)
         out.insert(place.kids[0]->text);
       if (place.kind != NodeKind::Name)
-        return true;
+        continue;
+      out.insert(place.text);
       if (auto it = inner.find(place.text); it != inner.end())
         out.insert(it->second);
       else if (BindingPtr b = lookup(place.text); b && b->refMap)
         out.insert(b->refMap->text);
-      return true;
-    });
+    }
   }
 
   // The variables passed to a threaded parameter of a call in `n`, which
   // the call rebinds (`threaded`).
   void collectThreaded(const Node &n, std::set<std::string> &out) {
+    // A function that takes a function is kept apart from the overloads,
+    // and instantiated for each function passed, but threads its `inout`
+    // arguments all the same.
+    std::vector<sema::FuncSig *> callees;
     if (n.kind == NodeKind::Apply && !n.kids.empty() &&
-        n.kids[0]->kind == NodeKind::Name)
-      for (sema::FuncSig *sig : overloadSet(n.kids[0]->text)) {
+        n.kids[0]->kind == NodeKind::Name) {
+      callees = overloadSet(n.kids[0]->text);
+      if (auto h = findHof(n.kids[0]->text); h != hofs_.end())
+        for (sema::FuncSig &sig : h->second)
+          callees.push_back(&sig);
+    }
+    if (!callees.empty())
+      for (sema::FuncSig *sig : callees) {
         std::vector<size_t> through;
-        if (sig->isGeneric() && sig->item) {
+        if ((sig->isGeneric() || !sig->fnParams.empty()) && sig->item) {
           // A generic's parameters are resolved per instance, so read the
           // modifiers from its syntax. Type parameters are deduced, so a
           // call passes no argument for them; `carried` drops buffers by
