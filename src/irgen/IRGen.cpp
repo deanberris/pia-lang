@@ -306,6 +306,18 @@ class Gen {
     if (!definesResult(program))
       prelude += "let result = let (t : type) (e : type) => type | Ok of t | "
                  "Err of e\n";
+    // Tuples (ADR 0112) are the generic records `__pia_tupleN`, made for
+    // the arities the program writes.
+    for (size_t arity : tupleArities(program)) {
+      prelude += "let __pia_tuple" + std::to_string(arity) + " = let";
+      for (size_t i = 0; i < arity; ++i)
+        prelude += " (t" + std::to_string(i) + " : type)";
+      prelude += " => type {";
+      for (size_t i = 0; i < arity; ++i)
+        prelude +=
+            (i ? "; _" : " _") + std::to_string(i) + " : t" + std::to_string(i);
+      prelude += " }\n";
+    }
     if (usesArenas_ && !definesItem(program, "arena"))
       prelude += "let arena = type { mem : [u8]; used : usize }\n";
     // A spread placed on the GPU (ADR 0068, step 3) evaluates to
@@ -1309,6 +1321,29 @@ class Gen {
     int64_t length = 0;
   };
 
+  // Whether `sig` is the equality @derive(eq) wrote for a record of
+  // integers and bools: its contract is then exactly that every field is
+  // equal, which is the solver's equality of the record, so an instance of
+  // a generic that compares values of a type parameter calls it where the
+  // generic proof has `=` (ADR 0043; Pia.Exec's monoids, ADR 0106).
+  // Floats are left out, since IEEE `=` is not identity.
+  bool isStructuralEq(const sema::FuncSig &sig) const {
+    if (sig.params.size() != 2 || sig.params[0].type != sig.params[1].type ||
+        !sig.item)
+      return false;
+    auto r = mlir::dyn_cast<RecordType>(sig.params[0].type);
+    if (!r || sig.source() != "eq_" + r.getName().str())
+      return false;
+    std::string doc = "Field-by-field equality for " + r.getName().str() +
+                      ", made by @derive(eq).";
+    bool derived = llvm::any_of(sig.item->comments, [&](const NodePtr &c) {
+      return c->text.find(doc) != std::string::npos;
+    });
+    return derived && llvm::all_of(r.getFieldTypes(), [](Type f) {
+             return mlir::isa<IntType>(f) || f.isInteger(1);
+           });
+  }
+
   void genFunction(const std::string &name) {
     auto it = sigs_.find(name);
     if (it == sigs_.end() || it->second.isGeneric()) return;
@@ -1401,6 +1436,8 @@ class Gen {
     // contract, not the body (ADR 0071, section 3).
     if (proxies_.count(sig.name))
       fn->setAttr("pia.proxy", b_.getUnitAttr());
+    if (isStructuralEq(sig))
+      fn->setAttr("pia.structural_eq", b_.getUnitAttr());
     // A box's pack and calls (ADR 0046, the cache-line amendment): their
     // bodies are the box's own ops, and callers see only their contracts,
     // which the use check at widen justifies.
@@ -1608,6 +1645,16 @@ class Gen {
                   b_.getStringAttr("the model '" + o->second.first +
                                    "' meets the axiom '" + o->second.second +
                                    "'"));
+    // A concept's law at a type says which law it is (requirementsUnmet).
+    if (auto l = lawClaims_.find(sig.name); l != lawClaims_.end()) {
+      fn->setAttr("pia.obligation", b_.getStringAttr(l->second));
+      fn->setAttr(
+          "pia.case_failure",
+          b_.getStringAttr("the functions that meet the concept break this law "
+                           "at these values, so the types do not meet it: fix "
+                           "them, or call a function that does not ask for the "
+                           "concept, such as a sequential loop"));
+    }
     // A frame lemma that piac wrote for a `reads` clause (ADR 0060,
     // section 3) says what it checks.
     if (llvm::StringRef(sig.name).ends_with("'frame") &&
@@ -4737,6 +4784,9 @@ class Gen {
       const Node *contracts = nullptr;  // `requires` and `ensures` (ADR 0035)
       const Node *body = nullptr;
       const Node *at = nullptr;
+      // A record or tuple pattern on the payload, `Ok (e, found)`, which
+      // takes apart the payload bound to `bind` (ADR 0112).
+      const Node *payloadPattern = nullptr;
     };
     std::vector<ArmInfo> arms;
     std::set<std::string> covered;
@@ -4795,6 +4845,14 @@ class Gen {
           bool only = sub.kind == NodeKind::PVar &&
                       types_.ctorIn(sub.text, c->payload) &&
                       types_.ctorsOf(c->payload).size() == 1;
+          if (sub.kind == NodeKind::PRecord || sub.kind == NodeKind::PTyped) {
+            a.bind = "#pat" + std::to_string(matchCounter_++);
+            a.payloadPattern = &sub;
+            covered.insert(c->name);
+            a.ctor = c;
+            arms.push_back(a);
+            continue;
+          }
           if (!only && (sub.kind != NodeKind::PVar ||
                         types_.isCtorName(sub.text)))
             return fail(sub, "only a name, '_' or a variant's only "
@@ -4848,6 +4906,16 @@ class Gen {
       // An arm of a match that ends its scope ends it too, so a `?` there
       // can end it as well.
       if (tail) addTails(*body);
+      if (a.payloadPattern) {
+        auto m = syntax::makeNode(NodeKind::Match, a.payloadPattern->loc);
+        m->flags = "let";
+        m->add(syntax::makeNode(NodeKind::Name, a.payloadPattern->loc, a.bind));
+        auto arm = syntax::makeNode(NodeKind::Arm, a.payloadPattern->loc);
+        arm->add(syntax::clone(*a.payloadPattern));
+        arm->add(std::move(body));
+        m->add(std::move(arm));
+        body = std::move(m);
+      }
       if (!a.bind.empty()) {
         syntax::NodePtr value;
         if (a.ctor) {
@@ -4899,89 +4967,256 @@ class Gen {
 
   // `match r with | { a; b = x } -> e` on a record: binds its fields, as
   // `let a = r.a in let x = r.b in e`. Matching consumes `r`, so this is
-  // how a @linear record is finally taken apart (#56).
+  // how a @linear record is finally taken apart (#56). A tuple is the record
+  // whose fields are `_0`, `_1`, ... (ADR 0112), so `let a, b = t in e` and
+  // `| (0, y) -> e` come here too: a field's pattern may be a name, `_`, a
+  // typed name, a nested record or tuple, or, when a later arm matches
+  // every value, a literal, which the arm tests.
   R genRecordMatch(const Node &n, const TV &s, RecordType rt, Type expected) {
-    if (n.kids.size() != 2)
-      return fail(*n.kids[2]->kids[0], "a record has one shape, so a 'match' "
-                                       "on it has one arm");
-    const Node &arm = *n.kids[1];
-    if (arm.kids.size() > 2 && !arm.kids[2]->kids.empty())
-      return fail(*arm.kids[2], "arm contracts on a record 'match' are not "
-                                "supported yet");
-    const Node &pat = *arm.kids[0];
     std::string hidden = "#match" + std::to_string(matchCounter_++);
-    syntax::SourceLoc at = n.loc;
-    std::vector<std::pair<std::string, std::string>> binds;  // name, field
-    if (pat.kind == NodeKind::PVar && !types_.isCtorName(pat.text)) {
-      if (pat.text == "_" && isLinear(rt))
-        return fail(pat, "'_' drops this @linear value; bind its fields "
-                         "and consume the @linear ones");
-    } else if (pat.kind == NodeKind::PRecord) {
-      std::set<std::string> seen;
-      for (const syntax::NodePtr &f : pat.kids) {
-        std::optional<unsigned> i = rt.fieldIndex(f->text);
-        if (!i)
-          return fail(*f, typeName(rt) + " has no field '" + f->text + "'");
-        if (!seen.insert(f->text).second)
-          return fail(*f, "'" + f->text + "' is already matched");
-        std::string name = f->text;
-        if (!f->kids.empty() && f->kids[0]->kind != NodeKind::None) {
-          const Node &sub = *f->kids[0];
-          if (sub.kind != NodeKind::PVar || types_.isCtorName(sub.text))
-            return fail(sub, "only a name or '_' can match a field for now");
-          name = sub.text;
+    struct ArmShape {
+      std::vector<RecordBind> binds;
+      std::vector<std::pair<std::vector<std::string>, const Node *>>
+          tests; // field path, literal
+      const Node *arm = nullptr;
+    };
+    std::vector<ArmShape> shapes;
+    for (size_t k = 1; k < n.kids.size(); ++k) {
+      const Node &arm = *n.kids[k];
+      if (arm.kids.size() > 2 && !arm.kids[2]->kids.empty())
+        return fail(*arm.kids[2], "arm contracts on a record 'match' are not "
+                                  "supported yet");
+      ArmShape shape;
+      shape.arm = &arm;
+      if (!recordPattern(*arm.kids[0], rt, {}, /*top=*/true, shape.binds,
+                         shape.tests))
+        return std::nullopt;
+      if (!shapes.empty() && shapes.back().tests.empty())
+        return fail(*arm.kids[0], "this arm is never reached: an earlier arm "
+                                  "matches every value");
+      shapes.push_back(std::move(shape));
+    }
+    if (!shapes.back().tests.empty())
+      return fail(n, "the match does not cover every value of " + typeName(rt) +
+                         "; end it with an arm that matches "
+                         "every value, such as '_'");
+    auto fieldPath = [&](const std::vector<std::string> &path,
+                         syntax::SourceLoc l) {
+      syntax::NodePtr e = syntax::makeNode(NodeKind::Name, l, hidden);
+      for (const std::string &f : path) {
+        auto fld = syntax::makeNode(NodeKind::Field, l, f);
+        fld->add(std::move(e));
+        e = std::move(fld);
+      }
+      return e;
+    };
+    bool tail = !frames_.empty() && frames_.back().tails.count(&n);
+    auto armBody = [&](const ArmShape &shape) {
+      syntax::NodePtr body = syntax::clone(*shape.arm->kids[1]);
+      if (tail)
+        addTails(*body);
+      for (auto it = shape.binds.rbegin(); it != shape.binds.rend(); ++it) {
+        auto let = syntax::makeNode(NodeKind::LetIn, it->at, it->name);
+        let->add(syntax::makeNode(NodeKind::Params, it->at));
+        if (it->type) {
+          auto ret = syntax::makeNode(NodeKind::RetAnnot, it->at);
+          auto annot = syntax::makeNode(NodeKind::Annot, it->at);
+          annot->add(syntax::makeNode(NodeKind::Modifiers, it->at));
+          annot->add(syntax::clone(*it->type));
+          annot->add(syntax::makeNode(NodeKind::None, it->at));
+          ret->add(std::move(annot));
+          ret->add(syntax::makeNode(NodeKind::Attrs, it->at));
+          let->add(std::move(ret));
+        } else {
+          let->add(syntax::makeNode(NodeKind::None, it->at));
         }
-        if (name == "_") {
-          if (isLinear(rt.getFieldTypes()[*i]))
-            return fail(*f, "'_' drops the @linear field '" + f->text +
-                            "'; bind it and consume it");
+        let->add(syntax::makeNode(NodeKind::Contracts, it->at));
+        let->add(it->path.empty()
+                     ? syntax::makeNode(NodeKind::Name, it->at, hidden)
+                     : fieldPath(it->path, it->at));
+        let->add(std::move(body));
+        body = std::move(let);
+      }
+      return body;
+    };
+    syntax::NodePtr chain = armBody(shapes.back());
+    for (size_t k = shapes.size() - 1; k-- > 0;) {
+      syntax::NodePtr test;
+      for (auto &[field, lit] : shapes[k].tests) {
+        auto eq = syntax::makeNode(NodeKind::Apply, lit->loc);
+        auto fn = syntax::makeNode(NodeKind::Name, lit->loc, "eq");
+        fn->flags = "prelude";
+        eq->add(std::move(fn));
+        eq->add(fieldPath(field, lit->loc));
+        eq->add(literalOf(*lit));
+        if (!test) {
+          test = std::move(eq);
           continue;
         }
-        binds.emplace_back(name, f->text);
+        auto both = syntax::makeNode(NodeKind::Apply, lit->loc);
+        auto andFn = syntax::makeNode(NodeKind::Name, lit->loc, "and");
+        andFn->flags = "prelude";
+        both->add(std::move(andFn));
+        both->add(std::move(test));
+        both->add(std::move(eq));
+        test = std::move(both);
       }
-      for (auto [j, field] : llvm::enumerate(rt.getFieldNames()))
-        if (!seen.count(field.getValue().str()) &&
-            isLinear(rt.getFieldTypes()[j]))
-          return fail(pat, "this pattern drops the @linear field '" +
-                               field.getValue().str() +
-                               "'; bind it and consume it");
-    } else {
-      return fail(pat, "a record is matched by '{ a; b = x }', a name or '_'");
+      auto ifNode = syntax::makeNode(NodeKind::If, shapes[k].arm->loc);
+      ifNode->add(std::move(test));
+      ifNode->add(armBody(shapes[k]));
+      ifNode->add(std::move(chain));
+      chain = std::move(ifNode);
     }
-    syntax::NodePtr body = syntax::clone(*arm.kids[1]);
-    if (pat.kind == NodeKind::PVar && pat.text != "_") {
-      auto let = syntax::makeNode(NodeKind::LetIn, pat.loc, pat.text);
-      let->add(syntax::makeNode(NodeKind::Params, pat.loc));
-      let->add(syntax::makeNode(NodeKind::None, pat.loc));
-      let->add(syntax::makeNode(NodeKind::Contracts, pat.loc));
-      let->add(syntax::makeNode(NodeKind::Name, pat.loc, hidden));
-      let->add(std::move(body));
-      body = std::move(let);
-    }
-    for (auto it = binds.rbegin(); it != binds.rend(); ++it) {
-      auto field = syntax::makeNode(NodeKind::Field, at, it->second);
-      field->add(syntax::makeNode(NodeKind::Name, at, hidden));
-      auto let = syntax::makeNode(NodeKind::LetIn, at, it->first);
-      let->add(syntax::makeNode(NodeKind::Params, at));
-      let->add(syntax::makeNode(NodeKind::None, at));
-      let->add(syntax::makeNode(NodeKind::Contracts, at));
-      let->add(std::move(field));
-      let->add(std::move(body));
-      body = std::move(let);
-    }
-    if (!frames_.empty() && frames_.back().tails.count(&n)) addTails(*body);
-    const Node &chain = *body;
-    matchTrees_.push_back(std::move(body));  // diagnostics may point into it
+    if (!frames_.empty() && frames_.back().tails.count(&n))
+      addTails(*chain);
+    const Node &body = *chain;
+    matchTrees_.push_back(std::move(chain)); // diagnostics may point into it
     pushScope();
     {
       BindingPtr h = bind(hidden, s.value, s.type, false);
       h->lenders = lendersOf(*n.kids[0]);
       h->writable = writable(*n.kids[0]);
     }
-    R r = genExpr(chain, expected);
+    R r = genExpr(body, expected);
     popScope();
-    passLenders(n, chain);
+    passLenders(n, body);
     return r;
+  }
+
+  // A name a record pattern binds: the field path it reads from the matched
+  // value, and the type written on it, if any.
+  struct RecordBind {
+    std::string name;
+    std::vector<std::string> path;
+    const Node *type = nullptr;
+    syntax::SourceLoc at;
+  };
+
+  // That `rt` has no field `name`, or for a tuple, no element `_N`.
+  std::string noField(RecordType rt, const std::string &name) {
+    if (rt.getName().contains("__pia_tuple") && name.size() > 1 &&
+        name[0] == '_')
+      return typeName(rt) + " has no element " + name.substr(1) + "; it has " +
+             std::to_string(rt.getFieldNames().size());
+    return typeName(rt) + " has no field '" + name + "'";
+  }
+
+  // The literal a pattern compares with, as an expression.
+  static syntax::NodePtr literalOf(const Node &lit) {
+    const std::string &t = lit.text;
+    if (t == "()")
+      return syntax::makeNode(NodeKind::Unit, lit.loc);
+    if (t == "true" || t == "false")
+      return syntax::makeNode(NodeKind::BoolLit, lit.loc, t);
+    if (!t.empty() && t[0] == '"')
+      return syntax::makeNode(NodeKind::StringLit, lit.loc, t);
+    return syntax::makeNode(NodeKind::IntLit, lit.loc, t);
+  }
+
+  // Walks a record pattern `p` against the record type `rt`, at `path` from
+  // the matched value: each name it binds, and each literal it tests. False
+  // after an error.
+  bool recordPattern(
+      const Node &p, RecordType rt, std::vector<std::string> path, bool top,
+      std::vector<RecordBind> &binds,
+      std::vector<std::pair<std::vector<std::string>, const Node *>> &tests) {
+    const Node *pat = &p;
+    const Node *type = nullptr;
+    if (pat->kind == NodeKind::PTyped) {
+      type = pat->kids[1].get();
+      pat = pat->kids[0].get();
+    }
+    if (pat->kind == NodeKind::PVar && !types_.isCtorName(pat->text)) {
+      if (pat->text == "_") {
+        if (isLinear(rt)) {
+          fail(*pat, "'_' drops this @linear value; bind its fields "
+                     "and consume the @linear ones");
+          return false;
+        }
+        return true;
+      }
+      binds.push_back({pat->text, path, type, pat->loc});
+      return true;
+    }
+    if (pat->kind != NodeKind::PRecord) {
+      fail(*pat, top ? "a record is matched by '{ a; b = x }', a tuple by "
+                       "'(a, b)', or either by a name or '_'"
+                     : "this pattern is not supported in a record or tuple "
+                       "yet; match a name, '_', a literal, or a record or "
+                       "tuple of those");
+      return false;
+    }
+    bool tuple = pat->flags == "tuple";
+    if (tuple && pat->kids.size() != rt.getFieldNames().size()) {
+      fail(*pat, "this pattern takes " + std::to_string(pat->kids.size()) +
+                     " elements apart, but " + typeName(rt) + " has " +
+                     std::to_string(rt.getFieldNames().size()));
+      return false;
+    }
+    std::set<std::string> seen;
+    for (const syntax::NodePtr &f : pat->kids) {
+      std::optional<unsigned> i = rt.fieldIndex(f->text);
+      if (!i) {
+        fail(*f, tuple ? typeName(rt) + " is not a tuple"
+                       : typeName(rt) + " has no field '" + f->text + "'");
+        return false;
+      }
+      if (!seen.insert(f->text).second) {
+        fail(*f, "'" + f->text + "' is already matched");
+        return false;
+      }
+      Type ft = rt.getFieldTypes()[*i];
+      std::vector<std::string> sub = path;
+      sub.push_back(f->text);
+      if (f->kids.empty() || f->kids[0]->kind == NodeKind::None) {
+        binds.push_back({f->text, sub, nullptr, f->loc});
+        continue;
+      }
+      const Node &sp = *f->kids[0];
+      if (sp.kind == NodeKind::PLit) {
+        tests.emplace_back(sub, &sp);
+        continue;
+      }
+      const Node &core = sp.kind == NodeKind::PTyped ? *sp.kids[0] : sp;
+      const Node *subType =
+          sp.kind == NodeKind::PTyped ? sp.kids[1].get() : nullptr;
+      if (core.kind == NodeKind::PVar && !types_.isCtorName(core.text)) {
+        if (core.text != "_") {
+          binds.push_back({core.text, sub, subType, core.loc});
+          continue;
+        }
+        if (isLinear(ft)) {
+          fail(*f, "'_' drops the @linear field '" + f->text +
+                       "'; bind it and consume it");
+          return false;
+        }
+        continue;
+      }
+      if (core.kind == NodeKind::PRecord) {
+        auto inner = mlir::dyn_cast<RecordType>(ft);
+        if (!inner || types_.isVariant(inner)) {
+          fail(core,
+               (tuple ? "element " + f->text.substr(1) : "'" + f->text + "'") +
+                   " is " + typeName(ft) + ", not a record or tuple");
+          return false;
+        }
+        if (!recordPattern(core, inner, sub, false, binds, tests))
+          return false;
+        continue;
+      }
+      fail(core, "this pattern is not supported in a record or tuple yet; "
+                 "match a name, '_', a literal, or a record or tuple of "
+                 "those");
+      return false;
+    }
+    for (auto [j, field] : llvm::enumerate(rt.getFieldNames()))
+      if (!seen.count(field.getValue().str()) &&
+          isLinear(rt.getFieldTypes()[j])) {
+        fail(*pat, "this pattern drops the @linear field '" +
+                       field.getValue().str() + "'; bind it and consume it");
+        return false;
+      }
+    return true;
   }
 
   // An arm's contracts (ADR 0035) as assertions: each `requires` is proved
@@ -8245,9 +8480,12 @@ class Gen {
                        Type expected) {
     // A spec function over function values, such as a law, is what
     // contracts call (ADR 0044, section 5).
-    if ((contract_ || ghost_) && !hasFlag(*hof.item, "spec"))
-      return fail(n, "only a spec function that takes a function can be "
-                     "called in a contract (ADR 0044)");
+    // A lemma over function values is ghost code too, called as a step
+    // of a proof, as `map_split` is in Pia.Exec's join theorem (ADR 0106).
+    if ((contract_ || ghost_) && !hasFlag(*hof.item, "spec") &&
+        !hasFlag(*hof.item, "lemma"))
+      return fail(n, "only a spec function or a lemma that takes a "
+                     "function can be called in a contract (ADR 0044)");
     std::vector<const Node *> valueParams = valueParamsOf(hof);
     if (args.size() != valueParams.size())
       return fail(n, "'" + hof.source() + "' takes " +
@@ -8481,6 +8719,21 @@ class Gen {
     return h;
   }
 
+  // The values a name may be when it names more than one, as each
+  // monoid's `empty` (ADR 0106): an argument of an overloaded call is
+  // then made at its parameter's type, which picks one. Empty otherwise.
+  std::vector<sema::FuncSig *> valuesOf(const Node &a) {
+    if (a.kind != NodeKind::Name || !a.flags.empty() || lookup(a.text))
+      return {};
+    std::vector<sema::FuncSig *> set = overloadSet(a.text);
+    if (set.size() < 2 || !llvm::all_of(set, [](const sema::FuncSig *s) {
+          return !s->isGeneric() && s->params.empty() && s->item &&
+                 s->item->kids[0]->kids.empty();
+        }))
+      return {};
+    return set;
+  }
+
   std::vector<sema::FuncSig *> overloadSet(const std::string &name) {
     std::vector<sema::FuncSig *> out;
     // An instance made through an adapter calls the adapter's functions,
@@ -8639,7 +8892,8 @@ class Gen {
         callable[i] = callableOf(*args[i]);
       if (callable[i])
         continue;
-      if (!isLiteral(*args[i]) && !untypedRecord(*args[i])) {
+      if (!isLiteral(*args[i]) && !untypedRecord(*args[i]) &&
+          valuesOf(*args[i]).empty()) {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
@@ -8757,6 +9011,12 @@ class Gen {
           score = 0;
         else if (!early[i] && untypedRecord(*args[i]))
           score = hasExactlyFields(want, *args[i]) ? 2 : 0;
+        else if (!early[i] && !valuesOf(*args[i]).empty())
+          score = llvm::any_of(
+                      valuesOf(*args[i]),
+                      [&](const sema::FuncSig *v) { return v->result == want; })
+                      ? 2
+                      : 0;
         else if (!early[i])
           score = mlir::isa<IntType>(want) ? 2 : 0;
         else if (early[i]->type == want)
@@ -8801,6 +9061,19 @@ class Gen {
       std::string why = "no overload of '" + name + "' takes " + argTypes();
       for (const std::string &r : rejected) why += "; " + r;
       return fail(n, why);
+    }
+    // A call with no arguments, as of the constant a concept requires
+    // (a monoid's `empty`), is told apart by the type its context expects
+    // (ADR 0106, section 4).
+    // With no type expected, a generic body means its own requirement,
+    // whose type is one of its type parameters.
+    if (args.empty() && viable.size() > 1) {
+      auto fits = [&](const Candidate &c) {
+        return expected ? c.sig->result == expected
+                        : checking_ && archetypes_.count(c.sig->result) > 0;
+      };
+      if (llvm::any_of(viable, fits))
+        llvm::erase_if(viable, [&](const Candidate &c) { return !fits(c); });
     }
     auto beats = [&](const Candidate &a, const Candidate &b) {
       bool better = false;
@@ -9606,11 +9879,10 @@ class Gen {
       for (const syntax::NodePtr &r : body.kids) {
         if (r->kind == NodeKind::SigVal) {
           const Node &annot = *r->kids[0];
+          // A requirement that is not an arrow is a constant, as a
+          // monoid's `let empty : t`: met by a top-level `let` of that
+          // type, a function of no parameters (ADR 0106, section 4).
           if (annot.kids[1]->kind != NodeKind::ArrowType) {
-            error(r->loc, "the requirement '" + r->text +
-                                     "' must be a function, as in 'let " +
-                                     r->text + " : (a : t) -> bool'");
-            ok = false;
           } else if (!r->kids[2]->kids.empty()) {
             for (const Node *d = annot.kids[1].get();
                  d->kind == NodeKind::ArrowType; d = d->kids[1].get())
@@ -10031,6 +10303,7 @@ class Gen {
   std::optional<std::string> requirementsUnmet(
       const Node &item, const std::string &key,
       const std::map<std::string, Type> &scope, const AdapterInfo *via) {
+    size_t matched = matchedLog_.size();
     for (const syntax::NodePtr &r : item.kids[3]->kids) {
       if (r->kind == NodeKind::SigInclude) {
         std::vector<Type> args;
@@ -10064,10 +10337,24 @@ class Gen {
           full->add(syntax::makeNode(NodeKind::Name, r->loc, "full"));
           full->add(syntax::makeNode(NodeKind::Name, r->loc, p->text));
         }
-        queueLemma(key + "." + r->text, syntax::clone(*r->kids[0]),
-                   std::move(contracts),
-                   syntax::makeNode(NodeKind::Unit, r->loc), scope, r->loc,
-                   via);
+        // A law that fails is the instance's fault, not the concept's, so
+        // it is reported at the first function that met a requirement, in
+        // this program, and named, since an imported concept's law has no
+        // line here (ADR 0106, section 3).
+        syntax::SourceLoc at = r->loc;
+        NodePtr params = syntax::clone(*r->kids[0]);
+        if (matchedLog_.size() > matched) {
+          const sema::FuncSig &by = sigs_.at(matchedLog_[matched]);
+          if (by.item && fromModule(*by.item).empty()) {
+            at = by.item->loc;
+            relocateTree(*params, at);
+            relocateTree(*contracts, at);
+          }
+        }
+        std::string symbol = key + "." + r->text;
+        lawClaims_[symbol] = "the law '" + r->text + "' of " + key + " holds";
+        queueLemma(symbol, std::move(params), std::move(contracts),
+                   syntax::makeNode(NodeKind::Unit, at), scope, at, via);
       }
     }
     return std::nullopt;
@@ -11750,6 +12037,9 @@ class Gen {
       for (const std::string &sym : symbols) {
         const sema::FuncSig &f = sigs_.at(sym);
         if (f.isGeneric()) continue;
+        // Values are told apart by their types instead (Sema).
+        if (f.item && f.item->kids[0]->kids.empty())
+          continue;
         std::vector<Type> ts;
         for (const sema::Param &p : f.params) ts.push_back(p.type);
         auto it = std::find_if(byTypes.begin(), byTypes.end(),
@@ -12368,9 +12658,11 @@ class Gen {
     return b && b->refMap ? b : nullptr;
   }
 
-  // `m` and `k` when `n` is `entry m k ?`, or `M.entry m k ?`. By the
-  // time a `let` binds it, genTry has replaced the `?` with the payload of
-  // its hidden result, `#payload #tryN Ok`.
+  // `m` and `k` when `n` is `entry m k ?`, `insert m k v ?`, or either
+  // through a path such as `M.entry m k ?`: both give k's spot, which
+  // `e <- v` writes with `put_at`. By the time a `let` binds it, genTry
+  // has replaced the `?` with the payload of its hidden result,
+  // `#payload #tryN Ok`.
   std::optional<std::pair<const Node *, const Node *>>
   entryCall(const Node &n) {
     const Node *t = &n;
@@ -12381,19 +12673,38 @@ class Gen {
     if (t->kind != NodeKind::Try || t->kids.empty())
       return std::nullopt;
     const Node &call = *t->kids[0];
-    if (call.kind != NodeKind::Apply || call.kids.size() != 3)
+    if (call.kind != NodeKind::Apply ||
+        (call.kids.size() != 3 && call.kids.size() != 4))
       return std::nullopt;
     // `entry`, or a path to it such as `Pia.Mem.HashMap.entry`: one
-    // dotted name once resolved, or fields of a name before.
+    // dotted name once resolved, or fields of a name before. A map's
+    // `insert` takes the value too; a set's, with none, gives a bool.
     const Node *fn = call.kids[0].get();
     llvm::StringRef name = fn->text;
-    if (!(name == "entry" || name.ends_with(".entry")) || !fn->flags.empty())
+    llvm::StringRef want = call.kids.size() == 3 ? "entry" : "insert";
+    if (!(name == want || name.ends_with(("." + want).str())) ||
+        !fn->flags.empty())
       return std::nullopt;
     while (fn->kind == NodeKind::Field && fn->kids.size() == 1)
       fn = fn->kids[0].get();
     if (fn->kind != NodeKind::Name)
       return std::nullopt;
     return std::make_pair(call.kids[1].get(), call.kids[2].get());
+  }
+
+  // Which call made the spot that entryCall found in `n`, for an error to
+  // name: "entry" or "insert", or with `whole`, "entry m k" or
+  // "insert m k v".
+  std::string spotMaker(const Node &n, bool whole) {
+    const Node *t = &n;
+    if (n.kind == NodeKind::Apply && n.kids.size() == 3 &&
+        n.kids[0]->text == "#payload")
+      if (auto it = tryNodes_.find(n.kids[1]->text); it != tryNodes_.end())
+        t = it->second;
+    if (t->kind == NodeKind::Try && !t->kids.empty() &&
+        t->kids[0]->kids.size() == 4)
+      return whole ? "insert m k v" : "insert";
+    return whole ? "entry m k" : "entry";
   }
 
   // The value a ref lends: its slot's one cell, which the type's invariant
@@ -12415,6 +12726,13 @@ class Gen {
                          Type());
         }
       }
+    // A spot has no slot of its own to read: only its container's `read`
+    // reads through it.
+    if (!isRefType(r.type))
+      return fail(at, "'" + at.text +
+                          "' is a spot, and its container has no 'read' to "
+                          "read its value through it; '" +
+                          at.text + ".found' says whether the key was there");
     return readThrough(loc(at), r);
   }
 
@@ -12796,6 +13114,13 @@ class Gen {
   // `{ r = x; g = 0 }`: the record type comes from the context or, failing
   // that, from the one record whose fields are exactly these.
   R genRecordLit(const Node &n, Type expected) {
+    if (n.flags == "tuple") {
+      std::string generic = "__pia_tuple" + std::to_string(n.kids.size());
+      auto want = mlir::dyn_cast_or_null<RecordType>(expected);
+      const sema::Instance *in = want ? types_.instanceOf(want) : nullptr;
+      if (!in || in->generic != generic)
+        return genTuple(n, generic);
+    }
     auto rt = mlir::dyn_cast_or_null<RecordType>(expected);
     if (rt && types_.isVariant(rt))
       return fail(n, typeName(rt) + " is a variant; build it with one of its "
@@ -12875,6 +13200,29 @@ class Gen {
     return TV{create<RecordOp>(loc(n), rt, fields), rt};
   }
 
+  // `(a, b)` where no tuple type is expected: its type is the tuple of its
+  // elements' types (ADR 0112).
+  R genTuple(const Node &n, const std::string &generic) {
+    llvm::SmallVector<Value> fields;
+    llvm::SmallVector<Type> types;
+    std::vector<std::tuple<std::string, const Node *, Value>> sources;
+    for (const syntax::NodePtr &f : n.kids) {
+      R v = genExpr(*f->kids[0], Type());
+      if (!v)
+        return v;
+      fields.push_back(v->value);
+      types.push_back(v->type);
+      sources.emplace_back(f->text, f->kids[0].get(), v->value);
+    }
+    Type t = types_.instantiate(generic, types, n.loc);
+    if (!t)
+      return std::nullopt;
+    auto rt = mlir::cast<RecordType>(t);
+    if (!contract_ && !ghost_ && !checkApartFields(rt, sources, 0))
+      return std::nullopt;
+    return TV{create<RecordOp>(loc(n), rt, fields), rt};
+  }
+
   // `rec` with the field at `path[at..]` replaced by `v`.
   Value withField(Location l, Value rec, const std::vector<std::string> &path,
                   size_t at, Value v) {
@@ -12903,7 +13251,8 @@ class Gen {
                          typeName(obj->type) +
                          (rt ? "; use 'match' to read a variant" : ""));
     std::optional<unsigned> i = rt.fieldIndex(n.text);
-    if (!i) return fail(n, typeName(rt) + " has no field '" + n.text + "'");
+    if (!i)
+      return fail(n, noField(rt, n.text));
     Type ft = rt.getFieldTypes()[*i];
     // A spec field (ADR 0058) is read only by specification, or for a
     // spec write into it.
@@ -12990,7 +13339,8 @@ class Gen {
         if (!e->refMap)
           return fail(place, "'" + e->name +
                                  "' is a spot not bound here from "
-                                 "'entry m k ?', so it cannot be written; "
+                                 "'entry m k ?' or 'insert m k v ?', so it "
+                                 "cannot be written; "
                                  "bind it with 'let " +
                                  e->name + " = entry m k ? in'");
         return genSpotWrite(n, *e);
@@ -16769,6 +17119,26 @@ class Gen {
     });
   }
 
+  // The arities of the tuples `program` writes: tuple types, values and
+  // patterns (ADR 0112).
+  static std::set<size_t> tupleArities(const Node &program) {
+    std::set<size_t> arities;
+    syntax::containsNode(program, [&](const Node &n) {
+      if (n.kind == NodeKind::TypeName &&
+          llvm::StringRef(n.text).starts_with("__pia_tuple")) {
+        size_t a = 0;
+        if (!llvm::StringRef(n.text).drop_front(11).getAsInteger(10, a))
+          arities.insert(a);
+      } else if ((n.kind == NodeKind::RecordLit ||
+                  n.kind == NodeKind::PRecord) &&
+                 n.flags == "tuple") {
+        arities.insert(n.kids.size());
+      }
+      return false;
+    });
+    return arities;
+  }
+
   static bool definesItem(const Node &program, llvm::StringRef name) {
     for (const syntax::NodePtr &k : program.kids)
       if (k->kind == NodeKind::LetItem && k->text == name) return true;
@@ -18195,12 +18565,14 @@ class Gen {
     if (auto mk = entryCall(valueNode); mk && isSpotType(v->type)) {
       auto [mapNode, keyNode] = *mk;
       if (mapNode->kind != NodeKind::Name || !mapNode->flags.empty())
-        return fail(*mapNode, "'entry' takes the container by name, so "
-                              "that '" +
+        return fail(*mapNode, "'" + spotMaker(valueNode, false) +
+                                  "' takes the container by name, so "
+                                  "that '" +
                                   n.text + "' can write through it later");
       if (!stableKey(*keyNode))
-        return fail(*keyNode, "the key of 'let " + n.text +
-                                  " = entry m k ?' is passed to 'put_at' "
+        return fail(*keyNode, "the key of 'let " + n.text + " = " +
+                                  spotMaker(valueNode, true) +
+                                  " ?' is passed to 'put_at' "
                                   "again when '" +
                                   n.text +
                                   "' is written; bind it first, as in "
@@ -18461,6 +18833,8 @@ class Gen {
   std::map<std::string, std::optional<std::string>> met_;
   // Lemmas made for concepts' laws and requirement contracts.
   std::deque<syntax::NodePtr> synthesized_;
+  // Each law lemma's goal, naming the law and the concept's arguments.
+  std::map<std::string, std::string> lawClaims_;
   // Those of the function being generated.
   std::map<std::string, std::vector<std::string>> adapted_;
   std::map<std::string, std::string> adapterFor_;

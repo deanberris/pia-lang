@@ -153,6 +153,40 @@ mlir::Type specOnlyPart(mlir::Type t) {
   return {};
 }
 
+// `__pia_tuple2<u32, bool>`, the record a tuple is (ADR 0112), spelled as
+// it is written: `(u32, bool)`.
+static std::string spellTuples(llvm::StringRef name) {
+  static constexpr llvm::StringLiteral prefix = "__pia_tuple";
+  std::string out;
+  std::vector<bool> tuple; // per open '<': whether it opened a tuple
+  for (size_t i = 0; i < name.size();) {
+    if (name.substr(i).starts_with(prefix)) {
+      size_t j = i + prefix.size();
+      while (j < name.size() && llvm::isDigit(name[j]))
+        ++j;
+      if (j < name.size() && name[j] == '<') {
+        out += '(';
+        tuple.push_back(true);
+        i = j + 1;
+        continue;
+      }
+    }
+    char c = name[i++];
+    if (c == '<') {
+      tuple.push_back(false);
+    } else if (c == '>' && !tuple.empty()) {
+      bool closesTuple = tuple.back();
+      tuple.pop_back();
+      if (closesTuple) {
+        out += ')';
+        continue;
+      }
+    }
+    out += c;
+  }
+  return out;
+}
+
 std::string typeName(mlir::Type t) {
   if (!t) return "?";
   if (mlir::isa<mlir::NoneType>(t)) return "unit";
@@ -179,7 +213,11 @@ std::string typeName(mlir::Type t) {
            std::to_string(a.getLength()) + "]";
   if (auto s = mlir::dyn_cast<SliceType>(t))
     return "[" + typeName(s.getElementType()) + "]";
-  if (auto r = mlir::dyn_cast<RecordType>(t)) return r.getName().str();
+  if (auto r = mlir::dyn_cast<RecordType>(t)) {
+    if (r.getName().contains("__pia_tuple"))
+      return spellTuples(r.getName());
+    return r.getName().str();
+  }
   if (auto a = mlir::dyn_cast<AtomicType>(t))
     return "atomic " + typeName(a.getElementType());
   if (mlir::isa<UnboundedIntType>(t)) return "int";
@@ -2249,8 +2287,8 @@ std::map<std::string, FuncSig> collectSignatures(const Node &program,
   }
 
   // Functions that share a name are overloads (ADR 0034). Each needs its
-  // own parameter types, and a definition with no parameters is a value,
-  // which cannot be overloaded. Overloads are named after their parameter
+  // own parameter types, and values, definitions with no parameters, their
+  // own types. Overloads are named after their parameter
   // types, `eq(u8, u8)`; a lone function keeps its name, and so does the
   // generic overload, whose instances are named after their arguments.
   std::map<std::string, std::vector<size_t>> byName;
@@ -2271,11 +2309,25 @@ std::map<std::string, FuncSig> collectSignatures(const Node &program,
       bool valueLike = true;
       for (const syntax::NodePtr &p : item.kids[0]->kids)
         if (p->kind != NodeKind::ParamUnit) valueLike = false;
+      // Values are told apart by their types, as each monoid's `empty`
+      // is (ADR 0106, section 4), and named after them, `empty:least`.
+      // A use picks the one its context expects.
       if (valueLike && item.kids[0]->kids.empty()) {
-        error(item.loc, "'" + name + "' is already defined; a "
-                              "definition with no parameters cannot be "
-                              "overloaded");
-        drop[group[k]] = true;
+        bool twin = !sig.result;
+        for (size_t j = 0; j < k && !twin; ++j) {
+          const FuncSig &other = all[group[j]];
+          twin = !drop[group[j]] && other.params.empty() &&
+                 !other.isGeneric() && other.result == sig.result;
+        }
+        if (twin) {
+          error(item.loc, "'" + name +
+                              "' is already defined; values "
+                              "with no parameters are told apart only "
+                              "by their types");
+          drop[group[k]] = true;
+          continue;
+        }
+        sig.name = name + ":" + typeName(sig.result);
         continue;
       }
       // A higher-order overload is chosen by which arguments are functions

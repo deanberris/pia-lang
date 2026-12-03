@@ -158,8 +158,8 @@ interface Maps = sig
   let put : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type) -> (va : type) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> (y : v) -> unit
   (** Adds x, which the map has no key equivalent to, with value y. *)
   let place : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> (y : v) -> result unit Pia.Mem.Alloc.oom
-  (** Adds x with value y, unless the map has a key equivalent to x; true when it added one. Every key stays, and a failed allocation leaves the map as it was. *)
-  let insert : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> (y : v) -> result bool Pia.Mem.Alloc.oom
+  (** Adds x with value y, unless the map has a key equivalent to x, and gives where x is: e.found says whether x was there before. Every key stays, and a failed allocation leaves the map as it was. *)
+  let insert : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> (y : v) -> result spot Pia.Mem.Alloc.oom
   (** Removes x's key and its value; true when the map had one. Every other key stays, and no key comes. *)
   let erase : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type) -> (va : type) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> bool
   (** Adds xs.[i] to a map that holds the keys of xs.[0 .. i]. *)
@@ -707,20 +707,20 @@ let place (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
   sub_all (old m.keys) (old m.len) m.keys m.len;
   Ok ()
 
-(* Adds x with value y, unless the map has a key equivalent to x; true
-   when it added one. Every key stays, and a failed allocation leaves the
-   map as it was. *)
-let insert (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (m : inout mutable flat_map k v ka va r) (x : k) (y : v) : result bool Pia.Mem.Alloc.oom
+(* Adds x with value y, unless the map has a key equivalent to x, and
+   gives where x is: e.found says whether x was there before. Every key
+   stays, and a failed allocation leaves the map as it was. *)
+let insert (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (m : inout mutable flat_map k v ka va r) (x : k) (y : v) : result spot Pia.Mem.Alloc.oom
   requires valid m
   ensures valid m
   ensures (match result with
-           | Ok b -> has m.keys m.len x && b = (has (old m.keys) (old m.len) x = false) && (forall (z : k). has (old m.keys) (old m.len) z ==> has m.keys m.len z)
+           | Ok e -> has m.keys m.len x && e.found = has (old m.keys) (old m.len) x && (forall (z : k). has (old m.keys) (old m.len) z ==> has m.keys m.len z)
                      && (forall (z : k). has m.keys m.len z ==> has (old m.keys) (old m.len) z || equiv x z)
-                     && (if b then m.len = old m.len + 1 && maps m.keys m.vals m.len x y else m.len = old m.len)
+                     && (if e.found then m.len = old m.len else m.len = old m.len + 1 && maps m.keys m.vals m.len x y)
            | Err _ -> m.len = old m.len && (forall (z : k). has m.keys m.len z = has (old m.keys) (old m.len) z))
 = let p = find m.keys m.len x in
-  if p < m.len then (has_at m.keys m.len p x; sub_refl m.keys m.len; sub_all m.keys m.len m.keys m.len; Ok false)
-  else (has_none m.keys m.len x; place m x y?; Ok true)
+  if p < m.len then (has_at m.keys m.len p x; sub_refl m.keys m.len; sub_all m.keys m.len m.keys m.len; Ok { at = p; found = true })
+  else (has_none m.keys m.len x; place m x y?; Ok { at = find m.keys m.len x; found = false })
 
 (* Removes x's key and its value; true when the map had one. Every other
    key stays, and no key comes. *)
@@ -844,7 +844,7 @@ let meta Map (c : type) (k : type) (v : type) : concept = sig
   let contains : (m : borrowed c) -> (x : k) -> bool
     requires valid m
     ensures result = holds m x
-  let insert : (m : inout mutable c) -> (x : k) -> (y : v) -> result bool Pia.Mem.Alloc.oom
+  let insert : (m : inout mutable c) -> (x : k) -> (y : v) -> result spot Pia.Mem.Alloc.oom
     requires valid m
     ensures valid m
     ensures (match result with | Ok _ -> holds m x | Err _ -> size m = old (size m))
@@ -1097,6 +1097,6 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) : res
   let d = insert s 7? in
   let e = erase s 5 in
   let t = from_sorted<u32> km ks? in
-  Ok (a && b && c && d && e && contains m 1 && contains s 6 && contains t 5
+  Ok (a.found = false && b.found = false && c && d && e && contains m 1 && contains s 6 && contains t 5
       && size f + size g + size t > 0
       && (match get m 1 with | Some _ -> true | None -> false))

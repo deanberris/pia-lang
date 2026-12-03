@@ -1,0 +1,41 @@
+(* Migration rule insert-gives-spot (ADR 0103, piac 0.0.0+940): a map's
+   `insert m k v` gave `result bool oom`, true when it added k; it now
+   gives k's spot, whose `found` says whether k was there before. Where
+   the old bool was read, `piac migrate` wraps the call in
+   `(... ?).found = false`, which keeps its meaning. A dropped result, or
+   one already read as a spot, is left alone, and a `match` arm that reads
+   the old bool is reported, to fix by hand.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: cp %s %t/old.pia
+// RUN: not piac migrate --check %t/old.pia | FileCheck %s
+// RUN: not piac --emit=mlir --no-lint --iface-path=%t %t/old.pia 2>&1 | FileCheck %s --check-prefix=REJECTED
+// RUN: piac migrate %t/old.pia
+// RUN: piac migrate --check %t/old.pia | FileCheck %s --allow-empty --check-prefix=NONE
+// RUN: piac --verify --no-lint --iface-path=%t %t/old.pia | FileCheck %s --check-prefix=PROVED
+// RUN: piac migrate --from=0.0.0+940 --check %s | FileCheck %s --allow-empty --check-prefix=NONE
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+
+let added (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : result bool Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let m : mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) = Pia.Mem.Map.with_capacity<u16, u8> km vm 2? in
+  let _ = Pia.Mem.Map.insert m 1 10? in
+  let a = Pia.Mem.Map.insert m 2 20? in
+  let e = Pia.Mem.Map.insert m 3 30? in
+  Ok (a && Pia.Mem.Map.insert m 2 21? = false && e.found = false)
+
+(* Expected: two rewrites, for a's insert and the one read in place.
+// CHECK: old.pia:30:11: [insert-gives-spot] a map's 'insert m k v' gives k's spot since ADR 0103, not a bool; 'e.found = false' is what it was, true when it added k (piac migrate rewrites it)
+// CHECK: old.pia:32:12: [insert-gives-spot]
+// CHECK-NOT: insert-gives-spot
+// REJECTED: error: 'a' is a spot, and its container has no 'read' to read its value through it; 'a.found' says whether the key was there
+// NONE-NOT: {{.}}
+// PROVED: 0 failed
+*)

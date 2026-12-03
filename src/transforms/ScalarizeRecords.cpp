@@ -477,6 +477,27 @@ struct CopyLowering : mlir::OpConversionPattern<CopyOp> {
   }
 };
 
+// A spread iteration forgets the cells others own in each field's buffer
+// of a buffer of records it writes (ADR 0060), as `join` over a buffer of
+// monoid records does (ADR 0106).
+struct HavocOthersLowering
+    : mlir::OpConversionPattern<contract::HavocOthersOp> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(contract::HavocOthersOp op, OneToNOpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    if (!elementRecord(op.getBuffer().getType()))
+      return mlir::failure();
+    Value iv = adaptor.getIv().front();
+    Value owner = op.getOwner() ? adaptor.getOwner().front() : Value();
+    for (Value b : adaptor.getBuffer())
+      make<contract::HavocOthersOp>(rw, op.getLoc(), b, iv, owner)
+          ->setAttrs(op->getAttrDictionary());
+    rw.eraseOp(op);
+    return mlir::success();
+  }
+};
+
 // A view of a buffer of records is the same view of each field's buffer.
 struct SliceLowering : mlir::OpConversionPattern<SliceOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -779,16 +800,15 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
   });
 
   mlir::RewritePatternSet patterns(ctx);
-  patterns
-      .add<RecordLowering, FieldLowering, ArbitraryLowering, EmptyLowering,
-           OldLowering, LoadLowering, StoreLowering, SliceLowering, LenLowering,
-           RecMakeLowering, RecPayloadLowering, RegionLowering, CopyLowering,
-           FlattenLowering<BoxPackOp>, FlattenLowering<BoxCallOp>,
-           FlattenLowering<BoxHoldsOp>, FlattenLowering<BoxUnpackOp>,
-           FlattenLowering<BoxEmptyOp>, FlattenLowering<BoxDropOp>,
-           FlattenLowering<BoxGiveOp>, FlattenLowering<ClosureEnvOp>,
-           FlattenLowering<ClosureUnpackOp>, FlattenLowering<ClosureStoreOp>>(
-          types, ctx);
+  patterns.add<RecordLowering, FieldLowering, ArbitraryLowering, EmptyLowering,
+               HavocOthersLowering, OldLowering, LoadLowering, StoreLowering,
+               SliceLowering, LenLowering, RecMakeLowering, RecPayloadLowering,
+               RegionLowering, CopyLowering, FlattenLowering<BoxPackOp>,
+               FlattenLowering<BoxCallOp>, FlattenLowering<BoxHoldsOp>,
+               FlattenLowering<BoxUnpackOp>, FlattenLowering<BoxEmptyOp>,
+               FlattenLowering<BoxDropOp>, FlattenLowering<BoxGiveOp>,
+               FlattenLowering<ClosureEnvOp>, FlattenLowering<ClosureUnpackOp>,
+               FlattenLowering<ClosureStoreOp>>(types, ctx);
   mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(
       patterns, types);
   mlir::populateCallOpTypeConversionPattern(patterns, types);
