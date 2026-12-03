@@ -74,7 +74,29 @@ Running a command and talking to it through pipes needs `posix_spawn`, `pipe`, `
 - `pia-relax` runs in a nightly job that opens a PR with new and dropped hints, each with its counter change, like the ratchet PR (ADR 0099). A person reviews and merges it. It can also be run by hand on one module.
 - An ordinary build never pays for suggestion. It pays for checking each hint once, and nothing after that while the caller, the callee and the hint are unchanged.
 
-### 6. Cost
+### 6. The same steps as a command and through `pia mcp` (Dean, 2026-12-03)
+
+Dean asked (2026-12-03) for this to be a command that is also available through the MCP server, so that an LLM can drive it and generate the candidates itself. The loop in section 4 then runs with the agent as the backend: instead of `pia-relax` calling a model, the model calls `pia-relax`, one step at a time.
+
+`pia-relax` has one subcommand per step, and runs the whole loop only when asked to:
+
+| Subcommand | What it does | Returns |
+| --- | --- | --- |
+| `sites <module>` | runs `piac --emit=relax-sites` | the sites of section 2 |
+| `check <site> <file>` | proves a candidate, as a hint file, against the site: the subsumption goal and the clone's goals, with the proof cache | proved, or each failed goal with its counterexample |
+| `measure <site> <file>` | builds with and without the hint and compares ADR 0099's counters | the counters' change |
+| `keep <site> <file>` | adds a proved hint to `<module>.relax.pia` | the hint file's diff |
+| `drop <site>` | removes a site's hint | the hint file's diff |
+| `run <module>` | the loop of section 4, with a backend adapter | the hints kept and dropped |
+
+The `pia` tool exposes them two ways, both running the same `pia-relax`:
+
+- **On the command line**, `pia relax <subcommand> ...`.
+- **Through `pia mcp`**, as `:relax <subcommand> ...` commands sent with `execute`, like `:help`. The server keeps its two tools, `execute` and `poll` (ADR 0031): a command is a cell, so `measure`, which builds twice, returns a job that `poll` waits for. A candidate goes in as Pia source in the command, and a result comes back as the text the command prints, or as JSON with `json: true`. Failed goals come back as errors with counterexamples and `:help` hints, as a failed cell does, so the agent can fix the candidate and try again. A session can also try a candidate's contract and body as ordinary cells first, and only send it to `check` when it proves there.
+
+`keep` refuses a hint that `check` has not proved in this session against the current sources, so an agent cannot write a hint without the oracle's yes; piac checks it again at every build in any case. The `pia-mcp` skill gets a section on relaxing a call, with the loop an agent should follow: `sites`, then for each site candidates through `check`, then `measure`, then `keep`.
+
+### 7. Cost
 
 | Part | When | Cost |
 | --- | --- | --- |
@@ -97,10 +119,11 @@ Running a command and talking to it through pipes needs `posix_spawn`, `pipe`, `
 
 1. **Process control in `Pia.Sys.Posix`**: `posix_spawn`, `pipe`, `waitpid`, `close`, with contracts and tests on both targets.
 2. **`piac --emit=relax-sites`** and **`--relax-hints`**, with `@relaxes` and the hint rules of section 3. Needs ADR 0107 steps 1 and 2. Tests: a hand-written hint is used; a stale hint is dropped with a warning; a hint calling an `extern` is an error.
-3. **`pia-relax`** in Pia, with one backend adapter and a search backend for tests that needs no model.
-4. **The nightly job** that runs it and opens a PR with the hints and their counter changes.
+3. **`pia-relax`** in Pia, with the subcommands of section 6, one backend adapter for `run`, and a search backend for tests that needs no model.
+4. **`pia relax` and `:relax` in `pia mcp`** (section 6), with the `pia-mcp` skill's section and `tests/repl/mcp_test.py` cases: a candidate that proves is kept, one that fails returns its goals as an error, and `keep` refuses an unchecked hint.
+5. **The nightly job** that runs it and opens a PR with the hints and their counter changes.
 
-Each step updates `docs/relaxation.md`, the `piac-build` skill (the flags), and, for step 3, `docs/library.md` if it adds library modules.
+Each step updates `docs/relaxation.md`, the `piac-build` skill (the flags), `docs/repl.md` and the `pia-mcp` skill (step 4), and, for step 3, `docs/library.md` if it adds library modules.
 
 ## Open questions
 
