@@ -261,6 +261,33 @@ interface HashMaps = sig
     ensures forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || same x z)
   (** The empty slot at is where x, which the table lacks, goes, with room for one more entry under three quarters' load. *)
   let spec vacant : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (b : usize) -> (n : usize) -> (at : usize) -> (x : k) -> bool
+  (** Walks (ADR 0105, section 2): a cursor is a full slot, or the end. *)
+  let spec cursor : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : flat_hash_map k v ka va ga r) -> (c : usize) -> bool
+  (** The first full slot at or after c, or the end. *)
+  let seek : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (c : usize) -> usize
+    requires valid m && c <= len m.keys
+    ensures cursor m result && c <= result && result <= len m.keys
+  (** Where `for e in m` begins: the first full slot. *)
+  let begin : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> usize
+    requires valid m
+    ensures cursor m result
+  (** Whether a walk at c has an entry left to visit. *)
+  let more : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (c : usize) -> bool
+    requires valid m && cursor m c
+    ensures result <==> c < len m.keys
+  (** The entry at c: one the map holds, with its value. *)
+  let item : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (c : usize) -> Pia.Mem.Map.entry k v
+    requires valid m && cursor m c && c < len m.keys
+    ensures at_key m.keys m.tags c result.key && result.key = m.keys.[c] && result.value = m.vals.[c]
+    ensures stored m.keys m.tags result.key && paired m.keys m.vals m.tags result.key result.value
+  (** The next full slot after c, or the end. *)
+  let advance : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (c : usize) -> usize
+    requires valid m && cursor m c && c < len m.keys
+    ensures cursor m result && c < result && result <= len m.keys
+  (** How far a walk at c is from the end: what each step shrinks. *)
+  let left : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (c : usize) -> usize
+    requires valid m && cursor m c
+    ensures result = len m.keys - c
   (** `m.[x] <- y` and `r <- y`: writes y as x's value in its slot `at`, which `index` found, so with no second search. Every loan is kept, and so is the slot, for the next write. *)
   let set : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (at : usize) -> (y : v) -> unit
     requires valid m && at_key m.keys m.tags at x
@@ -325,6 +352,26 @@ interface HashMaps = sig
   let value : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> k
     requires valid s && stored s.keys s.tags x
     ensures same result x
+  (** Walks (ADR 0105, section 2): `for x in s` visits a set's elements in slot order. *)
+  let spec cursor : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : flat_hash_set k ka ga r) -> (c : usize) -> bool
+  let seek : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (c : usize) -> usize
+    requires valid s && c <= len s.keys
+    ensures cursor s result && c <= result && result <= len s.keys
+  let begin : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> usize
+    requires valid s
+    ensures cursor s result
+  let more : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (c : usize) -> bool
+    requires valid s && cursor s c
+    ensures result <==> c < len s.keys
+  let item : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (c : usize) -> k
+    requires valid s && cursor s c && c < len s.keys
+    ensures at_key s.keys s.tags c result && result = s.keys.[c] && stored s.keys s.tags result
+  let advance : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (c : usize) -> usize
+    requires valid s && cursor s c && c < len s.keys
+    ensures cursor s result && c < result && result <= len s.keys
+  let left : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (c : usize) -> usize
+    requires valid s && cursor s c
+    ensures result = len s.keys - c
   (** Replaces the element x with y, in one operation: an element cannot be written in place, since it hashes to its slot (ADR 0103). x must be there, and y must not be another element the set has. y is inserted first, so a failed allocation leaves every element as it was, and then x is taken. An element the same as x stays as it is. *)
   let update : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> (y : k) -> result unit Pia.Mem.Alloc.oom
   (** Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
@@ -1313,6 +1360,57 @@ let read (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type
 = paired_at m.keys m.vals m.tags at x;
   m.vals.[at]
 
+(* Walks (ADR 0105, section 2): a map is Iterable over its entries, and
+   `for e in m` walks them in slot order with a cursor, the slot it is at.
+   A cursor is a full slot, or the end. *)
+let spec cursor (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : flat_hash_map k v ka va ga r) (c : usize) : bool =
+  if c < len m.keys && c < len m.tags then m.tags.[c] <> 0 else c = len m.keys
+
+(* The first full slot at or after c, or the end. *)
+let seek (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (c : usize) : usize
+  requires valid m && c <= len m.keys
+  ensures cursor m result && c <= result && result <= len m.keys
+= let i : mutable usize = c in
+  while i < len m.keys && m.tags.[i] = 0
+    invariant c <= i && i <= len m.keys
+    decreases len m.keys - i
+  do i <- i + 1 done;
+  i
+
+(* Where a walk begins: the first full slot. *)
+let begin (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) : usize
+  requires valid m
+  ensures cursor m result
+= seek m 0
+
+(* Whether a walk at c has an entry left to visit. *)
+let more (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (c : usize) : bool
+  requires valid m && cursor m c
+  ensures result <==> c < len m.keys
+= c < len m.keys
+
+(* The entry at c: one the map holds, with its value. *)
+let item (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (c : usize) : Pia.Mem.Map.entry k v
+  requires valid m && cursor m c && c < len m.keys
+  ensures at_key m.keys m.tags c result.key && result.key = m.keys.[c] && result.value = m.vals.[c]
+  ensures stored m.keys m.tags result.key && paired m.keys m.vals m.tags result.key result.value
+= let x = m.keys.[c] in
+  stored_by m.keys m.tags c;
+  paired_at m.keys m.vals m.tags c x;
+  { key = x; value = m.vals.[c] }
+
+(* The next full slot after c, or the end. *)
+let advance (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (c : usize) : usize
+  requires valid m && cursor m c && c < len m.keys
+  ensures cursor m result && c < result && result <= len m.keys
+= seek m (c + 1)
+
+(* How far a walk at c is from the end: what each step shrinks. *)
+let left (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (c : usize) : usize
+  requires valid m && cursor m c
+  ensures result = len m.keys - c
+= len m.keys - c
+
 (* Writes y as x's value in the slot at, which index found: no search, no
    entry moves, and every loan is kept (ADR 0103). *)
 let set (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (@keeps m : inout mutable flat_hash_map k v ka va ga r) (x : k) (at : usize) (y : v) : unit
@@ -1755,6 +1853,47 @@ let value (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : reg
   ensures same result x
 = index s x
 
+(* Walks (ADR 0105, section 2): `for x in s` visits a set's elements in
+   slot order, as a map's walk does. *)
+let spec cursor (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : flat_hash_set k ka ga r) (c : usize) : bool =
+  if c < len s.keys && c < len s.tags then s.tags.[c] <> 0 else c = len s.keys
+
+let seek (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (c : usize) : usize
+  requires valid s && c <= len s.keys
+  ensures cursor s result && c <= result && result <= len s.keys
+= let i : mutable usize = c in
+  while i < len s.keys && s.tags.[i] = 0
+    invariant c <= i && i <= len s.keys
+    decreases len s.keys - i
+  do i <- i + 1 done;
+  i
+
+let begin (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) : usize
+  requires valid s
+  ensures cursor s result
+= seek s 0
+
+let more (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (c : usize) : bool
+  requires valid s && cursor s c
+  ensures result <==> c < len s.keys
+= c < len s.keys
+
+let item (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (c : usize) : k
+  requires valid s && cursor s c && c < len s.keys
+  ensures at_key s.keys s.tags c result && result = s.keys.[c] && stored s.keys s.tags result
+= stored_by s.keys s.tags c;
+  s.keys.[c]
+
+let advance (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (c : usize) : usize
+  requires valid s && cursor s c && c < len s.keys
+  ensures cursor s result && c < result && result <= len s.keys
+= seek s (c + 1)
+
+let left (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (c : usize) : usize
+  requires valid s && cursor s c
+  ensures result = len s.keys - c
+= len s.keys - c
+
 (* Replaces the element x with y, in one operation: an element cannot
    be written in place, since it hashes to its slot (ADR 0103). x must
    be there, and y must not be another element the set has. y is
@@ -1880,6 +2019,30 @@ let check_map_index (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump
   y / 2
 
 (* Upsert at the module's instances: a count, as count-words keeps one. *)
+let check_map_walk (m : borrowed flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : u64
+  requires valid m
+= let total : mutable u64 = 0 in
+  let c : mutable usize = begin m in
+  while more m c invariant cursor m c && total <= 1000000 decreases left m c do
+    (let e = item m c in
+     assert stored m.keys m.tags e.key;
+     total <- (if e.value < 1000 && total < 999000 then total + e.value else total));
+    c <- advance m c
+  done;
+  total
+
+let check_set_walk (s : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : u32
+  requires valid s
+= let n : mutable u32 = 0 in
+  let c : mutable usize = begin s in
+  while more s c invariant cursor s c decreases left s c do
+    (let x = item s c in
+     assert stored s.keys s.tags x;
+     n <- (if n < 1000 then n + 1 else n));
+    c <- advance s c
+  done;
+  n
+
 let check_map_entry (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
   requires valid m
 = let e = entry m 1? in

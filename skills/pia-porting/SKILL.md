@@ -53,7 +53,7 @@ Port one function at a time, callee first, and read each failed goal as a questi
 | maths (`<cmath>`, libm) | `Pia.Math`'s `sqrt` (correctly rounded, the hardware instruction), `Pia.Float.Exp`'s `exp` for `x <= 0`, `Pia.Float.Trig`'s `sin` and `cos` for `\|x\| <= 65536`, each proved within 1e-7 of Mathlib's real function; never an `extern` to libm, which Pia does not trust; for `exp` of a positive `x`, scale first (softmax subtracts the maximum) | `sqrtf`, `expf`, `sinf` | `f32::sqrt`, `exp`, `sin` | `sqrt`, `exp` | `@sqrt`, `@exp` |
 | C calls | `let f (x : i32) : i32 ensures ... = extern "f"`; `unsafe f x` if uncontracted | native | `extern "C"`, `unsafe` | `external` | `extern` |
 | assertions | `assert p`, proved, never run | `assert` at run time | `assert!` | `assert` | `std.debug.assert` |
-| loops | `for i in 0 .. n` (half open) with `invariant`; `while` with `decreases` | `for` | `for i in 0..n` | `for i = 0 to n - 1` (inclusive) | `for (0..n) \|i\|` |
+| loops | `for i in 0 .. n` (half open) with `invariant`; `while` with `decreases`; `for e in m` walks a container (range-for, `for (k, v) in &m`) | `for` | `for i in 0..n` | `for i = 0 to n - 1` (inclusive) | `for (0..n) \|i\|` |
 | complexity | `costs iterations <= len xs`, `costs less <= len xs` for a comparison function, a function parameter or a concept's `less`, proved (ADR 0062) | a comment | a comment | a comment | a comment |
 | theorems Z3 cannot prove | `let lemma l ... = by lean T`, proved in Lean 4 (ADR 0061, `pia-lean`) | none | none (Verus, Kani outside the language) | none (Coq outside the language) | none |
 | parallel loops | `spread i in 0 .. n do ... done`, proved race-free; `@place(gpu)` on a Mac's GPU | OpenMP | rayon | domains | threads |

@@ -14916,6 +14916,109 @@ class Gen {
     return true;
   }
 
+  // `for e in m do body done`, or `for e in all m`, over a container that
+  // is Iterable (ADR 0105, section 2): the module that defines m's type
+  // gives a cursor's `begin m`, `more m c`, `item m c`, `advance m c` and
+  // `left m c`, and the spec `cursor m c` its invariant. The walk is a
+  // `while` over a hidden cursor:
+  //
+  //   let #walkN : mutable = begin m in
+  //   while more m #walkN
+  //     invariant cursor m #walkN && <the loop's own invariants>
+  //     decreases left m #walkN
+  //   do (let e = item m #walkN in body); #walkN <- advance m #walkN done
+  R genWalk(const Node &n) {
+    const Node &pattern = *n.kids[0];
+    const Node *src = n.kids[1].get();
+    const Node &annots = *n.kids[3];
+    const Node &body = *n.kids[4];
+    // `all m` is m's every entry, which is m itself (ADR 0105, section 1).
+    if (src->kind == NodeKind::Apply && src->kids.size() == 2) {
+      llvm::StringRef f = src->kids[0]->text;
+      if (src->kids[0]->flags.empty() && (f == "all" || f.ends_with(".all")))
+        src = src->kids[1].get();
+    }
+    if (src->kind != NodeKind::Name || !src->flags.empty())
+      return fail(*src, "a for loop walks a range 'lo..hi', or a container "
+                        "by name, as in 'for e in m' or 'for e in all m'");
+    BindingPtr b = lookup(src->text);
+    if (!b)
+      return fail(*src, "unknown name '" + src->text + "'");
+    auto rt = mlir::dyn_cast<RecordType>(b->type);
+    if (!rt)
+      return fail(*src, "a for loop walks a range 'lo..hi' or an Iterable "
+                        "container, not " +
+                            typeName(b->type));
+    std::string from = moduleOf(rt);
+    auto fn = [&](const char *what) {
+      return from.empty() ? std::string(what) : from + "." + what;
+    };
+    for (const char *what : {"begin", "more", "item", "advance", "left"})
+      if (overloadSet(fn(what)).empty())
+        return fail(*src, typeName(rt) + " cannot be walked: '" + fn(what) +
+                              "' is not defined, which the Iterable concept "
+                              "needs (ADR 0105)");
+    std::string cursor = "#walk" + std::to_string(walkCount_++);
+    syntax::SourceLoc at = n.loc;
+    auto name = [&](const std::string &text) {
+      return syntax::makeNode(NodeKind::Name, at, text);
+    };
+    auto call = [&](const std::string &f) {
+      syntax::NodePtr c = syntax::makeNode(NodeKind::Apply, at);
+      c->add(name(f));
+      c->add(syntax::clone(*src));
+      c->add(name(cursor));
+      return c;
+    };
+    syntax::NodePtr loopAnnots = syntax::makeNode(NodeKind::LoopAnnots, at);
+    {
+      syntax::NodePtr inv = syntax::makeNode(NodeKind::Invariant, at);
+      inv->add(call(fn("cursor")));
+      loopAnnots->add(std::move(inv));
+    }
+    for (const syntax::NodePtr &a : annots.kids) {
+      if (a->kind != NodeKind::Invariant)
+        return fail(*a, "a walk ends when its container's cursor does, so "
+                        "it takes invariants only");
+      loopAnnots->add(syntax::clone(*a));
+    }
+    {
+      syntax::NodePtr dec = syntax::makeNode(NodeKind::Decreases, at);
+      dec->add(call(fn("left")));
+      loopAnnots->add(std::move(dec));
+    }
+    syntax::NodePtr let = syntax::makeNode(NodeKind::LetIn, at, pattern.text);
+    let->loc = pattern.loc;
+    let->add(syntax::makeNode(NodeKind::Params, at));
+    let->add(syntax::makeNode(NodeKind::None, at));
+    let->add(syntax::makeNode(NodeKind::Contracts, at));
+    let->add(call(fn("item")));
+    let->add(syntax::clone(body));
+    syntax::NodePtr step = syntax::makeNode(NodeKind::Assign, at);
+    step->add(name(cursor));
+    step->add(call(fn("advance")));
+    syntax::NodePtr seq = syntax::makeNode(NodeKind::Sequence, at);
+    seq->add(std::move(let));
+    seq->add(std::move(step));
+    syntax::NodePtr loop = syntax::makeNode(NodeKind::While, at);
+    loop->add(call(fn("more")));
+    loop->add(std::move(loopAnnots));
+    loop->add(std::move(seq));
+    const Node &whileNode = *keep(std::move(loop));
+
+    syntax::NodePtr begin = syntax::makeNode(NodeKind::Apply, at);
+    begin->add(name(fn("begin")));
+    begin->add(syntax::clone(*src));
+    R c = genExpr(*keep(std::move(begin)), Type());
+    if (!c)
+      return c;
+    pushScope();
+    bind(cursor, c->value, c->type, true);
+    R w = genExpr(whileNode, Type());
+    popScope();
+    return w;
+  }
+
   R genFor(const Node &n) {
     Location l = loc(n);
     const Node &pattern = *n.kids[0];
@@ -14940,8 +15043,12 @@ class Gen {
                           "supported yet");
         onGpu = true;
       }
-    if (iterable.kind != NodeKind::Range)
-      return fail(iterable, "a for loop iterates over a range 'lo..hi' for now");
+    if (iterable.kind != NodeKind::Range) {
+      if (onGpu || stepNode.kind != NodeKind::None)
+        return fail(iterable, "a walk over a container takes no step and "
+                              "no @place");
+      return genWalk(n);
+    }
     auto bounds = genRange(iterable);
     if (!bounds) return std::nullopt;
     Type t = bounds->first.type;
@@ -18100,6 +18207,7 @@ class Gen {
   std::set<const Node *> writable_;    // borrowed buffers that may be written
   // `let r = m.[k]`'s value, which lends the ref itself (ADR 0103).
   const Node *refLet_ = nullptr;
+  unsigned walkCount_ = 0;
   // The `?` each hidden `#tryN` result came from, for `let e = entry m k ?`.
   std::map<std::string, const Node *> tryNodes_;
   unsigned refCount_ = 0;               // the hidden refs `m.[k] <- v` binds

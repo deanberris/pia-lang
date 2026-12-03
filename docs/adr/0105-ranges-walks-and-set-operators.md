@@ -99,6 +99,14 @@ Fork, join, errors inside a pipeline and placement go through senders and receiv
 3. `Pia.Range`: the `View` concept, the adaptors and consumers, the theory with its model, and the showcase (section 5).
 4. With the B-tree (#661): `m.[lo .. hi]`, ordered merge views, and `~>` for node containers.
 
+As built, step 1, walks (tests/std/hash_map_walk.pia, tests/irgen/walk_errors.pia):
+
+- **The protocol.** `for e in m` asks the module that defines `m`'s type for `begin m`, `more m c`, `item m c`, `advance m c` and the measure `left m c`, with the spec `cursor m c` as the loop's invariant, as `.[ ]` asks for `index` (ADR 0103, step 4). The section's `first`, `next` and `done` are renamed: `done` is a keyword, and the B-tree's `first` and `next` (#829) are queries for a key's successor that return an `option`.
+- **The container, not a view.** A walk's functions take the container and its cursor. A view would be a record that holds the container's buffers, and the verifier does not yet tie the elements of a buffer inside a returned record to its lender (ADR 0103, section 3), so `item`'s contract would say nothing about the map. `all m` is `m` itself. Views of their own (ranges, the set operators) wait for the verifier to read through a view to its lender.
+- **Elements.** A map's walk gives `Pia.Mem.Map.entry k v` by value, so `e.value` is a copy; writing through `e.val` follows with views. Each entry's contract says the map holds it.
+- **Loans.** The walk does not yet lend `m`: a write to `m` in the body that moves entries leaves the cursor's invariant unproved, instead of being rejected at build time.
+- `retain` and `extend` follow in their own change.
+
 ## Consequences
 
 - Ranges, walks and set algebra reuse ADR 0103's loan rule, so no view or walk outlives a write that moves entries.
