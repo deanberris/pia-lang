@@ -123,6 +123,7 @@ py_test(
         "//lib/Pia/Mem:Alloc.pia",
         "//lib/Pia/Mem:Btree.pia",
         "//lib/Pia/Mem:BtreeErase.pia",
+        "//lib/Pia/Mem:BtreeRebalance.pia",
         "//lib/Pia/Mem:BtreeGrow.pia",
         "//lib/Pia/Mem:BtreeInsert.pia",
         "//lib/Pia/Mem:BtreeMap.pia",
