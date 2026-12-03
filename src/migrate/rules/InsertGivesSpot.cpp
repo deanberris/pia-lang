@@ -85,7 +85,8 @@ void wrap(const Rule &rule, const Node &tryNode, bool parens,
               "it added k";
   l.fixTitle = "Read the spot as the old bool: '.found = false'";
   l.edits.push_back({start, start, parens ? "((" : "("});
-  l.edits.push_back({end, end, parens ? ").found = false)" : ").found = false"});
+  l.edits.push_back(
+      {end, end, parens ? ").found = false)" : ").found = false"});
   l.preferred = true;
   out.push_back(std::move(l));
 }
