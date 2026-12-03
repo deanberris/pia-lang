@@ -107,7 +107,7 @@ As built, step 1, walks (tests/std/hash_map_walk.pia, tests/irgen/walk_errors.pi
 - **Loans.** The walk does not yet lend `m`: a write to `m` in the body that moves entries leaves the cursor's invariant unproved, instead of being rejected at build time.
 - **Key ranges.** `for e in m.[lo .. hi]` calls the same functions with the bounds after the container, `begin m lo hi`, `more m lo hi c` and so on, each bound evaluated once as the container's key type, so an ordered container walks a range with no view record (tests/verify/walks.pia). Open ends wait for the parser.
 - **The measure.** `left` may be a spec function: it appears only in the loop's `decreases`.
-- `retain` and `extend` follow in their own change.
+- **`retain` and `extend`** (tests/std/hash_map_retain.pia), for hash maps and sets. `retain m f` requires `f` to give keys that are the `same` one answer, and states `stored` after as `stored` before and `f`. An erase shifts later entries back, so one sweep can pass an entry by: `retain` sweeps until a sweep erases nothing, never more than once a slot. Its pass loop is a bounded `for`, because a `while` around a call of a function that takes a function cannot be encoded yet. `extend m src ?` grows `m` once to hold both, then inserts each entry of `src` that `m` lacks. It does not promise that a failure leaves `m` as it was: a failure leaves `m` valid with every key it had and some of `src`'s, and `Ok` states the union.
 
 ## Consequences
 

@@ -7934,6 +7934,28 @@ class Gen {
     if (kept) hofProof_[hof.name] = symbol;
   }
 
+  // Whether parameter `p` is written as a record type, or an instance of
+  // a generic one such as `flat_hash_map k v ...`, and `t` is another.
+  // Deduction (`unify`) lets that pass for coercion to judge, but it rules
+  // out a higher-order overload.
+  bool headClash(const Node &p, Type t, const std::vector<std::string> &tps) {
+    if (p.kids.empty() || p.kids[0]->kind != NodeKind::Annot ||
+        p.kids[0]->kids.size() < 2)
+      return false;
+    const Node &w = *p.kids[0]->kids[1];
+    auto last = [](llvm::StringRef s) {
+      return s.contains('.') ? s.rsplit('.').second : s;
+    };
+    if (const sema::Instance *inst = types_.instanceOf(t))
+      return w.kind == NodeKind::TypeApp && !w.kids.empty() &&
+             last(w.kids[0]->text) != last(inst->generic);
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt || w.kind != NodeKind::TypeName ||
+        llvm::is_contained(tps, w.text))
+      return false;
+    return last(w.text) != last(rt.getName());
+  }
+
   // A call of a name with higher-order overloads (ADR 0044, section 4): a
   // parameter of function type takes only a lambda, a named function or a
   // function object, and a value parameter never takes a lambda or a named
@@ -7979,6 +8001,11 @@ class Gen {
         } else if (isFunction(*args[i])) {
           why = "'" + p.text + "' takes a value, and argument " +
                 std::to_string(i + 1) + " is a function";
+        } else if (Type t = known(*args[i]); t && headClash(p, t, h.typeParams)) {
+          // A map's `retain m f` and a set's `retain s f` differ only in
+          // the container's type.
+          why = "argument " + std::to_string(i + 1) + " has type " +
+                typeName(t) + ", which does not fit '" + p.text + "'";
         }
       }
       if (!why.empty()) {

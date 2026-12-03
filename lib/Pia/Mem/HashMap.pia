@@ -306,11 +306,41 @@ interface HashMaps = sig
   let lemma kept_entries : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ks0 : [k]) -> (tags0 : [u8]) -> (ks : [k]) -> (tags : [u8]) -> (xs : [Pia.Mem.Map.entry k v]) -> (i : usize) -> unit
   (** Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
   let absorb : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (xs : [Pia.Mem.Map.entry k v]) -> (i : usize) -> bool
-  (** A map of xs's entries; a key that comes twice keeps its first value. *)
+  (** When every full slot's key passes f, and f gives keys that are the same one answer, every key stored passes f. *)
+  let lemma all_pass : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (f : k -> bool) -> unit
+    requires len tags = len ks
+    requires forall (a : k) (b : k). same a b ==> f a = f b
+    requires forall (j in 0 .. len ks). tags.[j] <> 0 ==> f ks.[j]
+    ensures forall (z : k). stored ks tags z ==> f z
+  (** One sweep of retain: erases each full slot's entry that f rejects; when it erased nothing, every full slot passed f. *)
+  let sweep : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (f : k -> bool) -> bool
+    requires valid m
+    requires forall (a : k) (b : k). same a b ==> f a = f b
+    ensures valid m && m.len <= old m.len && len m.keys = old (len m.keys)
+    ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z
+    ensures forall (z : k). stored (old m.keys) (old m.tags) z && f z ==> stored m.keys m.tags z
+    ensures result ==> m.len < old m.len
+    ensures result = false ==> forall (j in 0 .. len m.keys). m.tags.[j] <> 0 ==> f m.keys.[j]
+  (** Keeps the entries whose keys f accepts and erases the rest (ADR 0105, section 3). f must give keys that are the same one answer. *)
+  let retain : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (f : k -> bool) -> unit
+    requires valid m
+    requires forall (a : k) (b : k). same a b ==> f a = f b
+    ensures valid m
+    ensures forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z && f z)
+  (** Inserts every entry of src that m lacks (ADR 0105, section 3), first growing m to hold both. A failure leaves m valid with every key it had and some of src's. *)
+  let extend : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (src : borrowed flat_hash_map k v ka va ga r) -> result unit Pia.Mem.Alloc.oom
+    requires valid m && valid src
+    ensures valid m
+    ensures forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z
+    ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || stored src.keys src.tags z
+    ensures (match result with
+             | Ok -> forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || stored src.keys src.tags z)
+             | Err _ -> true)
   (** Exchanges two maps' contents, buffers, counts and allocators, in O(1) with no allocation. It replaces both maps' buffers, so it ends every loan from either (ADR 0103). *)
   let swap : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : inout mutable flat_hash_map k v ka va ga r) -> (b : inout mutable flat_hash_map k v ka va ga r) -> unit
   (** A copy of b in new buffers from the allocators km, vm and gm, with the same keys and values. A copy is never implicit: it allocates, so it is fallible and says so (ADR 0103). *)
   let copy : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (km : ka) -> (vm : va) -> (gm : ga) -> result (flat_hash_map k v ka va ga r) Pia.Mem.Alloc.oom
+  (** A map of xs's entries; a key that comes twice keeps its first value. *)
   let from_entries : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (km : ka) -> (vm : va) -> (gm : ga) -> (xs : [Pia.Mem.Map.entry k v]) -> result (flat_hash_map k v ka va ga r) Pia.Mem.Alloc.oom
   (** A flat hash set: keys and tags inline in two buffers of the same length, lent from the region r by two allocators, with `buckets` buckets and `len` keys. *)
   let flat_hash_set = let (k : type) (ka : type) (ga : type) (r : region) => type { kalloc : ka; galloc : ga; keys : borrowed(r) mutable [k]; tags : borrowed(r) mutable [u8]; buckets : usize; len : usize }
@@ -376,11 +406,35 @@ interface HashMaps = sig
   let update : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> (y : k) -> result unit Pia.Mem.Alloc.oom
   (** Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
   let absorb : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (xs : [k]) -> (i : usize) -> bool
-  (** A set of xs's keys. *)
+  (** One sweep of a set's retain, as a map's. *)
+  let sweep : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : inout mutable flat_hash_set k ka ga r) -> (f : k -> bool) -> bool
+    requires valid s
+    requires forall (a : k) (b : k). same a b ==> f a = f b
+    ensures valid s && s.len <= old s.len && len s.keys = old (len s.keys)
+    ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z
+    ensures forall (z : k). stored (old s.keys) (old s.tags) z && f z ==> stored s.keys s.tags z
+    ensures result ==> s.len < old s.len
+    ensures result = false ==> forall (j in 0 .. len s.keys). s.tags.[j] <> 0 ==> f s.keys.[j]
+  (** Keeps the keys f accepts and erases the rest (ADR 0105, section 3). f must give keys that are the same one answer. *)
+  let retain : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : inout mutable flat_hash_set k ka ga r) -> (f : k -> bool) -> unit
+    requires valid s
+    requires forall (a : k) (b : k). same a b ==> f a = f b
+    ensures valid s
+    ensures forall (z : k). stored s.keys s.tags z = (stored (old s.keys) (old s.tags) z && f z)
+  (** Inserts every key of src that s lacks: the union (ADR 0105, section 3). A failure leaves s valid with every key it had and some of src's. *)
+  let extend : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (src : borrowed flat_hash_set k ka ga r) -> result unit Pia.Mem.Alloc.oom
+    requires valid s && valid src
+    ensures valid s
+    ensures forall (z : k). stored (old s.keys) (old s.tags) z ==> stored s.keys s.tags z
+    ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || stored src.keys src.tags z
+    ensures (match result with
+             | Ok -> forall (z : k). stored s.keys s.tags z = (stored (old s.keys) (old s.tags) z || stored src.keys src.tags z)
+             | Err _ -> true)
   (** Exchanges two sets' contents in O(1) with no allocation, ending every loan from either. *)
   let swap : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : inout mutable flat_hash_set k ka ga r) -> (b : inout mutable flat_hash_set k ka ga r) -> unit
   (** A copy of b in new buffers from the allocators km and gm, with the same keys. *)
   let copy : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (b : borrowed flat_hash_set k ka ga r) -> (km : ka) -> (gm : ga) -> result (flat_hash_set k ka ga r) Pia.Mem.Alloc.oom
+  (** A set of xs's keys. *)
   let from_keys : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (km : ka) -> (gm : ga) -> (xs : [k]) -> result (flat_hash_set k ka ga r) Pia.Mem.Alloc.oom
 end
 
@@ -1549,6 +1603,98 @@ let from_entries (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (
   done;
   if failed then Err OutOfMemory else Ok m
 
+(* When every full slot's key passes f, and f gives keys that are the
+   same one answer, every key stored passes f. *)
+let lemma all_pass (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (f : k -> bool) : unit
+  requires len tags = len ks
+  requires forall (a : k) (b : k). same a b ==> f a = f b
+  requires forall (j in 0 .. len ks). tags.[j] <> 0 ==> f ks.[j]
+  ensures forall (z : k). stored ks tags z ==> f z
+  with stored
+= ()
+
+(* One sweep of retain: erases each full slot's entry that f rejects.
+   An erase shifts later entries back, so the sweep can pass one by; when
+   it erased nothing, every full slot passed f. *)
+let sweep (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : inout mutable flat_hash_map k v ka va ga r) (f : k -> bool) : bool
+  requires valid m
+  requires forall (a : k) (b : k). same a b ==> f a = f b
+  ensures valid m && m.len <= old m.len && len m.keys = old (len m.keys)
+  ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z
+  ensures forall (z : k). stored (old m.keys) (old m.tags) z && f z ==> stored m.keys m.tags z
+  ensures result ==> m.len < old m.len
+  ensures result = false ==> forall (j in 0 .. len m.keys). m.tags.[j] <> 0 ==> f m.keys.[j]
+= let erased : mutable bool = false in
+  for i in 0 .. len m.keys
+    invariant valid m && len m.keys = old (len m.keys) && m.len <= old m.len
+    invariant forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z
+    invariant forall (z : k). stored (old m.keys) (old m.tags) z && f z ==> stored m.keys m.tags z
+    invariant erased ==> m.len < old m.len
+    invariant erased = false ==> forall (j in 0 .. i). m.tags.[j] <> 0 ==> f m.keys.[j]
+  do
+    if m.tags.[i] <> 0 && f m.keys.[i] = false then
+      (let ks = m.keys in
+       let vs = m.vals in
+       let gs = m.tags in
+       vacate ks vs gs m.buckets i;
+       m.len <- m.len - 1;
+       erased <- true)
+    else ()
+  done;
+  erased
+
+(* Keeps the entries whose keys f accepts and erases the rest (ADR 0105,
+   section 3), sweeping the table until a sweep erases nothing: usually
+   twice, and never more than once a slot, since each sweep but the last
+   erases one at least. f must give keys that are the same one answer. *)
+let retain (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : inout mutable flat_hash_map k v ka va ga r) (f : k -> bool) : unit
+  requires valid m
+  requires forall (a : k) (b : k). same a b ==> f a = f b
+  ensures valid m
+  ensures forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z && f z)
+= let dirty : mutable bool = true in
+  let n = len m.keys in
+  for pass in 0 .. n + 1
+    invariant valid m && len m.keys = n
+    invariant forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z
+    invariant forall (z : k). stored (old m.keys) (old m.tags) z && f z ==> stored m.keys m.tags z
+    invariant dirty ==> m.len + pass <= old m.len
+    invariant dirty = false ==> forall (j in 0 .. len m.keys). m.tags.[j] <> 0 ==> f m.keys.[j]
+  do (if dirty then dirty <- sweep m f else ())
+  done;
+  all_pass m.keys m.tags f
+
+(* Inserts every entry of src that m lacks (ADR 0105, section 3), first
+   growing m to hold both, so a failure is rare; one that comes leaves m
+   valid with every key it had and some of src's. *)
+let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (m : inout mutable flat_hash_map k v ka va ga r) (src : borrowed flat_hash_map k v ka va ga r) : result unit Pia.Mem.Alloc.oom
+  requires valid m && valid src
+  ensures valid m
+  ensures forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z
+  ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || stored src.keys src.tags z
+  ensures (match result with
+           | Ok -> forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || stored src.keys src.tags z)
+           | Err _ -> true)
+= early_none src.keys src.vals src.tags;
+  (let nb = m.len + src.len + (m.len + src.len) / 3 + 1 in
+   if m.buckets < nb && nb <= 1099511627776 then (if widen m nb then () else ()) else ());
+  let failed : mutable bool = false in
+  for i in 0 .. len src.keys
+    invariant valid m
+    invariant forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z
+    invariant forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || early src.keys src.tags i z
+    invariant failed = false ==> forall (z : k). early src.keys src.tags i z ==> stored m.keys m.tags z
+  do
+    early_step src.keys src.vals src.tags i;
+    (if failed || src.tags.[i] = 0 then ()
+     else
+       (match insert m src.keys.[i] src.vals.[i] with
+        | Ok _ -> ()
+        | Err _ -> failed <- true))
+  done;
+  early_all src.keys src.vals src.tags;
+  if failed then Err OutOfMemory else Ok ()
+
 (* Exchanges two maps' contents, buffers, counts and allocators, in O(1)
    with no allocation: each buffer stays with the allocator that made it.
    It replaces both maps' buffers, so it ends every loan from either
@@ -1926,7 +2072,80 @@ let absorb (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
      true)
   else false
 
-(* A set of xs's keys. *)
+(* One sweep of a set's retain, as a map's. *)
+let sweep (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : inout mutable flat_hash_set k ka ga r) (f : k -> bool) : bool
+  requires valid s
+  requires forall (a : k) (b : k). same a b ==> f a = f b
+  ensures valid s && s.len <= old s.len && len s.keys = old (len s.keys)
+  ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z
+  ensures forall (z : k). stored (old s.keys) (old s.tags) z && f z ==> stored s.keys s.tags z
+  ensures result ==> s.len < old s.len
+  ensures result = false ==> forall (j in 0 .. len s.keys). s.tags.[j] <> 0 ==> f s.keys.[j]
+= let erased : mutable bool = false in
+  for i in 0 .. len s.keys
+    invariant valid s && len s.keys = old (len s.keys) && s.len <= old s.len
+    invariant forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z
+    invariant forall (z : k). stored (old s.keys) (old s.tags) z && f z ==> stored s.keys s.tags z
+    invariant erased ==> s.len < old s.len
+    invariant erased = false ==> forall (j in 0 .. i). s.tags.[j] <> 0 ==> f s.keys.[j]
+  do
+    if s.tags.[i] <> 0 && f s.keys.[i] = false then
+      (let ks = s.keys in
+       let gs = s.tags in
+       vacate_key ks gs s.buckets i;
+       s.len <- s.len - 1;
+       erased <- true)
+    else ()
+  done;
+  erased
+
+(* Keeps the keys f accepts and erases the rest, as a map's retain. *)
+let retain (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : inout mutable flat_hash_set k ka ga r) (f : k -> bool) : unit
+  requires valid s
+  requires forall (a : k) (b : k). same a b ==> f a = f b
+  ensures valid s
+  ensures forall (z : k). stored s.keys s.tags z = (stored (old s.keys) (old s.tags) z && f z)
+= let dirty : mutable bool = true in
+  let n = len s.keys in
+  for pass in 0 .. n + 1
+    invariant valid s && len s.keys = n
+    invariant forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z
+    invariant forall (z : k). stored (old s.keys) (old s.tags) z && f z ==> stored s.keys s.tags z
+    invariant dirty ==> s.len + pass <= old s.len
+    invariant dirty = false ==> forall (j in 0 .. len s.keys). s.tags.[j] <> 0 ==> f s.keys.[j]
+  do (if dirty then dirty <- sweep s f else ())
+  done;
+  all_pass s.keys s.tags f
+
+(* Inserts every key of src that s lacks, as a map's extend: the union. *)
+let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (s : inout mutable flat_hash_set k ka ga r) (src : borrowed flat_hash_set k ka ga r) : result unit Pia.Mem.Alloc.oom
+  requires valid s && valid src
+  ensures valid s
+  ensures forall (z : k). stored (old s.keys) (old s.tags) z ==> stored s.keys s.tags z
+  ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || stored src.keys src.tags z
+  ensures (match result with
+           | Ok -> forall (z : k). stored s.keys s.tags z = (stored (old s.keys) (old s.tags) z || stored src.keys src.tags z)
+           | Err _ -> true)
+= early_none src.keys src.keys src.tags;
+  (let nb = s.len + src.len + (s.len + src.len) / 3 + 1 in
+   if s.buckets < nb && nb <= 1099511627776 then (if widen s nb then () else ()) else ());
+  let failed : mutable bool = false in
+  for i in 0 .. len src.keys
+    invariant valid s
+    invariant forall (z : k). stored (old s.keys) (old s.tags) z ==> stored s.keys s.tags z
+    invariant forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || early src.keys src.tags i z
+    invariant failed = false ==> forall (z : k). early src.keys src.tags i z ==> stored s.keys s.tags z
+  do
+    early_step src.keys src.keys src.tags i;
+    (if failed || src.tags.[i] = 0 then ()
+     else
+       (match insert s src.keys.[i] with
+        | Ok _ -> ()
+        | Err _ -> failed <- true))
+  done;
+  early_all src.keys src.keys src.tags;
+  if failed then Err OutOfMemory else Ok ()
+
 (* Exchanges two sets' contents in O(1) with no allocation: each buffer
    stays with the allocator that made it. It ends every loan from either. *)
 let swap (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : inout mutable flat_hash_set k ka ga r) (b : inout mutable flat_hash_set k ka ga r) : unit
@@ -1955,6 +2174,7 @@ let copy (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where Pia
   copied_unique b.keys b.tags ks gs;
   Ok { kalloc = a; galloc = g; keys = ks; tags = gs; buckets = b.buckets; len = b.len }
 
+(* A set of xs's keys. *)
 let from_keys (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (km : ka) (gm : ga) (xs : [k]) : result (flat_hash_set k ka ga r) Pia.Mem.Alloc.oom
   ensures (match result with
            | Ok s -> valid s && s.len <= len xs && forall (i in 0 .. len xs). stored s.keys s.tags xs.[i]
@@ -2042,6 +2262,28 @@ let check_set_walk (s : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia
     c <- advance s c
   done;
   n
+
+let check_map_extend (r : region) (a : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u64 r) (Pia.Mem.Alloc.bump u8 r) r) (b : borrowed flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u64 r) (Pia.Mem.Alloc.bump u8 r) r) : result unit Pia.Mem.Alloc.oom
+  requires valid a && valid b && stored a.keys a.tags 1 && stored b.keys b.tags 2
+= extend a b?;
+  assert stored a.keys a.tags 1 && stored a.keys a.tags 2;
+  Ok ()
+
+let check_map_retain (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : unit
+  requires valid m && stored m.keys m.tags 4 && stored m.keys m.tags 5
+= retain m (let (x : u32) => x % 2 = 0);
+  assert stored m.keys m.tags 4 && stored m.keys m.tags 5 = false
+
+let check_set_extend (r : region) (a : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) (b : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) : result unit Pia.Mem.Alloc.oom
+  requires valid a && valid b && stored a.keys a.tags 1 && stored b.keys b.tags 2
+= extend a b?;
+  assert stored a.keys a.tags 1 && stored a.keys a.tags 2;
+  Ok ()
+
+let check_set_retain (s : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : unit
+  requires valid s && stored s.keys s.tags 4 && stored s.keys s.tags 5
+= retain s (let (x : u32) => x % 2 = 0);
+  assert stored s.keys s.tags 4 && stored s.keys s.tags 5 = false
 
 let check_map_entry (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
   requires valid m
