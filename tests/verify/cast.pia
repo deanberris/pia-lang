@@ -29,6 +29,19 @@ let sum3 (b : inout mutable [u8]) : u64
      t)
   else 0
 
+(* Memory from a region outlives the local that held it: the cast moves
+   the local into the view, which is lent from the region. *)
+let space = let (r : region) => type { maps : usize }
+
+let take (r : region) (s : borrowed inout mutable space r) (n : usize) : borrowed(r) out mutable [u8] @length(n)
+  ensures len result = n || len result = 0
+= extern "take"
+
+let take_words (r : region) (s : borrowed inout mutable space r) (n : usize) : borrowed(r) out mutable [u64]
+  requires n <= 1048576
+= let b = take s (n * 8) in
+  cast b
+
 (* Words back to bytes: one u32 is 4 of them. *)
 let bytes_of (w : inout mutable [u32]) : usize
   requires len w = 4

@@ -1,5 +1,7 @@
 (* Runs Pia.Sys.Pages, linked by pia_binary: maps 1 MiB, sees it as u64s
-   with `cast`, writes and sums them, releases it, and writes it again.
+   with `cast`, writes and sums them, casts them back to bytes, releases
+   those, and writes them again as u64s. Each cast moves the local it
+   views, so the bytes and the words are never both in use.
    0 when every step holds, otherwise the number of the step that did
    not. *)
 import Pia.Mem.Alloc.Allocators
@@ -22,8 +24,9 @@ let run (r : region) (s : borrowed inout mutable G.space r) : i32
        (for i in 0 .. 131072 invariant forall (j in 0 .. i). w.[j] <= 3 do w.[i] <- 3 done;
         if sum w <> 393216 then 3
         else
-          (G.release b;
-           let v : [u64] = cast b in
+          (let back : [u8] = cast w in
+           G.release back;
+           let v : [u64] = cast back in
            if len v <> 131072 then 4
            else
              (for i in 0 .. 131072 invariant forall (j in 0 .. i). v.[j] <= 3 do v.[i] <- 1 done;

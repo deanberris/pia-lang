@@ -18,3 +18,14 @@ let flags (b : [u8]) : usize = let w : [bool] = cast b in len w
 (* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' views a slice of a plain type, such as '[u8]', found [bool]
 *)
 let words (b : [bool]) : usize = let w : [u64] = cast b in len w
+
+(* A local that holds memory from a region moves into its view, so the
+   two are never both in use.
+// CHECK: cast_errors.pia:[[@LINE+7]]:{{[0-9]+}}: error: 'b' was moved into a 'cast' at
+*)
+let space = let (r : region) => type { maps : usize }
+let take (r : region) (s : borrowed inout mutable space r) (n : usize) : borrowed(r) out mutable [u8] @length(n)
+  ensures true
+= extern "take"
+let twice (r : region) (s : borrowed inout mutable space r) : usize
+= let b = take s 8 in let w : [u32] = cast b in len w + len b

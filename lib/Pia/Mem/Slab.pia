@@ -129,6 +129,10 @@ interface Slabs = sig
     requires ok p && Pia.Mem.Blocks.Blocks.live p.heap i
     ensures (i >> 9) * 64 <= base i && base i + size i <= (i >> 9) * 64 + 64
     ensures base i + size i <= len p.mem
+  (** A taken block lies in the spans of the slab, below p.n * 64, so its number is below p.n * 512. *)
+  let lemma within : (t : type) -> (r : region) -> (p : slab t r) -> (i : u32) -> unit
+    requires ok p && Pia.Mem.Blocks.Blocks.live p.heap i
+    ensures base i + size i <= p.n * 64 && (i >> 9) < p.n
   let bsize : (i : u32) -> int{1..128}
     ensures result = size i
   let offset : (i : u32) -> (z : int{1..128}) -> usize
@@ -431,6 +435,15 @@ let lemma placed (t : type) (r : region) (p : slab t r) (i : u32) : unit
   with taken, span, blk, cl, base
 = agreeing p i;
   fit ((i >> 3) & 63) (i & 7)
+
+(* A taken block lies in the spans of the slab, below p.n * 64, so its
+   number is below p.n * 512. *)
+let lemma within (t : type) (r : region) (p : slab t r) (i : u32) : unit
+  requires ok p && Pia.Mem.Blocks.Blocks.live p.heap i
+  ensures base i + size i <= p.n * 64 && (i >> 9) < p.n
+  with taken, span
+= agreeing p i;
+  placed p i
 
 (* The code twin of the spec `size`, which code cannot call. *)
 let bsize (i : u32) : int{1..128} @allow(duplicate_function, generic_candidate)

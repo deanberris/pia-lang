@@ -13270,6 +13270,9 @@ class Gen {
     // box is there, full or empty, and its drop, through its descriptor,
     // is right in either state.
     bool emptied = false;
+    // The loops open where it was moved, when that is known: a loop's
+    // check skips what was moved before the loop began.
+    unsigned depth = ~0u;
   };
 
   struct Deeper {
@@ -14277,6 +14280,30 @@ class Gen {
     auto op = create<ViewOp>(l, sl, at, toIndex(l, count));
     op->setAttr("pia.align", b_.getI64IntegerAttr(size));
     if (!contract_ && !ghost_) {
+      // A local that only holds a loan from a region, such as bytes from
+      // an allocator, is moved into the view, which is then lent from the
+      // region: the local cannot be used again, so the two never alias,
+      // and the view may outlive the local (ADR 0100, amendment, section
+      // 8: `cast` takes the bytes and lends the view).
+      BindingPtr own = arg.kind == NodeKind::Name && arg.flags.empty()
+                           ? lookup(arg.text)
+                           : nullptr;
+      if (own && !own->isParam && !own->isMutable && !own->lenders.empty() &&
+          llvm::all_of(own->lenders,
+                       [](const BindingPtr &x) { return x && x->region; })) {
+        if (own->loopDepth < loopDepth_)
+          return fail(arg,
+                      "'" + arg.text +
+                          "' is moved into the view inside "
+                          "a loop, so the next iteration would use it after "
+                          "the move; bind it inside the loop");
+        moved_[own] = Move{arg.loc,   "moved into a 'cast'", false, &arg, false,
+                           loopDepth_};
+        lent_[&n] = own->lenders;
+        if (writable(arg))
+          writable_.insert(&n);
+        return TV{op.getResult(), sl};
+      }
       Lenders lenders = storageOf(arg);
       if (lenders.empty())
         return fail(arg, "'cast' lends its view from the slice, so it must "
@@ -15000,7 +15027,8 @@ class Gen {
   // After a loop body: nothing bound outside the loop was moved in it.
   bool checkLoopMoves() {
     for (auto &[b, m] : moved_)
-      if (b->loopDepth < loopDepth_) {
+      if (b->loopDepth < loopDepth_ &&
+          (m.depth == ~0u || m.depth >= loopDepth_)) {
         diags_.error(m.at, "'" + b->name + "' is moved inside a loop, so the "
                            "next iteration would use it after the move; "
                            "bind it inside the loop, or move it after the "
