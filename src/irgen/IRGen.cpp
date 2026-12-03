@@ -102,6 +102,10 @@ struct Binding {
   bool writable = false;
   // A `with_arena`'s arena, which lends its own memory (#70).
   bool arena = false;
+  // The hidden scrutinee of a record `match` that took apart a value
+  // owning its slices, such as a lease: the arm owns the fields, so a
+  // slice read from it is lent from what the value was lent from.
+  bool taken = false;
   // A lambda's closure, which borrows what it captures (ADR 0044).
   bool closure = false;
   // A mutable function reference's arrow, which every function bound to
@@ -4996,6 +5000,7 @@ class Gen {
       BindingPtr h = bind(hidden, s.value, s.type, false);
       h->lenders = lendersOf(*n.kids[0]);
       h->writable = writable(*n.kids[0]);
+      h->taken = ownsSlices(s.type);
     }
     R r = genExpr(chain, expected);
     popScope();
@@ -14592,6 +14597,21 @@ class Gen {
         }
         if (!held.empty())
           held_[&n] = std::move(held);
+        // A value that owns its slices, such as a lease built from a slice
+        // a `match` took out of one, takes the local slices it is built
+        // from: they cannot be used once it is given back (ADR 0100,
+        // section 2).
+        if (ownsSlices(r.type))
+          for (const syntax::NodePtr &f : n.kids) {
+            if (f->kids.empty() || f->kids[0]->kind != NodeKind::Name ||
+                !f->kids[0]->flags.empty())
+              continue;
+            BindingPtr b = lookup(f->kids[0]->text);
+            if (!b || b->isParam || !mlir::isa<SliceType>(b->type))
+              continue;
+            moved_[b] = Move{f->kids[0]->loc, "moved into a lease", false,
+                             f->kids[0].get(), false, loopDepth_};
+          }
       }
     // An element of a writable buffer that owns its slices, such as a box,
     // may be written through (ADR 0048): ownership keeps the elements'
@@ -14646,7 +14666,7 @@ class Gen {
         // back, freeing the slice, while the slice is used (ADR 0100).
         if (n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty())
           if (BindingPtr b = lookup(n.kids[0]->text))
-            if (ownsSlices(b->type))
+            if (ownsSlices(b->type) && !b->taken)
               addLenders(l, {b});
         break;
       case NodeKind::Index:
