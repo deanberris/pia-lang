@@ -123,6 +123,7 @@ nav:
       - Coroutines, races and deadlocks: concurrency.md
       - "The tutorial site (design)": tutorial-site.md
       - Hardware attacks as theories: hardware-attacks.md
+      - Relaxing a callee to its caller's contract: relaxation.md
   - Compiler internals:
       - Architecture: architecture.md
       - IRGen: irgen.md
@@ -238,3 +239,4 @@ nav:
       - adr/0104-hardware-attacks-are-theories.md
       - adr/0105-ranges-walks-and-set-operators.md
       - adr/0106-senders-and-receivers.md
+      - adr/0107-relaxing-a-callee-to-its-callers-contract.md

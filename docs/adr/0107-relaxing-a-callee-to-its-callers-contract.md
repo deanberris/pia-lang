@@ -1,0 +1,98 @@
+# 107. A callee may be relaxed, at one caller, to what that caller's contract needs: a proved clone, never the callee itself
+
+Date: 2026-12-03
+
+Status: Proposed
+
+Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee is the default), [ADR 0012](0012-floating-point-reassociation.md) and [ADR 0038](0038-float-kernels-against-real-theories.md) (float licences and tolerance contracts), [ADR 0069](0069-pure-and-impure-functions.md) (computed purity), [ADR 0076](0076-transparent-exports.md) (transparent exports and the whole-program mode) and [ADR 0098](0098-optimising-from-proved-facts.md) (the optimiser uses only proved facts). The design, the definitions and the Lean proofs are on [Relaxing a callee to what its caller needs](../relaxation.md).
+
+## Context
+
+Dean asked (2026-12-03) whether a caller's contract, which decides what is observable through it, lets the compiler relax the guarantees of the functions it calls:
+
+```text
+let a (x) (y) : z ensures ...
+let b (x) : y requires ... ensures ...
+= a x x
+```
+
+> It seems b's post-conditions trump a's postconditions, and therefore we can be more aggressive with optimisations in the body of b. In fact, we should be able to relax most of the constraints to allow for more aggressive optimisations.
+
+Today the optimiser uses what a proof established (ADR 0098), but every function is compiled once, to its own contract, for all its callers. A strict `dot` stays strict inside a caller whose contract is only a tolerance, because `dot`'s other callers need its exact result. `@fp` on `dot` would vectorise it for every caller and weaken it for every caller. Inlining does not help: after inlining, LLVM sees no contracts, and reassociating across a call between licensed functions is the unsoundness #627 reports.
+
+`tests/lean/Relax.lean` models the verifier's call rule, as `CallRule.lean` does, and proves when a relaxation is sound, when it can be seen, and what it costs. The theorems are listed on the design page.
+
+## Decision
+
+### 1. A relaxation is a clone checked by two kinds of goal
+
+For a call from `b` to `a`, a relaxation is a contract `D` that `a`'s contract refines where `b` calls: `D` may require more (what `b` knows at the call) and ensure less. It is used only when both hold:
+
+- **The subsumption goal:** `b` proves its own contract with `D` in place of `a`'s contract at that call. Only the goals after the call depend on its result, so only those are proved again, and the proof cache keeps them.
+- **The clone's goals:** a fresh private function, the clone, proves `D`, with `a`'s rank in the call graph and `a`'s `decreases` measure, so it terminates.
+
+`b` then calls the clone. `a` is unchanged, and so is every other caller of `a`: relaxing `a` in place breaks them (`in_place_unsound`). `relax_verified` proves the result is a verified program with every original contract kept, so relaxations compose one call edge at a time. `identity_relaxes` proves `a`'s own body is always a valid clone, so the check never makes a build fail: if no candidate proves, `b` calls `a`.
+
+### 2. What may not be relaxed
+
+- **Effects outside the caller's contract.** A call that does I/O, calls an `extern`, touches an atomic or module state, or writes memory `b`'s `ensures` does not describe exactly keeps `a`'s postcondition. Its precondition may still be strengthened.
+- **Calls within a recursive group,** at first. The theorem allows them, but `D` for a cycle is a fixed point and nothing needs it yet.
+- **Anything resting on a trusted or unproved goal.** A relaxation is a fact in ADR 0098's sense, resting on the subsumption goal and the clone's goals by id, and follows ADR 0098's policy: proved only by default, trusted under `--optimise-from=trusted`, unproved never.
+- **Contracts anyone else can see.** `b`'s interface and ABI are unchanged, and so are `a`'s.
+
+### 3. Facts at a relaxed call are the clone's
+
+The clone's result need not meet `a`'s `ensures` (`stale_fact`). So the facts codegen emits after the call, from #684 and ADR 0076 section 6, come from `D`, and every ADR 0098 fact in `b` that rests on a goal proved again names the new goal. An `llvm.assume` of `a`'s `ensures` after a call to the clone would be undefined behaviour.
+
+### 4. Invisible relaxations are on by default; visible ones need the caller's licence
+
+Two kinds of relaxation change nothing anyone can observe:
+
+- **Context clones.** `a`'s body with `b`'s facts at the call as extra `requires`, and `a`'s `ensures`. It computes what `a` computes on every argument `b` passes. ADR 0098's facts and #685's probes then work inside it with `b`'s knowledge.
+- **Relaxations under a functional caller.** When `b`'s contract determines its result, the relaxed `b` returns what the original did (`functional_invisible`). At first a functional caller is recognised only by the form `ensures result = e`.
+
+These are optimisations in the ordinary sense and are on at `-O1` and above.
+
+Any other relaxation can change what `b` returns, within its contract (`relax_visible`). For floats that is the usual case: a reassociated sum has other bits. ADR 0004 makes strict IEEE the default and requires a weaker guarantee to be asked for in the source. So a visible relaxation needs an opt-in, and the proposal is the licence Pia already has: **`@fp(reassoc, contract)` on `b` licenses relaxed clones of `b`'s callees at `b`'s calls**, as well as `b`'s own operations, wherever `b`'s proof still holds. `dot` stays strict for its strict callers, and vectorises inside `score`. No new keyword is needed.
+
+### 5. Candidates are tried in a fixed order, and the first that proves is kept
+
+For each call, in program order, the compiler tries candidate clones, cheapest first, and keeps the first whose goals prove, under a probe budget like #685's:
+
+1. a licensed clone, under the caller's `@fp` and with the context clone's `requires`, whose `D` replaces each float `ensures` with the bound the verifier derives for the licensed body (ADR 0038, F6);
+2. a context clone;
+3. `a` itself.
+
+With two relaxed calls there is no weakest choice (`no_weakest`): an error budget can go to either call but not to both. The compiler does not search over splits. A build is deterministic, and an author who wants another split states it with an intermediate `let` and its own contract.
+
+### 6. Where it runs
+
+A clone needs `a`'s body and the verifier. So relaxation runs within a module; across modules for transparent exports (ADR 0076, section 1), whose bodies are already in the interface hash; and under `--whole-program` (section 6). LTO cannot relax, because contracts are erased before it runs.
+
+### 7. What it reports
+
+`--trust-report` lists each relaxed call: the caller, the callee, the clone's kind, and the licence that allowed it. `--verify-stats` counts candidates tried and kept, and their solver cost, beside #685's probes. Each clone is a function with its own DWARF entry, and `.debug_pia_facts` records the relaxation with the other facts (ADR 0098, section 6). The certificate lists the clones' goals and the subsumption goals like any others.
+
+## Consequences
+
+- Strict library code gets fast inside callers that do not need it strict, without weakening it for anyone else. This is the per-caller form of ADR 0012's licence, which it lacked.
+- #627 is settled: reassociation across a call between licensed functions is a relaxation of the callee at that call. Where the caller's subsumption goal proves with the callee's order-free bound, no fence is needed; elsewhere the fence stays.
+- Proving costs more. Each candidate costs the goals after the call in `b` and the clone's goals. The budget caps it, the cache keeps it, and ADR 0099's counters measure it on every PR.
+- Code grows by one clone for each relaxed call. A clone that is identical to an earlier one for the same `D` is shared.
+- `b`'s object depends on `a`'s body as well as its contract, as an inlined body does. Within a module they are rebuilt together; across modules the body is already in the interface hash.
+- Results under `@fp` callers change when a callee is relaxed. That is what the licence says, and the trust report shows where.
+
+## Steps
+
+1. **Context clones** within a module, on acyclic call edges, with facts and probes inside the clone. Tests: an arm of `a` that `b`'s context rules out is gone in `b`'s clone and kept in `a`; `a`'s other callers are unchanged.
+2. **Licensed clones** under the caller's `@fp`, with the subsumption goal and the derived bound, and the #627 fence dropped where the goal proves. Tests: a strict `dot` called from a licensed `score` vectorises in `score`'s clone and stays in order in `dot`; a caller whose tolerance is too tight keeps `dot`; a codegen benchmark run.
+3. **Functional callers**, `ensures result = e`, with pruned clones.
+4. **Across modules**, through transparent exports and `--whole-program`, and demand propagated from the roots of the call graph down.
+5. **Library alternatives** of a weaker contract, chosen by entailment (ADR 0034). Its own ADR first.
+
+Each step updates `docs/codegen.md`, `docs/relaxation.md` and the `piac-build` skill.
+
+## Open questions
+
+1. **The opt-in for visible relaxations** (section 4): the caller's `@fp` licence, as proposed; a separate attribute on the caller; or a build flag.
+2. **Recognising a functional caller** by the form `ensures result = e` only, or by a goal asking whether two results can differ.

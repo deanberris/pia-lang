@@ -77,3 +77,11 @@ lean_check_test(
     name = "call_rule_test",
     src = "CallRule.lean",
 )
+
+# Relaxing a callee to what one caller's contract needs (ADR 0107): sound
+# through a proved clone, invisible where the caller's contract is
+# functional, unsound in place, and with no weakest choice across calls.
+lean_check_test(
+    name = "relax_test",
+    src = "Relax.lean",
+)
