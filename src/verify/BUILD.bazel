@@ -11,6 +11,7 @@ cc_library(
     strip_include_prefix = "/src",
     visibility = ["//visibility:public"],
     deps = [
+        ":presburger",
         ":strategy",
         ":triggers",
         "//src/dialect",
@@ -57,5 +58,22 @@ cc_library(
     deps = [
         "@llvm-project//llvm:Support",
         "@z3//:z3_static",
+    ],
+)
+
+# The Presburger stage (ADR 0020): a goal's query, read from the smt
+# dialect, decided by MLIR's Fast Presburger Library when it is affine.
+cc_library(
+    name = "presburger",
+    srcs = ["Presburger.cpp"],
+    hdrs = ["Presburger.h"],
+    copts = PIA_MLIR_COPTS,
+    strip_include_prefix = "/src",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:Analysis",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:SMTDialect",
     ],
 )

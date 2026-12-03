@@ -1,0 +1,20 @@
+(* Pia.Mem.BtreeRange (ADR 0092, step 2, #661): the B+ tree's walk over
+   a key range, the keys from lo up to hi written in order, proved sorted
+   and complete once for every ordered key type.
+// RUN: FileCheck %s < %S/../../lib/Pia/Mem/btree_range.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Btree.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInsert.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeWalk.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRange.pia
+*)
+
+(*
+// CHECK-NOT: failed
+// CHECK: 138 proved, 0 failed, 0 skipped
+*)

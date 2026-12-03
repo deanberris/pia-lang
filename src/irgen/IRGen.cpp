@@ -128,6 +128,10 @@ struct Binding {
   // `(xs : [t; r])`: the range parameter whose positions index it, so
   // `xs.[k]` is its cell `k - r.lo` (ADR 0086).
   std::shared_ptr<Binding> over;
+  // `let r = m.[k]`: the container and key a ref was lent for, which
+  // `r <- y` passes to the container's `set` (ADR 0103).
+  const syntax::Node *refMap = nullptr;
+  const syntax::Node *refKey = nullptr;
 };
 using BindingPtr = std::shared_ptr<Binding>;
 
@@ -593,6 +597,14 @@ class Gen {
                       "such reference; a reference with a contract goes in "
                       "a distinct arrow type (ADR 0071)");
     if (v.type == target) return v;
+    // A ref reads through where its value is wanted (ADR 0103).
+    if (isRefType(v.type) && target &&
+        elementType(mlir::cast<RecordType>(v.type).getFieldTypes()[0]) ==
+            target)
+      return readRef(at, v);
+    // So does a spot from `entry m k ?`, where its found value is wanted.
+    if (target && !isSpotType(target) && boundSpot(at, v.type))
+      return readRef(at, v);
     // An array passes as a slice of all of it.
     if (auto a = mlir::dyn_cast<ArrayType>(v.type))
       if (auto sl = mlir::dyn_cast<SliceType>(target))
@@ -807,7 +819,7 @@ class Gen {
     std::set<std::string> names;
     for (const Node *n : nodes)
       if (n) {
-        collectAssigned(*n, names);
+        collectWrites(*n, names);
         collectThreaded(*n, names);
       }
     std::vector<BindingPtr> out;
@@ -823,14 +835,67 @@ class Gen {
     return out;
   }
 
+  // The locals that `n` assigns (`collectAssigned`), and the containers
+  // that `m.[k] <- y`, and `r <- y` through a ref or spot bound from one,
+  // write in `n`: each is a call that rebinds the container (ADR 0103).
+  // One walk for both, since `carried` runs at every `if` and loop and so
+  // walks nested code once per level.
+  void collectWrites(const Node &root, std::set<std::string> &out) {
+    // Refs and spots bound inside `root`, not bound yet, by their
+    // containers: names are never shadowed, so one map serves. A node is
+    // seen before its kids, so a binding before the writes in its body.
+    std::map<std::string, std::string> inner;
+    std::vector<const Node *> todo{&root};
+    while (!todo.empty()) {
+      const Node &n = *todo.back();
+      todo.pop_back();
+      for (const syntax::NodePtr &k : n.kids)
+        todo.push_back(k.get());
+      if (n.kind == NodeKind::LetIn && n.kids.size() > 3) {
+        const Node &v = *n.kids[3];
+        if (v.kind == NodeKind::Index && !v.kids.empty() &&
+            v.kids[0]->kind == NodeKind::Name)
+          inner[n.text] = v.kids[0]->text;
+        else if (auto mk = entryCall(v);
+                 mk && mk->first->kind == NodeKind::Name)
+          inner[n.text] = mk->first->text;
+        continue;
+      }
+      if (n.kind != NodeKind::Assign || n.kids.empty())
+        continue;
+      const Node &place = *n.kids[0];
+      // `p.r <- v` rebinds the record `p`, and `m.[k] <- v` the container.
+      if ((place.kind == NodeKind::Field || place.kind == NodeKind::Index) &&
+          !place.kids.empty() && place.kids[0]->kind == NodeKind::Name)
+        out.insert(place.kids[0]->text);
+      if (place.kind != NodeKind::Name)
+        continue;
+      out.insert(place.text);
+      if (auto it = inner.find(place.text); it != inner.end())
+        out.insert(it->second);
+      else if (BindingPtr b = lookup(place.text); b && b->refMap)
+        out.insert(b->refMap->text);
+    }
+  }
+
   // The variables passed to a threaded parameter of a call in `n`, which
   // the call rebinds (`threaded`).
   void collectThreaded(const Node &n, std::set<std::string> &out) {
+    // A function that takes a function is kept apart from the overloads,
+    // and instantiated for each function passed, but threads its `inout`
+    // arguments all the same.
+    std::vector<sema::FuncSig *> callees;
     if (n.kind == NodeKind::Apply && !n.kids.empty() &&
-        n.kids[0]->kind == NodeKind::Name)
-      for (sema::FuncSig *sig : overloadSet(n.kids[0]->text)) {
+        n.kids[0]->kind == NodeKind::Name) {
+      callees = overloadSet(n.kids[0]->text);
+      if (auto h = findHof(n.kids[0]->text); h != hofs_.end())
+        for (sema::FuncSig &sig : h->second)
+          callees.push_back(&sig);
+    }
+    if (!callees.empty())
+      for (sema::FuncSig *sig : callees) {
         std::vector<size_t> through;
-        if (sig->isGeneric() && sig->item) {
+        if ((sig->isGeneric() || !sig->fnParams.empty()) && sig->item) {
           // A generic's parameters are resolved per instance, so read the
           // modifiers from its syntax. Type parameters are deduced, so a
           // call passes no argument for them; `carried` drops buffers by
@@ -3580,7 +3645,13 @@ class Gen {
                                stillUsed(x, n, use) + ", and its writes are "
                                "seen after its last use");
         consumeValue(b, n);
-        return TV{b->value, b->type};
+        TV v{b->value, b->type};
+        // A ref, or a spot from `entry m k ?`, where its value is wanted,
+        // such as in an `if` branch beside one, reads through (ADR 0103).
+        if (expected && expected != b->type &&
+            (isRefType(b->type) || boundSpot(n, b->type)))
+          return readRef(n, v);
+        return v;
       }
     if (types_.isCtorName(n.text)) {
       const sema::Ctor *c = ctorFor(n, n.text, expected, std::nullopt);
@@ -3658,13 +3729,22 @@ class Gen {
         (isLiteral(lhs) && suffixed(rhs) && !suffixed(lhs))) {
       R r = genExpr(rhs, expected);
       if (!r) return std::nullopt;
+      r = throughRef(rhs, *r);
+      if (!r)
+        return std::nullopt;
       R l = genExpr(lhs, litType(r->type));
       if (!l) return std::nullopt;
       return std::make_pair(*l, *r);
     }
     R l = genExpr(lhs, expected);
     if (!l) return std::nullopt;
+    l = throughRef(lhs, *l);
+    if (!l)
+      return std::nullopt;
     R r = genExpr(rhs, rhsType(*l, rhs, op));
+    if (!r)
+      return std::nullopt;
+    r = throughRef(rhs, *r);
     if (!r)
       return std::nullopt;
     return std::make_pair(*l, *r);
@@ -3904,6 +3984,9 @@ class Gen {
       noteLenders(below, *v);
       const Link &link = spine[i];
       R r = genExpr(*link.rhs, rhsType(*v, *link.rhs, link.op));
+      if (!r)
+        return r;
+      r = throughRef(*link.rhs, *r);
       if (!r)
         return r;
       v = genArith(*link.node, link.op, *v, *r, *link.lhs, *link.rhs,
@@ -7886,6 +7969,27 @@ class Gen {
     if (kept) hofProof_[hof.name] = symbol;
   }
 
+  // Whether parameter `p` is written as a record type, or an instance of
+  // a generic one such as `flat_hash_map k v ...`, and `t` is another.
+  // Deduction (`unify`) lets that pass for coercion to judge, but it rules
+  // out a higher-order overload.
+  bool headClash(const Node &p, Type t, const std::vector<std::string> &tps) {
+    if (p.kids.empty() || p.kids[0]->kind != NodeKind::Annot ||
+        p.kids[0]->kids.size() < 2)
+      return false;
+    const Node &w = *p.kids[0]->kids[1];
+    auto last = [](llvm::StringRef s) {
+      return s.contains('.') ? s.rsplit('.').second : s;
+    };
+    if (const sema::Instance *inst = types_.instanceOf(t))
+      return w.kind == NodeKind::TypeApp && !w.kids.empty() &&
+             last(w.kids[0]->text) != last(inst->generic);
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt || w.kind != NodeKind::TypeName || llvm::is_contained(tps, w.text))
+      return false;
+    return last(w.text) != last(rt.getName());
+  }
+
   // A call of a name with higher-order overloads (ADR 0044, section 4): a
   // parameter of function type takes only a lambda, a named function or a
   // function object, and a value parameter never takes a lambda or a named
@@ -7931,6 +8035,12 @@ class Gen {
         } else if (isFunction(*args[i])) {
           why = "'" + p.text + "' takes a value, and argument " +
                 std::to_string(i + 1) + " is a function";
+        } else if (Type t = known(*args[i]);
+                   t && headClash(p, t, h.typeParams)) {
+          // A map's `retain m f` and a set's `retain s f` differ only in
+          // the container's type.
+          why = "argument " + std::to_string(i + 1) + " has type " +
+                typeName(t) + ", which does not fit '" + p.text + "'";
         }
       }
       if (!why.empty()) {
@@ -12307,7 +12417,216 @@ class Gen {
     return toIndex(loc(index), i->value);
   }
 
+  // `Pia.Mem.Map.ref<v>`: the proxy a container's `index` lends for one
+  // of its values (ADR 0103, section 4).
+  static bool isRefType(Type t) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt)
+      return false;
+    llvm::StringRef name = rt.getName();
+    return name == "Pia.Mem.Map.ref" || name.starts_with("Pia.Mem.Map.ref<");
+  }
+
+  // `Pia.Mem.Map.spot`: where a container's `entry m k ?` found k, or made
+  // room for it (ADR 0103, "Upsert with entry").
+  static bool isSpotType(Type t) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    return rt && rt.getName() == "Pia.Mem.Map.spot";
+  }
+
+  // A spot bound here from `entry m k ?`, which reads and writes through
+  // its container.
+  BindingPtr boundSpot(const Node &at, Type t) {
+    if (!isSpotType(t) || at.kind != NodeKind::Name || !at.flags.empty())
+      return nullptr;
+    BindingPtr b = lookup(at.text);
+    return b && b->refMap ? b : nullptr;
+  }
+
+  // `m` and `k` when `n` is `entry m k ?`, or `M.entry m k ?`. By the
+  // time a `let` binds it, genTry has replaced the `?` with the payload of
+  // its hidden result, `#payload #tryN Ok`.
+  std::optional<std::pair<const Node *, const Node *>>
+  entryCall(const Node &n) {
+    const Node *t = &n;
+    if (n.kind == NodeKind::Apply && n.kids.size() == 3 &&
+        n.kids[0]->text == "#payload" && n.kids[2]->text == "Ok")
+      if (auto it = tryNodes_.find(n.kids[1]->text); it != tryNodes_.end())
+        t = it->second;
+    if (t->kind != NodeKind::Try || t->kids.empty())
+      return std::nullopt;
+    const Node &call = *t->kids[0];
+    if (call.kind != NodeKind::Apply || call.kids.size() != 3)
+      return std::nullopt;
+    // `entry`, or a path to it such as `Pia.Mem.HashMap.entry`: one
+    // dotted name once resolved, or fields of a name before.
+    const Node *fn = call.kids[0].get();
+    llvm::StringRef name = fn->text;
+    if (!(name == "entry" || name.ends_with(".entry")) || !fn->flags.empty())
+      return std::nullopt;
+    while (fn->kind == NodeKind::Field && fn->kids.size() == 1)
+      fn = fn->kids[0].get();
+    if (fn->kind != NodeKind::Name)
+      return std::nullopt;
+    return std::make_pair(call.kids[1].get(), call.kids[2].get());
+  }
+
+  // The value a ref lends: its slot's one cell, which the type's invariant
+  // keeps in bounds. A ref reads through wherever a value is wanted. A ref
+  // bound here from `m.[k]` is read with the container's `read m k r.at`
+  // instead, whose contract ties the value to the container's model; a
+  // slot's elements are not tied to it (ADR 0103, section 3).
+  R readRef(const Node &at, const TV &r) {
+    if (at.kind == NodeKind::Name && at.flags.empty())
+      if (BindingPtr b = lookup(at.text); b && b->refMap) {
+        BindingPtr m = lookup(b->refMap->text);
+        std::string from = m ? moduleOf(m->type) : "";
+        std::string fn = from.empty() ? "read" : from + ".read";
+        if (m && !overloadSet(fn).empty()) {
+          syntax::NodePtr pos = syntax::makeNode(NodeKind::Field, at.loc, "at");
+          pos->add(syntax::makeNode(NodeKind::Name, at.loc, b->name));
+          const Node &posNode = *keep(std::move(pos));
+          return genExpr(synthCall(at, fn, {b->refMap, b->refKey, &posNode}),
+                         Type());
+        }
+      }
+    return readThrough(loc(at), r);
+  }
+
+  TV readThrough(Location l, const TV &r) {
+    auto rt = mlir::cast<RecordType>(r.type);
+    Type st = rt.getFieldTypes()[*rt.fieldIndex("slot")];
+    Value slot = create<FieldOp>(l, st, r.value, "slot");
+    Type elem = elementType(st);
+    Value zero = create<mlir::arith::ConstantIndexOp>(l, 0);
+    return TV{create<LoadOp>(l, elem, slot, zero), elem};
+  }
+
+  R throughRef(const Node &at, const TV &v) {
+    return isRefType(v.type) || boundSpot(at, v.type) ? readRef(at, v) : R(v);
+  }
+
+  // `f a b ...` at `at`, a call that a construct such as `m.[k]` means.
+  const Node &synthCall(const Node &at, const std::string &fn,
+                        const std::vector<const Node *> &args) {
+    syntax::NodePtr call = syntax::makeNode(NodeKind::Apply, at.loc);
+    call->add(syntax::makeNode(NodeKind::Name, at.loc, fn));
+    for (const Node *a : args)
+      call->add(syntax::clone(*a));
+    return *keep(std::move(call));
+  }
+
+  // A key `m.[k]` passes to both `index` and `set`, so evaluated twice: a
+  // literal, or a name that cannot change, or a field of one.
+  bool stableKey(const Node &k) {
+    if (isLiteral(k) || k.kind == NodeKind::BoolLit)
+      return true;
+    if (k.kind == NodeKind::Field && !k.kids.empty())
+      return stableKey(*k.kids[0]);
+    if (k.kind != NodeKind::Name || !k.flags.empty())
+      return false;
+    BindingPtr b = lookup(k.text);
+    return b && !b->isMutable && !(b->isParam && writableValue(*b));
+  }
+
+  // `m.[k]` on a container (ADR 0103, section 4): `let r = m.[k]` calls
+  // `index` from the module that defines the container's type, which
+  // lends a ref; read as a value, it calls that module's `value`, which
+  // reads it in one search. Nothing when `m` is not a named record.
+  std::optional<R> genContainerIndex(const Node &n, bool wantRef) {
+    const Node &obj = *n.kids[0];
+    if (obj.kind != NodeKind::Name || !obj.flags.empty() ||
+        n.kids[1]->kind == NodeKind::Range)
+      return std::nullopt;
+    BindingPtr b = lookup(obj.text);
+    if (!b)
+      return std::nullopt;
+    auto rt = mlir::dyn_cast<RecordType>(b->type);
+    if (!rt || isRefType(rt))
+      return std::nullopt;
+    std::string from = moduleOf(rt);
+    std::string what = wantRef ? "index" : "value";
+    std::string fn = from.empty() ? what : from + "." + what;
+    if (overloadSet(fn).empty())
+      return R(fail(n, typeName(rt) + " cannot be indexed: '" + fn +
+                           "' is not defined, which the Indexable concept "
+                           "needs (ADR 0103)"));
+    const Node &call = synthCall(n, fn, {&obj, n.kids[1].get()});
+    R c = genExpr(call, Type());
+    if (!c)
+      return c;
+    passLenders(n, call);
+    return c;
+  }
+
+  // `r <- y` for `let r = m.[k]`, and `m.[k] <- y`: a call of the
+  // container's `set m k r.at y`, which writes the slot `index` found with
+  // no second search, and whose contract says what the container holds
+  // after it. A write through the slot alone would not reach the
+  // container's model (#824).
+  R genRefWrite(const Node &n, const Node &mapNode, const Node &keyNode,
+                const std::string &ref) {
+    BindingPtr m = lookup(mapNode.text);
+    if (!m)
+      return fail(mapNode, "unknown name '" + mapNode.text + "'");
+    std::string from = moduleOf(m->type);
+    std::string fn = from.empty() ? "set" : from + ".set";
+    if (overloadSet(fn).empty())
+      return fail(n, typeName(m->type) + " lends refs but defines no '" + fn +
+                         "' to write them (ADR 0103)");
+    syntax::NodePtr at = syntax::makeNode(NodeKind::Field, n.loc, "at");
+    at->add(syntax::makeNode(NodeKind::Name, n.loc, ref));
+    const Node &atNode = *keep(std::move(at));
+    const Node &call =
+        synthCall(n, fn, {&mapNode, &keyNode, &atNode, n.kids[1].get()});
+    return genExpr(call, Type());
+  }
+
+  // `e <- y` for `let e = entry m k ?`: a call of the container's
+  // `put_at m k e y`, which fills the slot `entry` found or made, with no
+  // second search and no allocation.
+  R genSpotWrite(const Node &n, const Binding &e) {
+    BindingPtr m = lookup(e.refMap->text);
+    if (!m)
+      return fail(*e.refMap, "unknown name '" + e.refMap->text + "'");
+    std::string from = moduleOf(m->type);
+    std::string fn = from.empty() ? "put_at" : from + ".put_at";
+    if (overloadSet(fn).empty())
+      return fail(n, typeName(m->type) + " has 'entry' but no '" + fn +
+                         "' to write its spots (ADR 0103)");
+    const Node &call = synthCall(
+        n, fn, {e.refMap, e.refKey, n.kids[0].get(), n.kids[1].get()});
+    return genExpr(call, Type());
+  }
+
+  // `m.[k] <- y`: the ref `index` lends, written at once.
+  R genIndexWrite(const Node &n) {
+    const Node &place = *n.kids[0];
+    if (!stableKey(*place.kids[1]))
+      return fail(*place.kids[1],
+                  "the key of 'm.[k] <- v' is passed to both 'index' and "
+                  "'set'; bind it first, as in 'let k = ... in m.[k] <- v'");
+    std::optional<R> r = genContainerIndex(place, true);
+    if (!*r)
+      return std::nullopt;
+    if (!isRefType((*r)->type))
+      return fail(n, "an element of " +
+                         typeName(lookup(place.kids[0]->text)->type) +
+                         " is read-only: writing it would change its hash, "
+                         "and so its slot; take it and insert the new one "
+                         "(ADR 0103)");
+    std::string name = "#ref" + std::to_string(refCount_++);
+    pushScope();
+    BindingPtr b = bind(name, (*r)->value, (*r)->type, false);
+    b->lenders = lendersOf(place);
+    R w = genRefWrite(n, *place.kids[0], *place.kids[1], name);
+    popScope();
+    return w;
+  }
+
   R genIndex(const Node &n) {
+    if (std::optional<R> c = genContainerIndex(n, refLet_ == &n))
+      return *c;
     R buf = genExpr(*n.kids[0], Type());
     if (!buf) return buf;
     unconsume(*n.kids[0]);
@@ -12731,6 +13050,32 @@ class Gen {
   R genAssign(const Node &n) {
     const Node &place = *n.kids[0];
     const Node &valueNode = *n.kids[1];
+    // `r <- y` through a ref, and `m.[k] <- y` on a container (ADR 0103).
+    if (place.kind == NodeKind::Name && place.flags.empty())
+      if (BindingPtr r = lookup(place.text); r && isRefType(r->type)) {
+        if (!r->refMap)
+          return fail(place, "'" + r->name +
+                                 "' is a ref not bound here "
+                                 "from 'm.[k]', so it cannot be written yet; "
+                                 "write 'm.[k] <- v'");
+        return genRefWrite(n, *r->refMap, *r->refKey, r->name);
+      }
+    if (place.kind == NodeKind::Name && place.flags.empty())
+      if (BindingPtr e = lookup(place.text); e && isSpotType(e->type)) {
+        if (!e->refMap)
+          return fail(place, "'" + e->name +
+                                 "' is a spot not bound here from "
+                                 "'entry m k ?', so it cannot be written; "
+                                 "bind it with 'let " +
+                                 e->name + " = entry m k ? in'");
+        return genSpotWrite(n, *e);
+      }
+    if (place.kind == NodeKind::Index &&
+        place.kids[0]->kind == NodeKind::Name && place.kids[0]->flags.empty() &&
+        place.kids[1]->kind != NodeKind::Range)
+      if (BindingPtr m = lookup(place.kids[0]->text);
+          m && mlir::isa<RecordType>(m->type) && !isRefType(m->type))
+        return genIndexWrite(n);
     if (place.kind == NodeKind::Field) {
       // `p.r <- v` rebuilds the record `p` with one field replaced.
       const Node &obj = *place.kids[0];
@@ -12908,6 +13253,8 @@ class Gen {
         R c = coerce(*v, elem, valueNode);
         if (!c) return c;
         fillElement(create<StoreOp>(loc(n), c->value, buf->value, *idx), elem);
+        if (rb && !wroteThrough(obj, rb, buf->value, elem))
+          return std::nullopt;
         return unit();
       }
       if (obj.kind != NodeKind::Name)
@@ -12961,6 +13308,8 @@ class Gen {
       R c = coerce(*v, elem, valueNode);
       if (!c) return c;
       fillElement(create<StoreOp>(loc(n), c->value, b->value, *idx), elem);
+      if (!wroteThrough(obj, b, b->value, elem))
+        return std::nullopt;
       return unit();
     }
     return fail(place, "only a name or an element can be assigned");
@@ -13924,8 +14273,11 @@ class Gen {
   }
 
   bool needsDrop(const BindingPtr &b) {
+    // A ref's `drop` only ends its loan where the reader can see it, so it
+    // is called only when written: an implicit one at the end of its scope
+    // would keep the loan alive to there.
     return !contract_ && !ghost_ && b->name.find('#') == std::string::npos &&
-           b->type != dropping_ && hasDrop(b->type);
+           b->type != dropping_ && !isRefType(b->type) && hasDrop(b->type);
   }
 
   const Node *keep(syntax::NodePtr n) {
@@ -14361,10 +14713,15 @@ class Gen {
     }
   }
 
-  void forgetBuffers(Location l, Value v, Type t) {
+  void forgetBuffers(Location l, Value v, Type t, Type elem = Type(),
+                     Value except = Value()) {
     if (!v || !t)
       return;
-    if (mlir::isa<SliceType>(t)) {
+    if (auto st = mlir::dyn_cast<SliceType>(t)) {
+      if (elem && st.getElementType() != elem)
+        return;
+      if (except && sameStorage(fieldSource(bufferOf(v)), except))
+        return;
       auto h = create<contract::HavocOthersOp>(l, v, v, Value());
       h->setAttr("pia.lent", b_.getUnitAttr());
       return;
@@ -14376,8 +14733,39 @@ class Gen {
       Type ft = rt.getFieldTypes()[j];
       if (rt.isSpecField(j) || !holdsSlice(ft))
         continue;
-      forgetBuffers(l, create<FieldOp>(l, ft, v, name).getResult(), ft);
+      forgetBuffers(l, create<FieldOp>(l, ft, v, name).getResult(), ft, elem,
+                    except);
     }
+  }
+
+  // `b` is a view lent from its lenders, and `at` just wrote `buffer`
+  // through it, so it wrote their storage too (#824). A lender a caller
+  // lent read-only may not be written. Views are not yet modelled as
+  // their lender and an offset (ADR 0103, section 3), so each lender's
+  // buffers of the written element type take unknown elements, all but
+  // the written buffer itself.
+  bool wroteThrough(const Node &at, const BindingPtr &b, Value buffer,
+                    Type elem) {
+    if (!b || contract_ || ghost_ || b->lenders.empty())
+      return true;
+    Value self = fieldSource(bufferOf(buffer));
+    std::vector<BindingPtr> work(b->lenders.begin(), b->lenders.end());
+    std::set<Binding *> seen = {b.get()};
+    while (!work.empty()) {
+      BindingPtr x = work.back();
+      work.pop_back();
+      if (!x || !seen.insert(x.get()).second || x->region || x->arena)
+        continue;
+      if (x->isParam && !writableValue(*x)) {
+        fail(at, "'" + b->name + "' is lent from '" + x->name + "', which " +
+                     "this function borrows read-only, so it cannot be " +
+                     "written through; take '" + x->name + "' 'inout'");
+        return false;
+      }
+      forgetBuffers(loc(at), x->value, x->type, elem, self);
+      work.insert(work.end(), x->lenders.begin(), x->lenders.end());
+    }
+    return true;
   }
 
   // `place`, of type `t`, is about to be replaced. When it is, or is part
@@ -14465,7 +14853,9 @@ class Gen {
                        false, &n};
       return;
     }
-    if (!(isLinear(b->type) || hasDrop(b->type)))
+    // A ref is a handle on its container's value, read through where it
+    // is used: only `drop r` moves it (ADR 0103).
+    if (!(isLinear(b->type) || hasDrop(b->type)) || isRefType(b->type))
       return;
     moved_[b] = Move{n.loc, "consumed by its use as a value", false, &n};
   }
@@ -14663,6 +15053,149 @@ class Gen {
     return true;
   }
 
+  // `for e in m do body done`, or `for e in all m`, over a container that
+  // is Iterable (ADR 0105, section 2): the module that defines m's type
+  // gives a cursor's `begin m`, `more m c`, `item m c`, `advance m c` and
+  // `left m c`, and the spec `cursor m c` its invariant. The walk is a
+  // `while` over a hidden cursor:
+  //
+  //   let #walkN : mutable = begin m in
+  //   while more m #walkN
+  //     invariant cursor m #walkN && <the loop's own invariants>
+  //     decreases left m #walkN
+  //   do (let e = item m #walkN in body); #walkN <- advance m #walkN done
+  R genWalk(const Node &n) {
+    const Node &pattern = *n.kids[0];
+    const Node *src = n.kids[1].get();
+    const Node &annots = *n.kids[3];
+    const Node &body = *n.kids[4];
+    // `m.[lo .. hi]` walks the keys from lo up to hi of an ordered
+    // container: the same functions, with the bounds after m, each
+    // evaluated once (ADR 0105, section 1).
+    const Node *range = nullptr;
+    if (src->kind == NodeKind::Index && src->kids.size() == 2 &&
+        src->kids[1]->kind == NodeKind::Range) {
+      range = src->kids[1].get();
+      src = src->kids[0].get();
+      if (range->kids.size() != 2 || range->kids[0]->kind == NodeKind::None ||
+          range->kids[1]->kind == NodeKind::None)
+        return fail(*range, "a walk over a key range takes both bounds, "
+                            "'m.[lo .. hi]', for now");
+    }
+    // `all m` is m's every entry, which is m itself (ADR 0105, section 1).
+    if (!range && src->kind == NodeKind::Apply && src->kids.size() == 2) {
+      llvm::StringRef f = src->kids[0]->text;
+      if (src->kids[0]->flags.empty() && (f == "all" || f.ends_with(".all")))
+        src = src->kids[1].get();
+    }
+    if (src->kind != NodeKind::Name || !src->flags.empty())
+      return fail(*src, "a for loop walks a range 'lo..hi', or a container "
+                        "by name, as in 'for e in m' or 'for e in all m'");
+    BindingPtr b = lookup(src->text);
+    if (!b)
+      return fail(*src, "unknown name '" + src->text + "'");
+    auto rt = mlir::dyn_cast<RecordType>(b->type);
+    if (!rt)
+      return fail(*src, "a for loop walks a range 'lo..hi' or an Iterable "
+                        "container, not " +
+                            typeName(b->type));
+    std::string from = moduleOf(rt);
+    auto fn = [&](const char *what) {
+      return from.empty() ? std::string(what) : from + "." + what;
+    };
+    for (const char *what : {"begin", "more", "item", "advance", "left"})
+      if (overloadSet(fn(what)).empty())
+        return fail(*src, typeName(rt) + " cannot be walked: '" + fn(what) +
+                              "' is not defined, which the Iterable concept "
+                              "needs (ADR 0105)");
+    std::string cursor = "#walk" + std::to_string(walkCount_++);
+    std::string lo = cursor + "lo", hi = cursor + "hi";
+    syntax::SourceLoc at = n.loc;
+    auto name = [&](const std::string &text) {
+      return syntax::makeNode(NodeKind::Name, at, text);
+    };
+    // m, then a range's bounds, then the cursor unless this is `begin`.
+    auto args = [&](syntax::NodePtr &c) {
+      c->add(syntax::clone(*src));
+      if (range) {
+        c->add(name(lo));
+        c->add(name(hi));
+      }
+    };
+    auto call = [&](const std::string &f) {
+      syntax::NodePtr c = syntax::makeNode(NodeKind::Apply, at);
+      c->add(name(f));
+      args(c);
+      c->add(name(cursor));
+      return c;
+    };
+    syntax::NodePtr loopAnnots = syntax::makeNode(NodeKind::LoopAnnots, at);
+    {
+      syntax::NodePtr inv = syntax::makeNode(NodeKind::Invariant, at);
+      inv->add(call(fn("cursor")));
+      loopAnnots->add(std::move(inv));
+    }
+    for (const syntax::NodePtr &a : annots.kids) {
+      if (a->kind != NodeKind::Invariant)
+        return fail(*a, "a walk ends when its container's cursor does, so "
+                        "it takes invariants only");
+      loopAnnots->add(syntax::clone(*a));
+    }
+    {
+      syntax::NodePtr dec = syntax::makeNode(NodeKind::Decreases, at);
+      dec->add(call(fn("left")));
+      loopAnnots->add(std::move(dec));
+    }
+    syntax::NodePtr let = syntax::makeNode(NodeKind::LetIn, at, pattern.text);
+    let->loc = pattern.loc;
+    let->add(syntax::makeNode(NodeKind::Params, at));
+    let->add(syntax::makeNode(NodeKind::None, at));
+    let->add(syntax::makeNode(NodeKind::Contracts, at));
+    let->add(call(fn("item")));
+    let->add(syntax::clone(body));
+    syntax::NodePtr step = syntax::makeNode(NodeKind::Assign, at);
+    step->add(name(cursor));
+    step->add(call(fn("advance")));
+    syntax::NodePtr seq = syntax::makeNode(NodeKind::Sequence, at);
+    seq->add(std::move(let));
+    seq->add(std::move(step));
+    syntax::NodePtr loop = syntax::makeNode(NodeKind::While, at);
+    loop->add(call(fn("more")));
+    loop->add(std::move(loopAnnots));
+    loop->add(std::move(seq));
+    const Node &whileNode = *keep(std::move(loop));
+
+    pushScope();
+    if (range) {
+      // The bounds are keys: of the container's first type argument.
+      const sema::Instance *inst = types_.instanceOf(rt);
+      Type key = inst && !inst->args.empty() ? inst->args[0] : Type();
+      for (auto [bound, hidden] : {std::pair(range->kids[0].get(), lo),
+                                   std::pair(range->kids[1].get(), hi)}) {
+        R v = genExpr(*bound, key);
+        if (v && key)
+          v = coerce(*v, key, *bound);
+        if (!v) {
+          popScope();
+          return v;
+        }
+        bind(hidden, v->value, v->type, false);
+      }
+    }
+    syntax::NodePtr begin = syntax::makeNode(NodeKind::Apply, at);
+    begin->add(name(fn("begin")));
+    args(begin);
+    R c = genExpr(*keep(std::move(begin)), Type());
+    if (!c) {
+      popScope();
+      return c;
+    }
+    bind(cursor, c->value, c->type, true);
+    R w = genExpr(whileNode, Type());
+    popScope();
+    return w;
+  }
+
   R genFor(const Node &n) {
     Location l = loc(n);
     const Node &pattern = *n.kids[0];
@@ -14687,8 +15220,12 @@ class Gen {
                           "supported yet");
         onGpu = true;
       }
-    if (iterable.kind != NodeKind::Range)
-      return fail(iterable, "a for loop iterates over a range 'lo..hi' for now");
+    if (iterable.kind != NodeKind::Range) {
+      if (onGpu || stepNode.kind != NodeKind::None)
+        return fail(iterable, "a walk over a container takes no step and "
+                              "no @place");
+      return genWalk(n);
+    }
     auto bounds = genRange(iterable);
     if (!bounds) return std::nullopt;
     Type t = bounds->first.type;
@@ -16533,6 +17070,7 @@ class Gen {
     Frame &f = frames_.back();
     ++f.sites;
     std::string hidden = "#try" + std::to_string(tryCounter_++);
+    tryNodes_[hidden] = &t;
     syntax::SourceLoc at = t.loc;
     auto name = [&](const std::string &text, const char *flags) {
       auto x = syntax::makeNode(NodeKind::Name, at, text);
@@ -17623,7 +18161,12 @@ class Gen {
       v = genExpr(valueNode, declared);
       contract_ = false;
     } else {
+      // `let r = m.[k]` binds the ref itself (ADR 0103).
+      const Node *savedRefLet = refLet_;
+      if (valueNode.kind == NodeKind::Index)
+        refLet_ = &valueNode;
       v = genExpr(valueNode, declared);
+      refLet_ = savedRefLet;
       // Arrays are values: a local bound to another array's storage, a
       // name or a field of one, gets a copy, so a later write to the
       // other does not reach it.
@@ -17668,6 +18211,33 @@ class Gen {
       if (valueNode.kind != NodeKind::Name)
         b->arrowType = types_.bareArrow(ft);
     b->lenders = lendersOf(valueNode);
+    if (isRefType(v->type) && valueNode.kind == NodeKind::Index) {
+      if (!stableKey(*valueNode.kids[1]))
+        return fail(*valueNode.kids[1], "the key of 'let " + n.text +
+                                            " = m.[k]' is passed to "
+                                            "'set' again when '" +
+                                            n.text +
+                                            "' is written; bind it "
+                                            "first, as in 'let k = ... in'");
+      b->refMap = valueNode.kids[0].get();
+      b->refKey = valueNode.kids[1].get();
+    }
+    if (auto mk = entryCall(valueNode); mk && isSpotType(v->type)) {
+      auto [mapNode, keyNode] = *mk;
+      if (mapNode->kind != NodeKind::Name || !mapNode->flags.empty())
+        return fail(*mapNode, "'entry' takes the container by name, so "
+                              "that '" +
+                                  n.text + "' can write through it later");
+      if (!stableKey(*keyNode))
+        return fail(*keyNode, "the key of 'let " + n.text +
+                                  " = entry m k ?' is passed to 'put_at' "
+                                  "again when '" +
+                                  n.text +
+                                  "' is written; bind it first, as in "
+                                  "'let k = ... in'");
+      b->refMap = mapNode;
+      b->refKey = keyNode;
+    }
     if (holdsBuffer(v->type))
       b->holds = heldBy(valueNode);
     b->writable = writable(valueNode);
@@ -17812,6 +18382,12 @@ class Gen {
   std::map<std::string, BindingPtr> regionBindings_;  // per function
   std::set<const void *> lentTypes_;  // the types borrowed results borrow
   std::set<const Node *> writable_;    // borrowed buffers that may be written
+  // `let r = m.[k]`'s value, which lends the ref itself (ADR 0103).
+  const Node *refLet_ = nullptr;
+  unsigned walkCount_ = 0;
+  // The `?` each hidden `#tryN` result came from, for `let e = entry m k ?`.
+  std::map<std::string, const Node *> tryNodes_;
+  unsigned refCount_ = 0;               // the hidden refs `m.[k] <- v` binds
   std::vector<Value> threadedResults_;  // the last call's threaded values
   // The callee's cost bound being generated at a call (boundAt). Only an
   // `old` in its own syntax reads the call's operands; a generic body it

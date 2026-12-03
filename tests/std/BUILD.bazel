@@ -67,14 +67,18 @@ filegroup(
         "//lib/Pia/Mem:btree",
         "//lib/Pia/Mem:btree_erase",
         "//lib/Pia/Mem:btree_grow",
+        "//lib/Pia/Mem:btree_inner",
         "//lib/Pia/Mem:btree_insert",
         "//lib/Pia/Mem:btree_map",
         "//lib/Pia/Mem:btree_rebalance",
         "//lib/Pia/Mem:btree_split",
+        "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:hash_map",
         "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:pool",
         "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
         "//lib/Pia/Mem:vec",
         "//lib/Pia/Sys:fs",
         "//lib/Pia/Text/Json:dom",
@@ -183,14 +187,18 @@ lit_tests(
         "//lib/Pia/Mem:Btree.pia",
         "//lib/Pia/Mem:BtreeErase.pia",
         "//lib/Pia/Mem:BtreeGrow.pia",
+        "//lib/Pia/Mem:BtreeInner.pia",
         "//lib/Pia/Mem:BtreeInsert.pia",
         "//lib/Pia/Mem:BtreeMap.pia",
         "//lib/Pia/Mem:BtreeRebalance.pia",
         "//lib/Pia/Mem:BtreeSplit.pia",
+        "//lib/Pia/Mem:BtreeWalk.pia",
+        "//lib/Pia/Mem:BtreeRange.pia",
         "//lib/Pia/Mem:HashMap.pia",
         "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Pool.pia",
         "//lib/Pia/Mem:Slab.pia",
+        "//lib/Pia/Mem:SparseHash.pia",
         "//lib/Pia/Mem:Vec.pia",
         "//lib/Pia/Sys:Fs.pia",
         "//lib/Pia/Sys/Gen:arm64_macos.pia",
@@ -210,12 +218,19 @@ lit_tests(
     # inflate.pia, json_write.pia, safetensors.pia and tokenizer.pia left
     # when they began reading their modules' goal reports (#507).
     sizes = {
+        # It proves Pia.Mem.BtreeMap's records again at its own instance
+        # (ADR 0043) and went past medium's 300 s on the macOS runner.
+        "btree_map_edges.pia": "large",
         "json_derive_array.pia": "large",
         "json_derive_variant.pia": "large",
         "json_shape_derive.pia": "large",
         "json_shape_records.pia": "large",
         "json_shape_tagged.pia": "large",
         "json_shape_variants.pia": "large",
+        # It proves Pia.Mem.SparseHash's records again at its own
+        # instance (ADR 0043): 769 goals, 263 s for 663 of them on the
+        # Linux CI runner but past large's 900 s on the macOS one.
+        "sparse_hash_edges.pia": "enormous",
         "time_civil.pia": "large",
     },
     tools = ["//tools/piac"],
@@ -969,6 +984,31 @@ sh_test(
 )
 
 pia_binary(
+    name = "sparse_hash_run",
+    src = "Inputs/sparse_hash_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:map",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
+    ],
+)
+
+sh_test(
+    name = "sparse_hash_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :sparse_hash_run)"],
+    data = [":sparse_hash_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
     name = "btree_map_run",
     src = "Inputs/btree_map_run.pia",
     target_compatible_with = PIA_TARGETS,
@@ -979,10 +1019,13 @@ pia_binary(
         "//lib/Pia/Mem:btree",
         "//lib/Pia/Mem:btree_erase",
         "//lib/Pia/Mem:btree_grow",
+        "//lib/Pia/Mem:btree_inner",
         "//lib/Pia/Mem:btree_insert",
         "//lib/Pia/Mem:btree_map",
         "//lib/Pia/Mem:btree_rebalance",
         "//lib/Pia/Mem:btree_split",
+        "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:map",
     ],
 )

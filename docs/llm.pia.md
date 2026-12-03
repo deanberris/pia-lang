@@ -120,7 +120,7 @@ let norm_project (y : borrowed inout mutable [f32]) (xb : borrowed inout mutable
 
 ```console
 $ piac --verify --iface-path=. norm_project.pia
-norm_project.pia:15:3: proved: the precondition of 'Pia.Float.Nn.rmsnorm' holds [smt]
+norm_project.pia:15:3: proved: the precondition of 'Pia.Float.Nn.rmsnorm' holds [presburger]
 norm_project.pia:15:3: proved: the precondition of 'Pia.Float.Nn.rmsnorm' holds [smt]
 norm_project.pia:15:3: proved: the precondition of 'Pia.Float.Nn.rmsnorm' holds [smt]
 norm_project.pia:15:3: proved: the precondition of 'Pia.Float.Nn.rmsnorm' holds [smt]
@@ -222,10 +222,10 @@ let weights (p : borrowed inout mutable [f32]) (e : borrowed inout mutable [f32]
 
 ```console
 $ piac --verify --iface-path=. attend.pia
-attend.pia:12:3: proved: the precondition of 'Pia.Float.Nn.softmax' holds [smt]
+attend.pia:12:3: proved: the precondition of 'Pia.Float.Nn.softmax' holds [presburger]
 attend.pia:12:3: proved: the precondition of 'Pia.Float.Nn.softmax' holds [smt]
 attend.pia:10:3: proved: the postcondition holds [smt]
-attend.pia:11:33: proved: the precondition of 'Pia.Float.Error.sum_r' holds [smt]
+attend.pia:11:33: proved: the precondition of 'Pia.Float.Error.sum_r' holds [presburger]
 attend.pia:11:3: proved: the postcondition holds [smt]
 5 proved, 0 failed, 0 skipped
 ```
@@ -262,8 +262,8 @@ there is nothing:
 ```console
 $ piac --verify --trust-report --iface-path=. decay.pia
 0 trusted items
-decay.pia:9:3: proved: the precondition of 'Pia.Float.Exp.exp' holds [smt]
-decay.pia:7:3: proved: the postcondition holds [smt]
+decay.pia:9:3: proved: the precondition of 'Pia.Float.Exp.exp' holds [presburger]
+decay.pia:7:3: proved: the postcondition holds [presburger]
 decay.pia:8:3: proved: the postcondition holds [smt]
 3 proved, 0 failed, 0 skipped
 ```

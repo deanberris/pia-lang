@@ -168,7 +168,7 @@ order.pia:36:3: proved: the postcondition holds [smt]
 order.pia:44:3: failed: the postcondition holds
   counterexample: data_w = Order.event!val!0, flag_w = Order.event!val!1, flag_r = Order.event!val!2, data_r = Order.event!val!3
 ...
-order.pia:16:35: proved: the model 'timeline' meets the axiom 'Order.hb_irrefl' [smt]
+order.pia:16:35: proved: the model 'timeline' meets the axiom 'Order.hb_irrefl' [presburger]
 5 proved, 1 failed, 0 skipped
 ```
 
@@ -438,7 +438,7 @@ conn.pia:11:3: proved: the postcondition holds [smt]
 conn.pia:16:3: failed: the postcondition holds
   counterexample in the model 'conn_states': c.tag = 0
 ...
-conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #dedff1b9>.close_from_Draining' [smt]
+conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #dedff1b9>.close_from_Draining' [presburger]
 10 proved, 1 failed, 0 skipped
 ```
 
@@ -516,10 +516,10 @@ let lemma unaided (c : Clock.clock) (n : int) : unit
 $ piac --verify clock.pia
 ...
 clock.pia:25:3: proved: the postcondition holds [smt]
-clock.pia:31:23: proved: the precondition of 'ticks' holds [smt]
+clock.pia:31:23: proved: the precondition of 'ticks' holds [presburger]
 clock.pia:31:3: failed: the postcondition holds [the solver gave up: smt tactic failed to show goal to be sat/unsat (incomplete quantifiers)]
   hint: a recursive spec function was unfolded only as far as its @fuel allows, so this goal may hold; raise @fuel on the function or the lemma, or prove the fact by induction in a lemma
-clock.pia:5:35: proved: the model 'counter' meets the axiom 'Clock.tick_time' [smt]
+clock.pia:5:35: proved: the model 'counter' meets the axiom 'Clock.tick_time' [presburger]
 8 proved, 1 failed, 0 skipped
 ```
 
@@ -596,7 +596,7 @@ dim.pia:47:3: proved: the postcondition holds [smt]
 dim.pia:51:3: failed: the postcondition holds
   false in the model 'exponents'
 ...
-dim.pia:25:5: proved: the model 'exponents' meets the axiom 'Dim.same' [smt]
+dim.pia:25:5: proved: the model 'exponents' meets the axiom 'Dim.same' [presburger]
 8 proved, 1 failed, 0 skipped
 ```
 

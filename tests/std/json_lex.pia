@@ -13,15 +13,15 @@
 (* The grammar's own goals: its reads are in bounds and its recursive
    definitions terminate.
 // SPEC-NOT: failed
-// SPEC-DAG: proved: the measure of 'num_run' decreases [smt]
-// SPEC-DAG: proved: the measure of 'chars' decreases [smt]
+// SPEC-DAG: proved: the measure of 'num_run' decreases [presburger]
+// SPEC-DAG: proved: the measure of 'chars' decreases [presburger]
 // SPEC: 134 proved, 0 failed, 0 skipped
 *)
 
 (* The tokenizer: whitespace and both scanning loops end, a character
    sequence grows by induction, and each function meets its spec.
 // CHECK-NOT: failed
-// CHECK-DAG: Lex.pia:162:5: proved: the measure decreases [smt]
+// CHECK-DAG: Lex.pia:162:5: proved: the measure decreases [presburger]
 // CHECK-DAG: Lex.pia:235:17: proved: the measure of 'chars_snoc' decreases [smt]
 // CHECK-DAG: Lex.pia:251:5: proved: the measure decreases [smt]
 // CHECK-DAG: Lex.pia:272:5: proved: the measure decreases [smt]

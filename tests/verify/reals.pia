@@ -104,7 +104,7 @@ let halve_wrong (x : u8) : u8
 // CHECK: reals.pia:32:42: failed: the divisor is not zero
 // CHECK-NEXT: counterexample: y = 0
 // CHECK: reals.pia:34:64: proved: the divisor is not zero [smt]
-// CHECK: reals.pia:38:11: proved: the precondition of 'safe_inverse' holds [smt]
+// CHECK: reals.pia:38:11: proved: the precondition of 'safe_inverse' holds [presburger]
 // CHECK: reals.pia:38:3: proved: the postcondition holds [smt]
 // CHECK: reals.pia:43:3: proved: the postcondition holds [smt]
 // CHECK: reals.pia:47:3: failed: the postcondition holds

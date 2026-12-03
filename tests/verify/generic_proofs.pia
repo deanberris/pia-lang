@@ -154,8 +154,8 @@ let half (a : u16) : u16 = again<u16> a
 
 (* A generic that is proved only at its instances is still proved there:
    first<u8>'s postcondition, and what picked uses of it.
-// CHECK-DAG: generic_proofs.pia:120:3: proved: the postcondition holds [smt]
-// CHECK-DAG: generic_proofs.pia:[[@LINE+3]]:3: proved: the postcondition holds [smt]
+// CHECK-DAG: generic_proofs.pia:120:3: proved: the postcondition holds [presburger]
+// CHECK-DAG: generic_proofs.pia:[[@LINE+3]]:3: proved: the postcondition holds [presburger]
 *)
 let picked (a : u8) : bool
   ensures result

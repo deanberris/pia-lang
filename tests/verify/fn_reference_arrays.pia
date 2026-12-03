@@ -35,9 +35,9 @@ let too_long (xs : [u8]) : u32 =
   let h : mutable measure = measure longer in
   h xs
 
-(* CHECK: fn_reference_arrays.pia:19:3: proved: the precondition of {{.*}} holds [smt]
-   CHECK: fn_reference_arrays.pia:18:37: proved: the precondition of 'inc' holds [smt]
-   CHECK: fn_reference_arrays.pia:18:37: proved: the postcondition holds [smt]
+(* CHECK: fn_reference_arrays.pia:19:3: proved: the precondition of {{.*}} holds [presburger]
+   CHECK: fn_reference_arrays.pia:18:37: proved: the precondition of 'inc' holds [presburger]
+   CHECK: fn_reference_arrays.pia:18:37: proved: the postcondition holds [presburger]
    CHECK: fn_reference_arrays.pia:23:37: failed: the postcondition holds
    CHECK: fn_reference_arrays.pia:35:37: failed: the postcondition holds
    CHECK: 17 proved, 2 failed, 0 skipped

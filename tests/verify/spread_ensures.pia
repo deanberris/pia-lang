@@ -58,33 +58,33 @@ let off_by_one (label : [usize]) (v : borrowed inout mutable [u32]) (nb : usize)
 = spread b in 0 .. nb @owns(v, label) do clear_basin label v (b + 1) done
 
 (* Expected report, in order.
-// CHECK: spread_ensures.pia:13:3: proved: the index is within bounds [smt]
-// CHECK: spread_ensures.pia:20:6: proved: the iteration owns the cell it writes in 'ys' (c = i) [smt]
-// CHECK: spread_ensures.pia:20:16: proved: the index is within bounds [smt]
-// CHECK: spread_ensures.pia:20:6: proved: the index is within bounds [smt]
+// CHECK: spread_ensures.pia:13:3: proved: the index is within bounds [presburger]
+// CHECK: spread_ensures.pia:20:6: proved: the iteration owns the cell it writes in 'ys' (c = i) [presburger]
+// CHECK: spread_ensures.pia:20:16: proved: the index is within bounds [presburger]
+// CHECK: spread_ensures.pia:20:6: proved: the index is within bounds [presburger]
 // CHECK: spread_ensures.pia:19:5: proved: the spread's postcondition holds for an iteration, whatever the others write [smt]
 // CHECK: spread_ensures.pia:17:3: proved: the postcondition holds [smt]
 // CHECK: spread_ensures.pia:27:5: proved: the loop invariant holds on entry [smt]
-// CHECK: spread_ensures.pia:29:8: proved: the index is within bounds [smt]
-// CHECK: spread_ensures.pia:29:27: proved: the iteration owns the cell it writes in 'v' (label.[c] = b) [smt]
-// CHECK: spread_ensures.pia:29:27: proved: the index is within bounds [smt]
+// CHECK: spread_ensures.pia:29:8: proved: the index is within bounds [presburger]
+// CHECK: spread_ensures.pia:29:27: proved: the iteration owns the cell it writes in 'v' (label.[c] = b) [presburger]
+// CHECK: spread_ensures.pia:29:27: proved: the index is within bounds [presburger]
 // CHECK: spread_ensures.pia:27:5: proved: the loop invariant holds after each iteration [smt]
 // CHECK: spread_ensures.pia:25:3: proved: the postcondition holds [smt]
-// CHECK: spread_ensures.pia:39:26: proved: the call touches only the cells the iteration owns in 'v' (its 'b' is 'b') [smt]
-// CHECK: spread_ensures.pia:39:6: proved: the precondition of 'clear_basin' holds [smt]
+// CHECK: spread_ensures.pia:39:26: proved: the call touches only the cells the iteration owns in 'v' (its 'b' is 'b') [presburger]
+// CHECK: spread_ensures.pia:39:6: proved: the precondition of 'clear_basin' holds [presburger]
 // CHECK: spread_ensures.pia:38:5: proved: the spread's postcondition holds for an iteration, whatever the others write [smt]
 // CHECK: spread_ensures.pia:36:3: proved: the postcondition holds [smt]
-// CHECK: spread_ensures.pia:47:6: proved: the iteration owns the cell it writes in 'ys' (c = i) [smt]
-// CHECK: spread_ensures.pia:47:16: proved: the index is within bounds [smt]
-// CHECK: spread_ensures.pia:47:6: proved: the index is within bounds [smt]
+// CHECK: spread_ensures.pia:47:6: proved: the iteration owns the cell it writes in 'ys' (c = i) [presburger]
+// CHECK: spread_ensures.pia:47:16: proved: the index is within bounds [presburger]
+// CHECK: spread_ensures.pia:47:6: proved: the index is within bounds [presburger]
 // CHECK: spread_ensures.pia:46:5: failed: the spread's postcondition holds for an iteration, whatever the others write
 // CHECK-NEXT: counterexample: len xs = {{-?[0-9]+}}, len ys = {{-?[0-9]+}}
 // CHECK: spread_ensures.pia:53:3: failed: the iteration owns the cell it writes in 'v' (label.[c] = b)
 // CHECK-NEXT: counterexample: len label = {{-?[0-9]+}}, len v = {{-?[0-9]+}}, b = {{-?[0-9]+}}
-// CHECK: spread_ensures.pia:53:3: proved: the index is within bounds [smt]
+// CHECK: spread_ensures.pia:53:3: proved: the index is within bounds [presburger]
 // CHECK: spread_ensures.pia:58:65: failed: the call touches only the cells the iteration owns in 'v' (its 'b' is 'b')
 // CHECK-NEXT: counterexample: len label = {{-?[0-9]+}}, len v = {{-?[0-9]+}}, nb = {{-?[0-9]+}}
-// CHECK: spread_ensures.pia:58:65: proved: '+' does not overflow usize [smt]
-// CHECK: spread_ensures.pia:58:42: proved: the precondition of 'clear_basin' holds [smt]
+// CHECK: spread_ensures.pia:58:65: proved: '+' does not overflow usize [presburger]
+// CHECK: spread_ensures.pia:58:42: proved: the precondition of 'clear_basin' holds [presburger]
 // CHECK: 22 proved, 3 failed, 0 skipped
 *)

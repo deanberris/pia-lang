@@ -52,5 +52,5 @@ let lemma wrong (c : Clock.clock) : unit
 // CHECK: fuel_counterexamples.pia:41:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample in the model 'counter': c = {{-?[0-9]+}}
 // CHECK-NOT: hint
-// CHECK: proved: the model 'counter' meets the axiom 'Clock.tick_time' [smt]
+// CHECK: proved: the model 'counter' meets the axiom 'Clock.tick_time' [presburger]
 *)

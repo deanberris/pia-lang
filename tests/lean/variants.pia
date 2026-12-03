@@ -50,6 +50,6 @@ let lemma doubled (r : reading) : unit
 
 // CHECK-DAG: proved: the Lean theorem 'Variants.area_nonneg' proves 'area_nonneg' [lean]
 // CHECK-DAG: proved: the Lean theorem 'Variants.level_fits' proves 'level_fits' [lean]
-// CHECK-DAG: variants.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|intervals}}]
+// CHECK-DAG: variants.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|intervals|presburger}}]
 // CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
 *)

@@ -51,23 +51,23 @@ let wrong (x : u8) : u8 = x
 
 (* Expected report, in order. The inherited clauses report at the
    interface's lines.
-// CHECK: inherited_contracts.pia:28:5: proved: the loop invariant holds on entry [smt]
-// CHECK: inherited_contracts.pia:31:12: proved: '+' does not overflow u32 [smt]
-// CHECK: inherited_contracts.pia:28:5: proved: the loop invariant holds after each iteration [smt]
-// CHECK: inherited_contracts.pia:29:5: proved: the measure decreases [smt]
-// CHECK: inherited_contracts.pia:13:5: proved: the postcondition holds [smt]
-// CHECK: inherited_contracts.pia:15:5: proved: the postcondition holds [smt]
+// CHECK: inherited_contracts.pia:28:5: proved: the loop invariant holds on entry [presburger]
+// CHECK: inherited_contracts.pia:31:12: proved: '+' does not overflow u32 [presburger]
+// CHECK: inherited_contracts.pia:28:5: proved: the loop invariant holds after each iteration [presburger]
+// CHECK: inherited_contracts.pia:29:5: proved: the measure decreases [presburger]
+// CHECK: inherited_contracts.pia:13:5: proved: the postcondition holds [presburger]
+// CHECK: inherited_contracts.pia:15:5: proved: the postcondition holds [presburger]
 // CHECK: inherited_contracts.pia:41:5: proved: '+' does not overflow u16 [intervals]
-// CHECK: inherited_contracts.pia:40:3: proved: the postcondition holds [smt]
-// CHECK: inherited_contracts.pia:47:3: proved: the precondition of 'count_to' holds [smt]
-// CHECK: inherited_contracts.pia:46:3: proved: the postcondition holds [smt]
+// CHECK: inherited_contracts.pia:40:3: proved: the postcondition holds [presburger]
+// CHECK: inherited_contracts.pia:47:3: proved: the precondition of 'count_to' holds [presburger]
+// CHECK: inherited_contracts.pia:46:3: proved: the postcondition holds [presburger]
 // CHECK: inherited_contracts.pia:19:5: failed: the postcondition holds
 // CHECK-NEXT: counterexample: x = {{-?[0-9]+}}
-// CHECK: inherited_contracts.pia:12:5: proved: the interface 'Counter' gives the precondition of 'count_to' [smt]
-// CHECK: inherited_contracts.pia:11:3: proved: the precondition of 'count_to' holds [smt]
-// CHECK: inherited_contracts.pia:13:5: proved: the postcondition holds [smt]
-// CHECK: inherited_contracts.pia:15:5: proved: the postcondition holds [smt]
-// CHECK: inherited_contracts.pia:17:5: proved: the postcondition holds [smt]
-// CHECK: inherited_contracts.pia:19:5: proved: the postcondition holds [smt]
+// CHECK: inherited_contracts.pia:12:5: proved: the interface 'Counter' gives the precondition of 'count_to' [presburger]
+// CHECK: inherited_contracts.pia:11:3: proved: the precondition of 'count_to' holds [presburger]
+// CHECK: inherited_contracts.pia:13:5: proved: the postcondition holds [presburger]
+// CHECK: inherited_contracts.pia:15:5: proved: the postcondition holds [presburger]
+// CHECK: inherited_contracts.pia:17:5: proved: the postcondition holds [presburger]
+// CHECK: inherited_contracts.pia:19:5: proved: the postcondition holds [presburger]
 // CHECK: 16 proved, 1 failed, 0 skipped
 *)

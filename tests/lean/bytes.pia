@@ -53,6 +53,6 @@ let check (a : u8) (b : u8) : unit
 // CHECK-DAG: proved: the Lean theorem 'Bytes.square_fits' proves 'square_fits' [lean]
 // CHECK-DAG: proved: the Lean theorem 'Bytes.signed_gap' proves 'signed_gap' [lean]
 // CHECK-DAG: proved: the Lean theorem 'Bytes.digit_byte' proves 'digit_byte' [lean]
-// CHECK-DAG: bytes.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|intervals}}]
+// CHECK-DAG: bytes.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|intervals|presburger}}]
 // CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
 *)

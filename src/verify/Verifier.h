@@ -30,7 +30,8 @@ struct Outcome {
   std::string where;   // "file:line:col"
   std::string function;  // the enclosing function's symbol name
   std::string claim;   // what must hold, e.g. "'+' does not overflow u8"
-  std::string method;  // "intervals" or "smt" when proved, else the reason
+  std::string method;  // "intervals", "presburger" or "smt" when proved,
+                       // else the reason
   std::vector<ModelValue> counterexample;
   unsigned long long cost = 0;  // Z3's resource count, with reportCost
   // Wall-clock milliseconds spent solving it, 0 for a goal decided without
@@ -131,6 +132,16 @@ struct Options {
   // which decides products as integer arithmetic instead of bit-blasting a
   // multiplier. Off (--no-int-blast) solves every goal as before.
   bool intBlast = true;
+  // The Presburger stage (ADR 0020): a goal whose query is affine is
+  // decided by MLIR's Fast Presburger Library after interval analysis and
+  // before Z3, exactly and with no solver. Off (--no-presburger) sends
+  // every goal the intervals leave to Z3.
+  bool presburger = true;
+  // Test only (--presburger-check): solve every goal FPL proves with Z3
+  // as well, and fail it if Z3 finds a counterexample, so the two
+  // decision procedures are checked against each other (ADR 0020,
+  // Consequences). The goal is still reported as proved by `presburger`.
+  bool presburgerCheck = false;
 };
 
 // What one verifyModule call did, for --verify-stats and the build-time
@@ -147,6 +158,7 @@ struct Stats {
   unsigned goals = 0;        // selected goals
   unsigned unselected = 0;   // goals --verify-only left out
   unsigned intervals = 0;    // proved without the solver
+  unsigned presburger = 0;   // proved by FPL, without Z3 (ADR 0020)
   unsigned skipped = 0;
   unsigned solved = 0;       // queries sent to Z3
   unsigned cached = 0;       // goals the proof cache answered
@@ -194,7 +206,8 @@ bool selects(const std::string &spec, const std::string &where,
              const std::string &function);
 
 // Checks every function in `module`, in order, and marks each op whose
-// obligations all hold with `pia.proved = "intervals"` or `"smt"`. It first
+// obligations all hold with `pia.proved = "intervals"`, `"presburger"` or
+// `"smt"`. It first
 // replaces record values with their fields (transforms/ScalarizeRecords.h),
 // so the module afterwards has no records.
 //

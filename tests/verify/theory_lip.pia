@@ -69,7 +69,7 @@ let lemma twice_then (f : Lip.layer) : unit
 // CHECK: theory_lip.pia:41:3: proved: the postcondition holds [smt]
 // CHECK: theory_lip.pia:48:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample: b = Lip.layer!val!{{[0-9]+}}
-// CHECK: theory_lip.pia:55:3: proved: the precondition of 'Lip.residual_twice' holds [smt]
+// CHECK: theory_lip.pia:55:3: proved: the precondition of 'Lip.residual_twice' holds [presburger]
 // CHECK: theory_lip.pia:54:3: proved: the postcondition holds [smt]
 // CHECK: 6 proved, 1 failed, 0 skipped
 *)

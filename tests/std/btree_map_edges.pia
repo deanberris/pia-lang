@@ -12,7 +12,10 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInsert.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRebalance.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInner.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeErase.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeWalk.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRange.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
 // RUN: piac --verify --iface-path=%t %s | FileCheck %s
 *)
@@ -25,7 +28,10 @@ import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
 import Pia.Mem.BtreeInsert.Inserts
 import Pia.Mem.BtreeRebalance.Rebalances
+import Pia.Mem.BtreeInner.Inners
 import Pia.Mem.BtreeErase.Erases
+import Pia.Mem.BtreeWalk.Walks
+import Pia.Mem.BtreeRange.Ranges
 import Pia.Mem.BtreeMap.BtreeMaps
 
 (* Three inserts into a map made for one entry: every key is there, a

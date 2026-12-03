@@ -150,7 +150,7 @@ $ piac --verify scan_lt.pia
 scan_lt.pia:8:47: failed: '+' does not overflow usize
   counterexample: len html = 18446744073709551615, result = 18446744073709551616
 ...
-scan_lt.pia:5:5: proved: the loop invariant holds after each iteration [smt]
+scan_lt.pia:5:5: proved: the loop invariant holds after each iteration [presburger]
 ...
 6 proved, 1 failed, 0 skipped
 ```
@@ -186,7 +186,7 @@ $ piac --verify cloudbleed.pia.md
 ...
 cloudbleed.pia.md:173:5: proved: the loop invariant holds after each iteration [smt]
 ...
-cloudbleed.pia.md:168:3: proved: the postcondition holds [smt]
+cloudbleed.pia.md:168:3: proved: the postcondition holds [presburger]
 9 proved, 0 failed, 0 skipped
 ```
 

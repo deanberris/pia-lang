@@ -35,7 +35,7 @@ let halve (x : u32) : u32
 $ piac --verify-only=halve two.pia
 two.pia:8:5: proved: the divisor is not zero [intervals]
 two.pia:8:5: proved: '/' does not overflow u32 [intervals]
-two.pia:7:3: proved: the postcondition holds [smt]
+two.pia:7:3: proved: the postcondition holds [presburger]
 3 proved, 0 failed, 0 skipped
 ```
 
@@ -98,6 +98,13 @@ Slicing never makes a goal fail that would otherwise prove, and a counterexample
 A goal that multiplies two values that are not constants, or divides by one, is first given to Z3's int-blasting solver, which decides it as integer arithmetic instead of building a 68- or 132-bit multiplier ([ADR 0066](../../docs/adr/0066-int-blasting-for-nonlinear-goals.md)). Goals like `a <= b ==> a * c <= b * c` prove in about a second with no lemma and no `@solver` annotation. `intblast=` in `--verify-stats` counts them. If int-blasting cannot prove a goal, the bit-blaster runs as before and gives any counterexample.
 
 - `--no-int-blast` turns the attempt off: use it to compare `cost`, or to rule int-blasting out when a goal surprises you.
+
+## 7. Affine goals: the Presburger stage is automatic
+
+Before Z3, a goal whose arithmetic is linear (sums and products with constants: affine subscripts like `xs.[2 * i + 1]`, whether two views of a buffer overlap, a `spread`'s ownership goals, most bounds and overflow goals in loops) is decided by MLIR's Presburger library, exactly and with no solver cost ([ADR 0020](../../docs/adr/0020-presburger-for-affine-goals.md)). Such goals report `[presburger]`, and `presburger=` in `--verify-stats` counts them. Keeping index arithmetic linear (multiply by constants, not by other variables) keeps goals on this path. A goal it cannot prove goes to Z3 as before, which gives the counterexample.
+
+- `--no-presburger` sends those goals to Z3 instead: use it to compare, or to rule the stage out.
+- `--presburger-check` has Z3 solve every goal FPL proves as well and fails one Z3 refutes: a soundness check for the stage, slower, for tests.
 
 ## In the REPL
 

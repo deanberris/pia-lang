@@ -10,7 +10,7 @@
 *)
 
 (* Strict, `a * b + c` is two roundings, the ones the contract names.
-// CHECK: fp_licence.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: fp_licence.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 *)
 let muladd (a : f32) (b : f32) (c : f32) : f32
   ensures to_bits result = to_bits (a * b + c)
@@ -32,7 +32,7 @@ let sum3 (a : f64) (b : f64) (c : f64) : f64 @fp(reassoc)
 
 (* The contract's own arithmetic is strict, even in a licensed function,
    so it agrees with itself.
-// CHECK: fp_licence.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: fp_licence.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 *)
 let strict_spec (x : f32) (y : f32) (z : f32) : bool @fp(reassoc, contract)
   ensures (x * y + z < 1.0) = (x * y + z < 1.0)

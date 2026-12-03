@@ -1,0 +1,79 @@
+// The Presburger stage of the verifier (ADR 0020): decides a goal's query
+// with MLIR's Fast Presburger Library (FPL) when its arithmetic is affine,
+// between interval analysis and Z3.
+
+#ifndef PIA_VERIFY_PRESBURGER_H
+#define PIA_VERIFY_PRESBURGER_H
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "mlir/Dialect/SMT/IR/SMTOps.h"
+#include "mlir/IR/Block.h"
+
+namespace pia::verify::presburger {
+
+// How far the stage may go before it hands a goal on to Z3. FPL is exact
+// and has no resource limit of its own, so these bound its work.
+struct Limits {
+  // Disjuncts a formula may have before it is weakened to `true`, and
+  // disjuncts kept alive while the assertions are conjoined.
+  unsigned disjuncts = 64;
+  // Variables in the goal's cone of influence.
+  unsigned variables = 160;
+  // Rational emptiness checks in the search over disjuncts. A check on a
+  // tableau of 70 variables with 64-bit bounds takes about a millisecond,
+  // so past this a goal is cheaper for Z3; the proofs FPL finds mostly
+  // take a handful (the tests/verify corpus: 95% within 64).
+  unsigned checks = 64;
+  // Variables at most for an integer emptiness check, which a leaf of the
+  // search needs only when its rational relaxation is not empty: it can
+  // be slow on wide ranges. So it is asked only of small polyhedra whose
+  // constants are all within `integerMagnitude`: generalised basis
+  // reduction over 64-bit ranges takes far longer than Z3 does.
+  unsigned integerVariables = 16;
+  int64_t integerMagnitude = int64_t(1) << 20;
+};
+
+struct Result {
+  enum class Kind {
+    Proved,  // the query is unsatisfiable: the goal holds
+    Open,    // FPL found an integer point; Z3 decides (and explains) it
+    Outside, // the goal is outside the fragment, or a limit was hit
+  };
+  Kind kind = Kind::Outside;
+  unsigned variables = 0; // in the cone, for --verify-stats and tests
+  unsigned disjuncts = 0; // integer emptiness checks
+  unsigned checks = 0;    // rational emptiness checks
+  std::string why;        // for Outside: what stopped it
+};
+
+// Decides whether the assertions of `block`, the body of an smt.solver op
+// that holds one goal's query, are unsatisfiable, starting from `goal`,
+// the assertion of the goal's negation.
+//
+// Every term is read as the integer it stands for: a bit-vector as its
+// signed value, with wrap-around encoded exactly (t = e - 2^w k), so FPL
+// never proves what the bit-vector semantics does not. A term or atom
+// outside the affine fragment (arrays, uninterpreted functions,
+// quantifiers, products of variables) becomes a fresh variable within its
+// sort's range: that only weakens the query, so an empty set still proves
+// the goal. Only assertions that share a variable with the goal, directly
+// or through others, are conjoined.
+Result decide(mlir::Block &block, mlir::smt::AssertOp goal,
+              const Limits &limits = {});
+
+// decide() in two steps, so the search can run on a solver thread: the
+// translation reads the smt dialect, which only the thread that built it
+// may, and the search reads only the Problem. prepare() returns null when
+// it has decided already, with the verdict in `early`.
+struct Problem;
+std::shared_ptr<const Problem> prepare(mlir::Block &block,
+                                       mlir::smt::AssertOp goal, Result &early,
+                                       const Limits &limits = {});
+Result solve(const Problem &problem);
+
+} // namespace pia::verify::presburger
+
+#endif // PIA_VERIFY_PRESBURGER_H

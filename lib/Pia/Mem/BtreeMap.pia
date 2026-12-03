@@ -24,7 +24,10 @@ import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
 import Pia.Mem.BtreeInsert.Inserts
 import Pia.Mem.BtreeRebalance.Rebalances
+import Pia.Mem.BtreeInner.Inners
 import Pia.Mem.BtreeErase.Erases
+import Pia.Mem.BtreeWalk.Walks
+import Pia.Mem.BtreeRange.Ranges
 
 interface BtreeMaps = sig
   (** Leaf pool b is pool a widened: the same up to a's length, and no leaf live after. Opaque. *)
@@ -289,6 +292,62 @@ interface BtreeMaps = sig
     ensures (match result with
              | Some y -> holds m x && holds_value m x y
              | None -> holds m x = false)
+  (** z0 is a key the map has above x, and no key it has lies between them. *)
+  let spec next_at : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (x : k) -> (z0 : k) -> bool
+    requires valid m
+  (** The map has no key above x. *)
+  let spec above_none : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (x : k) -> bool
+    requires valid m
+  (** z0 is a key the map has below x, and no key it has lies between them. *)
+  let spec prev_at : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (x : k) -> (z0 : k) -> bool
+    requires valid m
+  (** The map has no key below x. *)
+  let spec below_none : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (x : k) -> bool
+    requires valid m
+  (** z0 is the least key the map has. *)
+  let spec least_at : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (z0 : k) -> bool
+    requires valid m
+  (** z0 is the greatest key the map has. *)
+  let spec most_at : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (z0 : k) -> bool
+    requires valid m
+  (** The map holds no key. *)
+  let spec none_held : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> bool
+    requires valid m
+  (** y is the least key the map has above x, or none when it has none. *)
+  let spec nexts : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (x : k) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The least key of the map above x, if any. C++: std::map::upper_bound. *)
+  let next : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_map k v ka va ua za ba r) -> (x : k) -> Pia.Core.Option.option k
+    requires valid m
+    ensures nexts m x result
+  (** y is the greatest key the map has below x, or none when it has none. *)
+  let spec prevs : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (x : k) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The greatest key of the map below x, if any. *)
+  let prev : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_map k v ka va ua za ba r) -> (x : k) -> Pia.Core.Option.option k
+    requires valid m
+    ensures prevs m x result
+  (** y is the least key the map has, or none when it is empty. *)
+  let spec firsts : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The least key of the map, if it has any. C++: std::map::begin. *)
+  let first : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_map k v ka va ua za ba r) -> Pia.Core.Option.option k
+    requires valid m
+    ensures firsts m result
+  (** y is the greatest key the map has, or none when it is empty. *)
+  let spec lasts : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The greatest key of the map, if it has any. C++: std::prev of std::map::end. *)
+  let last : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_map k v ka va ua za ba r) -> Pia.Core.Option.option k
+    requires valid m
+    ensures lasts m result
+  (** The keys the map has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::map::lower_bound(lo), std::map::lower_bound(hi)). *)
+  let keys_in : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_map k v ka va ua za ba r) -> (lo : k) -> (hi : k) -> (dst : borrowed inout mutable [k]) -> usize
+    requires valid m
+    ensures result <= len dst && len dst = old (len dst)
+    ensures Pia.Mem.Map.sorted dst result
+    ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+    ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
   (** Doubles the map's pools, keeping its entries; true when it did. *)
   let widen : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) -> (za : type where Pia.Mem.Alloc.Allocator za usize r) -> (ba : type where Pia.Mem.Alloc.Allocator ba bool r) -> (m : inout mutable btree_map k v ka va ua za ba r) -> result bool Pia.Mem.Alloc.oom
     requires valid m
@@ -345,6 +404,62 @@ interface BtreeMaps = sig
   let contains : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> (x : k) -> bool
     requires valid m
     ensures result = holds m x
+  (** z0 is a key the set has above x, and no key it has lies between them. *)
+  let spec next_at : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (x : k) -> (z0 : k) -> bool
+    requires valid m
+  (** The set has no key above x. *)
+  let spec above_none : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (x : k) -> bool
+    requires valid m
+  (** z0 is a key the set has below x, and no key it has lies between them. *)
+  let spec prev_at : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (x : k) -> (z0 : k) -> bool
+    requires valid m
+  (** The set has no key below x. *)
+  let spec below_none : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (x : k) -> bool
+    requires valid m
+  (** z0 is the least key the set has. *)
+  let spec least_at : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (z0 : k) -> bool
+    requires valid m
+  (** z0 is the greatest key the set has. *)
+  let spec most_at : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (z0 : k) -> bool
+    requires valid m
+  (** The set holds no key. *)
+  let spec none_held : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> bool
+    requires valid m
+  (** y is the least key the set has above x, or none when it has none. *)
+  let spec nexts : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (x : k) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The least key of the set above x, if any. C++: std::set::upper_bound. *)
+  let next : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> (x : k) -> Pia.Core.Option.option k
+    requires valid m
+    ensures nexts m x result
+  (** y is the greatest key the set has below x, or none when it has none. *)
+  let spec prevs : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (x : k) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The greatest key of the set below x, if any. *)
+  let prev : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> (x : k) -> Pia.Core.Option.option k
+    requires valid m
+    ensures prevs m x result
+  (** y is the least key the set has, or none when it is empty. *)
+  let spec firsts : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The least key of the set, if it has any. C++: std::set::begin. *)
+  let first : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> Pia.Core.Option.option k
+    requires valid m
+    ensures firsts m result
+  (** y is the greatest key the set has, or none when it is empty. *)
+  let spec lasts : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> (y : Pia.Core.Option.option k) -> bool
+    requires valid m
+  (** The greatest key of the set, if it has any. C++: std::prev of std::set::end. *)
+  let last : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> Pia.Core.Option.option k
+    requires valid m
+    ensures lasts m result
+  (** The keys the set has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::set::lower_bound(lo), std::set::lower_bound(hi)). *)
+  let keys_in : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> (lo : k) -> (hi : k) -> (dst : borrowed inout mutable [k]) -> usize
+    requires valid m
+    ensures result <= len dst && len dst = old (len dst)
+    ensures Pia.Mem.Map.sorted dst result
+    ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+    ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
   (** Doubles the set's pools, keeping its keys; true when it did. *)
   let widen : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) -> (za : type where Pia.Mem.Alloc.Allocator za usize r) -> (ba : type where Pia.Mem.Alloc.Allocator ba bool r) -> (m : inout mutable btree_set k ka ua za ba r) -> result bool Pia.Mem.Alloc.oom
     requires valid m
@@ -987,6 +1102,115 @@ let get (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type)
     Some m.vals.[s])
   else None
 
+(* z0 is a key the map has above x, and no key it has lies between them. *)
+let spec next_at (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) (z0 : k) : bool
+  requires valid m
+= holds m z0 && less x z0 && (forall (z : k). holds m z && less x z ==> less z z0 = false)
+
+(* The map has no key above x. *)
+let spec above_none (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) : bool
+  requires valid m
+= forall (z : k). holds m z ==> less x z = false
+
+(* z0 is a key the map has below x, and no key it has lies between them. *)
+let spec prev_at (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) (z0 : k) : bool
+  requires valid m
+= holds m z0 && less z0 x && (forall (z : k). holds m z && less z x ==> less z0 z = false)
+
+(* The map has no key below x. *)
+let spec below_none (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) : bool
+  requires valid m
+= forall (z : k). holds m z ==> less z x = false
+
+(* z0 is the least key the map has. *)
+let spec least_at (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (z0 : k) : bool
+  requires valid m
+= holds m z0 && (forall (z : k). holds m z ==> less z z0 = false)
+
+(* z0 is the greatest key the map has. *)
+let spec most_at (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (z0 : k) : bool
+  requires valid m
+= holds m z0 && (forall (z : k). holds m z ==> less z0 z = false)
+
+(* The map holds no key. *)
+let spec none_held (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) : bool
+  requires valid m
+= forall (z : k). holds m z = false
+
+(* y is the least key the map has above x, or none when it has none. *)
+let spec nexts (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> next_at m x z0
+  | None -> above_none m x
+
+(* The least key of the map above x, if any. C++: std::map::upper_bound. *)
+let next (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_map k v ka va ua za ba r) (x : k) : Pia.Core.Option.option k
+  requires valid m
+  ensures nexts m x result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_next m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st x in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.next_has m.keys m.cnt m.llive x s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.next_none_has m.keys m.cnt m.llive x; None)
+
+(* y is the greatest key the map has below x, or none when it has none. *)
+let spec prevs (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> prev_at m x z0
+  | None -> below_none m x
+
+(* The greatest key of the map below x, if any. *)
+let prev (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_map k v ka va ua za ba r) (x : k) : Pia.Core.Option.option k
+  requires valid m
+  ensures prevs m x result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_prev m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st x in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.prev_has m.keys m.cnt m.llive x s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.prev_none_has m.keys m.cnt m.llive x; None)
+
+(* y is the least key the map has, or none when it is empty. *)
+let spec firsts (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> least_at m z0
+  | None -> none_held m
+
+(* The least key of the map, if it has any. C++: std::map::begin. *)
+let first (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_map k v ka va ua za ba r) : Pia.Core.Option.option k
+  requires valid m
+  ensures firsts m result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_first m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.first_has m.keys m.cnt m.llive s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.empty_has m.keys m.cnt m.llive; None)
+
+(* y is the greatest key the map has, or none when it is empty. *)
+let spec lasts (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> most_at m z0
+  | None -> none_held m
+
+(* The greatest key of the map, if it has any. C++: std::prev of std::map::end. *)
+let last (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_map k v ka va ua za ba r) : Pia.Core.Option.option k
+  requires valid m
+  ensures lasts m result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_last m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.last_has m.keys m.cnt m.llive s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.empty_has m.keys m.cnt m.llive; None)
+
+(* The keys the map has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::map::lower_bound(lo), std::map::lower_bound(hi)). *)
+let keys_in (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_map k v ka va ua za ba r) (lo : k) (hi : k) (dst : borrowed inout mutable [k]) : usize
+  requires valid m
+  ensures result <= len dst && len dst = old (len dst)
+  ensures Pia.Mem.Map.sorted dst result
+  ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+  ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  Pia.Mem.BtreeRange.pool_range m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st lo hi dst
+
 (* Doubles the map's pools, keeping its entries; true when it did. *)
 let widen (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) (za : type where Pia.Mem.Alloc.Allocator za usize r) (ba : type where Pia.Mem.Alloc.Allocator ba bool r) (m : inout mutable btree_map k v ka va ua za ba r) : result bool Pia.Mem.Alloc.oom
   requires valid m
@@ -1189,6 +1413,115 @@ let contains (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za :
 = Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
   let s = Pia.Mem.BtreeInsert.pool_find m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st.[0] (m.st.[1] = 1) x in
   if s < len m.keys then (Pia.Mem.Btree.has_at m.keys m.cnt m.llive s x; true) else false
+
+(* z0 is a key the set has above x, and no key it has lies between them. *)
+let spec next_at (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (x : k) (z0 : k) : bool
+  requires valid m
+= holds m z0 && less x z0 && (forall (z : k). holds m z && less x z ==> less z z0 = false)
+
+(* The set has no key above x. *)
+let spec above_none (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (x : k) : bool
+  requires valid m
+= forall (z : k). holds m z ==> less x z = false
+
+(* z0 is a key the set has below x, and no key it has lies between them. *)
+let spec prev_at (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (x : k) (z0 : k) : bool
+  requires valid m
+= holds m z0 && less z0 x && (forall (z : k). holds m z && less z x ==> less z0 z = false)
+
+(* The set has no key below x. *)
+let spec below_none (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (x : k) : bool
+  requires valid m
+= forall (z : k). holds m z ==> less z x = false
+
+(* z0 is the least key the set has. *)
+let spec least_at (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (z0 : k) : bool
+  requires valid m
+= holds m z0 && (forall (z : k). holds m z ==> less z z0 = false)
+
+(* z0 is the greatest key the set has. *)
+let spec most_at (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (z0 : k) : bool
+  requires valid m
+= holds m z0 && (forall (z : k). holds m z ==> less z0 z = false)
+
+(* The set holds no key. *)
+let spec none_held (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) : bool
+  requires valid m
+= forall (z : k). holds m z = false
+
+(* y is the least key the set has above x, or none when it has none. *)
+let spec nexts (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (x : k) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> next_at m x z0
+  | None -> above_none m x
+
+(* The least key of the set above x, if any. C++: std::set::upper_bound. *)
+let next (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_set k ka ua za ba r) (x : k) : Pia.Core.Option.option k
+  requires valid m
+  ensures nexts m x result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_next m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st x in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.next_has m.keys m.cnt m.llive x s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.next_none_has m.keys m.cnt m.llive x; None)
+
+(* y is the greatest key the set has below x, or none when it has none. *)
+let spec prevs (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (x : k) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> prev_at m x z0
+  | None -> below_none m x
+
+(* The greatest key of the set below x, if any. *)
+let prev (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_set k ka ua za ba r) (x : k) : Pia.Core.Option.option k
+  requires valid m
+  ensures prevs m x result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_prev m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st x in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.prev_has m.keys m.cnt m.llive x s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.prev_none_has m.keys m.cnt m.llive x; None)
+
+(* y is the least key the set has, or none when it is empty. *)
+let spec firsts (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> least_at m z0
+  | None -> none_held m
+
+(* The least key of the set, if it has any. C++: std::set::begin. *)
+let first (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_set k ka ua za ba r) : Pia.Core.Option.option k
+  requires valid m
+  ensures firsts m result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_first m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.first_has m.keys m.cnt m.llive s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.empty_has m.keys m.cnt m.llive; None)
+
+(* y is the greatest key the set has, or none when it is empty. *)
+let spec lasts (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) (y : Pia.Core.Option.option k) : bool
+  requires valid m
+= match y with
+  | Some z0 -> most_at m z0
+  | None -> none_held m
+
+(* The greatest key of the set, if it has any. C++: std::prev of std::set::end. *)
+let last (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_set k ka ua za ba r) : Pia.Core.Option.option k
+  requires valid m
+  ensures lasts m result
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  let s = Pia.Mem.BtreeWalk.pool_last m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st in
+  if s < len m.keys then (Pia.Mem.BtreeWalk.last_has m.keys m.cnt m.llive s; Some m.keys.[s])
+  else (Pia.Mem.BtreeWalk.empty_has m.keys m.cnt m.llive; None)
+
+(* The keys the set has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::set::lower_bound(lo), std::set::lower_bound(hi)). *)
+let keys_in (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_set k ka ua za ba r) (lo : k) (hi : k) (dst : borrowed inout mutable [k]) : usize
+  requires valid m
+  ensures result <= len dst && len dst = old (len dst)
+  ensures Pia.Mem.Map.sorted dst result
+  ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+  ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  Pia.Mem.BtreeRange.pool_range m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st lo hi dst
 
 (* Doubles the set's pools, keeping its keys; true when it did. *)
 let widen (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) (za : type where Pia.Mem.Alloc.Allocator za usize r) (ba : type where Pia.Mem.Alloc.Allocator ba bool r) (m : inout mutable btree_set k ka ua za ba r) : result bool Pia.Mem.Alloc.oom
@@ -1407,9 +1740,20 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (umem
   let fs = from_keys<u32> km um zm bm ks? in
   let ok = a && b = false && c && contains m 3 && contains s 3 && size m > 0
            && (match get m 3 with | Some _ -> true | None -> false) in
+  let w = (match next m 2 with | Some _ -> true | None -> false)
+          && (match prev m 4 with | Some _ -> true | None -> false)
+          && (match first m with | Some _ -> true | None -> false)
+          && (match last m with | Some _ -> true | None -> false)
+          && (match next s 2 with | Some _ -> true | None -> false)
+          && (match prev s 4 with | Some _ -> true | None -> false)
+          && (match first s with | Some _ -> true | None -> false)
+          && (match last s with | Some _ -> true | None -> false) in
+  let buf : mutable [u32; 4] = zeros in
+  let n = keys_in m 0 10 buf.[0 .. 4] in
+  let n2 = keys_in s 0 10 buf.[0 .. 4] in
   let e = erase m 3 in
   let f = erase s 3 in
-  Ok (ok && e && f && contains m 3 = false)
+  Ok (ok && w && n <= 4 && n2 <= 4 && e && f && contains m 3 = false)
 
 
 
@@ -1423,14 +1767,20 @@ let erase (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : typ
 = let seps = m.seps in
   let kids = m.kids in
   let deg = m.deg in
+  let ipar = m.ipar in
+  let ilo = m.ilo in
+  let ihi = m.ihi in
+  let ihop = m.ihop in
+  let ilive = m.ilive in
   let keys = m.keys in
   let cnt = m.cnt in
+  let lpar = m.lpar in
   let llo = m.llo in
   let lhi = m.lhi in
   let lhop = m.lhop in
   let llive = m.llive in
   let vals = m.vals in
-  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar llo m.llop lhi lhop llive vals m.st x in
+  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht ipar ilo m.ilop ihi ihop ilive keys cnt lpar llo m.llop lhi lhop llive vals m.st x in
   (if gone && m.len > 0 then m.len <- m.len - 1 else ());
   gone
 
@@ -1444,13 +1794,19 @@ let erase (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : ty
 = let seps = m.seps in
   let kids = m.kids in
   let deg = m.deg in
+  let ipar = m.ipar in
+  let ilo = m.ilo in
+  let ihi = m.ihi in
+  let ihop = m.ihop in
+  let ilive = m.ilive in
   let keys = m.keys in
   let cnt = m.cnt in
+  let lpar = m.lpar in
   let llo = m.llo in
   let lhi = m.lhi in
   let lhop = m.lhop in
   let llive = m.llive in
   let vals = m.vals in
-  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive keys cnt m.lpar llo m.llop lhi lhop llive vals m.st x in
+  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht ipar ilo m.ilop ihi ihop ilive keys cnt lpar llo m.llop lhi lhop llive vals m.st x in
   (if gone && m.len > 0 then m.len <- m.len - 1 else ());
   gone

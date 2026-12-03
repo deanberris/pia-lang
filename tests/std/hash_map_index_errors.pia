@@ -1,0 +1,48 @@
+(* What indexing a hash map or set refuses (ADR 0103): a set's element is
+   read-only, since writing it would move it; a key passed to both
+   `index` and `set` must not change between them, nor one passed to
+   both `entry` and `put_at`; and a ref not bound from `m.[k]` here, or a
+   spot not bound from `entry m k ?`, has no container to write through.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/HashMap.pia
+// RUN: not piac --emit=mlir --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+(* CHECK: hash_map_index_errors.pia:[[@LINE+3]]:3: error: an element of Pia.Mem.HashMap.flat_hash_set<u16, Pia.Mem.Alloc.bump<u16>, Pia.Mem.Alloc.bump<u8>> is read-only: writing it would change its hash, and so its slot; take it and insert the new one (ADR 0103)
+*)
+let rewrite (s : inout mutable Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : unit
+= s.[7] <- 8
+
+(* CHECK: hash_map_index_errors.pia:[[@LINE+4]]:6: error: the key of 'm.[k] <- v' is passed to both 'index' and 'set'; bind it first, as in 'let k = ... in m.[k] <- v'
+*)
+let moving (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : unit
+= let k : mutable u16 = 7 in
+  m.[k] <- 1
+
+(* CHECK: hash_map_index_errors.pia:[[@LINE+3]]:3: error: 'r' is a ref not bound here from 'm.[k]', so it cannot be written yet; write 'm.[k] <- v'
+*)
+let through (r : Pia.Mem.Map.ref u8) : unit
+= r <- 1
+
+(* CHECK: hash_map_index_errors.pia:[[@LINE+4]]:35: error: the key of 'let e = entry m k ?' is passed to 'put_at' again when 'e' is written; bind it first, as in 'let k = ... in'
+*)
+let upsert (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
+= let k : mutable u16 = 7 in
+  let e = Pia.Mem.HashMap.entry m k ? in
+  e <- 1;
+  Ok ()
+
+(* CHECK: hash_map_index_errors.pia:[[@LINE+3]]:3: error: 'e' is a spot not bound here from 'entry m k ?', so it cannot be written; bind it with 'let e = entry m k ? in'
+*)
+let fills (e : Pia.Mem.Map.spot) : unit
+= e <- 1

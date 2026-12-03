@@ -92,7 +92,7 @@ average.pia:3:6: failed: '+' does not overflow u8
   counterexample: a = 255, b = 255, result = 510
 average.pia:3:11: proved: the divisor is not zero [intervals]
 average.pia:3:11: proved: '/' does not overflow u8 [intervals]
-average.pia:2:3: proved: the postcondition holds [smt]
+average.pia:2:3: proved: the postcondition holds [presburger]
 3 proved, 1 failed, 0 skipped
 ```
 
@@ -110,8 +110,8 @@ $ piac --verify average_fixed.pia
 average_fixed.pia:3:23: proved: '+' does not overflow u16 [intervals]
 average_fixed.pia:3:36: proved: the divisor is not zero [intervals]
 average_fixed.pia:3:36: proved: '/' does not overflow u16 [intervals]
-average_fixed.pia:3:3: proved: the value fits in u8 [smt]
-average_fixed.pia:2:3: proved: the postcondition holds [smt]
+average_fixed.pia:3:3: proved: the value fits in u8 [presburger]
+average_fixed.pia:2:3: proved: the postcondition holds [presburger]
 5 proved, 0 failed, 0 skipped
 ```
 

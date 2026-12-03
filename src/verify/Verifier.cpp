@@ -28,6 +28,7 @@
 #include "mlir/Target/SMTLIB/ExportSMTLIB.h"
 #include "sema/Sema.h"
 #include "transforms/ScalarizeRecords.h"
+#include "verify/Presburger.h"
 #include "verify/Strategy.h"
 #include "verify/Triggers.h"
 #include "z3++.h"
@@ -763,6 +764,8 @@ class Encoder {
   }
 
   bool reachedTarget() const { return done_; }
+  // The assertion of the target goal's negation, once it is reached.
+  mlir::smt::AssertOp goalAssertion() const { return goalAssert_; }
   // Whether a recursive spec function was left uninterpreted at its fuel.
   bool truncated() const { return truncated_; }
   const std::set<std::string> &opaqueHidden() const { return opaqueHidden_; }
@@ -6168,6 +6171,11 @@ struct Query {
   // The query without assertion names, whose assertions Z3 lists in the
   // order they are written (named ones it may not), for tracking.
   std::string plain;
+  // The Presburger stage (ADR 0020): its translation of the query, which a
+  // solver thread searches before Z3, or, when the translation already
+  // decided it, the verdict.
+  std::shared_ptr<const presburger::Problem> fplProblem;
+  presburger::Result fpl;
 };
 
 // The theory axioms an assertion stands for: `Lip.residual_lip#2` is
@@ -6313,9 +6321,11 @@ std::string nameAxioms(const std::string &smtlib,
   return out;
 }
 
-Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
-                 int target, std::vector<Goal> &goals, bool allAxioms = false,
-                 bool vacuity = false) {
+Query buildQuery(
+    mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width, int target,
+    std::vector<Goal> &goals, bool allAxioms = false, bool vacuity = false,
+    bool presburgerStage = false,
+    const std::function<bool(const std::string &)> &known = nullptr) {
   mlir::MLIRContext *ctx = module.getContext();
   OpBuilder b(ctx);
   mlir::OwningOpRef<mlir::ModuleOp> scratch =
@@ -6380,6 +6390,12 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
     q.smtlib = withDatatypes(
         declareSorts(nameAxioms(text, axiomNames), enc.sorts()), recs);
   }
+  // Intervals, then Presburger, then SMT (ADR 0020): FPL reads the query
+  // while its block lives, and a goal it proves never reaches Z3. A goal
+  // whose answer the proof cache already holds (`known`) needs neither.
+  if (presburgerStage && !vacuity && q.reached && enc.goalAssertion() &&
+      !(known && !q.smtlib.empty() && known(q.smtlib)))
+    q.fplProblem = presburger::prepare(*block, enc.goalAssertion(), q.fpl);
   return q;
 }
 
@@ -6496,6 +6512,7 @@ struct Job {
 struct JobStats {
   bool solved = false, cached = false, sliced = false, unsliced = false;
   bool intBlasted = false;
+  bool presburger = false; // FPL proved it (ADR 0020)
   unsigned long long cost = 0;
 };
 
@@ -6605,13 +6622,19 @@ std::string cachePath(const Options &options, const std::string &key) {
 // second line `axioms <name>,...`: the unsat core (ADR 0036).
 bool cacheLookup(const Options &options, const std::string &key,
                  unsigned long long &cost,
-                 std::vector<std::string> *core = nullptr) {
+                 std::vector<std::string> *core = nullptr,
+                 bool *presburger = nullptr) {
   auto buf = llvm::MemoryBuffer::getFile(cachePath(options, key));
   if (!buf) return false;
   llvm::StringRef text = (*buf)->getBuffer().trim();
   if (!text.consume_front("proved ")) return false;
   auto [first, rest] = text.split('\n');
   if (first.trim().getAsInteger(10, cost)) return false;
+  // A goal the Presburger stage proved says so on its own line.
+  bool byFpl = rest.consume_front("by presburger");
+  rest = rest.ltrim();
+  if (presburger)
+    *presburger = byFpl;
   if (core && rest.consume_front("axioms ")) {
     llvm::SmallVector<llvm::StringRef> names;
     rest.trim().split(names, ',', -1, false);
@@ -6624,7 +6647,8 @@ bool cacheLookup(const Options &options, const std::string &key,
 // sharing a cache never see a partial entry.
 void cacheStore(const Options &options, const std::string &key,
                 unsigned long long cost,
-                const std::vector<std::string> *core = nullptr) {
+                const std::vector<std::string> *core = nullptr,
+                bool presburger = false) {
   std::string path = cachePath(options, key);
   if (llvm::sys::fs::create_directories(llvm::sys::path::parent_path(path)))
     return;
@@ -6635,6 +6659,8 @@ void cacheStore(const Options &options, const std::string &key,
   {
     llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
     os << "proved " << cost << "\n";
+    if (presburger)
+      os << "by presburger\n";
     if (core && !core->empty()) {
       os << "axioms ";
       for (size_t i = 0; i < core->size(); ++i)
@@ -7236,6 +7262,71 @@ void solve(const Job &job, const Options &options, Outcome &out,
     out.counterexample.push_back({d.display, value(d)});
 }
 
+// What a goal FPL proved may rest on: any `assume` its query asserts. FPL
+// reads no quantified axiom.
+std::vector<std::string> fplPremises(const Query &q) {
+  std::set<std::string> assumed(q.assumes.begin(), q.assumes.end());
+  return std::vector<std::string>(assumed.begin(), assumed.end());
+}
+
+// The Presburger stage, then Z3 (ADR 0020). With --presburger-check, Z3
+// solves a goal FPL proved as well, and a counterexample from Z3 fails it:
+// the two decision procedures must agree.
+void solveStaged(const Job &job, const Options &options, Outcome &out,
+                 JobStats &js) {
+  const Query &q = job.query;
+  // A goal whose query asserts an `assume` goes to Z3, whose unsat core
+  // says whether the proof rests on it (ADR 0098): FPL would have to
+  // report every `assume` it was given.
+  if (!q.assumes.empty() && options.trackAxioms) {
+    solve(job, options, out, js);
+    return;
+  }
+  // The proof cache first: a goal FPL proved before is proved again
+  // without the search, and one Z3 proved goes to Z3's own lookup.
+  std::string key;
+  if (!options.cacheDir.empty() && !options.presburgerCheck) {
+    key = goalHash(keyed(job.script, job.strategy), options);
+    unsigned long long cost = 0;
+    bool byFpl = false;
+    if (cacheLookup(options, key, cost, nullptr, &byFpl)) {
+      if (!byFpl) {
+        solve(job, options, out, js);
+        return;
+      }
+      js.cached = true;
+      out.status = Status::Proved;
+      out.method = "presburger";
+      out.cost = 0;
+      out.axiomsUsed = fplPremises(q);
+      return;
+    }
+  }
+  bool proved = q.fpl.kind == presburger::Result::Kind::Proved;
+  if (!proved && q.fplProblem)
+    proved = presburger::solve(*q.fplProblem).kind ==
+             presburger::Result::Kind::Proved;
+  if (!proved) {
+    solve(job, options, out, js);
+    return;
+  }
+  js.presburger = true;
+  if (options.presburgerCheck) {
+    solve(job, options, out, js);
+    if (out.status == Status::Failed && out.method == "counterexample") {
+      out.method = "Presburger proved it, but Z3 found a counterexample";
+      return;
+    }
+  }
+  out.status = Status::Proved;
+  out.method = "presburger";
+  out.cost = 0;
+  out.counterexample.clear();
+  out.axiomsUsed = fplPremises(q);
+  if (!key.empty())
+    cacheStore(options, key, 0, nullptr, /*presburger=*/true);
+}
+
 // An SMT goal listed by verifyModule whose queries are not encoded yet.
 struct PendingJob {
   size_t job; // its index in the jobs
@@ -7269,8 +7360,17 @@ void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
   auto encode = [&](const PendingJob &p) {
     Job &job = jobs[p.job];
     std::vector<Goal> unused;
-    job.query =
-        buildQuery(module, p.fn, p.width, static_cast<int>(p.goal), unused);
+    // A goal the proof cache answers needs no Presburger translation.
+    auto known = [&](const std::string &smtlib) {
+      if (options.cacheDir.empty() || options.presburgerCheck)
+        return false;
+      std::string key =
+          goalHash(keyed(scriptOf(smtlib), job.strategy), options);
+      return llvm::sys::fs::exists(cachePath(options, key));
+    };
+    job.query = buildQuery(
+        module, p.fn, p.width, static_cast<int>(p.goal), unused,
+        /*allAxioms=*/false, /*vacuity=*/false, options.presburger, known);
     job.script = scriptOf(job.query.smtlib);
     if (!job.query.theories)
       return;
@@ -7341,7 +7441,7 @@ unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
       size_t i = order[k];
       auto begin = std::chrono::steady_clock::now();
       Outcome &out = outcomes[jobs[i].outcome];
-      solve(jobs[i], options, out, js[i]);
+      solveStaged(jobs[i], options, out, js[i]);
       // A failed goal's cost is every query it took to find that it fails,
       // which the proved paths do not record for it.
       if (options.reportCost && out.status == Status::Failed && !out.cost)
@@ -7361,6 +7461,7 @@ unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
     st.sliced += j.sliced;
     st.unsliced += j.unsliced;
     st.intBlasted += j.intBlasted;
+    st.presburger += j.presburger;
     st.cost += j.cost;
   }
   return threads;
@@ -8304,7 +8405,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   st.threads = std::max(threads, solveAll(jobs, outcomes, options, st));
   st.solveMs = msSince(solving);
   for (const Outcome &o : outcomes) {
-    bool smt = o.method != "intervals" && o.status != Status::Skipped;
+    bool smt = o.method != "intervals" && o.method != "presburger" &&
+               o.status != Status::Skipped;
     if (isContractGoal(o.kind)) {
       ++st.contractGoals;
       st.contractSmt += smt;
@@ -8332,14 +8434,24 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   probeArms(module, probes, options, st);
   module->removeAttr(kProbeArms);
   // Per op: whether every goal it raises holds, and how.
-  llvm::DenseMap<Operation *, std::pair<bool, bool>> proved;  // all, smt
+  // The strongest engine an op's goals needed: intervals, then Presburger,
+  // then SMT (ADR 0020).
+  enum Engine { Intervals, Presburger, Smt };
+  struct OpState {
+    bool all = true;
+    Engine engine = Intervals;
+  };
+  llvm::DenseMap<Operation *, OpState> proved;
   llvm::SmallVector<Operation *> order;
   for (size_t i = 0; i < outcomes.size(); ++i) {
-    auto [it, fresh] =
-        proved.try_emplace(opOf[i], std::make_pair(true, false));
+    auto [it, fresh] = proved.try_emplace(opOf[i], OpState{});
     if (fresh) order.push_back(opOf[i]);
-    if (outcomes[i].status != Status::Proved) it->second.first = false;
-    if (outcomes[i].method == "smt") it->second.second = true;
+    if (outcomes[i].status != Status::Proved)
+      it->second.all = false;
+    if (outcomes[i].method == "smt")
+      it->second.engine = Smt;
+    if (outcomes[i].method == "presburger")
+      it->second.engine = std::max(it->second.engine, Presburger);
   }
   // Each op that raised a goal also gets its stable id (ADR 0079, section
   // 5; ADR 0098): its index among its function's goal ops, in the order
@@ -8359,11 +8471,11 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       op->setAttr("pia.goal",
                   mlir::IntegerAttr::get(
                       mlir::IntegerType::get(module.getContext(), 64), index));
-    auto state = proved.lookup(op);
-    if (state.first && !partial.contains(op))
-      op->setAttr("pia.proved",
-                  mlir::StringAttr::get(module.getContext(),
-                                        state.second ? "smt" : "intervals"));
+    OpState state = proved.lookup(op);
+    static const char *const kEngine[] = {"intervals", "presburger", "smt"};
+    if (state.all && !partial.contains(op))
+      op->setAttr("pia.proved", mlir::StringAttr::get(module.getContext(),
+                                                      kEngine[state.engine]));
   }
   for (Operation *op : partial)
     if (!op->hasAttr("pia.goal") && !mlir::isa<mlir::func::FuncOp>(op))

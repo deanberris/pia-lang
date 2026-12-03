@@ -27,8 +27,8 @@ let twice (x : u8) : u8 = inc (inc x)
 
 ```console
 $ piac --verify limits.pia
-limits.pia:4:5: proved: '+' does not overflow u8 [smt]
-limits.pia:3:3: proved: the postcondition holds [smt]
+limits.pia:4:5: proved: '+' does not overflow u8 [presburger]
+limits.pia:3:3: proved: the postcondition holds [presburger]
 limits.pia:6:32: failed: the precondition of 'inc' holds
   counterexample: x = 255
 limits.pia:6:27: failed: the precondition of 'inc' holds
@@ -40,7 +40,7 @@ limits.pia:2:3: warning: this precondition only bounds 'x' by constants; say it 
   fix: Move the bound into the type: (x : int{0..254})
 ```
 
-- One line per goal: `file:line:col: status: claim [method]`. The method is `intervals` (range analysis, cheap) or `smt` (Z3).
+- One line per goal: `file:line:col: status: claim [method]`. The method is `intervals` (range analysis, cheap), `presburger` (MLIR's Presburger library, exact on linear integer goals such as affine subscripts and overlapping views, no solver cost) or `smt` (Z3).
 - **proved** holds for every input. **failed** has an input that breaks it, the counterexample, when Z3 found one. **skipped** means this verifier cannot decide it yet, for example a `while` loop or recursion with no `decreases`.
 - `warning: ... [name]` lines on stderr are lints (docs/idioms.md, ADR 0037): opinions about a better way to say the same thing, never errors. `@allow(name)` on a function's return annotation, or `--no-lint=name`, turns one off.
 - The last line counts them. The exit status is 0 if nothing failed and nothing was skipped without being accepted, 1 otherwise, and 2 for a usage error.
