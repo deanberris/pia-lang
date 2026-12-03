@@ -21,11 +21,17 @@
    - Reaching an entry (ADR 0103, section 4). Move it out: `take` (the
      key must be there, so a second take is a compile error) and
      `consume` (an option). Lease it: `find` lends a one-slot view of a
-     map's value, written in place (a `ref` proxy once step 4 lands).
-     Write it: `update m k { val = v }` in place, keeping every loan. A
-     call that may move entries, such as `insert` or `erase`, is rejected
-     while a lease is live. A set's elements are its keys, so nothing
-     writes one in place, and its `find` gives the stored key.
+     map's value, written in place. Write it: `update m k { val = v }` in
+     place, keeping every loan. A call that may move entries, such as
+     `insert` or `erase`, is rejected while a lease is live. A set's
+     elements are its keys, so nothing writes one in place, and its `find`
+     gives the stored key.
+   - Index it, with the key proved present: `m.[k]` reads the value
+     (`value`), `let r = m.[k]` lends a `Pia.Mem.Map.ref` (`index`), which
+     reads through with `read` and is written with `set` at the slot index
+     found, and `m.[k] <- v` is index then set. A set's `s.[x]` is
+     read-only. A write through find's view makes the map's buffers of
+     values forget their elements (#824), while set says what it wrote.
    - The model: `stored ks tags x` (a full slot holds a key the same as x),
      `paired` (with its value y), `unique` (no two full slots hold the same
      key) and `full` (how many slots are full, which is the length). The
@@ -89,6 +95,12 @@ interface HashMaps = sig
     requires n < len tags
     ensures full tags (n + 1) = full tags n + (if tags.[n] <> 0 then 1 else 0)
   (** Some full slot holds a key the same as x, with value y. *)
+  (** The full slot at holds a key the same as x: where `index` found x, which `set` writes with no second search. *)
+  let spec at_key : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (at : usize) -> (x : k) -> bool
+  (** In a table of unique keys, x is at one slot at most. *)
+  let lemma only_slot : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (p : usize) -> (x : k) -> unit
+    requires len tags = len ks && unique ks tags && at_key ks tags p x
+    ensures forall (j : usize). at_key ks tags j x ==> j = p
   let spec paired : (k : type where Pia.Core.Hash.Hash k) -> (t : type) -> (ks : [k]) -> (vs : [t]) -> (tags : [u8]) -> (x : k) -> (y : t) -> bool
   (** A full slot's key has its tag. *)
   let lemma tagged : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (m : usize) -> (j : usize) -> unit
@@ -219,6 +231,27 @@ interface HashMaps = sig
   (** take, into d: moves x's value into anything that meets Assignable, such as an option cell, and says whether there was one (ADR 0103). *)
   let move : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (c : type where Pia.Mem.Map.Assignable c v) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (d : inout mutable c) -> bool
   (** A lease of x's value: a view of its one slot, read and written in place, or None when the map has no key the same as x. While the view is live, a call that may move entries is rejected (ADR 0103). *)
+  (** `let r = m.[x]`: x's value, lent as a `ref` that reads through to it with `read` and that `r <- y` writes with `set`, with no second search (ADR 0103). The key must be there. *)
+  let index : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> borrowed(m) Pia.Mem.Map.ref v r
+    requires valid m && stored m.keys m.tags x
+    ensures at_key m.keys m.tags result.at x && result.at < len m.vals
+    ensures forall (j : usize). at_key m.keys m.tags j x ==> j = result.at
+  (** `m.[x]` read as a value: x's value, in one search. The key must be there. *)
+  let value : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> v
+    requires valid m && stored m.keys m.tags x
+    ensures paired m.keys m.vals m.tags x result
+    ensures forall (j : usize). at_key m.keys m.tags j x ==> result = m.vals.[j]
+  (** A ref `r = m.[x]` read: the value in the slot at, which index found, with no search. *)
+  let read : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> (at : usize) -> v
+    requires valid m && at_key m.keys m.tags at x
+    ensures result = m.vals.[at] && paired m.keys m.vals m.tags x result
+  (** `m.[x] <- y` and `r <- y`: writes y as x's value in its slot `at`, which `index` found, so with no second search. Every loan is kept, and so is the slot, for the next write. *)
+  let set : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (at : usize) -> (y : v) -> unit
+    requires valid m && at_key m.keys m.tags at x
+    ensures valid m && m.len = old m.len && len m.vals = old (len m.vals)
+    ensures at_key m.keys m.tags at x && m.vals.[at] = y
+    ensures paired m.keys m.vals m.tags x y
+    ensures forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z
   let find : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> borrowed(m) mutable Pia.Core.Option.option [v]
   (** Writes e.val as x's value, in place: no entry moves, so every loan from the map is kept, though what a lease knew of the value is forgotten (ADR 0103). The key must be there. *)
   let update : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (e : Pia.Mem.Map.new_val v) -> unit
@@ -268,6 +301,14 @@ interface HashMaps = sig
   let move : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (c : type where Pia.Mem.Map.Assignable c k) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> (d : inout mutable c) -> bool
   (** The stored key the same as x, read-only, or None when the set has none: useful where the same keys are not identical, as in interning. *)
   let find : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> Pia.Core.Option.option k
+  (** `s.[x]`: the stored element the same as x, read-only, since writing it would move it (ADR 0103). The element must be there. *)
+  let index : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> k
+    requires valid s && stored s.keys s.tags x
+    ensures same result x
+  (** `s.[x]` read as a value: the same as index, which for a set lends no ref. *)
+  let value : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (x : k) -> k
+    requires valid s && stored s.keys s.tags x
+    ensures same result x
   (** Replaces the element x with y, in one operation: an element cannot be written in place, since it hashes to its slot (ADR 0103). x must be there, and y must not be another element the set has. y is inserted first, so a failed allocation leaves every element as it was, and then x is taken. An element the same as x stays as it is. *)
   let update : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> (y : k) -> result unit Pia.Mem.Alloc.oom
   (** Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
@@ -337,6 +378,17 @@ let lemma full_none (tags : [u8]) (n : usize) : unit
 
 (* One more step of the prefix count. *)
 let lemma full_step (tags : [u8]) (n : usize) : unit
+= ()
+
+(* The full slot at holds a key the same as x. *)
+let spec at_key (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (at : usize) (x : k) : bool =
+  if at < len ks && at < len tags then tags.[at] <> 0 && same ks.[at] x else false
+
+(* In a table of unique keys, x is at one slot at most. *)
+let lemma only_slot (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (p : usize) (x : k) : unit
+  requires len tags = len ks && unique ks tags && at_key ks tags p x
+  ensures forall (j : usize). at_key ks tags j x ==> j = p
+  with unique
 = ()
 
 (* Some full slot holds a key the same as x, with value y. *)
@@ -1206,6 +1258,49 @@ let move (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type
   ensures forall (z : k). stored (old m.keys) (old m.tags) z && same x z = false ==> stored m.keys m.tags z
 = if contains m x then (assign d (take m x); true) else false
 
+(* x's value, lent as a ref: `m.[x]` reads it, `let r = m.[x]` lends the
+   ref, and `m.[x] <- y` and `r <- y` write it with `set` at the slot this
+   search found (ADR 0103). The key must be there; a key that may be
+   missing goes through `find`. *)
+let index (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (x : k) : borrowed(m) Pia.Mem.Map.ref v r
+  requires valid m && stored m.keys m.tags x
+  ensures at_key m.keys m.tags result.at x && result.at < len m.vals
+  ensures forall (j : usize). at_key m.keys m.tags j x ==> j = result.at
+= let p = probe m.keys m.tags m.buckets x in
+  (if p < len m.keys && m.tags.[p] <> 0 then () else stored_none m.keys m.tags x);
+  only_slot m.keys m.tags p x;
+  { slot = m.vals.[p .. p + 1]; at = p }
+
+(* `m.[x]` read as a value, in one search. *)
+let value (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (x : k) : v
+  requires valid m && stored m.keys m.tags x
+  ensures paired m.keys m.vals m.tags x result
+  ensures forall (j : usize). at_key m.keys m.tags j x ==> result = m.vals.[j]
+= let p = probe m.keys m.tags m.buckets x in
+  (if p < len m.keys && m.tags.[p] <> 0 then () else stored_none m.keys m.tags x);
+  paired_at m.keys m.vals m.tags p x;
+  only_slot m.keys m.tags p x;
+  m.vals.[p]
+
+(* A ref read: the value in the slot at, which index found for x. *)
+let read (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : borrowed flat_hash_map k v ka va ga r) (x : k) (at : usize) : v
+  requires valid m && at_key m.keys m.tags at x
+  ensures result = m.vals.[at] && paired m.keys m.vals m.tags x result
+= paired_at m.keys m.vals m.tags at x;
+  m.vals.[at]
+
+(* Writes y as x's value in the slot at, which index found: no search, no
+   entry moves, and every loan is kept (ADR 0103). *)
+let set (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (@keeps m : inout mutable flat_hash_map k v ka va ga r) (x : k) (at : usize) (y : v) : unit
+  requires valid m && at_key m.keys m.tags at x
+  ensures valid m && m.len = old m.len && len m.vals = old (len m.vals)
+  ensures at_key m.keys m.tags at x && m.vals.[at] = y
+  ensures paired m.keys m.vals m.tags x y
+  ensures forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z
+= let vs = m.vals in
+  vs.[at] <- y;
+  paired_at m.keys m.vals m.tags at x
+
 (* A lease of x's value: a view of its one slot, read and written in
    place, or None when the map has no key the same as x. While the view
    is live, a call that may move entries is rejected (ADR 0103). *)
@@ -1590,6 +1685,22 @@ let find (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : regi
   if p < len s.keys && s.tags.[p] <> 0 then (stored_by s.keys s.tags p; Some s.keys.[p])
   else (stored_none s.keys s.tags x; None)
 
+(* The stored element the same as x, read-only: `s.[x]`. Writing an
+   element would change its hash and so its slot, so a set lends no ref
+   (ADR 0103). *)
+let index (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (x : k) : k
+  requires valid s && stored s.keys s.tags x
+  ensures same result x
+= let p = probe s.keys s.tags s.buckets x in
+  (if p < len s.keys && s.tags.[p] <> 0 then () else stored_none s.keys s.tags x);
+  s.keys.[p]
+
+(* `s.[x]` read as a value. *)
+let value (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : borrowed flat_hash_set k ka ga r) (x : k) : k
+  requires valid s && stored s.keys s.tags x
+  ensures same result x
+= index s x
+
 (* Replaces the element x with y, in one operation: an element cannot
    be written in place, since it hashes to its slot (ADR 0103). x must
    be there, and y must not be another element the set has. y is
@@ -1702,6 +1813,21 @@ let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump
   let changed = (if contains m 3 && contains m 4 = false then update m 3 { key = 4; val = 40 } else Ok ()) in
   changed?;
   Ok (q / 4 + w / 4 + u / 4)
+
+(* Indexing at the module's instances: a ref read, written with set
+   twice, and a set's read-only element. *)
+let check_map_index (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : u64
+  requires valid m && stored m.keys m.tags 1
+= let r = index m 1 in
+  let y = read m 1 r.at in
+  set m 1 r.at 5;
+  set m 1 r.at 6;
+  assert value m 1 = 6 && read m 1 r.at = 6;
+  y / 2
+
+let check_set_index (t : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : u32
+  requires valid t && stored t.keys t.tags 6
+= index t 6 / 2 + value t 6 / 2
 
 let check_set_access (t : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : result u32 Pia.Mem.Alloc.oom
   requires valid t

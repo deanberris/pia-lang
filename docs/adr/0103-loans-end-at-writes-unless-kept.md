@@ -155,7 +155,17 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 1. The default and `@keeps`, checked in IRGen, with tests in `tests/irgen/borrow_keeps_errors.pia`, `tests/irgen/borrow_keeps_sig_errors.pia` and `tests/verify/borrow_keeps.pia`, and the migration rule `keeps-loans` (`tests/migrate/keeps_loans.pia`). Built in PR #768.
 2. After a `@keeps` call, the loans from its argument forget their elements (section 3, as built), `tests/verify/borrow_keeps_forget.pia`.
 3. In `Pia.Mem.HashMap`: `take`, `consume`, and the `Assignable` concept with `move`; `find`; both forms of `update`; `entry`; and `swap` and `copy`, for maps and sets. The table above goes in docs/library.md.
-4. `.[ ]` becomes a prelude metaprogram that expands to `index` of a concept `Indexable`, slices meet it with today's meaning, and `Pia.Mem.HashMap` meets it (section 4, "Index it").
+4. `.[ ]` becomes a prelude metaprogram that expands to `index` of a concept `Indexable`, slices meet it with today's meaning, and `Pia.Mem.HashMap` meets it (section 4, "Index it"). Built for the hash map and set first, with these differences, each for a reason found in building it:
+   - **Lookup.** `.[ ]` on a slice is still built into IRGen. On a named record, IRGen calls into the module that defines the record's type, found from the type's name, as a record's `drop` is found. The expansion needs the operand's type, which a prelude metaprogram does not have. Generic code over an `Indexable` concept waits until something needs it.
+   - **Where `ref` lives.** `ref v r` lives in `Pia.Mem.Map`, beside `Assignable`, so importers of a map need no new import. It carries the slot `at` as well as the one-cell view.
+   - **Reads and writes.** The verifier does not tie a slot's elements to its lender (section 3), so these go through calls whose contracts state the map's model:
+     - a read is `value m k` (one search);
+     - a ref read is `read m k r.at` (no search);
+     - `r <- v` and `m.[k] <- v` are `set m k r.at v` (no second search).
+
+     The key is passed twice, so it must be a literal or a name that cannot change.
+   - **Writes through a view.** Writing through any view now reaches its lender, which must be writable. The lender's buffers of that element type forget their elements (#824).
+   - **Still to come.** `entry` and the `double_probe` lint follow.
 
 ## Consequences
 

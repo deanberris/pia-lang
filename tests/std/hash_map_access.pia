@@ -40,8 +40,10 @@ let hands (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc
    | None -> 0)
 
 (* A lease writes in place, and update writes the value with the key
-   proved present. *)
-let writes (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : u8
+   proved present. The write through the lease makes the map's buffers of
+   values, u32 here, forget what was known of them (#824); the keys and
+   tags are of other types, so the map stays valid. *)
+let writes (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : u32
   requires Pia.Mem.HashMap.valid m
 = (match Pia.Mem.HashMap.find m 7 with
    | Some w -> w.[0] <- 1
@@ -81,6 +83,27 @@ let whole (r : region) (a : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (
   let c = Pia.Mem.HashMap.copy a km vm gm? in
   assert Pia.Mem.HashMap.stored c.keys c.tags 7 && c.len = n;
   Ok ()
+
+(* Indexing (ADR 0103): `m.[k]` reads the value, `m.[k] <- v` writes it
+   in place with no second search, and `let r = m.[k]` lends a ref, which
+   reads through to the value and `r <- v` writes. Each requires the key,
+   and each write says what the map holds after it. *)
+let indexes (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : u8
+  requires Pia.Mem.HashMap.valid m && Pia.Mem.HashMap.stored m.keys m.tags 7
+  ensures Pia.Mem.HashMap.paired m.keys m.vals m.tags 7 result
+= m.[7] <- 3;
+  assert m.[7] = 3;
+  let r = m.[7] in
+  r <- r + 1;
+  r <- 9;
+  Pia.Mem.Map.drop r;
+  m.[7]
+
+(* A set's element is read-only: `s.[x]` is the stored element the same
+   as x. *)
+let elements (s : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : u16
+  requires Pia.Mem.HashMap.valid s && Pia.Mem.HashMap.stored s.keys s.tags 7
+= s.[7] / 2
 
 (*
 // CHECK: 0 failed, 0 skipped

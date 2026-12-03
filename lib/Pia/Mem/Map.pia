@@ -27,6 +27,14 @@
 
    - `Assignable c v`: a place `move` can put a value, which an option
      cell meets (ADR 0103).
+   - `ref v r`: the proxy a container lends for one of its values with
+     `let r = m.[k]` (ADR 0103, section 4): a view of the value's one
+     cell, `slot`, and where the cell sits in the container, `at`. `r`
+     reads through to the value wherever a `v` is wanted, through the
+     container's `read`, and `r <- y` calls the container's `set`, whose
+     contracts tie the value to the container's model; a write through the
+     slot alone would not reach it. `drop r` moves the ref, so it ends the
+     loan where the reader can see it.
 
    Not here yet: cursors and walks, the B-tree (`map`, step 2)
    and the hash containers (steps 4 to 6). *)
@@ -48,6 +56,10 @@ interface Maps = sig
   (** An option cell holds the value moved into it. *)
   let assign : (v : type) -> (d : inout mutable Pia.Core.Option.option v) -> (x : moved v) -> unit
     ensures d = Some x
+  (** A value in place in its container, as `let r = m.[k]` lends it: a view of its one cell, and where the cell sits. *)
+  let ref = let (v : type) (r : region) => type { slot : borrowed(r) mutable [v]; at : usize } where len slot = 1
+  (** Ends a ref's loan here: `x` is moved, so it cannot be used again, and its container may be written from this line. *)
+  let drop : (v : type) -> (r : region) -> (x : moved ref v r) -> unit
   (** b.[j] is less than the key after it. Opaque, so that a quantifier over it does not chase b.[j + 1] to b.[j + 2] and on. *)
   let spec nb : (k : type where Pia.Core.Order.Ord k) -> (b : [k]) -> (j : usize) -> bool
   (** ks.[0 .. n] is strictly increasing. *)
@@ -203,6 +215,10 @@ let meta Assignable (c : type) (v : type) : concept = sig
 end
 
 (* An option cell holds the value moved into it. *)
+let ref = let (v : type) (r : region) => type { slot : borrowed(r) mutable [v]; at : usize } where len slot = 1
+
+let drop (v : type) (r : region) (x : moved ref v r) : unit = ()
+
 let assign (v : type) (d : inout mutable Pia.Core.Option.option v) (x : moved v) : unit
   ensures d = Some x
 = d <- Some x
