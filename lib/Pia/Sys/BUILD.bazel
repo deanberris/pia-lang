@@ -10,6 +10,7 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "Fs.pia",
+    "Pages.pia",
     "Posix.pia",
 ])
 
@@ -30,4 +31,17 @@ pia_library(
     src = "Fs.pia",
     target_compatible_with = PIA_TARGETS,
     deps = [":posix"],
+)
+
+# Pages from the system, mmap and madvise as contracted externs (ADR 0100,
+# amended): tests/std/pages.pia checks its goals, and :pages_run maps,
+# casts, writes and releases them.
+pia_library(
+    name = "pages",
+    src = "Pages.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":posix",
+        "//lib/Pia/Mem:alloc",
+    ],
 )

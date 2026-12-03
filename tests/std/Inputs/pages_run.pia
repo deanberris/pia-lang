@@ -1,0 +1,34 @@
+(* Runs Pia.Sys.Pages, linked by pia_binary: maps 1 MiB, sees it as u64s
+   with `cast`, writes and sums them, releases it, and writes it again.
+   0 when every step holds, otherwise the number of the step that did
+   not. *)
+import Pia.Mem.Alloc.Allocators
+import Pia.Sys.Pages.Pages as G
+
+let sum (w : [u64]) : u64 @allow(range_requires)
+  requires forall (i in 0 .. len w). w.[i] <= 3
+  requires len w <= 131072
+= let t : mutable u64 = 0 in
+  for i in 0 .. len w invariant t <= i * 3 do t <- t + w.[i] done;
+  t
+
+let run (r : region) (s : borrowed inout mutable G.space r) : i32
+= match G.map s 1048576 with
+  | Err _ -> 1
+  | Ok b ->
+    (let w : [u64] = cast b in
+     if len w <> 131072 then 2
+     else
+       (for i in 0 .. 131072 invariant forall (j in 0 .. i). w.[j] <= 3 do w.[i] <- 3 done;
+        if sum w <> 393216 then 3
+        else
+          (G.release b;
+           let v : [u64] = cast b in
+           if len v <> 131072 then 4
+           else
+             (for i in 0 .. 131072 invariant forall (j in 0 .. i). v.[j] <= 3 do v.[i] <- 1 done;
+              if sum v <> 131072 then 5 else 0))))
+
+let main () : i32 =
+  let s : mutable G.space = { maps = 0 } in
+  run s

@@ -4823,6 +4823,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     // reachable, for importers, under its link symbol (ADR 0039).
     auto exported =
         f->getAttrOfType<mlir::StringAttr>(PiaDialect::getExportAttrName());
+    bool abiC = f->hasAttr(PiaDialect::getAbiCAttrName());
     if (exported && !exported.getValue().empty()) {
       if (exportsOnly) {
         e.internal = linkSymbol(exported.getValue(), linkName);
@@ -4912,8 +4913,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     // Where every function gets an entry, as in the REPL, one that returns
     // a buffer, such as a box's `take`, has no C type yet; Pia code still
     // calls it, by its internal name.
-    if (!exportsOnly && llvm::any_of(f.getFunctionType().getResults(),
-                                     llvm::IsaPred<mlir::MemRefType>))
+    // So does a module's export that returns one, such as Pia.Sys.Pages'
+    // `map`, unless its interface is `@abi(c)`: importers call it by its
+    // link symbol.
+    if ((!exportsOnly || (e.linked && !abiC)) &&
+        llvm::any_of(f.getFunctionType().getResults(),
+                     llvm::IsaPred<mlir::MemRefType>))
       e.noC = true;
     if (mlir::failed(mlir::SymbolTable::replaceAllSymbolUses(
             f, mlir::StringAttr::get(ctx, e.internal), module)))

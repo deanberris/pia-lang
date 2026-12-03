@@ -81,6 +81,7 @@ filegroup(
         "//lib/Pia/Mem:sparse_hash",
         "//lib/Pia/Mem:vec",
         "//lib/Pia/Sys:fs",
+        "//lib/Pia/Sys:pages",
         "//lib/Pia/Text/Json:dom",
         "//lib/Pia/Text/Json:lex",
         "//lib/Pia/Text/Json:read",
@@ -199,6 +200,7 @@ lit_tests(
         "//lib/Pia/Mem:SparseHash.pia",
         "//lib/Pia/Mem:Vec.pia",
         "//lib/Pia/Sys:Fs.pia",
+        "//lib/Pia/Sys:Pages.pia",
         "//lib/Pia/Sys/Gen:arm64_macos.pia",
         "//lib/Pia/Text/Json:Derive.pia",
         "//lib/Pia/Text/Json:Dom.pia",
@@ -1140,6 +1142,25 @@ sh_test(
     srcs = ["fs_run_test.sh"],
     args = ["$(rootpath :fs_run)"],
     data = [":fs_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "pages_run",
+    src = "Inputs/pages_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Sys:pages",
+        "//lib/Pia/Sys:posix",
+    ],
+)
+
+sh_test(
+    name = "pages_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :pages_run)"],
+    data = [":pages_run"],
     target_compatible_with = PIA_TARGETS,
 )
 
