@@ -14714,8 +14714,10 @@ class Gen {
             BindingPtr b = lookup(f->kids[0]->text);
             if (!b || b->isParam || !mlir::isa<SliceType>(b->type))
               continue;
-            moved_[b] = Move{f->kids[0]->loc, "moved into a lease", false,
-                             f->kids[0].get(), false, loopDepth_};
+            Move m{f->kids[0]->loc, "moved into a lease"};
+            m.node = f->kids[0].get();
+            m.depth = loopDepth_;
+            moved_[b] = m;
           }
       }
     // An element of a writable buffer that owns its slices, such as a box,
