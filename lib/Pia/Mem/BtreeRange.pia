@@ -1,0 +1,321 @@
+(* Pia.Mem.BtreeRange: range walks over the B+ tree (ADR 0092, #661).
+
+   - `pool_ceil x` gives the slot of the least key not less than x (C++
+     lower_bound), or `len keys`: the key after the greatest key below x
+     (`pool_prev`, then `pool_next`), or the first key when none is below.
+   - `pool_range lo hi dst` writes the keys in [lo, hi) to dst in
+     increasing order and returns how many: from `pool_ceil lo`, each step
+     takes `pool_next` of the key just written, until that key is at or
+     above hi, there is none, or dst is full. Its invariant is stated over
+     the model `Pia.Mem.Btree.has`: dst[0 .. n] holds, up to equivalence,
+     every key the tree has from lo up to the key at slot s, the next to
+     write (`ceil_has`, `Pia.Mem.BtreeWalk.next_has` give each step).
+   - Every spec and kernel is generic in the key type and proved once. *)
+
+module Pia.Mem.BtreeRange : Ranges
+
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.Btree.Btrees
+import Pia.Mem.BtreeSplit.Splits
+import Pia.Mem.BtreeGrow.Grows
+import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeWalk.Walks
+
+interface Ranges = sig
+  (** C++: std::map::lower_bound. The slot of the least key of the tree st names not less than x, or len keys when there is none. *)
+  let pool_ceil : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (vals : [v]) -> (st : [usize]) -> (x : k) -> usize
+    requires len st = 4
+    requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
+    ensures result <= len keys
+    ensures result < len keys ==> llive.[result / 8] && result % 8 < cnt.[result / 8] && less keys.[result] x = false
+    ensures result < len keys ==> (forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] && less keys.[t] x = false ==> less keys.[t] keys.[result] = false)
+    ensures result = len keys ==> (forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] ==> less keys.[t] x)
+  (** A live slot's key is one the tree has, in the model. *)
+  let lemma slot_has : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (s : usize) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt && s < len keys
+    requires llive.[s / 8] && s % 8 < cnt.[s / 8]
+    ensures Pia.Mem.Btree.has keys cnt llive keys.[s]
+  (** Slot s holds the least key not less than x: in the model, the tree has it, and every key the tree has not less than x is not less than it. *)
+  let lemma ceil_has : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (x : k) -> (s : usize) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt && s < len keys
+    requires llive.[s / 8] && s % 8 < cnt.[s / 8] && less keys.[s] x = false
+    requires forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] && less keys.[t] x = false ==> less keys.[t] keys.[s] = false
+    ensures Pia.Mem.Btree.has keys cnt llive keys.[s]
+    ensures forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z x = false ==> less z keys.[s] = false
+  (** Every live key is less than x: in the model, every key the tree has is. *)
+  let lemma ceil_none_has : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (x : k) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt
+    requires forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] ==> less keys.[t] x
+    ensures forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less z x
+  (** Some key of dst[0 .. n] is equivalent to z. Opaque. *)
+  let spec among : (k : type where Pia.Core.Order.Ord k) -> (dst : [k]) -> (n : usize) -> (z : k) -> bool
+  (** b agrees with a below n: whatever is among a[0 .. n] is among b[0 .. n + 1]. *)
+  let lemma among_keep : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (b : [k]) -> (n : usize) -> unit
+    requires n < len a && len b = len a
+    requires forall (i in 0 .. n). b.[i] = a.[i]
+    ensures forall (z : k). among a n z ==> among b (n + 1) z
+  (** Whatever is equivalent to b[n] is among b[0 .. n + 1]. *)
+  let lemma among_at : (k : type where Pia.Core.Order.Ord k) -> (b : [k]) -> (n : usize) -> unit
+    requires n < len b
+    ensures forall (z : k). Pia.Mem.Map.equiv b.[n] z ==> among b (n + 1) z
+  (** What among says. *)
+  let lemma among_has : (k : type where Pia.Core.Order.Ord k) -> (dst : [k]) -> (n : usize) -> unit
+    requires n <= len dst
+    ensures forall (z : k). among dst n z ==> (exists (i in 0 .. n). Pia.Mem.Map.equiv dst.[i] z)
+  (** dst[0 .. n] holds, up to equivalence, every key the tree has from lo up to, not including, the key at slot s (every one from lo when s = len keys). Opaque. *)
+  let spec got : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (lo : k) -> (dst : [k]) -> (n : usize) -> (s : usize) -> bool
+  (** Before any key is written: no key the tree has lies from lo up to the slot s of the least key not less than lo. *)
+  let lemma got_start : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (lo : k) -> (dst : [k]) -> (s : usize) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt && s <= len keys
+    requires s < len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z lo = false ==> less z keys.[s] = false)
+    requires s = len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less z lo)
+    ensures got keys cnt llive lo dst 0 s
+  (** Writing the key at slot s to b[n], where b agrees with a below n, and moving to the slot s2 of the next key: got goes on. *)
+  let lemma got_step : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (lo : k) -> (a : [k]) -> (b : [k]) -> (n : usize) -> (s : usize) -> (s2 : usize) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt && n < len a && len b = len a && s < len keys && s2 <= len keys
+    requires got keys cnt llive lo a n s
+    requires b.[n] = keys.[s] && (forall (i in 0 .. n). b.[i] = a.[i])
+    requires s2 < len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less keys.[s] z ==> less z keys.[s2] = false)
+    requires s2 = len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less keys.[s] z = false)
+    ensures got keys cnt llive lo b (n + 1) s2
+  (** At the end, slot s is past hi or there is none: dst[0 .. n] holds every key the tree has in [lo, hi). *)
+  let lemma got_done : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (lo : k) -> (hi : k) -> (dst : [k]) -> (n : usize) -> (s : usize) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt && n <= len dst && s <= len keys
+    requires got keys cnt llive lo dst n s
+    requires s = len keys || less keys.[s] hi = false
+    ensures forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z lo = false && less z hi ==> (exists (i in 0 .. n). Pia.Mem.Map.equiv dst.[i] z)
+  (** b agrees with a below n, and the tree has b[n] and each of a[0 .. n]: it has each of b[0 .. n + 1]. *)
+  let lemma has_keep : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (a : [k]) -> (b : [k]) -> (n : usize) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt && n < len a && len b = len a
+    requires forall (i in 0 .. n). b.[i] = a.[i]
+    requires forall (i in 0 .. n). Pia.Mem.Btree.has keys cnt llive a.[i]
+    requires Pia.Mem.Btree.has keys cnt llive b.[n]
+    ensures forall (i in 0 .. n + 1). Pia.Mem.Btree.has keys cnt llive b.[i]
+  (** b agrees with a below n, a[0 .. n] increases, and b[n] is above a[n - 1]: b[0 .. n + 1] increases. *)
+  let lemma up_keep : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (b : [k]) -> (n : usize) -> unit
+    requires n < len a && len b = len a
+    requires forall (i in 0 .. n). b.[i] = a.[i]
+    requires forall (i in 0 .. n). i + 1 >= n || Pia.Mem.Map.nb a i
+    requires n > 0 ==> less a.[n - 1] b.[n]
+    ensures forall (i in 0 .. n + 1). i + 1 >= n + 1 || Pia.Mem.Map.nb b i
+  (** Write the key at slot s to dst[n], where pool_next of it gave slot s2: got goes on to n + 1 and s2. *)
+  let emit : (k : type where Pia.Core.Order.Ord k) -> (keys : [k]) -> (cnt : [usize]) -> (llive : [bool]) -> (lo : k) -> (hi : k) -> (dst : borrowed inout mutable [k]) -> (n : usize) -> (s : usize) -> (s2 : usize) -> unit
+    requires len keys = 8 * len cnt && len llive = len cnt && n < len dst && s < len keys && s2 <= len keys
+    requires got keys cnt llive lo dst n s
+    requires s2 < len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less keys.[s] z ==> less z keys.[s2] = false)
+    requires s2 = len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less keys.[s] z = false)
+    requires n > 0 ==> less dst.[n - 1] keys.[s]
+    requires forall (i in 0 .. n). i + 1 >= n || Pia.Mem.Map.nb dst i
+    requires forall (i in 0 .. n). less dst.[i] lo = false && less dst.[i] hi
+    requires forall (i in 0 .. n). Pia.Mem.Btree.has keys cnt llive dst.[i]
+    requires Pia.Mem.Btree.has keys cnt llive keys.[s] && less keys.[s] lo = false && less keys.[s] hi
+    ensures len dst = old (len dst) && dst.[n] = keys.[s]
+    ensures forall (i in 0 .. n + 1). i + 1 >= n + 1 || Pia.Mem.Map.nb dst i
+    ensures forall (i in 0 .. n + 1). less dst.[i] lo = false && less dst.[i] hi
+    ensures forall (i in 0 .. n + 1). Pia.Mem.Btree.has keys cnt llive dst.[i]
+    ensures got keys cnt llive lo dst (n + 1) s2
+  (** C++: std::copy of [lower_bound lo, lower_bound hi). Writes the keys of the tree st names in [lo, hi), in increasing order, to dst[0 .. result], stopping when dst is full; when result < len dst, every key the tree has in [lo, hi) is among them. *)
+  let pool_range : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (vals : [v]) -> (st : [usize]) -> (lo : k) -> (hi : k) -> (dst : borrowed inout mutable [k]) -> usize
+    requires len st = 4
+    requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
+    ensures len keys = 8 * len cnt && len llive = len cnt
+    ensures result <= len dst && len dst = old (len dst)
+    ensures Pia.Mem.Map.sorted dst result
+    ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi
+    ensures forall (i in 0 .. result). Pia.Mem.Btree.has keys cnt llive dst.[i]
+    ensures result < len dst ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
+end
+
+(* C++: std::map::lower_bound. The slot of the least key of the tree st names not less than x, or len keys when there is none. *)
+let pool_ceil (k : type where Pia.Core.Order.Ord k) (v : type) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (vals : [v]) (st : [usize]) (x : k) : usize
+  requires len st = 4
+  requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
+  ensures result <= len keys
+  ensures result < len keys ==> llive.[result / 8] && result % 8 < cnt.[result / 8] && less keys.[result] x = false
+  ensures result < len keys ==> (forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] && less keys.[t] x = false ==> less keys.[t] keys.[result] = false)
+  ensures result = len keys ==> (forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] ==> less keys.[t] x)
+= Pia.Mem.BtreeInsert.pool_ok_at seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st;
+  let q = Pia.Mem.BtreeWalk.pool_prev seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st x in
+  if q < len keys then Pia.Mem.BtreeWalk.pool_next seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st keys.[q]
+  else Pia.Mem.BtreeWalk.pool_first seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st
+
+(* A live slot's key is one the tree has, in the model. *)
+let lemma slot_has (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (s : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt && s < len keys
+  requires llive.[s / 8] && s % 8 < cnt.[s / 8]
+  ensures Pia.Mem.Btree.has keys cnt llive keys.[s]
+  with Pia.Mem.Btree.has
+= ()
+
+(* Slot s holds the least key not less than x: in the model, the tree has it, and every key the tree has not less than x is not less than it. *)
+let lemma ceil_has (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (x : k) (s : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt && s < len keys
+  requires llive.[s / 8] && s % 8 < cnt.[s / 8] && less keys.[s] x = false
+  requires forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] && less keys.[t] x = false ==> less keys.[t] keys.[s] = false
+  ensures Pia.Mem.Btree.has keys cnt llive keys.[s]
+  ensures forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z x = false ==> less z keys.[s] = false
+  with Pia.Mem.Btree.has
+= ()
+
+(* Every live key is less than x: in the model, every key the tree has is. *)
+let lemma ceil_none_has (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (x : k) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt
+  requires forall (t in 0 .. len keys). llive.[t / 8] && t % 8 < cnt.[t / 8] ==> less keys.[t] x
+  ensures forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less z x
+  with Pia.Mem.Btree.has
+= ()
+
+(* Some key of dst[0 .. n] is equivalent to z. Opaque. *)
+let spec among (k : type where Pia.Core.Order.Ord k) (dst : [k]) (n : usize) (z : k) : bool @opaque
+  requires n <= len dst
+= exists (i in 0 .. n). Pia.Mem.Map.equiv dst.[i] z
+
+(* b agrees with a below n: whatever is among a[0 .. n] is among b[0 .. n + 1]. *)
+let lemma among_keep (k : type where Pia.Core.Order.Ord k) (a : [k]) (b : [k]) (n : usize) : unit
+  requires n < len a && len b = len a
+  requires forall (i in 0 .. n). b.[i] = a.[i]
+  ensures forall (z : k). among a n z ==> among b (n + 1) z
+  with among
+= ()
+
+(* Whatever is equivalent to b[n] is among b[0 .. n + 1]. *)
+let lemma among_at (k : type where Pia.Core.Order.Ord k) (b : [k]) (n : usize) : unit
+  requires n < len b
+  ensures forall (z : k). Pia.Mem.Map.equiv b.[n] z ==> among b (n + 1) z
+  with among
+= ()
+
+(* What among says. *)
+let lemma among_has (k : type where Pia.Core.Order.Ord k) (dst : [k]) (n : usize) : unit
+  requires n <= len dst
+  ensures forall (z : k). among dst n z ==> (exists (i in 0 .. n). Pia.Mem.Map.equiv dst.[i] z)
+  with among
+= ()
+
+(* dst[0 .. n] holds, up to equivalence, every key the tree has from lo up to, not including, the key at slot s (every one from lo when s = len keys). Opaque. *)
+let spec got (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (lo : k) (dst : [k]) (n : usize) (s : usize) : bool @opaque
+  requires len keys = 8 * len cnt && len llive = len cnt && n <= len dst && s <= len keys
+= forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z lo = false && (if s < len keys then less z keys.[s] else true) ==> among dst n z
+
+(* Before any key is written: no key the tree has lies from lo up to the slot s of the least key not less than lo. *)
+let lemma got_start (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (lo : k) (dst : [k]) (s : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt && s <= len keys
+  requires s < len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z lo = false ==> less z keys.[s] = false)
+  requires s = len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less z lo)
+  ensures got keys cnt llive lo dst 0 s
+  with got
+= ()
+
+(* Writing the key at slot s to b[n], where b agrees with a below n, and moving to the slot s2 of the next key: got goes on. *)
+let lemma got_step (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (lo : k) (a : [k]) (b : [k]) (n : usize) (s : usize) (s2 : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt && n < len a && len b = len a && s < len keys && s2 <= len keys
+  requires got keys cnt llive lo a n s
+  requires b.[n] = keys.[s] && (forall (i in 0 .. n). b.[i] = a.[i])
+  requires s2 < len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less keys.[s] z ==> less z keys.[s2] = false)
+  requires s2 = len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less keys.[s] z = false)
+  ensures got keys cnt llive lo b (n + 1) s2
+  with got
+= among_keep a b n;
+  among_at b n
+
+(* At the end, slot s is past hi or there is none: dst[0 .. n] holds every key the tree has in [lo, hi). *)
+let lemma got_done (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (lo : k) (hi : k) (dst : [k]) (n : usize) (s : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt && n <= len dst && s <= len keys
+  requires got keys cnt llive lo dst n s
+  requires s = len keys || less keys.[s] hi = false
+  ensures forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z lo = false && less z hi ==> (exists (i in 0 .. n). Pia.Mem.Map.equiv dst.[i] z)
+  with got
+= among_has dst n
+
+(* b agrees with a below n, and the tree has b[n] and each of a[0 .. n]: it has each of b[0 .. n + 1]. *)
+let lemma has_keep (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (a : [k]) (b : [k]) (n : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt && n < len a && len b = len a
+  requires forall (i in 0 .. n). b.[i] = a.[i]
+  requires forall (i in 0 .. n). Pia.Mem.Btree.has keys cnt llive a.[i]
+  requires Pia.Mem.Btree.has keys cnt llive b.[n]
+  ensures forall (i in 0 .. n + 1). Pia.Mem.Btree.has keys cnt llive b.[i]
+= ()
+
+(* b agrees with a below n, a[0 .. n] increases, and b[n] is above a[n - 1]: b[0 .. n + 1] increases. *)
+let lemma up_keep (k : type where Pia.Core.Order.Ord k) (a : [k]) (b : [k]) (n : usize) : unit
+  requires n < len a && len b = len a
+  requires forall (i in 0 .. n). b.[i] = a.[i]
+  requires forall (i in 0 .. n). i + 1 >= n || Pia.Mem.Map.nb a i
+  requires n > 0 ==> less a.[n - 1] b.[n]
+  ensures forall (i in 0 .. n + 1). i + 1 >= n + 1 || Pia.Mem.Map.nb b i
+= for i in 0 .. n + 1
+    invariant forall (j in 0 .. i). j + 1 >= n + 1 || Pia.Mem.Map.nb b j
+  do
+    if i + 1 < n then
+      (assert (Pia.Mem.Map.nb a i);
+       (with Pia.Mem.Map.nb in assert (less a.[i] a.[i + 1]));
+       (with Pia.Mem.Map.nb in assert (Pia.Mem.Map.nb b i)))
+    else if i + 1 = n then (with Pia.Mem.Map.nb in assert (Pia.Mem.Map.nb b i))
+    else ()
+  done
+
+(* Write the key at slot s to dst[n], where pool_next of it gave slot s2: got goes on to n + 1 and s2. *)
+let emit (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (llive : [bool]) (lo : k) (hi : k) (dst : borrowed inout mutable [k]) (n : usize) (s : usize) (s2 : usize) : unit
+  requires len keys = 8 * len cnt && len llive = len cnt && n < len dst && s < len keys && s2 <= len keys
+  requires got keys cnt llive lo dst n s
+  requires s2 < len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less keys.[s] z ==> less z keys.[s2] = false)
+  requires s2 = len keys ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z ==> less keys.[s] z = false)
+  requires n > 0 ==> less dst.[n - 1] keys.[s]
+  requires forall (i in 0 .. n). i + 1 >= n || Pia.Mem.Map.nb dst i
+  requires forall (i in 0 .. n). less dst.[i] lo = false && less dst.[i] hi
+  requires forall (i in 0 .. n). Pia.Mem.Btree.has keys cnt llive dst.[i]
+  requires Pia.Mem.Btree.has keys cnt llive keys.[s] && less keys.[s] lo = false && less keys.[s] hi
+  ensures len dst = old (len dst) && dst.[n] = keys.[s]
+  ensures forall (i in 0 .. n + 1). i + 1 >= n + 1 || Pia.Mem.Map.nb dst i
+  ensures forall (i in 0 .. n + 1). less dst.[i] lo = false && less dst.[i] hi
+  ensures forall (i in 0 .. n + 1). Pia.Mem.Btree.has keys cnt llive dst.[i]
+  ensures got keys cnt llive lo dst (n + 1) s2
+= dst.[n] <- keys.[s];
+  got_step keys cnt llive lo (old dst) dst n s s2;
+  has_keep keys cnt llive (old dst) dst n;
+  up_keep (old dst) dst n
+
+(* C++: std::copy of [lower_bound lo, lower_bound hi). Writes the keys of the tree st names in [lo, hi), in increasing order, to dst[0 .. result], stopping when dst is full; when result < len dst, every key the tree has in [lo, hi) is among them. *)
+let pool_range (k : type where Pia.Core.Order.Ord k) (v : type) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (vals : [v]) (st : [usize]) (lo : k) (hi : k) (dst : borrowed inout mutable [k]) : usize
+  requires len st = 4
+  requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
+  ensures len keys = 8 * len cnt && len llive = len cnt
+  ensures result <= len dst && len dst = old (len dst)
+  ensures Pia.Mem.Map.sorted dst result
+  ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi
+  ensures forall (i in 0 .. result). Pia.Mem.Btree.has keys cnt llive dst.[i]
+  ensures result < len dst ==> (forall (z : k). Pia.Mem.Btree.has keys cnt llive z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
+= Pia.Mem.BtreeInsert.pool_ok_at seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st;
+  let s : mutable usize = pool_ceil seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st lo in
+  if s < len keys then ceil_has keys cnt llive lo s else ceil_none_has keys cnt llive lo;
+  got_start keys cnt llive lo dst s;
+  let n : mutable usize = 0 in
+  let go : mutable bool = true in
+  while go && n < len dst
+    invariant n <= len dst && len dst = old (len dst) && s <= len keys
+    invariant s < len keys ==> llive.[s / 8] && s % 8 < cnt.[s / 8] && less keys.[s] lo = false
+    invariant n > 0 && s < len keys ==> less dst.[n - 1] keys.[s]
+    invariant forall (i in 0 .. n). i + 1 >= n || Pia.Mem.Map.nb dst i
+    invariant forall (i in 0 .. n). less dst.[i] lo = false && less dst.[i] hi
+    invariant forall (i in 0 .. n). Pia.Mem.Btree.has keys cnt llive dst.[i]
+    invariant got keys cnt llive lo dst n s
+    invariant go || s = len keys || less keys.[s] hi = false
+    decreases len dst - n + (if go then 1 else 0)
+  do
+    if s < len keys then
+      (if less keys.[s] hi then
+         (let y = keys.[s] in
+          slot_has keys cnt llive s;
+          let s2 = Pia.Mem.BtreeWalk.pool_next seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st y in
+          if s2 < len keys then Pia.Mem.BtreeWalk.next_has keys cnt llive y s2 else Pia.Mem.BtreeWalk.next_none_has keys cnt llive y;
+          emit keys cnt llive lo hi dst n s s2;
+          n <- n + 1;
+          s <- s2)
+       else go <- false)
+    else go <- false
+  done;
+  if n < len dst then got_done keys cnt llive lo hi dst n s else ();
+  n
