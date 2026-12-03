@@ -22,6 +22,8 @@ let b (x) : y requires ... ensures ...
 
 Today the optimiser uses what a proof established (ADR 0098), but every function is compiled once, to its own contract, for all its callers. A strict `dot` stays strict inside a caller whose contract is only a tolerance, because `dot`'s other callers need its exact result. `@fp` on `dot` would vectorise it for every caller and weaken it for every caller. Inlining does not help: after inlining, LLVM sees no contracts, and reassociating across a call between licensed functions is the unsoundness #627 reports.
 
+Dean then asked (2026-12-03) that relaxation not be framed around floats, which are one example, but around DSLs, networking and the like, and named the canonical case: **non-determinism a caller tolerates by design.** A caller that wants some element of a set, a sample, any free worker or the first reply among replicas has a contract that allows many results, so the callees inside it need not be deterministic, ordered or reproducible. His SQL example is the one that pays most: a `select` feeding a `group by` need not keep table order, because the grouping is a fold that throws the order away, so the scan can run as a fork-join with no ordering guarantees inside it. Other gaps follow the same rule: a stable sort where ties may go in any order, a writer that flushes every frame where only the stream's final contents matter, a parser that builds error text for a caller that answers every error with `400`, and a strict float sum inside a caller with a tolerance.
+
 `tests/lean/Relax.lean` models the verifier's call rule, as `CallRule.lean` does, and proves when a relaxation is sound, when it can be seen, and what it costs. The theorems are listed on the design page.
 
 ## Decision
@@ -37,7 +39,8 @@ For a call from `b` to `a`, a relaxation is a contract `D` that `a`'s contract r
 
 ### 2. What may not be relaxed
 
-- **Effects outside the caller's contract.** A call that does I/O, calls an `extern`, touches an atomic or module state, or writes memory `b`'s `ensures` does not describe exactly keeps `a`'s postcondition. Its precondition may still be strengthened.
+- **Effects no contract models.** An effect is observed through what contracts say about it. Where a theory models it as state, such as a stream's contents (ADR 0050, and 0.2.0's TCP and HTTP/2 theories), a buffer's final contents or a map's model, a clone may change how the state is reached as long as the caller's contract still holds of it: one `writev` in place of two writes and a flush leaves a TCP stream in the same state. The theory decides what is observable, so it must be honest: a datagram socket's theory makes each send an observation, and its sends are not coalesced. An effect no contract models (an `extern` whose contract says nothing of what it does, an atomic outside a protocol, module state without an invariant) is observed exactly, and a call that performs one keeps `a`'s postcondition, though its precondition may still be strengthened. Timing and latency are not in any contract, so a caller that needs a frame on the wire before it returns says so in its contract, and the flush stays.
+- **Properties over many runs.** A uniform distribution, constant time or noninterference is not a property of one run, and relaxation does not keep it. A caller that needs one states its randomness or its secrets in the contract (for secrets, ADR 0104's `secret t`), and then a clone must preserve what is stated.
 - **Calls within a recursive group,** at first. The theorem allows them, but `D` for a cycle is a fixed point and nothing needs it yet.
 - **Anything resting on a trusted or unproved goal.** A relaxation is a fact in ADR 0098's sense, resting on the subsumption goal and the clone's goals by id, and follows ADR 0098's policy: proved only by default, trusted under `--optimise-from=trusted`, unproved never.
 - **Contracts anyone else can see.** `b`'s interface and ABI are unchanged, and so are `a`'s.
@@ -55,17 +58,18 @@ Two kinds of relaxation change nothing anyone can observe:
 
 These are optimisations in the ordinary sense and are on at `-O1` and above.
 
-Any other relaxation can change what `b` returns, within its contract (`relax_visible`). For floats that is the usual case: a reassociated sum has other bits. ADR 0004 makes strict IEEE the default and requires a weaker guarantee to be asked for in the source. So a visible relaxation needs an opt-in. Dean chose (2026-12-03) a new attribute on the caller: **`@relax` on `b` lets the compiler use relaxed clones of `b`'s callees at `b`'s calls**, wherever `b`'s proof still holds. It is separate from `@fp`: `@relax` changes only the callees' clones, and `b`'s own operations stay strict unless `b` also carries `@fp`. A licensed clone is compiled under `@fp(reassoc, contract)`, because `@relax` on its caller allows it, not because the caller is licensed. `dot` stays strict for its strict callers, and vectorises inside a `score` marked `@relax`. Like `@fp`, the attribute goes after the result type, and it is shown in `b`'s interface, because it says `b`'s results may differ between builds within its contract; it is not part of what callers prove against, so it does not change the interface hash's meaning for them.
+Any other relaxation can change what `b` returns, within its contract (`relax_visible`): a sample other than the first element, rows in another order, a different free block, other bits of a float sum. A clone that makes choices at run time, at random or by whichever thread finishes first, is covered too: `relax_any_choice` proves the program verified under every choice, and `Sample` relaxes a deterministic "first element" to random sampling. ADR 0004 makes the strongest guarantee the default and requires a weaker one to be asked for in the source. So a visible relaxation needs an opt-in. Dean chose (2026-12-03) a new attribute on the caller: **`@relax` on `b` lets the compiler use relaxed clones of `b`'s callees at `b`'s calls**, wherever `b`'s proof still holds. It says the caller tolerates any result its contract allows, deterministic or not, and is about no one domain. A DSL generates it where its construct's meaning allows several results: a query without `order by`, a `sample`, a `race`. For floats it is separate from `@fp`: `@relax` changes only the callees' clones, and `b`'s own operations stay strict unless `b` also carries `@fp`, so `dot` stays strict for its strict callers and vectorises inside a `score` marked `@relax`. Like `@fp`, the attribute goes after the result type, and it is shown in `b`'s interface, because it says `b`'s results may differ between builds within its contract; it is not part of what callers prove against, so it does not change the interface hash's meaning for them.
 
 ### 5. Candidates are tried in a fixed order, and the first that proves is kept
 
-For each call, in program order, the compiler tries candidate clones, cheapest first, and keeps the first whose goals prove, under a probe budget like #685's:
+For each call, in program order, the compiler tries candidate clones and keeps the first whose goals prove, under a probe budget like #685's:
 
-1. a licensed clone, allowed by the caller's `@relax`, compiled under `@fp(reassoc, contract)` and with the context clone's `requires`, whose `D` replaces each float `ensures` with the bound the verifier derives for the licensed body (ADR 0038, F6);
-2. a context clone;
-3. `a` itself.
+1. **Alternatives declared beside `a`**, in declaration order: functions marked `@relaxes(a)`, each with its own weaker contract and body, which `a`'s library or a DSL built on it offers. An unstable `sort_by` beside the stable one, an order-free `scan` beside the ordered one, a coalescing writer beside the flushing one, a sampling `pick` beside `first`. A DSL's metaprogram generates them with its constructs, because the DSL's author knows which weaker meanings its operators have. A hint from `pia-relax` is the same thing for one call, `@relaxes(b, a)` (ADR 0108). An alternative may call only proved code and the trusted items `a` already rests on, so it cannot bring in an `extern` with a convenient contract.
+2. **A context clone.**
+3. **A licensed clone, for float code**, allowed by the caller's `@relax`, compiled under `@fp(reassoc, contract)` and with the context clone's `requires`, whose `D` replaces each float `ensures` with the bound the verifier derives for the licensed body (ADR 0038, F6). It is the one alternative the compiler derives by itself, because the float theories already say what reassociation changes.
+4. **`a` itself.**
 
-With two relaxed calls there is no weakest choice (`no_weakest`): an error budget can go to either call but not to both. The compiler does not search over splits. A build is deterministic, and an author who wants another split states it with an intermediate `let` and its own contract.
+Visible alternatives are tried only where the caller has `@relax`. With two relaxed calls there is no weakest choice (`no_weakest`): the slack in `b`'s contract (an error budget, a freedom to reorder) can go to either call but not to both. The compiler does not search over splits. A build is deterministic, and an author who wants another split states it with an intermediate `let` and its own contract.
 
 ### 6. Where it runs
 
@@ -91,7 +95,8 @@ Both need proofs, so like `costly_goal` they come from piac after verification, 
 
 ## Consequences
 
-- Strict library code gets fast inside callers that do not need it strict, without weakening it for anyone else. This is the per-caller form of ADR 0012's licence, which it lacked.
+- Strict library code gets fast inside callers that do not need it strict, without weakening it for anyone else: an ordered scan runs as an unordered fork-join under a `group by`, a deterministic choice becomes a sample, a flushing writer coalesces. For floats this is the per-caller form of ADR 0012's licence, which it lacked.
+- Theories become the source of optimisations: what a relaxation may change is what the theories behind the caller's contract cannot tell apart, so a new theory (bags, streams, a map's model) makes new relaxations possible with no change to the optimiser.
 - #627 is settled: reassociation across a call between licensed functions is a relaxation of the callee at that call. Where the caller's subsumption goal proves with the callee's order-free bound, no fence is needed; elsewhere the fence stays.
 - Proving costs more. Each candidate costs the goals after the call in `b` and the clone's goals. The budget caps it, the cache keeps it, and ADR 0099's counters measure it on every PR.
 - Code grows by one clone for each relaxed call. A clone that is identical to an earlier one for the same `D` is shared.
@@ -101,11 +106,12 @@ Both need proofs, so like `costly_goal` they come from piac after verification, 
 ## Steps
 
 1. **Context clones** within a module, on acyclic call edges, with facts and probes inside the clone. Tests: an arm of `a` that `b`'s context rules out is gone in `b`'s clone and kept in `a`; `a`'s other callers are unchanged.
-2. **`@relax` and licensed clones**: the attribute in the parser and the interface, the keyword in the `pia-language` skill and the docs, with the subsumption goal and the derived bound, and the #627 fence dropped where the goal proves. Tests: a strict `dot` called from a `@relax` `score` vectorises in `score`'s clone and stays in order in `dot`; a caller whose tolerance is too tight keeps `dot`; a codegen benchmark run.
+2. **`@relax`, declared alternatives and licensed clones**: the attribute in the parser and the interface, `@relaxes(a)` on alternatives, the keywords in the `pia-language` skill and the docs, and the derived bound for float clones, with the #627 fence dropped where the goal proves. Tests across domains: `pick` over a set uses a sampling alternative only under `@relax`; an unstable `sort_by` is used where ties are free and not where the caller needs stability; a strict `dot` vectorises inside a `@relax` `score` and stays in order in `dot`; a caller whose tolerance is too tight keeps `dot`; a codegen benchmark run.
 3. **Functional callers**, `ensures result = e`, with pruned clones.
 3a. **The idiom and the lints** (section 8): `relax_candidate` with step 2, `exact_contract` with step 3, each in `docs/idioms.md`, the `pia-idioms` skill and `src/syntax/Lint.cpp`'s list of names.
 4. **Across modules**, through transparent exports and `--whole-program`, and demand propagated from the roots of the call graph down.
-5. **Library alternatives** of a weaker contract, chosen by entailment (ADR 0034). Its own ADR first.
+5. **Order-free operators for the SQL DSL** (0.3.x): `scan`, `join` and hash aggregation declare order-free alternatives that run as fork-join `spread`s, used under a `group by` whose aggregates are proved order-independent (a commutative monoid lemma per aggregate), and the query DSL generates `@relax` where SQL leaves the order unspecified. Tests: a select feeding a `count` group runs unordered and gives the same map; a float `sum` group stays ordered unless the query states a tolerance; a query with `order by` keeps the ordered scan.
+6. **Effects through theories**, once 0.2.0's stream theories land: a coalescing writer used inside a caller whose contract states the stream's contents, and refused for a datagram socket and for a caller that states the stream is flushed.
 
 Each step updates `docs/codegen.md`, `docs/relaxation.md` and the `piac-build` skill.
 

@@ -49,6 +49,12 @@ trace a call leaves as well as its result. This file proves:
    sound oracle accepts keeps every contract, whatever was suggested, and
    leaves a verified program to run again. `unsound_oracle_breaks`: an
    oracle that accepts without checking does not.
+10. `relax_any_choice`: a clone that makes choices (samples, races, follows
+   a seed) is a family of bodies; if each proves `D`, the program is
+   verified under every choice. `Sample`: a deterministic "first element"
+   relaxed to random sampling where the caller needs any element
+   (`sample_verified`), giving different results on different choices
+   (`sample_differs`).
 -/
 
 namespace Pia.Relax
@@ -780,9 +786,99 @@ theorem unsound_oracle_breaks :
     exact Exec.call Exec.ret Exec.ret
   · show ¬ ((0 : Int) ≤ -1); decide
 
-end Pia.Relax
 
 -- The proofs use only Lean's own axioms; CI fails on `sorryAx`.
+/-! ## 10. A clone may make choices: non-determinism the caller tolerates -/
+
+/-- **Any choice will do.** A clone that samples, races threads, or follows
+a hash seed is a family of bodies, one for each choice `ω` (a random tape,
+a schedule, a seed). If every member proves `D`, the relaxed program is
+verified whichever choice is made, so a caller whose contract allows
+several results is correct under every one of them. -/
+theorem relax_any_choice {V Ω : Type} (C : Contracts V) (rank : Fn → Nat)
+    (μ : Fn → V → Int) (P : Program V) (hv : VerifiedT C (Descends rank μ) P)
+    (a b c : Fn) (D : Spec V) (impl : Ω → V → Body V)
+    (hca : c ≠ a) (hcb : c ≠ b) (hfresh : ∀ f x, NoCall c (P.body f x))
+    (hsub : ∀ x, (C b).pre x →
+      wpT (upd C a D) (Descends rank μ) (b, x) (P.body b x) ((C b).post x))
+    (himpl : ∀ ω x, D.pre x →
+      wpT (relaxedC C c D) (relaxedR rank μ a c) (c, x) (impl ω x) (D.post x)) :
+    ∀ ω, VerifiedT (relaxedC C c D) (relaxedR rank μ a c) (relaxed P a b c (impl ω)) :=
+  fun ω => relax_verified C rank μ P hv a b c D (impl ω) hca hcb hfresh hsub (himpl ω)
+
+namespace Sample
+
+/-- `a x = 0` with `ensures result = 0`: a deterministic choice, the first
+element of the set {0, 1, 2}. `b x = a x` with `ensures 0 <= result < 3`:
+b needs some element, any one. The clone samples: `c x = ω mod 3` for a
+random `ω`. Functions: a = 0, b = 1, c = 3. -/
+def prog : Program Int where
+  body
+    | 0, _ => .ret 0
+    | 1, x => .call 0 x .ret
+    | _, _ => .ret 0
+
+def inSet : Int → Int → Prop := fun _ r => 0 ≤ r ∧ r < 3
+
+def contracts : Contracts Int
+  | 0 => ⟨fun _ => True, fun _ r => r = 0⟩
+  | _ => ⟨fun _ => True, inSet⟩
+
+def sample (ω : Int) : Int → Body Int := fun _ => .ret (ω % 3)
+
+def rank : Fn → Nat
+  | 1 => 1
+  | _ => 0
+
+def μ : Fn → Int → Int := fun _ _ => 0
+
+theorem verified : VerifiedT contracts (Descends rank μ) prog := by
+  intro f x hpre
+  match f, hpre with
+  | 0, _ => exact rfl
+  | 1, _ =>
+    refine ⟨trivial, Or.inl (show (0 : Nat) < 1 by decide), fun r hr => ?_⟩
+    have hr' : r = 0 := hr
+    show 0 ≤ r ∧ r < 3
+    omega
+  | n + 2, _ => show (0 : Int) ≤ 0 ∧ (0 : Int) < 3; decide
+
+/-- **Sampling is a relaxation.** For every random choice, b calling the
+sampling clone is verified. -/
+theorem sample_verified :
+    ∀ ω, VerifiedT (relaxedC contracts 3 (contracts 3)) (relaxedR rank μ 0 3)
+      (relaxed prog 0 1 3 (sample ω)) := by
+  refine relax_any_choice contracts rank μ prog verified 0 1 3 (contracts 3) sample
+    (by decide) (by decide) ?_ ?_ ?_
+  · intro f x
+    match f with
+    | 0 => trivial
+    | 1 => exact ⟨by decide, fun _ => trivial⟩
+    | n + 2 => trivial
+  · intro x _
+    exact ⟨trivial, Or.inl (show (0 : Nat) < 1 by decide), fun r hr => hr⟩
+  · intro ω x _
+    show 0 ≤ ω % 3 ∧ ω % 3 < 3
+    omega
+
+/-- **And it is non-deterministic.** Two choices give b two different
+results, both within b's contract, where the original always gives 0. -/
+theorem sample_differs :
+    Exec (relaxed prog 0 1 3 (sample 1)) ((relaxed prog 0 1 3 (sample 1)).body 1 7) 1 ∧
+      Exec (relaxed prog 0 1 3 (sample 2)) ((relaxed prog 0 1 3 (sample 2)).body 1 7) 2 ∧
+      inSet 7 1 ∧ inSet 7 2 := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · show Exec (relaxed prog 0 1 3 (sample 1)) (Body.call 3 7 (fun r => (Body.ret r).retarget 0 3)) 1
+    exact Exec.call Exec.ret Exec.ret
+  · show Exec (relaxed prog 0 1 3 (sample 2)) (Body.call 3 7 (fun r => (Body.ret r).retarget 0 3)) 2
+    exact Exec.call Exec.ret Exec.ret
+  · show (0 : Int) ≤ 1 ∧ (1 : Int) < 3; decide
+  · show (0 : Int) ≤ 2 ∧ (2 : Int) < 3; decide
+
+end Sample
+
+end Pia.Relax
+
 #print axioms Pia.Relax.relax_verified
 #print axioms Pia.Relax.relax_sound
 #print axioms Pia.Relax.identity_relaxes
@@ -800,3 +896,6 @@ end Pia.Relax
 #print axioms Pia.Relax.oracle_sound
 #print axioms Pia.Relax.oracle_verified
 #print axioms Pia.Relax.unsound_oracle_breaks
+#print axioms Pia.Relax.relax_any_choice
+#print axioms Pia.Relax.Sample.sample_verified
+#print axioms Pia.Relax.Sample.sample_differs

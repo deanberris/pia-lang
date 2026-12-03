@@ -38,7 +38,7 @@ Because soundness never rests on the suggester, `pia-relax` is the safest place 
 - the candidates piac tried, and for each one whether it proved, and if not, the failed goal;
 - the callee's body as Pia text, and the cost of its goals and of the caller's goals after the call.
 
-Calls ADR 0107 rules out (I/O, externs, atomics, module state, unproved premises) are never listed, so a suggester is never asked to relax them.
+Calls ADR 0107 rules out (effects no contract models, properties over many runs, unproved premises) are never listed, so a suggester is never asked to relax them.
 
 ### 3. What the tool gives piac: hints are Pia source
 
@@ -53,9 +53,11 @@ let dot'score (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
 = ...
 ```
 
+The example is a float hint because it is short; a hint is any alternative in ADR 0107's sense (section 5), such as an order-free scan under a `group by` or a sampling `pick`. A hint names its caller, `@relaxes(score, dot)`; the same marker without a caller, `@relaxes(dot)`, is an alternative a library or a DSL declares for every caller, so hints and library alternatives are one mechanism.
+
 Hints are Pia source, not a new format, so they are read, reviewed and diffed like code, and a person can write one by hand. piac reads them with `--relax-hints=<dir>` (and `pia_library(relax_hints = ...)` in Bazel), and tries them before its own candidates, under the same budget and the same cache. Each hint is an ordinary clone in ADR 0107's sense: the caller must prove with `D` at that call (the subsumption goal), and the clone must prove `D` with the callee's rank and measure.
 
-A hint may call only functions whose contracts are proved: no `extern`, no `assume`, no `@trusted` code, and no `trusting` import, whatever the build's `--optimise-from` says. Otherwise a model could bring in an `extern` with a convenient contract, and the oracle would check the hint against a premise nobody proved. A hint that breaks this rule is an error, not a dropped hint, because it can only come from a suggester that is wrong about the rules.
+A hint may call only functions whose contracts are proved, and the trusted items the callee itself already rests on (so a coalescing writer may call the same socket binding the flushing one does): no other `extern`, no `assume`, no new `@trusted` code, and no `trusting` import, whatever the build's `--optimise-from` says. Otherwise a model could bring in an `extern` with a convenient contract, and the oracle would check the hint against a premise nobody proved. A hint that breaks this rule is an error, not a dropped hint, because it can only come from a suggester that is wrong about the rules.
 
 ### 4. Inside the tool
 
