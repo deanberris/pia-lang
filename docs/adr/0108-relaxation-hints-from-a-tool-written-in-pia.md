@@ -61,20 +61,37 @@ A hint may call only functions whose contracts are proved: no `extern`, no `assu
 
 1. Read the sites file (`Pia.Text.Json`).
 2. For each site, write a request for the backend: the site, the rules of section 3, and the failed goals of earlier attempts.
-3. Run the backend: an external command that reads the request on its standard input and writes candidate Pia functions on its standard output. The backend is a short adapter script per model or service, kept in `tools/pia-relax/backends/`, so `pia-relax` itself needs no HTTP, TLS or vendor API. A backend that is a search, not a model, fits the same protocol.
+3. Ask the backend (section 5) for candidates: Pia functions, as source.
 4. Write each candidate to a scratch hint file and run piac on it, `--verify-only` the caller and the clone, with the proof cache.
 5. Keep a candidate that proves, then measure it: build with and without it and compare ADR 0099's counters for the caller (instructions retired on its benchmark, or the codegen bench's counters where it has one). Keep it only if a counter improves. A hint that proves but does not help is dropped.
 6. Feed failed goals and counters back to the backend for the next round, up to a round limit per site.
 
 Running a command and talking to it through pipes needs `posix_spawn`, `pipe`, `waitpid` and `close` in `Pia.Sys.Posix`, with contracts (ADR 0057's overlay). They are the first step, and are useful beyond this tool.
 
-### 5. Where hints live and when they run
+### 5. Backends: a command, a remote model, or a local one (Dean, 2026-12-03)
+
+Dean asked (2026-12-03) for the tool to drive a local model or a remote call, or any other tool that can generate hints. A backend is a value of a `Suggest` concept in `pia-relax`: given a request (the site, the rules of section 3, and the failed goals and counters of earlier rounds) it returns candidate Pia functions as source. A flag, or a configuration file written as Pia values, names the backend, and each kind is a different implementation of the concept:
+
+| Backend | How it runs | Needs | When |
+| --- | --- | --- | --- |
+| `command` | any program that reads a request on standard input and writes candidates on standard output: a model's CLI, a search, a script | process control in `Pia.Sys.Posix` (step 1) | first |
+| `http` | a remote model service, called directly over HTTP with the request as JSON | the HTTP/2 client and TLS through BoringSSL that 0.2.0 brings (roadmap), and `Pia.Text.Json` | with 0.2.0 |
+| `local` | a model run in the same process by `Pia.Llm`, the Llama-architecture inference that ships the 0.1.0 demo, from weights in safetensors | a model that writes code well enough at a size that runs locally, and whatever it needs that `Pia.Llm` lacks (its tokenizer, grouped-query attention or another architecture), each a library change of its own | when such a model fits |
+| `agent` | no backend: an agent drives the steps itself through `pia relax` or `:relax` in `pia mcp` (section 7) | nothing more | first |
+
+A remote backend's keys come from the environment, never from a hint, a site or the configuration in the repository. A backend that is a search, not a model, fits every row, so the tool is not tied to LLMs.
+
+The backends sit entirely on the untrusted side. A local model running inside `pia-relax`, a remote service, an extern TLS library: none of it can make a wrong hint pass, because only piac's proof of each hint decides (`oracle_sound`). So `pia-relax` may use trusted externs and unproved code where it needs them, and the trust report of a program built with hints lists nothing from the tool.
+
+The `local` row is the one that makes the loop Pia all the way down: a model run by Pia, proposing Pia, proved by piac.
+
+### 6. Where hints live and when they run
 
 - Hints are checked in next to their module, as `<module>.relax.pia`, so a build is deterministic and a release is reproducible from the repository alone. The model's nondeterminism ends at the hint file.
 - `pia-relax` runs in a nightly job that opens a PR with new and dropped hints, each with its counter change, like the ratchet PR (ADR 0099). A person reviews and merges it. It can also be run by hand on one module.
 - An ordinary build never pays for suggestion. It pays for checking each hint once, and nothing after that while the caller, the callee and the hint are unchanged.
 
-### 6. The same steps as a command and through `pia mcp` (Dean, 2026-12-03)
+### 7. The same steps as a command and through `pia mcp` (Dean, 2026-12-03)
 
 Dean asked (2026-12-03) for this to be a command that is also available through the MCP server, so that an LLM can drive it and generate the candidates itself. The loop in section 4 then runs with the agent as the backend: instead of `pia-relax` calling a model, the model calls `pia-relax`, one step at a time.
 
@@ -87,7 +104,7 @@ Dean asked (2026-12-03) for this to be a command that is also available through 
 | `measure <site> <file>` | builds with and without the hint and compares ADR 0099's counters | the counters' change |
 | `keep <site> <file>` | adds a proved hint to `<module>.relax.pia` | the hint file's diff |
 | `drop <site>` | removes a site's hint | the hint file's diff |
-| `run <module>` | the loop of section 4, with a backend adapter | the hints kept and dropped |
+| `run <module>` | the loop of section 4, with a backend of section 5 | the hints kept and dropped |
 
 The `pia` tool exposes them two ways, both running the same `pia-relax`:
 
@@ -96,7 +113,7 @@ The `pia` tool exposes them two ways, both running the same `pia-relax`:
 
 `keep` refuses a hint that `check` has not proved in this session against the current sources, so an agent cannot write a hint without the oracle's yes; piac checks it again at every build in any case. The `pia-mcp` skill gets a section on relaxing a call, with the loop an agent should follow: `sites`, then for each site candidates through `check`, then `measure`, then `keep`.
 
-### 7. Cost
+### 8. Cost
 
 | Part | When | Cost |
 | --- | --- | --- |
@@ -113,15 +130,18 @@ The `pia` tool exposes them two ways, both running the same `pia-relax`:
 - The compiler stays free of network access, model APIs and nondeterminism. A build with hints is as reproducible as one without.
 - `pia-relax` is a real Pia program that does I/O, JSON, processes and orchestration, which the language has not had yet, and its bugs cannot cost soundness.
 - Hints can go stale. A change to the caller, the callee or a contract can make a hint fail, which only costs its speed-up, and the nightly job proposes a new one.
+- The suggester can be swapped without touching the compiler or the proofs: a command today, a remote model with 0.2.0, a model run by Pia itself later.
 - `Pia.Sys.Posix` grows process control, with contracts, which other tools will use.
 
 ## Steps
 
 1. **Process control in `Pia.Sys.Posix`**: `posix_spawn`, `pipe`, `waitpid`, `close`, with contracts and tests on both targets.
 2. **`piac --emit=relax-sites`** and **`--relax-hints`**, with `@relaxes` and the hint rules of section 3. Needs ADR 0107 steps 1 and 2. Tests: a hand-written hint is used; a stale hint is dropped with a warning; a hint calling an `extern` is an error.
-3. **`pia-relax`** in Pia, with the subcommands of section 6, one backend adapter for `run`, and a search backend for tests that needs no model.
-4. **`pia relax` and `:relax` in `pia mcp`** (section 6), with the `pia-mcp` skill's section and `tests/repl/mcp_test.py` cases: a candidate that proves is kept, one that fails returns its goals as an error, and `keep` refuses an unchecked hint.
+3. **`pia-relax`** in Pia, with the subcommands of section 7, the `Suggest` concept, the `command` backend, and a search backend for tests that needs no model.
+4. **`pia relax` and `:relax` in `pia mcp`** (section 7), with the `pia-mcp` skill's section and `tests/repl/mcp_test.py` cases: a candidate that proves is kept, one that fails returns its goals as an error, and `keep` refuses an unchecked hint.
 5. **The nightly job** that runs it and opens a PR with the hints and their counter changes.
+6. **The `http` backend**, with 0.2.0's HTTP/2 client and TLS.
+7. **The `local` backend** on `Pia.Llm`, once a code model that runs locally is chosen, with the library changes it needs.
 
 Each step updates `docs/relaxation.md`, the `piac-build` skill (the flags), `docs/repl.md` and the `pia-mcp` skill (step 4), and, for step 3, `docs/library.md` if it adds library modules.
 
