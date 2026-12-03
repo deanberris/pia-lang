@@ -32,16 +32,16 @@ let pick (o : option step) (y : u8) : u8 requires y < 50 =
   | None -> y
 
 (* Expected report, in order.
-// CHECK: fn_reference_variants.pia:10:68: proved: '+' does not overflow u8 [smt]
-// CHECK: fn_reference_variants.pia:10:41: proved: the postcondition holds [smt]
-// CHECK: fn_reference_variants.pia:11:69: proved: '*' does not overflow u8 [smt]
-// CHECK: fn_reference_variants.pia:11:42: proved: the postcondition holds [smt]
-// CHECK: fn_reference_variants.pia:22:14: proved: the precondition of 'step.f@fn_reference_variants.pia:13:23' holds [smt]
-// CHECK: fn_reference_variants.pia:19:51: proved: the postcondition holds [smt]
-// CHECK: fn_reference_variants.pia:31:15: proved: the precondition of 'step.f@fn_reference_variants.pia:13:23' holds [smt]
-// CHECK: fn_reference_variants.pia:24:52: proved: the precondition of 'succ' holds [smt]
-// CHECK: fn_reference_variants.pia:24:52: proved: the postcondition holds [smt]
-// CHECK: fn_reference_variants.pia:27:33: proved: the precondition of 'twice' holds [smt]
+// CHECK: fn_reference_variants.pia:10:68: proved: '+' does not overflow u8 [presburger]
+// CHECK: fn_reference_variants.pia:10:41: proved: the postcondition holds [presburger]
+// CHECK: fn_reference_variants.pia:11:69: proved: '*' does not overflow u8 [presburger]
+// CHECK: fn_reference_variants.pia:11:42: proved: the postcondition holds [presburger]
+// CHECK: fn_reference_variants.pia:22:14: proved: the precondition of 'step.f@fn_reference_variants.pia:13:23' holds [presburger]
+// CHECK: fn_reference_variants.pia:19:51: proved: the postcondition holds [presburger]
+// CHECK: fn_reference_variants.pia:31:15: proved: the precondition of 'step.f@fn_reference_variants.pia:13:23' holds [presburger]
+// CHECK: fn_reference_variants.pia:24:52: proved: the precondition of 'succ' holds [presburger]
+// CHECK: fn_reference_variants.pia:24:52: proved: the postcondition holds [presburger]
+// CHECK: fn_reference_variants.pia:27:33: proved: the precondition of 'twice' holds [presburger]
 // CHECK: fn_reference_variants.pia:27:33: failed: the postcondition holds
 // CHECK-NEXT: counterexample: x = {{-?[0-9]+}}
 // CHECK: 10 proved, 1 failed, 0 skipped

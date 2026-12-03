@@ -53,12 +53,12 @@ let lemma l (x : u8) : unit
 // CHECK: mutual_recursion.pia:11:3: proved: the postcondition holds [smt]
 // CHECK: mutual_recursion.pia:16:3: skipped: the recursion terminates ['b' and 'a' call each other, and 'b' has no 'decreases' measure]
 // CHECK: mutual_recursion.pia:15:3: proved: the postcondition holds [smt]
-// CHECK: mutual_recursion.pia:21:37: proved: '-' does not overflow usize [smt]
+// CHECK: mutual_recursion.pia:21:37: proved: '-' does not overflow usize [presburger]
 // CHECK: mutual_recursion.pia:21:{{[0-9]+}}: proved: the measure of 'is_odd' at the call is below the measure of 'is_even'
-// CHECK: mutual_recursion.pia:25:39: proved: '-' does not overflow usize [smt]
+// CHECK: mutual_recursion.pia:25:39: proved: '-' does not overflow usize [presburger]
 // CHECK: mutual_recursion.pia:25:{{[0-9]+}}: proved: the measure of 'is_even' at the call is below the measure of 'is_odd'
 // CHECK: mutual_recursion.pia:30:{{[0-9]+}}: failed: the measure of 'pong' at the call is below the measure of 'ping'
-// CHECK: mutual_recursion.pia:34:32: proved: '-' does not overflow usize [smt]
+// CHECK: mutual_recursion.pia:34:32: proved: '-' does not overflow usize [presburger]
 // CHECK: mutual_recursion.pia:34:{{[0-9]+}}: proved: the measure of 'ping' at the call is below the measure of 'pong'
 // CHECK: mutual_recursion.pia:40:3: skipped: the recursion terminates ['g' and 'h' call each other, and 'g' has no 'decreases' measure]
 // CHECK: mutual_recursion.pia:39:3: proved: the postcondition holds [smt]

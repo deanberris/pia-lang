@@ -28,6 +28,6 @@ let nonzero (src : [u8]) : usize
 
 (*
 // CHECK: spec_arg_range.pia:26:3: failed: the assertion holds
-// CHECK: spec_arg_range.pia:19:3: proved: the postcondition holds [smt]
+// CHECK: spec_arg_range.pia:19:3: proved: the postcondition holds [presburger]
 // CHECK: 1 failed
 *)

@@ -31,21 +31,21 @@ let mixed (f : op) (g : op) (y : u8) : u8 requires y < 50 =
   let a = f y in if a < 100 then g a else a
 
 (* Expected report, in order.
-// CHECK: fn_arrow_types.pia:11:68: proved: '+' does not overflow u8 [smt]
-// CHECK: fn_arrow_types.pia:11:41: proved: the postcondition holds [smt]
-// CHECK: fn_arrow_types.pia:12:69: proved: '*' does not overflow u8 [smt]
-// CHECK: fn_arrow_types.pia:12:42: proved: the postcondition holds [smt]
-// CHECK: fn_arrow_types.pia:20:15: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [smt]
-// CHECK: fn_arrow_types.pia:18:56: proved: the postcondition holds [smt]
-// CHECK: fn_arrow_types.pia:23:76: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [smt]
-// CHECK: fn_arrow_types.pia:23:55: proved: the postcondition holds [smt]
-// CHECK: fn_arrow_types.pia:31:11: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [smt]
-// CHECK: fn_arrow_types.pia:31:34: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [smt]
-// CHECK: fn_arrow_types.pia:25:40: proved: the precondition of 'succ' holds [smt]
-// CHECK: fn_arrow_types.pia:25:40: proved: the postcondition holds [smt]
-// CHECK: fn_arrow_types.pia:25:65: proved: the precondition of 'succ' holds [smt]
-// CHECK: fn_arrow_types.pia:25:65: proved: the postcondition holds [smt]
-// CHECK: fn_arrow_types.pia:28:22: proved: the precondition of 'twice' holds [smt]
+// CHECK: fn_arrow_types.pia:11:68: proved: '+' does not overflow u8 [presburger]
+// CHECK: fn_arrow_types.pia:11:41: proved: the postcondition holds [presburger]
+// CHECK: fn_arrow_types.pia:12:69: proved: '*' does not overflow u8 [presburger]
+// CHECK: fn_arrow_types.pia:12:42: proved: the postcondition holds [presburger]
+// CHECK: fn_arrow_types.pia:20:15: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [presburger]
+// CHECK: fn_arrow_types.pia:18:56: proved: the postcondition holds [presburger]
+// CHECK: fn_arrow_types.pia:23:76: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [presburger]
+// CHECK: fn_arrow_types.pia:23:55: proved: the postcondition holds [presburger]
+// CHECK: fn_arrow_types.pia:31:11: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [presburger]
+// CHECK: fn_arrow_types.pia:31:34: proved: the precondition of 'op.raw#op@fn_arrow_types.pia:14:15' holds [presburger]
+// CHECK: fn_arrow_types.pia:25:40: proved: the precondition of 'succ' holds [presburger]
+// CHECK: fn_arrow_types.pia:25:40: proved: the postcondition holds [presburger]
+// CHECK: fn_arrow_types.pia:25:65: proved: the precondition of 'succ' holds [presburger]
+// CHECK: fn_arrow_types.pia:25:65: proved: the postcondition holds [presburger]
+// CHECK: fn_arrow_types.pia:28:22: proved: the precondition of 'twice' holds [presburger]
 // CHECK: fn_arrow_types.pia:28:22: failed: the postcondition holds
 // CHECK-NEXT: counterexample: x = {{-?[0-9]+}}
 // CHECK: 15 proved, 1 failed, 0 skipped

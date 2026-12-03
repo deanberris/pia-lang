@@ -18,7 +18,7 @@ let rec tree = let (r : region) => type
 let rec node = let (r : region) => type { left : Pia.Mem.Box.box (tree r) r; key : u32; right : Pia.Mem.Box.box (tree r) r }
 
 (* The sum of the keys, capped: structural, through the boxes' slots.
-// CHECK: rec_mem.pia:[[@LINE+7]]:{{[0-9]+}}: proved: the recursion terminates: 't' is smaller in each recursive call [smt]
+// CHECK: rec_mem.pia:[[@LINE+7]]:{{[0-9]+}}: proved: the recursion terminates: 't' is smaller in each recursive call [presburger]
 *)
 let rec sum (r : region) (t : tree r) : u64 =
   match t with

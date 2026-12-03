@@ -4,8 +4,8 @@
    whether it is, and it is part of the proof cache's key.
 // RUN: piac --verify %s | FileCheck %s
 // RUN: piac --verify --dump-smt %s 2>&1 | FileCheck %s --check-prefix=SMT
-// RUN: rm -rf $TEST_TMPDIR/cache && piac --verify --proof-cache=$TEST_TMPDIR/cache %s > /dev/null
-// RUN: piac --verify --verify-stats --proof-cache=$TEST_TMPDIR/cache %s 2>&1 | FileCheck %s --check-prefix=CACHED
+// RUN: rm -rf $TEST_TMPDIR/cache && piac --verify --no-presburger --proof-cache=$TEST_TMPDIR/cache %s > /dev/null
+// RUN: piac --verify --no-presburger --verify-stats --proof-cache=$TEST_TMPDIR/cache %s 2>&1 | FileCheck %s --check-prefix=CACHED
 *)
 
 (* `nlsat` is Z3's strategy for nonlinear real arithmetic. *)
@@ -34,7 +34,7 @@ end
 (* Expected report.
 // CHECK: solver.pia:14:3: proved: the postcondition holds [smt]
 // CHECK: solver.pia:20:3: proved: the postcondition holds [smt]
-// CHECK: solver.pia:25:3: proved: the postcondition holds [smt]
+// CHECK: solver.pia:25:3: proved: the postcondition holds [presburger]
 // CHECK: solver.pia:30:55: proved: the postcondition holds [smt]
 // CHECK: solver.pia:31:65: proved: the postcondition holds [smt]
 // CHECK: 5 proved, 0 failed, 0 skipped

@@ -485,12 +485,12 @@ let rec total (t : tree) : int{0..1000000} =
 
 ```console
 $ piac --verify tree.pia
-tree.pia:12:47: proved: the index is within bounds [smt]
-tree.pia:12:41: proved: the recursion terminates: 't' is smaller in each recursive call [smt]
-tree.pia:13:48: proved: the index is within bounds [smt]
-tree.pia:13:42: proved: the recursion terminates: 't' is smaller in each recursive call [smt]
+tree.pia:12:47: proved: the index is within bounds [presburger]
+tree.pia:12:41: proved: the recursion terminates: 't' is smaller in each recursive call [presburger]
+tree.pia:13:48: proved: the index is within bounds [presburger]
+tree.pia:13:42: proved: the recursion terminates: 't' is smaller in each recursive call [presburger]
 tree.pia:14:34: proved: '+' does not overflow int{0..2000000} [intervals]
-tree.pia:15:42: proved: '-' does not overflow u32 [smt]
+tree.pia:15:42: proved: '-' does not overflow u32 [presburger]
 tree.pia:15:58: proved: '+' does not overflow u32 [smt]
 tree.pia:9:3: proved: the value fits in int{0..1000000} [smt]
 8 proved, 0 failed, 0 skipped
@@ -1221,8 +1221,8 @@ let blur (v : borrowed inout mutable [u32]) : unit
 
 ```console
 $ piac --verify blur.pia
-blur.pia:3:29: proved: the iteration owns the cell it writes in 'v' (c = i) [smt]
-blur.pia:3:43: proved: '-' does not overflow usize [smt]
+blur.pia:3:29: proved: the iteration owns the cell it writes in 'v' (c = i) [presburger]
+blur.pia:3:43: proved: '-' does not overflow usize [presburger]
 blur.pia:3:38: failed: the iteration owns the cell it reads in 'v' (c = i)
 ...
 4 proved, 1 failed, 0 skipped

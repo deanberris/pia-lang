@@ -11,9 +11,9 @@
 (* The digit count and the digits' value by induction, the digit loops,
    a character sequence by induction, and the string loop.
 // CHECK-NOT: failed
-// CHECK-DAG: Write.pia:283:17: proved: the measure of 'digits_frame' decreases [smt]
-// CHECK-DAG: Write.pia:338:5: proved: the measure decreases [smt]
-// CHECK-DAG: Write.pia:352:17: proved: the measure of 'run_digits' decreases [smt]
+// CHECK-DAG: Write.pia:283:17: proved: the measure of 'digits_frame' decreases [presburger]
+// CHECK-DAG: Write.pia:338:5: proved: the measure decreases [presburger]
+// CHECK-DAG: Write.pia:352:17: proved: the measure of 'run_digits' decreases [presburger]
 // CHECK-DAG: Write.pia:500:36: proved: the measure of 'chars_frame' decreases [smt]
 // CHECK-DAG: Write.pia:695:5: proved: the measure decreases [smt]
 // CHECK-DAG: Write.pia:717:5: proved: the measure decreases [smt]

@@ -13,8 +13,8 @@
 
 (* `>` and `>=` are `<` and `<=` with the operands swapped, and `<>` is not
    `=`, as IEEE 754 defines them.
-// CHECK: floats.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds [smt]
-// CHECK: floats.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: floats.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
+// CHECK: floats.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 *)
 let lemma swapped (a : f32) (b : f32) : unit
   ensures (a > b) = (b < a) && (a >= b) = (b <= a)
@@ -32,7 +32,7 @@ let lemma neg_neg (x : f64) (y : f64) : unit
    equal to itself exactly when it is not NaN.
 // CHECK: floats.pia:[[@LINE+5]]:{{[0-9]+}}: proved: the postcondition holds [smt]
 // CHECK: floats.pia:[[@LINE+5]]:{{[0-9]+}}: proved: the postcondition holds [smt]
-// CHECK: floats.pia:[[@LINE+5]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: floats.pia:[[@LINE+5]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 *)
 let lemma order (x : f32) (y : f32) : unit
   ensures (x < y) = (-y < -x)
@@ -41,14 +41,14 @@ let lemma order (x : f32) (y : f32) : unit
 = ()
 
 (* The same operation on the same operands has the same result.
-// CHECK: floats.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: floats.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 *)
 let lemma congruent (x : f32) (y : f32) (z : f32) : unit
   ensures (x * y + z < 1.0) = (x * y + z < 1.0)
 = ()
 
 (* A literal is its value, however it is spelled.
-// CHECK: floats.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: floats.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 *)
 let lemma literal_bits (x : f32) : unit
   ensures (x < 0.5) = (x < 5.0e-1f32)

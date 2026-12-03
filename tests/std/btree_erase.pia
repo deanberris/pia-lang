@@ -10,10 +10,11 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInsert.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRebalance.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInner.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeErase.pia
 *)
 
 (*
 // CHECK-NOT: failed
-// CHECK: 350 proved, 0 failed, 0 skipped
+// CHECK: 489 proved, 0 failed, 0 skipped
 *)

@@ -44,10 +44,10 @@ let wrong (m : inout mutable bump) : unit
 = (m.used <- 0)
 
 (* Expected report, in order.
-// CHECK: old_calls.pia:20:32: proved: the postcondition holds [smt]
-// CHECK: old_calls.pia:23:3: proved: the postcondition holds [smt]
-// CHECK: old_calls.pia:27:3: proved: the postcondition holds [smt]
-// CHECK: old_calls.pia:31:3: proved: the postcondition holds [smt]
+// CHECK: old_calls.pia:20:32: proved: the postcondition holds [presburger]
+// CHECK: old_calls.pia:23:3: proved: the postcondition holds [presburger]
+// CHECK: old_calls.pia:27:3: proved: the postcondition holds [presburger]
+// CHECK: old_calls.pia:31:3: proved: the postcondition holds [presburger]
 // CHECK: old_calls.pia:38:3: proved: the postcondition holds [smt]
 // CHECK: old_calls.pia:43:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample: len m.mem = {{-?[0-9]+}}, m.used = {{-?[0-9]+}}, m.h = any

@@ -55,7 +55,7 @@ let lemma untrusted (x : u8) : unit
 // CHECK-NEXT: vacuity.pia:30:3: failed: the proof is not vacuous [its hypotheses contradict each other, so 'the postcondition holds' was proved from a contradiction: the 'assume' at {{.*}}vacuity.pia:31:3]
 // CHECK: vacuity.pia:36:3: proved: the postcondition holds [smt]
 // CHECK-NOT: vacuity.pia:36:3: failed
-// CHECK: vacuity.pia:45:3: proved: the postcondition holds [smt]
+// CHECK: vacuity.pia:45:3: proved: the postcondition holds [presburger]
 // CHECK-NOT: failed: the proof is not vacuous
 // CHECK: 5 proved, 2 failed, 0 skipped
 *)

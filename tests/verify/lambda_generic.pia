@@ -32,9 +32,9 @@ let first_odd (xs : [i32]) : usize
 // CHECK: lambda_generic.pia:13:5: proved: the measure decreases [generic]
 // CHECK: lambda_generic.pia:8:3: proved: the postcondition holds [generic]
 // CHECK: lambda_generic.pia:9:3: proved: the postcondition holds [generic]
-// CHECK: lambda_generic.pia:18:3: proved: the postcondition holds [smt]
+// CHECK: lambda_generic.pia:18:3: proved: the postcondition holds [presburger]
 // CHECK: lambda_generic.pia:21:34: proved: the divisor is not zero [intervals]
-// CHECK: lambda_generic.pia:24:3: proved: the postcondition holds [smt]
+// CHECK: lambda_generic.pia:24:3: proved: the postcondition holds [presburger]
 // CHECK: lambda_generic.pia:7:1: proved: 'find[lambda@lambda_generic.pia:19:12]<u8>' is an instance of the generic proof of 'find#proof' [generic]
 // CHECK: lambda_generic.pia:7:1: proved: 'find[is_odd]<i32>' is an instance of the generic proof of 'find#proof' [generic]
 // CHECK: 12 proved, 0 failed, 0 skipped

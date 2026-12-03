@@ -37,6 +37,6 @@ litmus "all_atomic"
 // CHECK: races.pia:17:1: failed: the postcondition holds
 // CHECK-NEXT: counterexample: r1 = {{-?[0-9]+}}, r2 = {{-?[0-9]+}}
 // CHECK: races.pia:23:1: proved: the postcondition holds [smt]
-// CHECK: races.pia:29:1: proved: the postcondition holds [smt]
+// CHECK: races.pia:29:1: proved: the postcondition holds [presburger]
 // CHECK: 2 proved, 2 failed, 0 skipped
 *)

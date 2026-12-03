@@ -55,7 +55,7 @@ let narrow (y : u8) : u8 requires y < 100 =
   let h : mutable ((x : u8) -> u8) requires x < 100 ensures result > x = succ in
   call_op h y
 
-(* CHECK-DAG: fn_borrowed.pia:19:3: proved: the precondition of 'borrowed#op@call' holds [smt]
+(* CHECK-DAG: fn_borrowed.pia:19:3: proved: the precondition of 'borrowed#op@call' holds [presburger]
    CHECK-DAG: fn_borrowed.pia:34:52: failed: the postcondition holds
    CHECK-DAG: fn_borrowed.pia:36:12: failed: the postcondition holds
    CHECK-DAG: fn_borrowed.pia:44:30: failed: the postcondition holds
