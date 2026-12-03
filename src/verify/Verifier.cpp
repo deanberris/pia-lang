@@ -3746,6 +3746,12 @@ class Encoder {
       if (!sort || !in[1]) return false;
       arrays[v.getResult()] = declare(sort, "", false);
       lengths[v.getResult()] = in[1];
+      // A foreign `@length(n)` result: `n` elements, or none when C failed.
+      if (v->hasAttr("pia.may_fail")) {
+        Value got = declare(bvType(), "", false);
+        assertTerm(orOf(eq(got, in[1]), eq(got, bv(0))));
+        lengths[v.getResult()] = got;
+      }
       out.push_back(bv(0));  // a placeholder: buffers are not terms
       return true;
     }

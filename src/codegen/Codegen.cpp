@@ -2016,7 +2016,24 @@ struct ViewLowering : mlir::OpConversionPattern<ViewOp> {
     Value addr = adaptor.getAddress();
     if (!type || addr.getType() != rw.getI64Type())
       return mlir::failure();
-    rw.replaceOp(op, sliceAt(rw, op.getLoc(), type, addr, adaptor.getLength()));
+    Value len = adaptor.getLength();
+    // A foreign function's `@length(n)` result: a null or all-ones pointer
+    // is its failure, and the slice is empty.
+    if (op->hasAttr("pia.may_fail")) {
+      Location loc = op.getLoc();
+      Value zero =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(0));
+      Value ones =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(-1));
+      Value isNull = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, addr, zero);
+      Value isOnes = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, addr, ones);
+      Value failed = make<mlir::arith::OrIOp>(rw, loc, isNull, isOnes);
+      Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      len = make<mlir::arith::SelectOp>(rw, loc, failed, none, len);
+    }
+    rw.replaceOp(op, sliceAt(rw, op.getLoc(), type, addr, len));
     return mlir::success();
   }
 };

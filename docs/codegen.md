@@ -279,6 +279,19 @@ The POSIX declarations are not written by hand. `tools/bindings/gen.py` reads th
 
 Foreign memory comes back as an address, a `usize`, and `unsafe view addr n` makes it a slice (`pia.view`, marked `pia.unsafe`). Codegen builds the memref descriptor an LLVM lowering of a memref expects, with `addr` as its pointer, offset 0, `n` elements and stride 1, so loads, stores and slices of it lower as usual. tests/codegen/pages.pia fills and sums pages from mmap.
 
+A C function that returns memory can say so in its declaration instead, with no `unsafe`: `@length(n)` after the result type names the integer parameter that counts the elements, and the result is a slice borrowed from a parameter of a record type, the lender, which C never sees.
+
+```
+let space = let (r : region) => type { maps : usize }
+
+let mmap (r : region) (s : borrowed inout mutable space r) (addr : usize) (n : usize)
+    (prot : i32) (flags : i32) (fd : i32) (off : i64) : borrowed(r) out mutable [u8] @length(n)
+  ensures len result = n || len result = 0
+= extern "mmap"
+```
+
+The call's slice has length `n`, or 0 when C returns `NULL` or `MAP_FAILED` (all ones): codegen selects the length on the pointer, and the verifier knows only that it is one of the two, so a caller tests `len b = n` before it writes. The `ensures` is the C function's contract like any extern's, trusted and listed by `--trust-report`; the slice's bounds are not, since every index into it is proved against its length. tests/verify/foreign_slices.pia proves a caller, and tests/codegen/foreign_slices.pia runs one against C's malloc.
+
 ## Lowerings written in Pia
 
 `@lower("mlir")` after a function's return type gives it an MLIR form ([ADR 0065](adr/0065-lowerings-written-in-pia.md)). The Pia body stays: the verifier proves it against the contract as usual, callers prove from the contract, and the body is what the REPL's JIT runs and what `piac --lower=off` compiles everywhere, for differential tests. Codegen puts the MLIR in place of the body:

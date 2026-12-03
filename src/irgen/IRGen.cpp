@@ -1561,6 +1561,7 @@ class Gen {
     collective_ = nullptr;
     case_ = nullptr;
     deref_ = nullptr;
+    length_ = nullptr;
     solver_.clear();
     ghost_ = false;
     triggers_.clear();
@@ -1964,6 +1965,11 @@ class Gen {
     if (deref_ && !isExtern) {
       fail(*deref_, "@deref is only for a foreign declaration, "
                     "'= extern \"symbol\"'");
+      return;
+    }
+    if (length_ && !isExtern) {
+      fail(*length_, "@length is only for a foreign declaration, "
+                     "'= extern \"symbol\"'");
       return;
     }
     // A function with `@owns(buf, owner, b)` checks every access to `buf`
@@ -3307,6 +3313,14 @@ class Gen {
       // pointer never reaches Pia. errno is the case (ADR 0057, section 5).
       if (a->text == "deref" && a->kids.empty()) {
         deref_ = a.get();
+        continue;
+      }
+      // `@length(n)` on a foreign declaration: the C function returns a
+      // pointer to `n` elements, such as the pages `mmap` maps, and the
+      // call gives a slice of them; checked with the signature.
+      if (a->text == "length" && a->kids.size() == 1 &&
+          a->kids[0]->kind == NodeKind::Name) {
+        length_ = a.get();
         continue;
       }
       // `@allow(range_requires)` silences a lint (ADR 0037); lints run on
@@ -13927,6 +13941,8 @@ class Gen {
           return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
         }))
       return fail(*body.kids[1], "a C symbol is letters, digits and '_'");
+    if (length_)
+      return genForeignSlice(body, symbol, sig, entry);
     for (const sema::Param &p : sig.params)
       if (!foreignType(p.type)) {
         diags_.error(p.loc, "a foreign function takes integers, floats, "
@@ -14010,6 +14026,54 @@ class Gen {
           sig.result};
     }
     return TV{op.getResult(0), sig.result};
+  }
+
+  // A foreign function with `@length(n)`: C returns a pointer to `n`
+  // elements, or a null or all-ones pointer when it fails, as `malloc` and
+  // `mmap` do. The call gives a slice of the `n` elements, or an empty
+  // slice when it failed, so the caller checks `len r = n`. The verifier
+  // sees a new buffer, of length `n` or 0, overlapping no other: the
+  // foreign function's contract, trusted as every extern's is.
+  R genForeignSlice(const Node &body, const std::string &symbol,
+                    const sema::FuncSig &sig, Block *entry) {
+    auto sl = mlir::dyn_cast_or_null<SliceType>(sig.result);
+    if (!sl || !mlir::isa<IntType>(sl.getElementType()))
+      return fail(*length_, "@length gives a slice of the elements C points "
+                            "to, so the result must be a slice of integers, "
+                            "as in '[u8]'");
+    std::string name = length_->kids[0]->text;
+    std::optional<size_t> at;
+    for (size_t i = 0; i < sig.params.size(); ++i)
+      if (sig.params[i].name == name)
+        at = i;
+    if (!at || !mlir::isa<IntType>(sig.params[*at].type))
+      return fail(*length_, "@length names the integer parameter that "
+                            "counts the elements, but '" +
+                                name + "' is not one");
+    // A record parameter is what the result is borrowed from, such as the
+    // address space pages are mapped into: it is Pia's, and C does not
+    // see it.
+    Location l = loc(body);
+    llvm::SmallVector<Value> args;
+    for (auto [p, a] : llvm::zip_equal(sig.params, entry->getArguments())) {
+      if (mlir::isa<RecordType>(p.type))
+        continue;
+      if (!foreignType(p.type)) {
+        diags_.error(p.loc, "a foreign function takes integers, floats, "
+                            "bools and buffers of integers or floats for "
+                            "now, but '" +
+                                p.name + "' has type " + typeName(p.type));
+        return std::nullopt;
+      }
+      args.push_back(a);
+    }
+    Type addrType = types_.usize();
+    auto op = create<ForeignOp>(l, mlir::TypeRange{addrType},
+                                b_.getStringAttr(symbol), args);
+    Value n = toIndex(l, entry->getArgument(*at));
+    auto view = create<ViewOp>(l, sl, op.getResult(0), n);
+    view->setAttr("pia.may_fail", b_.getUnitAttr());
+    return TV{view.getResult(), sl};
   }
 
   // The body of a box's own op (ADR 0046): one `pia.box_pack`,
@@ -18347,6 +18411,9 @@ class Gen {
   const Node *collective_ = nullptr; // its @collective (ADR 0086)
   // `@deref` on the item being generated, or null.
   const Node *deref_ = nullptr;
+  // `@length(n)` on a foreign declaration: the C function returns a
+  // pointer to `n` elements, which the call turns into a slice.
+  const Node *length_ = nullptr;
   std::string solver_;  // @solver(...) on it (ADR 0036)
   bool ghost_ = false;  // generating a spec function or a lemma
   // While a spec write's place is generated, a spec field may be named

@@ -1,0 +1,31 @@
+(* A foreign function whose result is a slice, `@length(n)`, run: C's
+   pointer becomes a slice of n bytes, written and read back, and a null
+   pointer becomes an empty slice. Linked with foreign_slices_test.c,
+   whose test_take is malloc refusing more than 1 MiB.
+*)
+module ForeignSlices : Runs
+
+interface Runs @abi(c) = sig
+  let run : (n : int{0..2097152}) -> (v : u8) -> u64
+end
+
+(* Where the bytes are borrowed from. *)
+let space = let (r : region) => type { taken : usize }
+
+let test_take (r : region) (s : borrowed inout mutable space r) (n : usize) : borrowed(r) out mutable [u8] @length(n)
+  ensures len result = n || len result = 0
+= extern "test_take"
+
+let fill (r : region) (s : borrowed inout mutable space r) (n : int{0..2097152}) (v : u8) : u64
+= let b = test_take s n in
+  if len b = n then
+    (for i in 0 .. n do b.[i] <- v done;
+     let total : mutable u64 = 0 in
+     for i in 0 .. n invariant total <= i * 255 do total <- total + b.[i] done;
+     total)
+  else 999999999
+
+(* n * v, or 999999999 when C had no room. *)
+let run (n : int{0..2097152}) (v : u8) : u64
+= let sp : mutable space = { taken = 0 } in
+  fill sp n v
