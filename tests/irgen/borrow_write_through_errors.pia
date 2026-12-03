@@ -1,0 +1,19 @@
+(* A view lent from a parameter borrowed read-only cannot be written
+   through: the write would change the caller's value, which the caller
+   lent expecting it unchanged (#824).
+// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+*)
+
+let pool = type { mem : [u8] }
+
+let lend (p : borrowed pool) : borrowed(p) mutable [u8]
+  requires len p.mem > 0
+  ensures len result = 1
+= p.mem.[0 .. 1]
+
+(* CHECK: borrow_write_through_errors.pia:[[@LINE+5]]:3: error: 'w' is lent from 'p', which this function borrows read-only, so it cannot be written through; take 'p' 'inout'
+*)
+let poke (p : borrowed pool) : unit
+  requires len p.mem > 0
+= let w = lend p in
+  w.[0] <- 1
