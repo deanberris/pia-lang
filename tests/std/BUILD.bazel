@@ -73,6 +73,7 @@ filegroup(
         "//lib/Pia/Mem:btree_rebalance",
         "//lib/Pia/Mem:btree_split",
         "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:hash_map",
         "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:pool",
@@ -190,6 +191,7 @@ lit_tests(
         "//lib/Pia/Mem:BtreeRebalance.pia",
         "//lib/Pia/Mem:BtreeSplit.pia",
         "//lib/Pia/Mem:BtreeWalk.pia",
+        "//lib/Pia/Mem:BtreeRange.pia",
         "//lib/Pia/Mem:HashMap.pia",
         "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Pool.pia",
@@ -1018,6 +1020,7 @@ pia_binary(
         "//lib/Pia/Mem:btree_rebalance",
         "//lib/Pia/Mem:btree_split",
         "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:map",
     ],
 )
