@@ -7950,8 +7950,7 @@ class Gen {
       return w.kind == NodeKind::TypeApp && !w.kids.empty() &&
              last(w.kids[0]->text) != last(inst->generic);
     auto rt = mlir::dyn_cast<RecordType>(t);
-    if (!rt || w.kind != NodeKind::TypeName ||
-        llvm::is_contained(tps, w.text))
+    if (!rt || w.kind != NodeKind::TypeName || llvm::is_contained(tps, w.text))
       return false;
     return last(w.text) != last(rt.getName());
   }
@@ -8001,7 +8000,8 @@ class Gen {
         } else if (isFunction(*args[i])) {
           why = "'" + p.text + "' takes a value, and argument " +
                 std::to_string(i + 1) + " is a function";
-        } else if (Type t = known(*args[i]); t && headClash(p, t, h.typeParams)) {
+        } else if (Type t = known(*args[i]);
+                   t && headClash(p, t, h.typeParams)) {
           // A map's `retain m f` and a set's `retain s f` differ only in
           // the container's type.
           why = "argument " + std::to_string(i + 1) + " has type " +
