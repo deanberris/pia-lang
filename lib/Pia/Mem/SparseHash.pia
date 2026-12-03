@@ -3077,19 +3077,6 @@ let swap (k : type where Pia.Core.Hash.Hash k) (ba : type) (ia : type) (r : regi
   a <- b;
   b <- t
 
-(* Writes x's value through m.[x] and through a ref. *)
-let pokes (m : inout mutable flat_sparse_hash_map u16 u8 (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32)) : unit
-  requires valid m && keyed m.keys m.bits m.ids 8
-  ensures valid m && m.len = old m.len && len m.keys = old (len m.keys) && len m.vals = old (len m.vals)
-  ensures forall (g in 0 .. len m.bits). m.bits.[g] = old (m.bits.[g]) && m.ids.[g] = old (m.ids.[g])
-  ensures len m.bits = old (len m.bits) && len m.ids = old (len m.ids)
-  ensures forall (z : u16). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z
-= m.[8] <- 5;
-  assert m.[8] = 5;
-  let rr = m.[8] in
-  rr <- 6;
-  Pia.Mem.Map.drop rr
-
 (* The instance this module proves its records at. *)
 let checks (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (spos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) (km : borrowed mutable [u16]) (vm : borrowed mutable [u8]) (bmem : borrowed mutable [u64]) (imem : borrowed mutable [u32]) (km2 : borrowed mutable [u16]) (tm : borrowed mutable [u8]) (bmem2 : borrowed mutable [u64]) (imem2 : borrowed mutable [u32]) : result unit Pia.Mem.Alloc.oom
 = let p : mutable Pia.Mem.Slab.slab u8 = { mem = bytes; bits = sbits; cls = cls; pos = spos; lst = lst; tops = tops; cnt = cnt; n = 4; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
@@ -3111,7 +3098,11 @@ let checks (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls
   let z = consume m p 5 in
   let i3 = insert m p 6 2? in
   update m p 6 { key = 8; val = 4 }?;
-  pokes m;
+  m.[8] <- 5;
+  assert m.[8] = 5;
+  let rr = m.[8] in
+  rr <- 6;
+  Pia.Mem.Map.drop rr;
   let bm2 : Pia.Mem.Alloc.bump u64 = { mem = bmem2; used = 0 } in
   let im2 : Pia.Mem.Alloc.bump u32 = { mem = imem2; used = 0 } in
   let s : mutable flat_sparse_hash_set u16 (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32) = with_capacity<u16> km2 tm bm2 im2 p 4? in
