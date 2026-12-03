@@ -1,7 +1,8 @@
-(* `cast b` sees bytes as integers or floats (ADR 0100, amended,
-   section 8), the type coming from the context: `let w : [u32] = cast b`.
-   Every bit pattern is a value of those types, so the view needs only
-   two things of the bytes. That they are a whole number of elements is
+(* `cast b` sees a slice of a plain type, such as bytes, as another
+   (ADR 0100, amended, section 8), the type coming from the context:
+   `let w : [u32] = cast b`. Plain types are whole integer types and
+   floats, every bit pattern of which is a value, so the view needs only
+   two things of the slice. That they are a whole number of elements is
    a goal. That they are aligned for the elements is checked when the
    cast runs, since the verifier does not follow addresses, and bytes
    that are not give an empty view, so the caller tests its length.
@@ -28,6 +29,11 @@ let sum3 (b : inout mutable [u8]) : u64
      t)
   else 0
 
+(* Words back to bytes: one u32 is 4 of them. *)
+let bytes_of (w : inout mutable [u32]) : usize
+  requires len w = 4
+= let b : [u8] = cast w in len b
+
 (* Floats too. *)
 let halves (b : inout mutable [u8]) : f64
   requires len b = 16
@@ -49,7 +55,7 @@ let stale_bytes (b : inout mutable [u8]) : u32
 = let w : [u32] = cast b in
   if len w = 2 then (w.[0] <- 7; b.[0] <- 1; let x = w.[0] in assert (x = 7); x) else 0
 
-(* CHECK: cast.pia:[[@LINE+4]]:19: failed: the bytes are a whole number of 'u32' (4 bytes each)
+(* CHECK: cast.pia:[[@LINE+4]]:19: failed: the slice is a whole number of 'u32' (4 bytes each)
 *)
 let ragged (b : inout mutable [u8]) : usize
   requires len b = 6

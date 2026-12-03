@@ -1,5 +1,5 @@
-(* `cast b` (ADR 0100, amended): bytes seen as a type every bit pattern
-   of which is a value, which the context gives, lent from named bytes.
+(* `cast b` (ADR 0100, amended): a slice of a plain type seen as another,
+   every bit pattern of which is a value, which the context gives.
 // RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
 *)
 
@@ -15,6 +15,6 @@ let ranged (b : [u8]) : usize = let w : [int{0..9}] = cast b in len w
 *)
 let flags (b : [u8]) : usize = let w : [bool] = cast b in len w
 
-(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' views bytes, a '[u8]', found [u32]
+(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' views a slice of a plain type, such as '[u8]', found [bool]
 *)
-let words (b : [u32]) : usize = let w : [u64] = cast b in len w
+let words (b : [bool]) : usize = let w : [u64] = cast b in len w

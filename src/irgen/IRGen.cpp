@@ -14196,22 +14196,13 @@ class Gen {
     return TV{op.getResult(), sl};
   }
 
-  // `cast b`: the bytes `b` seen as elements of the slice type the context
-  // gives, `let w : [u32] = cast b` (ADR 0100, amendment, section 8). Only
-  // integers and floats, of which every bit pattern is a value. The bytes
-  // must be a whole number of elements, a goal. Alignment is checked when
-  // the cast runs, a mask and a compare, since the verifier does not
-  // follow addresses: bytes not aligned for the elements give an empty
-  // view, so a caller tests the view's length, as for a foreign
-  // `@length`. The view is a loan of `b`, so `b` keeps still while it is
-  // live, and what is written through it reaches `b`.
-  R genCast(const Node &n, Type expected) {
-    auto sl = mlir::dyn_cast_or_null<SliceType>(expected);
-    Type et = sl ? sl.getElementType() : Type();
+  // The bytes an element of a plain type takes, of which every bit
+  // pattern is a value: a whole integer type, `u32` or `i32` but not
+  // `int{0..9}`, or a float. 0 for any other type. A power of two, as
+  // codegen lays elements out.
+  static uint64_t plainBytes(Type t) {
     unsigned bits = 0;
-    if (auto it = mlir::dyn_cast_or_null<IntType>(et)) {
-      // Every bit pattern of its storage must be a value: `u32` or `i32`,
-      // not `int{0..9}`.
+    if (auto it = mlir::dyn_cast_or_null<IntType>(t)) {
       unsigned w = it.getStorageWidth();
       llvm::APInt lo = it.getLo().sextOrTrunc(kWidth),
                   hi = it.getHi().sextOrTrunc(kWidth);
@@ -14221,10 +14212,29 @@ class Gen {
            hi == llvm::APInt::getSignedMaxValue(w).sext(kWidth));
       if (whole)
         bits = w;
-    } else if (auto ft = mlir::dyn_cast_or_null<mlir::FloatType>(et)) {
+    } else if (auto ft = mlir::dyn_cast_or_null<mlir::FloatType>(t)) {
       bits = ft.getWidth();
     }
-    if (!sl || bits == 0)
+    if (bits == 0)
+      return 0;
+    return llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
+  }
+
+  // `cast b`: the elements of `b` seen as elements of another plain type,
+  // the slice type the context gives, `let w : [u32] = cast b` (ADR 0100,
+  // amendment, section 8). Plain types are whole integer types and
+  // floats, of which every bit pattern is a value, so nothing read
+  // through the view is outside its type. `b` must hold a whole number of
+  // the new elements, a goal. Alignment is checked when the cast runs, a
+  // mask and a compare, since the verifier does not follow addresses:
+  // memory not aligned for the new elements gives an empty view, so a
+  // caller tests the view's length, as for a foreign `@length`. The view
+  // is a loan of `b`, so `b` keeps still while it is live, and what is
+  // written through it reaches `b`.
+  R genCast(const Node &n, Type expected) {
+    auto sl = mlir::dyn_cast_or_null<SliceType>(expected);
+    uint64_t size = sl ? plainBytes(sl.getElementType()) : 0;
+    if (size == 0)
       return fail(n, "'cast' needs its slice type from the context, a slice "
                      "of whole integer types or floats, of which every bit "
                      "pattern is a value, as in 'let w : [u32] = cast b'");
@@ -14233,40 +14243,45 @@ class Gen {
     if (!b)
       return b;
     auto bs = mlir::dyn_cast<SliceType>(b->type);
-    auto bt = bs ? mlir::dyn_cast<IntType>(bs.getElementType()) : IntType();
-    if (!bt || bt.getStorageWidth() != 8 || bt.getLo().isNegative())
-      return fail(arg,
-                  "'cast' views bytes, a '[u8]', found " + typeName(b->type));
+    uint64_t from = bs ? plainBytes(bs.getElementType()) : 0;
+    if (from == 0)
+      return fail(arg, "'cast' views a slice of a plain type, such as '[u8]', "
+                       "found " +
+                           typeName(b->type));
     Location l = loc(n);
-    // As codegen lays the elements out: a power of two of bytes.
-    uint64_t size = llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
     Type usize = types_.usize();
     auto mode = OverflowModeAttr::get(&ctx_, overflow_);
-    Value bytes = create<FromIndexOp>(
+    Value have = create<FromIndexOp>(
         l, usize, create<LenOp>(l, b_.getIndexType(), b->value));
-    Value k = counterConst(l, size);
-    Value zero = counterConst(l, 0);
-    std::string what = typeName(et);
-    if (!contract_ && !ghost_) {
-      auto whole = create<contract::AssertOp>(
-          l, cmp(l, CmpPredicate::eq, create<RemOp>(l, usize, bytes, k, mode),
-                 zero));
-      whole->setAttr("pia.claim",
-                     b_.getStringAttr("the bytes are a whole number of '" +
-                                      what + "' (" + std::to_string(size) +
-                                      " bytes each)"));
+    std::string what = typeName(sl.getElementType());
+    // Sizes are powers of two, so one divides the other: k old elements
+    // make a new one, or one old element makes k new ones.
+    Value count;
+    if (from <= size) {
+      Value k = counterConst(l, size / from);
+      if (!contract_ && !ghost_) {
+        auto whole = create<contract::AssertOp>(
+            l, cmp(l, CmpPredicate::eq, create<RemOp>(l, usize, have, k, mode),
+                   counterConst(l, 0)));
+        whole->setAttr("pia.claim",
+                       b_.getStringAttr("the slice is a whole number of '" +
+                                        what + "' (" + std::to_string(size) +
+                                        " bytes each)"));
+      }
+      count = create<DivOp>(l, usize, have, k, mode);
+    } else {
+      count = create<MulOp>(l, usize, have, counterConst(l, from / size), mode);
     }
     Value at = create<FromIndexOp>(
         l, usize, create<AddressOp>(l, b_.getIndexType(), b->value));
-    Value count = toIndex(l, create<DivOp>(l, usize, bytes, k, mode));
-    auto op = create<ViewOp>(l, sl, at, count);
+    auto op = create<ViewOp>(l, sl, at, toIndex(l, count));
     op->setAttr("pia.align", b_.getI64IntegerAttr(size));
     if (!contract_ && !ghost_) {
       Lenders lenders = storageOf(arg);
       if (lenders.empty())
-        return fail(arg, "'cast' lends its view from the bytes, so they must "
+        return fail(arg, "'cast' lends its view from the slice, so it must "
                          "be a named value, whose scope the loan can end in; "
-                         "bind them with 'let' first");
+                         "bind it with 'let' first");
       lent_[&n] = std::move(lenders);
       if (writable(arg))
         writable_.insert(&n);
