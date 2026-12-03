@@ -56,7 +56,11 @@ The `local` backend uses the trained model when it meets both:
 
 Both are measured by `pia-relax` itself, and the numbers are published with the weights. Until then, `local` can still run any model in `Pia.Llm`'s architecture that a user provides.
 
-### 6. Trust
+### 6. Episodes are REPL sessions
+
+Each training and evaluation episode is a `pia mcp` session driven through `:relax` (ADR 0108, section 7): the site is loaded, the model's candidates are cells, and the session's JSON events (proved, failed goal with its counterexample, counter change) are the verdicts. Every example in the dataset is stored as a replayable session, so a new piac replays the dataset and drops or migrates what no longer proves. [ADR 0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md), section 8, gives the same rule for porting, and how many isolated sessions in one process (0.2.0) make rollouts cheap.
+
+### 7. Trust
 
 The model, its weights and its training are on the untrusted side, as every backend is (ADR 0108, section 5). A program built with hints from it trusts nothing new: each hint is proved by piac. So the model needs no proof of its own behaviour. What `Pia.Llm` proves about running it (bounds, no NaN, shapes) protects `pia-relax` from crashing, which is all it needs.
 
