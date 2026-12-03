@@ -41,7 +41,10 @@ trace a call leaves as well as its result. This file proves:
 7. `partial_clone_diverges`, `diverging_clone_rejected`: a clone proved for
    partial correctness alone may never return; the termination goal the
    verifier raises rejects it.
-8. `oracle_sound`, `oracle_verified`: a pipeline that takes candidates
+8. `boundary_complete`: every implementation proved to meet a boundary
+   contract `B` is one relaxation away, at the boundary's call, so the
+   programs relaxation reaches are exactly those proved to meet `B`.
+9. `oracle_sound`, `oracle_verified`: a pipeline that takes candidates
    from any source (a heuristic, a search, an LLM) and keeps the first one a
    sound oracle accepts keeps every contract, whatever was suggested, and
    leaves a verified program to run again. `unsound_oracle_breaks`: an
@@ -630,7 +633,41 @@ theorem diverging_clone_rejected (C : Contracts Int) (rank : Fn → Nat)
   rcases hR with h | ⟨_, _, h⟩ <;> omega
 
 
-/-! ## 7. An untrusted source of suggestions and a sound oracle
+
+/-! ## 8. Every program that meets the boundary contract is one step away
+
+Take a boundary function `root` whose body just calls the subprogram `b`,
+and whose contract `B` is the higher-level one. Relaxing that one call with
+`D = B` reaches every implementation proved to meet `B`, whatever its
+structure, and `relax_sound` says every program reached meets `B`. So the
+programs reachable by relaxation are exactly the programs proved to meet
+`B`: the space a sequence of relaxations can explore is the whole space of
+valid programs at the boundary, not a part of it. -/
+
+/-- **Completeness at the boundary.** For every clone body proved to meet
+the boundary's contract, relaxing the boundary's call to `b` gives a
+verified program whose boundary runs that body. -/
+theorem boundary_complete {V : Type} (C : Contracts V) (rank : Fn → Nat)
+    (μ : Fn → V → Int) (P : Program V) (hv : VerifiedT C (Descends rank μ) P)
+    (root b c : Fn) (hcb : c ≠ b) (hcr : c ≠ root)
+    (hfresh : ∀ f x, NoCall c (P.body f x))
+    (hbody : ∀ x, P.body root x = .call b x .ret)
+    (hR : ∀ x, Descends rank μ (b, x) (root, x))
+    (impl : V → Body V)
+    (himpl : ∀ x, (C root).pre x →
+      wpT (relaxedC C c (C root)) (relaxedR rank μ b c) (c, x) (impl x) ((C root).post x)) :
+    VerifiedT (relaxedC C c (C root)) (relaxedR rank μ b c) (relaxed P b root c impl) ∧
+      ∀ x, (relaxed P b root c impl).body root x = .call c x (fun r => .ret r) := by
+  refine ⟨relax_verified C rank μ P hv b root c (C root) impl hcb hcr hfresh ?_ himpl, ?_⟩
+  · intro x hpre
+    rw [hbody x]
+    simp only [wpT, upd_same]
+    exact ⟨hpre, hR x, fun r hr => hr⟩
+  · intro x
+    simp only [relaxed, upd_other _ _ _ root (Ne.symm hcr), upd_same, hbody x,
+      Body.retarget, ite_true]
+
+/-! ## 9. An untrusted source of suggestions and a sound oracle
 
 Who proposes a relaxation does not matter to soundness. A suggester (a
 heuristic, a search, an LLM) proposes candidates, each a contract `D` and a
@@ -759,6 +796,7 @@ end Pia.Relax
 #print axioms Pia.Relax.stale_fact
 #print axioms Pia.Relax.partial_clone_diverges
 #print axioms Pia.Relax.diverging_clone_rejected
+#print axioms Pia.Relax.boundary_complete
 #print axioms Pia.Relax.oracle_sound
 #print axioms Pia.Relax.oracle_verified
 #print axioms Pia.Relax.unsound_oracle_breaks

@@ -81,6 +81,7 @@ That is, `a`'s contract refines `D`, in the sense of `CallRule.lean`'s `Refines`
 | `relax_visible` | If it does not, the relaxed `b` can return another value that also meets its contract: 0 where the original returned 5, under `ensures result >= 0`. `Visible.is_instance` shows this is a real instance of `relax_verified`, not a broken one. |
 | `in_place_unsound` | Relaxing `a` itself, instead of a clone, breaks another caller of `a` whose contract needs `a`'s full `ensures`. |
 | `stale_fact` | The clone's result need not meet `a`'s `ensures`, so any fact emitted at the call from `a`'s contract would be false. |
+| `boundary_complete` | Every implementation proved to meet a boundary contract `B` is one relaxation away, at the boundary's call. With `relax_sound`, the programs relaxation can reach are exactly the programs proved to meet `B`. |
 | `oracle_sound`, `oracle_verified`, `unsound_oracle_breaks` | A pipeline that takes candidates from any source and keeps the first one a sound oracle accepts keeps every contract, whatever was suggested, and leaves a verified program for the next call. An oracle that accepts without checking does not. |
 | `partial_clone_diverges`, `diverging_clone_rejected` | A clone proved only for partial correctness may never return, and `b` with it. The termination goal the verifier already raises rejects such a clone. |
 
@@ -141,6 +142,21 @@ Dean asked (2026-12-03) whether the flow stays sound when the relaxations come f
 This answers the worry that relaxation search is hard. Searching for the best relaxation is hard in general: the demand may not be expressible as a contract or decidable, and with several calls there is no weakest choice (`no_weakest`). But soundness never rests on the search. Hard instances only mean the oracle says no, and the program keeps the code it had. The search can therefore be as speculative as tokens allow, which is the case for using a model for it: most real programs are in the tractable part, and the cases where the search fails cost an optimisation, never a proof.
 
 Two views of a program's correctness meet here. A contract at the operation level says what may not happen: anything outside it is wrong. A contract at a boundary that matters, such as `b`'s, says what is enough: anything inside it is right. Relaxation widens the first towards the second, one call at a time, and at a single call the two meet exactly, since the weakest relaxation is the demand (`relax_iff_demand`). Across several calls they meet only as a choice of split.
+
+## Is there always a relaxation path?
+
+Dean asked (2026-12-03): given a subprogram with operation-level constraints `A`, and a higher-level constraint set `B` that is looser and closer to the domain, is there always a path of relaxations to the programs `B` allows, keeping the program correct at every step?
+
+Yes, under four conditions, and the path can be one step long. Put the subprogram `b` behind a boundary function whose contract is `B`. Relaxing the boundary's one call to `b`, with `D = B`, reaches every implementation that is proved to meet `B`, whatever its structure (`boundary_complete`). Every program reached that way meets `B` (`relax_sound`). So the programs relaxation can reach are exactly the programs proved to meet `B`, and none outside it. That is the sense in which the space the narrow constraints allow and the space the wide one allows meet: at the boundary they are the same set. If `A` refines `B`, which is what "`B` subsumes `A`" means, the original program is in that set too, so the path starts where the program already is (`identity_relaxes`).
+
+The four conditions are where the claim stops:
+
+1. **`B` is about one run.** A property that compares runs, such as constant time, noninterference or bit-for-bit reproducibility, is not preserved by moving to any implementation that meets a weaker contract.
+2. **Each step terminates.** A clone must be proved total, or the path can end in a program that meets `B` by never returning (`partial_clone_diverges`).
+3. **"Proved", not "true".** The path reaches implementations with a proof. An implementation that meets `B` but whose proof the verifier cannot find, because the loop invariant it needs cannot be written or the goal is undecidable, is reachable in principle and not in practice. In the Lean model every true property has a proof, by inlining the callees (`strongest_complete` in `CallRule.lean`). In Pia that depends on what contracts can say and what Z3 and Lean can decide.
+4. **The cheap path is the gradual one, and it is narrower.** The one-step path at the boundary needs a whole new implementation of `b`. Relaxing one call at a time from the leaves up, the progressive form, only changes the callees and keeps `b`'s structure, so it reaches the programs with that structure. And it has no unique best route, since the calls share `B`'s slack (`no_weakest`).
+
+So the hypothesis holds as an existence result: there is always a correctness-preserving path, and the reachable space is exactly the valid one. What is hard is finding a good point in it, which is search, not soundness. That is where an untrusted suggester checked by an oracle fits.
 
 ## Where it goes further
 
