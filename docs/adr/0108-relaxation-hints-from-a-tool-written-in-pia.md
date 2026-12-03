@@ -83,7 +83,7 @@ A remote backend's keys come from the environment, never from a hint, a site or 
 
 The backends sit entirely on the untrusted side. A local model running inside `pia-relax`, a remote service, an extern TLS library: none of it can make a wrong hint pass, because only piac's proof of each hint decides (`oracle_sound`). So `pia-relax` may use trusted externs and unproved code where it needs them, and the trust report of a program built with hints lists nothing from the tool.
 
-The `local` row is the one that makes the loop Pia all the way down: a model run by Pia, proposing Pia, proved by piac.
+The `local` row is the one that makes the loop Pia all the way down: a model run by Pia, proposing Pia, proved by piac. [ADR 0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) proposes the model: one trained on piac's own verdicts, in the architecture `Pia.Llm` already runs.
 
 ### 6. Where hints live and when they run
 

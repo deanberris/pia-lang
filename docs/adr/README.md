@@ -112,3 +112,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0106](0106-senders-and-receivers.md) | Senders and receivers: one protocol for sequential, parallel and async pipelines, with joins proved equal to the sequential fold | Accepted |
 | [0107](0107-relaxing-a-callee-to-its-callers-contract.md) | A callee may be relaxed, at one caller, to what that caller's contract needs: a proved clone, never the callee itself | Proposed |
 | [0108](0108-relaxation-hints-from-a-tool-written-in-pia.md) | Relaxation hints come from a separate tool written in Pia; piac only checks them | Proposed |
+| [0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) | A model trained to relax Pia contracts, from the verifier's own verdicts, and run by Pia | Proposed |
