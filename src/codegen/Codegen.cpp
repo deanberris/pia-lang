@@ -2046,7 +2046,27 @@ struct ViewLowering : mlir::OpConversionPattern<ViewOp> {
       Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
       len = make<mlir::arith::SelectOp>(rw, loc, aligned, len, none);
     }
-    rw.replaceOp(op, sliceAt(rw, op.getLoc(), type, addr, len));
+    Value view = sliceAt(rw, op.getLoc(), type, addr, len);
+    // `cast b` to bools or ranged integers: the bytes may hold any bit
+    // pattern, so each element is set to the type's default first.
+    if (auto fill = op->getAttrOfType<mlir::IntegerAttr>("pia.fill")) {
+      Location loc = op.getLoc();
+      auto et = mlir::dyn_cast<mlir::IntegerType>(type.getElementType());
+      if (!et)
+        return mlir::failure();
+      Value value = make<mlir::arith::ConstantOp>(
+          rw, loc, rw.getIntegerAttr(et, fill.getInt()));
+      Value zero = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      Value one = make<mlir::arith::ConstantIndexOp>(rw, loc, 1);
+      make<mlir::scf::ForOp>(
+          rw, loc, zero, len, one, mlir::ValueRange{},
+          [&](mlir::OpBuilder &b, Location at, Value i, mlir::ValueRange) {
+            mlir::memref::StoreOp::create(b, at, value, view,
+                                          mlir::ValueRange{i});
+            mlir::scf::YieldOp::create(b, at);
+          });
+    }
+    rw.replaceOp(op, view);
     return mlir::success();
   }
 };

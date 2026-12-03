@@ -6265,6 +6265,11 @@ class Gen {
           return fail(n, "'" + fn.text + "' takes one argument");
         return genFloatBits(n, fn.text, *n.kids[1], expected);
       }
+      if (fn.text == "size_of" && overloadSet("size_of").empty()) {
+        if (argc != 1)
+          return fail(n, "'size_of' takes one argument, a type");
+        return genSizeOf(n, expected);
+      }
       if (fn.text == "cast" && overloadSet("cast").empty()) {
         if (argc != 1)
           return fail(n, "'cast' takes one argument, the bytes, as in 'let "
@@ -14343,6 +14348,39 @@ class Gen {
     return llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
   }
 
+  // The bytes an element of `t` takes in a buffer, for `cast` and
+  // `size_of t` in code: a plain type's, or a bool's or a ranged
+  // integer's, whose storage holds bit patterns that are not values, so a
+  // cast to them fills the view first. 0 for any other type, such as a
+  // type parameter's stand-in or a record.
+  uint64_t elementBytes(Type t) {
+    if (uint64_t n = plainBytes(t))
+      return n;
+    if (t && t == types_.boolType())
+      return 1;
+    if (auto it = mlir::dyn_cast_or_null<IntType>(t))
+      return llvm::PowerOf2Ceil(std::max(1u, (it.getStorageWidth() + 7) / 8));
+    return 0;
+  }
+
+  // `size_of t` in code: the bytes an element of `t` takes in a buffer, a
+  // constant. Of a type parameter it is known only at each instance, so a
+  // generic that asks is proved at each instance.
+  R genSizeOf(const Node &n, Type expected) {
+    const Node &a = *n.kids[1];
+    Type t = boundOperandType(a);
+    if (!t)
+      return fail(a, "'size_of' takes a type, as in 'size_of u32'");
+    uint64_t bytes = elementBytes(t);
+    if (bytes == 0)
+      return fail(a, "'size_of " + a.text + "' is known only for integer, "
+                     "float and bool types, and at each instance of a type "
+                     "parameter");
+    auto lit = syntax::makeNode(NodeKind::IntLit, n.loc, std::to_string(bytes));
+    return genExpr(*keep(std::move(lit)),
+                   expected ? expected : Type(types_.usize()));
+  }
+
   // `cast b`: the elements of `b` seen as elements of another plain type,
   // the slice type the context gives, `let w : [u32] = cast b` (ADR 0100,
   // amendment, section 8). Plain types are whole integer types and
@@ -14356,21 +14394,39 @@ class Gen {
   // written through it reaches `b`.
   R genCast(const Node &n, Type expected) {
     auto sl = mlir::dyn_cast_or_null<SliceType>(expected);
-    uint64_t size = sl ? plainBytes(sl.getElementType()) : 0;
+    uint64_t size = sl ? elementBytes(sl.getElementType()) : 0;
     if (size == 0)
       return fail(n, "'cast' needs its slice type from the context, a slice "
-                     "of whole integer types or floats, of which every bit "
-                     "pattern is a value, as in 'let w : [u32] = cast b'");
+                     "of integers, floats or bools, as in 'let w : [u32] = "
+                     "cast b'");
+    // A bool or a ranged integer has bit patterns that are not values, and
+    // the bytes may hold anything, such as another type's elements from a
+    // block given back to the heap: the view is filled with the type's
+    // default when the cast runs, so every element is a value.
+    std::optional<int64_t> fill;
+    if (plainBytes(sl.getElementType()) == 0) {
+      if (auto it = mlir::dyn_cast<IntType>(sl.getElementType()))
+        fill = it.contains(llvm::APInt(kWidth, 0))
+                   ? 0
+                   : it.getLo().sextOrTrunc(kWidth).getSExtValue();
+      else
+        fill = 0;
+    }
     const Node &arg = *n.kids[1];
     R b = genExpr(arg, Type());
     if (!b)
       return b;
     auto bs = mlir::dyn_cast<SliceType>(b->type);
-    uint64_t from = bs ? plainBytes(bs.getElementType()) : 0;
+    uint64_t from = bs ? elementBytes(bs.getElementType()) : 0;
     if (from == 0)
-      return fail(arg, "'cast' views a slice of a plain type, such as '[u8]', "
-                       "found " +
+      return fail(arg, "'cast' views a slice of integers, floats or bools, "
+                       "such as '[u8]', found " +
                            typeName(b->type));
+    if (fill && !contract_ && !ghost_ && !writable(arg))
+      return fail(arg, "a cast to " + typeName(sl) + " fills the view with "
+                       "the type's default, since not every bit pattern is "
+                       "a value, so the slice must be writable, as an 'out' "
+                       "or 'inout' parameter or an allocator's bytes are");
     Location l = loc(n);
     Type usize = types_.usize();
     auto mode = OverflowModeAttr::get(&ctx_, overflow_);
@@ -14399,6 +14455,8 @@ class Gen {
         l, usize, create<AddressOp>(l, b_.getIndexType(), b->value));
     auto op = create<ViewOp>(l, sl, at, toIndex(l, count));
     op->setAttr("pia.align", b_.getI64IntegerAttr(size));
+    if (fill)
+      op->setAttr("pia.fill", b_.getI64IntegerAttr(*fill));
     if (!contract_ && !ghost_) {
       // A local that only holds a loan from a region, such as bytes from
       // an allocator, is moved into the view, which is then lent from the

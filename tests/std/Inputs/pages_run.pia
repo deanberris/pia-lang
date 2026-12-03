@@ -1,6 +1,7 @@
 (* Runs Pia.Sys.Pages, linked by pia_binary: maps 1 MiB, sees it as u64s
    with `cast`, writes and sums them, casts them back to bytes, releases
-   those, and writes them again as u64s. Each cast moves the local it
+   those, and writes them again as u64s; then fills a page with 255s
+   and casts it to bools, which the cast sets to false. Each cast moves the local it
    views, so the bytes and the words are never both in use.
    0 when every step holds, otherwise the number of the step that did
    not. *)
@@ -13,6 +14,24 @@ let sum (w : [u64]) : u64 @allow(range_requires)
 = let t : mutable u64 = 0 in
   for i in 0 .. len w invariant t <= i * 3 do t <- t + w.[i] done;
   t
+
+(* How many are true. *)
+let count (xs : [bool]) : usize
+= let c : mutable usize = 0 in
+  for i in 0 .. len xs invariant c <= i do (if xs.[i] then c <- c + 1 else ()) done;
+  c
+
+(* Maps a page, sets every byte to 255, and casts it to bools: the cast
+   fills them with false, since 255 is no bool. *)
+let flags (r : region) (s : borrowed inout mutable G.space r) : i32
+= if size_of u64 <> 8 || size_of bool <> 1 then 9
+  else
+    (match G.map s 4096 with
+     | Err _ -> 6
+     | Ok b ->
+       (for i in 0 .. len b do b.[i] <- 255 done;
+        let f : [bool] = cast b in
+        if len f <> 4096 then 7 else if count f <> 0 then 8 else 0))
 
 let run (r : region) (s : borrowed inout mutable G.space r) : i32
 = match G.map s 1048576 with
@@ -30,7 +49,7 @@ let run (r : region) (s : borrowed inout mutable G.space r) : i32
            if len v <> 131072 then 4
            else
              (for i in 0 .. 131072 invariant forall (j in 0 .. i). v.[j] <= 3 do v.[i] <- 1 done;
-              if sum v <> 131072 then 5 else 0))))
+              if sum v <> 131072 then 5 else flags s))))
 
 let main () : i32 =
   let s : mutable G.space = { maps = 0 } in

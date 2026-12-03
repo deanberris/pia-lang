@@ -1,23 +1,22 @@
-(* `cast b` (ADR 0100, amended): a slice of a plain type seen as another,
-   every bit pattern of which is a value, which the context gives.
+(* `cast b` (ADR 0100, amended): a slice of integers, floats or bools seen as
+   another, which the context gives.
 // RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
 *)
 
-(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' needs its slice type from the context, a slice of whole integer types or floats, of which every bit pattern is a value, as in 'let w : [u32] = cast b'
+(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' needs its slice type from the context, a slice of integers, floats or bools, as in 'let w : [u32] = cast b'
 *)
 let untyped (b : [u8]) : usize = let w = cast b in len w
 
-(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' needs its slice type from the context, a slice of whole integer types or floats, of which every bit pattern is a value, as in 'let w : [u32] = cast b'
+(* A cast to a type with bit patterns that are not values fills the view,
+   so it needs bytes it may write.
+// CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: a cast to [int{0..9}] fills the view with the type's default
 *)
 let ranged (b : [u8]) : usize = let w : [int{0..9}] = cast b in len w
 
-(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' needs its slice type from the context, a slice of whole integer types or floats, of which every bit pattern is a value, as in 'let w : [u32] = cast b'
+(* CHECK: cast_errors.pia:[[@LINE+3]]:{{[0-9]+}}: error: 'cast' views a slice of integers, floats or bools, such as '[u8]', found
 *)
-let flags (b : [u8]) : usize = let w : [bool] = cast b in len w
-
-(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' views a slice of a plain type, such as '[u8]', found [bool]
-*)
-let words (b : [bool]) : usize = let w : [u64] = cast b in len w
+let pair = type { a : u8; b : u8 }
+let words (b : [pair]) : usize = let w : [u64] = cast b in len w
 
 (* A local that holds memory from a region moves into its view, so the
    two are never both in use.

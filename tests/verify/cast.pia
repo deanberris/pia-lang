@@ -78,3 +78,20 @@ let ragged (b : inout mutable [u8]) : usize
 (* CHECK-NOT: cast.pia:{{[0-9]+}}:{{[0-9]+}}: failed
    CHECK: 3 failed
 *)
+
+(* A cast to bools or a ranged integer fills the view with the type's
+   default, so every element read is a value of its type; size_of in code
+   is an element's bytes. *)
+let flags (b : inout mutable [u8]) : usize
+  requires len b = 8
+= let f : [bool] = cast b in
+  len f
+
+let digits (b : inout mutable [u8]) : usize
+  requires len b = 8
+= let d : [int{1..9}] = cast b in
+  len d
+
+let sizes (x : u8) : bool
+  ensures result
+= size_of u32 = 4 && size_of bool = 1 && size_of u8 = 1
