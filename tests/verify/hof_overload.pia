@@ -1,0 +1,20 @@
+(* Two functions that take a function, with one name, told apart by the
+   type of a value argument: a map's `retain m f` and a set's `retain s f`.
+// RUN: piac --verify %s | FileCheck %s
+*)
+let pair = type { a : u8; b : u8 }
+let one = type { a : u8 }
+
+let keep (p : inout mutable pair) (f : u8 -> bool) : unit
+= if f p.a then () else p.a <- 0
+
+let keep (o : inout mutable one) (f : u8 -> bool) : unit
+= if f o.a then () else o.a <- 1
+
+let go (p : inout mutable pair) (o : inout mutable one) : unit
+= keep p (let (x : u8) => x > 3);
+  keep o (let (x : u8) => x < 3)
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

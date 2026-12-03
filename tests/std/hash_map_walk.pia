@@ -1,0 +1,52 @@
+(* Walks (ADR 0105, section 2): `for e in m`, or `for e in all m`, visits
+   every entry of a hash map in slot order, and `for x in s` every element
+   of a set. Each entry is one the map holds, so `m.[e.key]` needs no
+   proof that its key is there, and the loop's own invariants hold across
+   it, as in any loop.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/HashMap.pia
+// RUN: piac --verify --no-lint --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+(* The sum of the values, saturating at a bound the invariant keeps. *)
+let total (m : borrowed Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : u64
+  requires Pia.Mem.HashMap.valid m
+= let t : mutable u64 = 0 in
+  for e in all m invariant t <= 1000000 do
+    t <- (if e.value < 1000 && t < 999000 then t + e.value else t)
+  done;
+  t
+
+(* Each entry's key is one the map holds, so it indexes the map. *)
+let agree (m : borrowed Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : bool
+  requires Pia.Mem.HashMap.valid m
+= let ok : mutable bool = true in
+  for e in m do
+    assert Pia.Mem.HashMap.stored m.keys m.tags e.key;
+    ok <- ok && m.[e.key] = e.value
+  done;
+  ok
+
+(* A set's walk visits its elements. *)
+let count (s : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : usize
+  requires Pia.Mem.HashMap.valid s
+= let n : mutable usize = 0 in
+  for x in s invariant n <= len s.keys do
+    assert Pia.Mem.HashMap.stored s.keys s.tags x;
+    n <- (if n < len s.keys then n + 1 else n)
+  done;
+  n
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

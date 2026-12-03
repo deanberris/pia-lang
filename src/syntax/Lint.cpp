@@ -430,6 +430,7 @@ private:
   std::string_view src_;
   std::vector<Lint> out_;
   std::set<std::string> allow_; // of the function being linted
+  std::set<const Node *> probed_; // the `if`s double_probe has looked at
 
   std::string text(Span s) const {
     return std::string(src_.substr(s.b, s.e - s.b));
@@ -581,6 +582,126 @@ private:
     }
   }
 
+  // --- double_probe ---------------------------------------------------
+
+  // The last part of a called name: `contains` for `contains`,
+  // `HashMap.contains` or `Pia.Mem.HashMap.contains`.
+  static std::string calleeName(const Node &f) {
+    if (f.kind != N::Name && f.kind != N::Field)
+      return "";
+    size_t dot = f.text.rfind('.');
+    return dot == std::string::npos ? f.text : f.text.substr(dot + 1);
+  }
+
+  // A container or key the lint can compare by its text: a name, or a
+  // literal.
+  static bool plainOperand(const Node &n) {
+    return (n.kind == N::Name && n.flags.empty()) || n.kind == N::IntLit ||
+           n.kind == N::StringLit || n.kind == N::BoolLit;
+  }
+
+  // `contains m k`, or `not (contains m k)`: the container and key that
+  // the test searches, or nulls.
+  static std::pair<const Node *, const Node *> membership(const Node &c) {
+    const Node *n = &c;
+    if (n->kind == N::Apply && n->kids.size() == 2 &&
+        calleeName(*n->kids[0]) == "not")
+      n = n->kids[1].get();
+    if (n->kind != N::Apply || n->kids.size() != 3)
+      return {nullptr, nullptr};
+    std::string f = calleeName(*n->kids[0]);
+    if (f != "contains" && f != "has")
+      return {nullptr, nullptr};
+    if (!plainOperand(*n->kids[1]) || !plainOperand(*n->kids[2]))
+      return {nullptr, nullptr};
+    return {n->kids[1].get(), n->kids[2].get()};
+  }
+
+  // A second search of `m` for `k` in `n`: `m.[k]`, or a call that
+  // searches, such as `insert m k v`.
+  static const Node *searchOf(const Node &root, const Node &m, const Node &k) {
+    static const std::set<std::string> searches = {
+        "insert", "put",   "update", "find", "take", "consume",
+        "erase",  "value", "index",  "get",  "move"};
+    auto same = [](const Node &a, const Node &b) {
+      return a.kind == b.kind && a.text == b.text && a.flags == b.flags;
+    };
+    const Node *found = nullptr;
+    preorder(root, [&](const Node &n) {
+      if (found)
+        return false;
+      if (n.kind == N::Index && n.kids.size() == 2 && same(*n.kids[0], m) &&
+          same(*n.kids[1], k))
+        found = &n;
+      if (n.kind == N::Apply && n.kids.size() >= 3 &&
+          searches.count(calleeName(*n.kids[0])) && same(*n.kids[1], m) &&
+          same(*n.kids[2], k))
+        found = &n;
+      return !found;
+    });
+    return found;
+  }
+
+  // Whether `place` is the place an assignment in `root` writes.
+  static bool writes(const Node &root, const Node &place) {
+    bool found = false;
+    preorder(root, [&](const Node &n) {
+      if (n.kind == N::Assign && !n.kids.empty() && n.kids[0].get() == &place)
+        found = true;
+      return !found;
+    });
+    return found;
+  }
+
+  // `if contains m k then m.[k] <- v else insert m k v ?` searches `m`
+  // for `k` twice; `entry m k ?` searches once (ADR 0103).
+  void doubleProbe(const Node &body) {
+    preorder(body, [&](const Node &n) {
+      if (n.kind == N::Quote)
+        return false;
+      // A `let ... in` is linted as a function of its own as well, so an
+      // `if` inside it is met twice.
+      if (n.kind != N::If || n.kids.size() < 2 || !probed_.insert(&n).second)
+        return true;
+      auto [m, k] = membership(*n.kids[0]);
+      if (!m)
+        return true;
+      const Node *again = nullptr;
+      for (size_t i = 1; i < n.kids.size() && !again; ++i)
+        again = searchOf(*n.kids[i], *m, *k);
+      if (!again)
+        return true;
+      std::string callee =
+          again->kind == N::Index ? "" : calleeName(*again->kids[0]);
+      std::string what = callee.empty() ? "'" + m->text + ".[" + k->text + "]'"
+                                        : "'" + callee + "'";
+      Lint l;
+      l.name = "double_probe";
+      l.loc = n.kids[0]->loc;
+      l.end = n.kids[0]->loc.offset;
+      if (again->loc.line != n.kids[0]->loc.line)
+        what += " at line " + std::to_string(again->loc.line);
+      // What searches once: `consume` for a removal, `find` for a read,
+      // and `entry` for a write that may insert.
+      std::string once;
+      if (callee == "take" || callee == "consume" || callee == "erase" ||
+          callee == "move")
+        once = "'consume " + m->text + " " + k->text +
+               "' searches once, and is None on a miss";
+      else if (callee == "insert" || callee == "put" || callee == "update" ||
+               (callee.empty() && writes(n, *again)))
+        once = "'let e = entry " + m->text + " " + k->text +
+               " ? in' searches once, and 'e.found' says which it found";
+      else
+        once = "'find " + m->text + " " + k->text +
+               "' searches once, and is None on a miss";
+      l.message = "'" + m->text + "' is searched for '" + k->text +
+                  "' here and again by " + what + "; " + once;
+      add(std::move(l));
+      return true;
+    });
+  }
+
   // --- one function --------------------------------------------------
 
   void function(const Node &fn) {
@@ -620,6 +741,8 @@ private:
         nonlinear(*c, fn.text);
     }
     assumes(body);
+    if (!erased)
+      doubleProbe(body);
 
     if (!proofMode || erased)
       return;
@@ -1282,7 +1405,8 @@ const std::vector<std::string_view> &lintNames() {
                                                       "costly_goal",
                                                       "needless_rec",
                                                       "repeated_contract",
-                                                      "box_dispatch"};
+                                                      "box_dispatch",
+                                                      "double_probe"};
   return names;
 }
 

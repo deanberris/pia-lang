@@ -48,6 +48,8 @@ A second demo follows in a 0.3.x or 0.4.x release: a small operating system writ
 
 The SQL server's shell is written in Pia with `Pia.Tui`, a terminal UI library whose layout rules are proved for every terminal size, over the `Pia.Ui` theory ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), accepted).
 
+Also in 0.3.x, the compiler learns to relax a callee to what one caller's contract needs, through a proved clone, so strict library code gets fast inside queries and other callers that state only their intent ([ADR 0107](adr/0107-relaxing-a-callee-to-its-callers-contract.md), accepted; [design](relaxation.md)). `pia-relax`, a tool written in Pia, proposes such relaxations from a model or a search and keeps only those `piac` proves and that measure faster ([ADR 0108](adr/0108-relaxation-hints-from-a-tool-written-in-pia.md), accepted). Neither gates the tag.
+
 ## 0.4.0: calling C++
 
 Pia binds to C++ interfaces, and the release shows that Pia can express everything a C++ interface can.
@@ -63,6 +65,8 @@ The demo is a CDCL SAT solver whose `unsat` answers carry checkable proofs, usin
 The same solver, compiled to WebAssembly, then runs in the browser: UI components whose layout rules are contracts in a Pia theory, proved for every screen size at compile time, solved and checked in the page, and drawn as DOM. That is a second 0.5.x demo, and it shapes the solver: an incremental interface, checked models and weighted preferences ([ADR 0095](adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md), accepted). The tutorial site's proofs move from Z3 to this solver as it covers their goals.
 
 A third 0.5.x demo uses it on the desktop: `Pia.Gui`, a GUI library that opens its windows through Wayland, X11 and AppKit, draws with Pia compute kernels on Metal (macOS) and OpenGL (Linux), and lays out from contracts with the same solver. Its demo is a proof explorer for `piac`'s output, the same on both systems. These patch releases run beside the 1.0 work and do not gate it ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), accepted).
+
+A fourth 0.5.x track brings existing code to Pia without a frontier model: an open coding model fine-tuned on Pia ports C, C++ and Rust, working in the REPL, with each port proved by `piac` and checked against the original by a differential test ([ADR 0110](adr/0110-fine-tuning-an-open-coding-model-to-port-to-pia.md), proposed). It uses the embeddable REPL of 0.2.0 and the C++ interoperability of 0.4.0. Beside it, a smaller model, trained the same way, proposes relaxations of callees to what their callers need, for `pia-relax`, and runs inside Pia through `Pia.Llm` ([ADR 0109](adr/0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md), accepted). Neither gates the tag.
 
 ## 1.0: Pia written in Pia
 

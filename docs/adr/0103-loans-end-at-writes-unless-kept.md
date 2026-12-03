@@ -165,7 +165,9 @@ Source that passes a lent value `inout` is rejected after this change. A migrati
 
      The key is passed twice, so it must be a literal or a name that cannot change.
    - **Writes through a view.** Writing through any view now reaches its lender, which must be writable. The lender's buffers of that element type forget their elements (#824).
-   - **Still to come.** `entry` and the `double_probe` lint follow.
+   - **Upsert.** `entry m k ?` returns a plain `spot` (`at`, `found`), not the `occupied`/`vacant` variant above: one handle serves both cases, `e.found` tells them apart, and `e` reads through, as a ref does, where it was found. `e <- v` calls `put_at m k e v`. The handle is not a loan; a write to `m` between `entry` and `e <- v` leaves `put_at`'s precondition unproved instead of being rejected at build time. The `match` form waits on matching a handle by case.
+   - **The lint.** `double_probe` flags `if contains m k` (or `has`, or `not` of either) whose branch searches `m` for `k` again, and names the one search that replaces both: `entry` for a write, `consume` for a removal, `find` for a read. It compares the container and key by name, so it misses a key computed twice.
+   - **Still to come.** A set's `entry`, and an `Indexable` concept for generic code.
 
 ## Consequences
 
