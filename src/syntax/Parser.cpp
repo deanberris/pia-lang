@@ -1796,7 +1796,14 @@ class Parser {
         auto n = makeNode(spread ? N::Spread : N::For, start);
         n->add(pattern());
         expect(K::In, "'in'");
-        n->add(binary(20));
+        {
+          // Nothing in a loop's header is a match arm, so `|` is the
+          // operator there, as in `for x in a | b` (ADR 0105, section 4).
+          bool bitOr = bitOr_;
+          bitOr_ = true;
+          n->add(binary(20));
+          bitOr_ = bitOr;
+        }
         // A `for` takes its attributes after its step, such as the
         // `@place(gpu)` of a placed sequence (ADR 0068, section 9), and
         // keeps them last, only when there are some, so its other children

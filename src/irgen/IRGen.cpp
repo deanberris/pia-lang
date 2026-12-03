@@ -6198,6 +6198,21 @@ class Gen {
       return *b;
     if (std::optional<R> b = genFloatBound(n))
       return *b;
+    // `extend s (a | b) ?` builds a set operation with no view: it calls
+    // `extend s a b 2` (ADR 0105, section 4).
+    if (const Node &f = *n.kids[0];
+        n.kids.size() == 3 && f.kind == NodeKind::Name && f.flags.empty() &&
+        (f.text == "extend" || llvm::StringRef(f.text).ends_with(".extend")))
+      if (int op = setOpOf(*n.kids[2]); op >= 0) {
+        const Node &ab = *n.kids[2];
+        syntax::NodePtr c = syntax::makeNode(NodeKind::Apply, n.loc);
+        c->add(syntax::clone(f));
+        c->add(syntax::clone(*n.kids[1]));
+        c->add(syntax::clone(*ab.kids[1]));
+        c->add(syntax::clone(*ab.kids[2]));
+        c->add(syntax::makeNode(NodeKind::IntLit, ab.loc, std::to_string(op)));
+        return genApply(*keep(std::move(c)), expected);
+      }
     if (const Node &f = *n.kids[0]; f.kind == NodeKind::Name &&
                                      f.flags.empty() && !lookup(f.text) &&
                                      overloadSet(f.text).empty()) {
@@ -15205,6 +15220,22 @@ class Gen {
   //     invariant cursor m #walkN && <the loop's own invariants>
   //     decreases left m #walkN
   //   do (let e = item m #walkN in body); #walkN <- advance m #walkN done
+  // The number of the set operation `a & b`, `a - b`, `a | b` or `a ^ b`
+  // that `n` is, 0 to 3, or -1: the prelude spells them `band`, `sub`,
+  // `bor` and `bxor` (ADR 0008), and a container's walk and `extend` take
+  // the number (ADR 0105, section 4).
+  static int setOpOf(const Node &n) {
+    if (n.kind != NodeKind::Apply || n.kids.size() != 3 ||
+        n.kids[0]->kind != NodeKind::Name || n.kids[0]->flags != "prelude")
+      return -1;
+    static const std::pair<const char *, int> ops[] = {
+        {"band", 0}, {"sub", 1}, {"bor", 2}, {"bxor", 3}};
+    for (auto [text, code] : ops)
+      if (n.kids[0]->text == text)
+        return code;
+    return -1;
+  }
+
   R genWalk(const Node &n) {
     const Node &pattern = *n.kids[0];
     const Node *src = n.kids[1].get();
@@ -15229,6 +15260,21 @@ class Gen {
       if (src->kids[0]->flags.empty() && (f == "all" || f.ends_with(".all")))
         src = src->kids[1].get();
     }
+    // `a & b`, `a - b`, `a | b` and `a ^ b` walk the set operation over
+    // both containers: the same functions, with the second container
+    // and the operator's number, 0 to 3, after the first (ADR 0105,
+    // section 4). Nothing is allocated.
+    const Node *other = nullptr;
+    int setOp = -1;
+    if (!range)
+      setOp = setOpOf(*src);
+    if (setOp >= 0) {
+      other = src->kids[2].get();
+      src = src->kids[1].get();
+      if (other->kind != NodeKind::Name || !other->flags.empty())
+        return fail(*other, "a walk of a set operation takes two "
+                            "containers by name, as in 'for x in a & b'");
+    }
     if (src->kind != NodeKind::Name || !src->flags.empty())
       return fail(*src, "a for loop walks a range 'lo..hi', or a container "
                         "by name, as in 'for e in m' or 'for e in all m'");
@@ -15240,6 +15286,16 @@ class Gen {
       return fail(*src, "a for loop walks a range 'lo..hi' or an Iterable "
                         "container, not " +
                             typeName(b->type));
+    if (other) {
+      BindingPtr ob = lookup(other->text);
+      if (!ob)
+        return fail(*other, "unknown name '" + other->text + "'");
+      if (ob->type != b->type)
+        return fail(*other, "a set operation walks two containers of one "
+                            "type, and '" +
+                                other->text + "' is " + typeName(ob->type) +
+                                ", not " + typeName(b->type));
+    }
     std::string from = moduleOf(rt);
     auto fn = [&](const char *what) {
       return from.empty() ? std::string(what) : from + "." + what;
@@ -15258,6 +15314,10 @@ class Gen {
     // m, then a range's bounds, then the cursor unless this is `begin`.
     auto args = [&](syntax::NodePtr &c) {
       c->add(syntax::clone(*src));
+      if (other) {
+        c->add(syntax::clone(*other));
+        c->add(syntax::makeNode(NodeKind::IntLit, at, std::to_string(setOp)));
+      }
       if (range) {
         c->add(name(lo));
         c->add(name(hi));
