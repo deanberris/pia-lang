@@ -6670,6 +6670,11 @@ class Gen {
     if (auto it = held_.find(&a); it != held_.end())
       return it->second;
     std::vector<BindingPtr> out;
+    // A field of a record a match took apart holds storage of its own.
+    if (a.kind == NodeKind::Field && a.kids[0]->kind == NodeKind::Name &&
+        a.kids[0]->flags.empty())
+      if (BindingPtr b = lookup(a.kids[0]->text); b && b->taken)
+        return out;
     if (BindingPtr b = rootOf(a)) {
       addLenders(out, {b});
       addLenders(out, b->holds);
@@ -6773,6 +6778,30 @@ class Gen {
                        fieldSource(fb->getOperand(0)));
   }
 
+  // Whether two buffers are read through paths of fields from one value
+  // that part at fields owning their slices, as `m.kp.seps.slot` and
+  // `m.up.kids.slot` part at `kp` and `up`. Each owner holds its slices
+  // alone, as a lease does its block, so the two are apart.
+  bool apartOwned(Value a, Value b) {
+    auto path = [](Value v, std::vector<FieldOp> &out) {
+      while (auto f = v.getDefiningOp<FieldOp>()) {
+        out.push_back(f);
+        v = f->getOperand(0);
+      }
+      std::reverse(out.begin(), out.end());
+      return v;
+    };
+    std::vector<FieldOp> pa, pb;
+    if (path(a, pa) != path(b, pb))
+      return false;
+    for (size_t i = 0; i < pa.size() && i < pb.size(); ++i) {
+      if (pa[i].getField() == pb[i].getField())
+        continue;
+      return ownsSlices(pa[i].getType()) && ownsSlices(pb[i].getType());
+    }
+    return false;
+  }
+
   // A record's borrowed buffer fields must share no storage, so that a
   // call may pass two of them, one to be written (distinctFields): each
   // pair of `fields` (the field's name, the node of its value, and the
@@ -6863,7 +6892,7 @@ class Gen {
                            "' and '" + sig.params[j].name + "' of '" +
                            sig.name + "'";
         Value bx = bufferOf(operands[i]), by = bufferOf(operands[j]);
-        if (bx && by && distinctFields(bx, by))
+        if (bx && by && (distinctFields(bx, by) || apartOwned(bx, by)))
           continue;
         if (!bx || !by || !sameStorage(bx, by)) {
           const std::vector<BindingPtr> &a = storageAt(i), &b = storageAt(j);
@@ -10810,21 +10839,18 @@ class Gen {
     // An exported function's symbols come from what the interfaces list,
     // never from private overloads (#204): a name exported once is linked
     // and entered by that name, and only a name exported with several
-    // overloads carries the parameter types, as `f(u8)`. A generic
-    // overload has no symbol of its own here, but importers see it in the
-    // interface, so it counts.
-    std::map<std::string, unsigned> listed;
+    // overloads carries the parameter types, as `f(u8)`. An interface
+    // that lists a generic overload beside it lists the name more than
+    // once, and importers see them all, so each listing counts.
+    std::map<std::string, unsigned> listed, inInterfaces;
     for (const auto &[symbol, path] : exports_) ++listed[sigs_.at(symbol).source()];
     for (const std::string &path : claimed)
       if (auto it = interfaces.find(path); it != interfaces.end())
         for (const syntax::NodePtr &r : it->second->kids)
-          if (r->kind == NodeKind::SigVal && r->flags != "meta" &&
-              listed.count(r->text))
-            for (const std::string &symbol : overloads_[r->text])
-              if (sigs_.at(symbol).isGeneric()) {
-                ++listed[r->text];
-                break;
-              }
+          if (r->kind == NodeKind::SigVal && r->flags != "meta")
+            ++inInterfaces[r->text];
+    for (auto &[name, n] : listed)
+      n = std::max(n, inInterfaces[name]);
     for (const auto &[symbol, path] : exports_) {
       const std::string &name = sigs_.at(symbol).source();
       linkNames_[symbol] = listed[name] == 1 ? name : importedSymbol(symbol);
@@ -15165,6 +15191,13 @@ class Gen {
       case NodeKind::Field:
         l = lendersOf(*n.kids[0]);
         w = writable(*n.kids[0]);
+        // A field of a record taken apart by a match is the arm's own, lent
+        // from no local, only from its regions: the fields are apart from
+        // each other, so an allocator and a lease it handed out pass to one
+        // call.
+        if (n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty())
+          if (BindingPtr b = lookup(n.kids[0]->text); b && b->taken)
+            llvm::erase_if(l, [](const BindingPtr &x) { return !x->region; });
         // A slice read from a local that owns its slices, such as an
         // allocator's lease, is lent from that local: it cannot be given
         // back, freeing the slice, while the slice is used (ADR 0100).
