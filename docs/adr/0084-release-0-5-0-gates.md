@@ -38,7 +38,7 @@ The release policy of [ADR 0080](0080-release-0-1-0-gates.md) applies.
 
 ### Amendment (2026-12-03): a porting model
 
-Dean chose (2026-12-03) to schedule [ADR 0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) (Proposed) for 0.5: an open coding model fine-tuned on Pia that ports C, C++ and Rust to Pia, each port proved by piac and checked against the original by a differential test, with the REPL as its workspace and training environment. It is a 0.5.x series demo, like the GUI of ADR 0096, and does not gate the tag. It builds on the embeddable REPL of 0.2.0 and the C++ interoperability of 0.4.0.
+Dean chose (2026-12-03) to schedule [ADR 0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) (Accepted) for 0.5: an open coding model fine-tuned on Pia that ports C, C++ and Rust to Pia, each port proved by piac and checked against the original by a differential test, with the REPL as its workspace and training environment. It is a 0.5.x series demo, like the GUI of ADR 0096, and does not gate the tag. It builds on the embeddable REPL of 0.2.0 and the C++ interoperability of 0.4.0.
 
 [ADR 0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) (Accepted), a small model trained on the verifier's verdicts to propose relaxation hints for `pia-relax` and run in process by `Pia.Llm`, joins it in 0.5.x (Dean, 2026-12-03). The two share their training code, dataset format and REPL episodes, and ADR 0110 asks whether they become one model. Neither gates the tag.
 

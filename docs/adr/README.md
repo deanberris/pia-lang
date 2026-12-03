@@ -124,6 +124,6 @@ Check each of these, and say in the ADR how it holds:
 | [0107](0107-relaxing-a-callee-to-its-callers-contract.md) | A callee may be relaxed, at one caller, to what that caller's contract needs: a proved clone, never the callee itself | Accepted |
 | [0108](0108-relaxation-hints-from-a-tool-written-in-pia.md) | Relaxation hints come from a separate tool written in Pia; piac only checks them | Accepted |
 | [0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) | A model trained to relax Pia contracts, from the verifier's own verdicts, and run by Pia | Accepted |
-| [0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) | Fine-tune an open coding model to port C, C++ and Rust to Pia, checked by piac and by differential tests | Proposed |
+| [0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) | Fine-tune an open coding model to port C, C++ and Rust to Pia, checked by piac and by differential tests | Accepted |
 | [0111](0111-signed-provenance-for-modules.md) | Modules carry signed provenance: who vouches for them, which measured compiler built them, and who rebuilt them | Accepted |
 | [0112](0112-core-tuples-and-multiple-results.md) | Core tuples and destructuring: several results as a tuple, and one pattern language that copies, consumes or refers (`let e, inserted = insert m k v ?`) | Accepted |
