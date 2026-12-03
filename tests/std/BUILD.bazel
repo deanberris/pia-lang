@@ -220,6 +220,9 @@ lit_tests(
         "json_shape_records.pia": "large",
         "json_shape_tagged.pia": "large",
         "json_shape_variants.pia": "large",
+        # It proves Pia.Mem.SparseHash's records again at its own
+        # instance (ADR 0043): 663 goals, 263 s on the Linux CI runner.
+        "sparse_hash_edges.pia": "large",
         "time_civil.pia": "large",
     },
     tools = ["//tools/piac"],
