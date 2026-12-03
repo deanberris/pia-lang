@@ -76,6 +76,7 @@ filegroup(
         "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:pool",
         "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
         "//lib/Pia/Mem:vec",
         "//lib/Pia/Sys:fs",
         "//lib/Pia/Text/Json:dom",
@@ -191,6 +192,7 @@ lit_tests(
         "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Pool.pia",
         "//lib/Pia/Mem:Slab.pia",
+        "//lib/Pia/Mem:SparseHash.pia",
         "//lib/Pia/Mem:Vec.pia",
         "//lib/Pia/Sys:Fs.pia",
         "//lib/Pia/Sys/Gen:arm64_macos.pia",
@@ -965,6 +967,31 @@ sh_test(
     srcs = ["map_run_test.sh"],
     args = ["$(rootpath :hash_map_run)"],
     data = [":hash_map_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "sparse_hash_run",
+    src = "Inputs/sparse_hash_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:map",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
+    ],
+)
+
+sh_test(
+    name = "sparse_hash_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :sparse_hash_run)"],
+    data = [":sparse_hash_run"],
     target_compatible_with = PIA_TARGETS,
 )
 

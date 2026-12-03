@@ -26,6 +26,7 @@ exports_files([
     "Map.pia",
     "Pool.pia",
     "Slab.pia",
+    "SparseHash.pia",
     "Vec.pia",
 ])
 
@@ -121,6 +122,27 @@ pia_library(
     deps = [
         ":alloc",
         ":map",
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
+)
+
+# The sparse unordered map and set, flat_sparse_hash_map and
+# flat_sparse_hash_set, groups of 64 slots whose blocks a Slab lends:
+# tests/std/sparse_hash.pia checks its goals;
+# tests/std/sparse_hash_edges.pia and :sparse_hash_run test it through its
+# interface.
+pia_library(
+    name = "sparse_hash",
+    src = "SparseHash.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":blocks",
+        ":map",
+        ":pool",
+        ":slab",
         "//lib/Pia/Core:hash",
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",

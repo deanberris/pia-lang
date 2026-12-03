@@ -1,0 +1,12 @@
+(* Pia.Mem.SparseHash (ADR 0092, step 6): the probing, popcount and rank
+   kernels are proved once for every hashed key type, and
+   flat_sparse_hash_map and flat_sparse_hash_set, records over a type
+   parameter, at the u16 and u8 instance the module makes (ADR 0043).
+// RUN: FileCheck %s < %S/../../lib/Pia/Mem/sparse_hash.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/SparseHash.pia
+*)
+
+(*
+// CHECK-NOT: failed
+// CHECK: 2191 proved, 0 failed, 0 skipped
+*)
