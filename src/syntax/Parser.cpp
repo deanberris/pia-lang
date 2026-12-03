@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -116,6 +117,14 @@ class Parser {
   bool atOp(std::string_view op) const { return at(K::Op) && tok().text == op; }
   SourceLoc loc() const { return tok().loc; }
   std::string text() const { return std::string(tok().text); }
+
+  // A tuple is the anonymous record `__pia_tupleN` whose fields are `_0`,
+  // `_1`, ... (ADR 0112): IRGen defines the generic record, and every later
+  // stage sees a record.
+  static std::string tupleField(size_t i) { return "_" + std::to_string(i); }
+  static std::string tupleType(size_t n) {
+    return "__pia_tuple" + std::to_string(n);
+  }
 
   [[noreturn]] void fail(std::string message) const {
     throw ParseError{loc(), std::move(message)};
@@ -490,6 +499,7 @@ class Parser {
     n->add(retAnnot());
     Node *contracts = n->add(makeNode(N::Contracts, loc()));
     while (atContract()) contracts->add(contract());
+    bindResultNames(*n->kids[1], *contracts);
     // `with f, g`: reveal opaque spec functions in the body (ADR 0063).
     if (at(K::With))
       contracts->add(reveal(/*clause=*/true));
@@ -541,6 +551,51 @@ class Parser {
       fail("expected 'in'");
     }
     return n;
+  }
+
+  // `: (q : u32, r : u32)` names a tuple result's elements for the
+  // function's own contracts (ADR 0112, section 3): `r` there is
+  // `result._1`. The names are not part of the type.
+  static void bindResultNames(const Node &ret, Node &contracts) {
+    if (ret.kind != N::RetAnnot || ret.kids.empty() ||
+        ret.kids[0]->kind != N::Annot || ret.kids[0]->kids.size() < 2)
+      return;
+    const Node &t = *ret.kids[0]->kids[1];
+    if (t.kind != N::TypeApp || t.flags.rfind("names:", 0) != 0)
+      return;
+    std::map<std::string, std::string> fields;
+    std::string list = t.flags.substr(6);
+    size_t i = 0, from = 0;
+    for (;;) {
+      size_t comma = list.find(',', from);
+      std::string name = list.substr(
+          from, comma == std::string::npos ? std::string::npos : comma - from);
+      if (!name.empty())
+        fields[name] = tupleField(i);
+      ++i;
+      if (comma == std::string::npos)
+        break;
+      from = comma + 1;
+    }
+    for (NodePtr &c : contracts.kids)
+      if (c->kind == N::Ensures || c->kind == N::Costs)
+        for (NodePtr &k : c->kids)
+          renameResults(k, fields);
+  }
+
+  static void renameResults(NodePtr &n,
+                            const std::map<std::string, std::string> &fields) {
+    if (n->kind == N::Name && n->flags.empty()) {
+      auto it = fields.find(n->text);
+      if (it != fields.end()) {
+        auto f = makeNode(N::Field, n->loc, it->second);
+        f->add(makeNode(N::Name, n->loc, "result"));
+        n = std::move(f);
+        return;
+      }
+    }
+    for (NodePtr &k : n->kids)
+      renameResults(k, fields);
   }
 
   // The longest-predicate rule (ADR 0019): `requires sorted xs = g xs` with no
@@ -1032,7 +1087,8 @@ class Parser {
     bool specDom = atSpecParam();
     bool keepsDom = atKeepsParam();
     if (specDom || keepsDom ||
-        (at(K::LParen) && kind(1) == K::Ident && kind(2) == K::Colon)) {
+        (at(K::LParen) && kind(1) == K::Ident && kind(2) == K::Colon &&
+         !parenHasComma(0))) {
       take();
       if (specDom) {
         // `(spec ref : inout [u8; 4096]) -> r` in a signature (ADR 0058).
@@ -1112,12 +1168,7 @@ class Parser {
         args.push_back(makeNode(N::IntLit, loc(), text()));
         take();
       } else if (at(K::LParen) && kind(1) != K::RParen) {
-        NodePtr t = attempt([&] {
-          take();
-          NodePtr inner = type();
-          expect(K::RParen, "')'");
-          return inner;
-        });
+        NodePtr t = attempt([&] { return typeAtom(); });
         if (!t) {
           take();
           Bracket b(*this);
@@ -1206,9 +1257,40 @@ class Parser {
         take();
         if (accept(K::RParen)) return makeNode(N::UnitType, start);
         Bracket b(*this);
-        NodePtr t = type();
-        expect(K::RParen, "')'");
-        return t;
+        // `(u32, bool)` is a tuple type, and `(q : u32, r : u32)` names its
+        // elements for a function's contracts (ADR 0112, section 3).
+        std::vector<std::string> names;
+        std::vector<NodePtr> elems;
+        do {
+          std::string name;
+          if (at(K::Ident) && kind(1) == K::Colon) {
+            name = text();
+            take();
+            take();
+          }
+          names.push_back(std::move(name));
+          elems.push_back(type());
+        } while (accept(K::Comma));
+        expect(K::RParen, "')' or ',' in a tuple type");
+        if (elems.size() == 1) {
+          if (!names[0].empty())
+            fail("a type in parentheses has no name; name the elements of "
+                 "a tuple, as in '(q : u32, r : u32)'");
+          return std::move(elems[0]);
+        }
+        auto app = makeNode(N::TypeApp, start);
+        app->add(makeNode(N::TypeName, start, tupleType(elems.size())));
+        for (NodePtr &e : elems)
+          app->add(std::move(e));
+        bool named = false;
+        for (const std::string &n : names)
+          named |= !n.empty();
+        if (named) {
+          app->flags = "names:";
+          for (size_t i = 0; i < names.size(); ++i)
+            app->flags += (i ? "," : "") + names[i];
+        }
+        return app;
       }
       case K::SpliceIdent: {
         auto n = makeNode(N::Splice, start, text());
@@ -1421,6 +1503,8 @@ class Parser {
 
   NodePtr seq() {
     if (at(K::Let)) {
+      if (atLetPattern())
+        return letPattern();
       if (kind(1) == K::LParen || kind(1) == K::LBracket)
         return lambda(/*elemBody=*/false);
       return let(/*allowItem=*/false, /*allowIn=*/true);
@@ -1438,6 +1522,96 @@ class Parser {
       return sq;
     }
     return s;
+  }
+
+  // `let` before a pattern rather than a name or a function literal's
+  // parameters (ADR 0112, section 2): `let a, b`, `let { f; g }`, or
+  // parentheses that hold a comma or are followed by one. `let (x) => e`
+  // and `let (x : u8) : u8 => e` stay function literals.
+  bool atLetPattern() const {
+    if (kind(1) == K::Ident)
+      return kind(2) == K::Comma;
+    if (kind(1) == K::LBrace || kind(1) == K::LBraceAdj)
+      return true;
+    if (kind(1) != K::LParen)
+      return false;
+    return parenHasComma(1) || kind(closingParen(1) + 1) == K::Comma;
+  }
+
+  // The offset of the bracket that closes the one at `open`.
+  size_t closingParen(size_t open) const {
+    int depth = 0;
+    for (size_t i = open;; ++i) {
+      K k = kind(i);
+      if (k == K::Eof)
+        return i;
+      if (k == K::LParen || k == K::LBracket || k == K::LBrace ||
+          k == K::LBraceAdj || k == K::SpliceOpen || k == K::DotLBracket ||
+          k == K::TargsOpen || k == K::QuoteOpen || k == K::AttrOpen)
+        ++depth;
+      else if (k == K::RParen || k == K::RBracket || k == K::RBrace ||
+               k == K::TargsClose) {
+        if (--depth == 0)
+          return i;
+      }
+    }
+  }
+
+  // Whether the parentheses at `open` hold a comma of their own, as a
+  // tuple's do.
+  bool parenHasComma(size_t open) const {
+    int depth = 0;
+    for (size_t i = open;; ++i) {
+      K k = kind(i);
+      if (k == K::Eof)
+        return false;
+      if (k == K::LParen || k == K::LBracket || k == K::LBrace ||
+          k == K::LBraceAdj || k == K::SpliceOpen || k == K::DotLBracket ||
+          k == K::TargsOpen || k == K::QuoteOpen || k == K::AttrOpen)
+        ++depth;
+      else if (k == K::RParen || k == K::RBracket || k == K::RBrace ||
+               k == K::TargsClose) {
+        if (--depth == 0)
+          return false;
+      } else if (k == K::Comma && depth == 1) {
+        return true;
+      }
+    }
+  }
+
+  // `let p = e in body` takes `e` apart: the one-arm match
+  // `match e with | p -> body`, whose pattern must not fail.
+  NodePtr letPattern() {
+    SourceLoc start = loc();
+    expect(K::Let, "'let'");
+    NodePtr p = topPattern();
+    checkIrrefutable(*p);
+    expect(K::Eq, "'=' after the pattern");
+    auto m = makeNode(N::Match, start);
+    m->flags = "let";
+    m->add(withHandle(seq()));
+    expect(K::In, "'in' after a 'let' that takes a value apart");
+    auto arm = makeNode(N::Arm, p->loc);
+    arm->add(std::move(p));
+    arm->add(seq());
+    m->add(std::move(arm));
+    return m;
+  }
+
+  void checkIrrefutable(const Node &p) const {
+    switch (p.kind) {
+    case N::PLit:
+      throw ParseError{p.loc, "a 'let' pattern cannot hold a literal, "
+                              "since it must match every value; use "
+                              "'match' to test a value"};
+    case N::PCtor:
+      throw ParseError{p.loc, "a 'let' pattern cannot name a constructor, "
+                              "since it must match every value; use "
+                              "'match' to test a value"};
+    default:
+      for (const NodePtr &k : p.kids)
+        checkIrrefutable(*k);
+    }
   }
 
   NodePtr elem() {
@@ -1535,7 +1709,7 @@ class Parser {
     bitOr_ = false;
     do {
       auto arm = makeNode(N::Arm, loc());
-      arm->add(pattern());
+      arm->add(topPattern());
       // `| p requires c ensures d -> e` (ADR 0035): the arm's contracts.
       NodePtr cs;
       if (at(K::Requires) || at(K::Ensures)) {
@@ -1944,6 +2118,28 @@ class Parser {
         take();
         f->add(std::move(e));
         e = std::move(f);
+      } else if (at(K::Dot) && (kind(1) == K::Int || kind(1) == K::Float)) {
+        // `t.0`, a tuple's element (ADR 0112). `t.0.1` lexes as `t` and
+        // the float `0.1`, so a float is two elements.
+        take();
+        std::string digits = text();
+        take();
+        size_t from = 0;
+        for (;;) {
+          size_t dot = digits.find('.', from);
+          std::string part = digits.substr(
+              from, dot == std::string::npos ? std::string::npos : dot - from);
+          if (part.empty() ||
+              part.find_first_not_of("0123456789") != std::string::npos)
+            fail("expected a tuple element's position after '.', as in "
+                 "'t.0'");
+          auto f = makeNode(N::Field, e->loc, "_" + part);
+          f->add(std::move(e));
+          e = std::move(f);
+          if (dot == std::string::npos)
+            break;
+          from = dot + 1;
+        }
       } else if (at(K::DotLBracket)) {
         take();
         Bracket b(*this);
@@ -2004,6 +2200,23 @@ class Parser {
         }
         Bracket b(*this);
         NodePtr e = withHandle(seq());
+        if (at(K::Comma)) {
+          // `(a, b)`: a tuple value (ADR 0112), the record literal
+          // `{ _0 = a; _1 = b }` of the tuple type its elements make.
+          auto t = makeNode(N::RecordLit, start);
+          t->flags = "tuple";
+          size_t i = 0;
+          auto first = makeNode(N::FieldInit, e->loc, tupleField(i++));
+          first->add(std::move(e));
+          t->add(std::move(first));
+          while (accept(K::Comma)) {
+            auto f = makeNode(N::FieldInit, loc(), tupleField(i++));
+            f->add(withHandle(seq()));
+            t->add(std::move(f));
+          }
+          expect(K::RParen, "')' or ',' in a tuple");
+          return t;
+        }
         expect(K::RParen, "')'");
         return e;
       }
@@ -2154,6 +2367,45 @@ class Parser {
     return a;
   }
 
+  // `p` or `p : t`, as inside parentheses.
+  NodePtr typedPattern(SourceLoc start) {
+    NodePtr p = pattern();
+    if (!accept(K::Colon))
+      return p;
+    auto t = makeNode(N::PTyped, start);
+    t->add(std::move(p));
+    t->add(type());
+    return t;
+  }
+
+  // `p, q, ...` after its first element: the record pattern
+  // `{ _0 = p; _1 = q }` of a tuple (ADR 0112, section 2).
+  template <typename Elem>
+  NodePtr tuplePattern(SourceLoc start, NodePtr first, Elem elem) {
+    auto r = makeNode(N::PRecord, start);
+    r->flags = "tuple";
+    size_t i = 0;
+    auto f0 = makeNode(N::PField, first->loc, tupleField(i++));
+    f0->add(std::move(first));
+    r->add(std::move(f0));
+    while (accept(K::Comma)) {
+      auto f = makeNode(N::PField, loc(), tupleField(i++));
+      f->add(elem());
+      r->add(std::move(f));
+    }
+    return r;
+  }
+
+  // An arm's or a `let`'s pattern, where a tuple needs no parentheses:
+  // `| a, b -> ...`, `let e, inserted = ...`.
+  NodePtr topPattern() {
+    SourceLoc start = loc();
+    NodePtr p = pattern();
+    if (!at(K::Comma))
+      return p;
+    return tuplePattern(start, std::move(p), [&] { return pattern(); });
+  }
+
   NodePtr patternAtom() {
     SourceLoc start = loc();
     switch (kind()) {
@@ -2172,12 +2424,12 @@ class Parser {
         }
         take();
         Bracket b(*this);
-        NodePtr p = pattern();
-        if (accept(K::Colon)) {
-          auto t = makeNode(N::PTyped, start);
-          t->add(std::move(p));
-          t->add(type());
-          p = std::move(t);
+        NodePtr p = typedPattern(start);
+        if (at(K::Comma)) {
+          p = tuplePattern(start, std::move(p),
+                           [&] { return typedPattern(loc()); });
+          expect(K::RParen, "')' or ',' in a tuple pattern");
+          return p;
         }
         expect(K::RParen, "')'");
         return p;

@@ -32,6 +32,7 @@ Port one function at a time, callee first, and read each failed goal as a questi
 | conversions | widening is implicit; narrowing (`let y : u8 = x`) is a goal | implicit truncation | `as` truncates, `try_into` | `Int32.of_int` | `@intCast` |
 | arrays, slices | `[t; n]`, `[t]`, `xs.[i]` (a goal), `xs.[a .. b]` (a view) | `T a[n]`, `T* p, size_t n`, `std::span` | `[T; N]`, `&[T]` (panics) | `array`, `.(i)` (raises) | `[N]T`, `[]T` |
 | records | `type { a : t; b : u }` | `struct` | `struct` | record | `struct` |
+| tuples, multiple returns | `(a, b)` of type `(t, u)`, `t.0`; return several values as a tuple, naming them for contracts with `: (q : u32, r : u32)`; take one apart with `let q, r = f x in` or `match t with \| (0, _) -> ...`; `let e, found = f x ? in` after `?` | `std::pair`, `std::tuple`, structured bindings, out-parameters | tuples, `let (a, b) =` | tuples, `let a, b =` | anonymous structs, multiple returns |
 | variants | `type \| A \| B of t` (one payload; a record for more) | tagged `union`, `std::variant` | `enum` | variant | `union(enum)` |
 | match | `match e with \| A -> ...`, exhaustive, no unreachable arms | `switch` | `match` | `match` | `switch` |
 | no value | a variant: `type \| Missing \| At of usize`; `Pia.Core.Option` | `nullptr`, `std::optional` | `Option<T>` | `option` | `?T` |

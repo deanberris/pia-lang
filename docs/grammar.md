@@ -174,6 +174,7 @@ path      = IDENT { "." IDENT } ;
 ```ebnf
 let_item  = "let" [ "rec" ] [ "meta" ] binder { param } [ ret_annot ] { contract } [ "with" names ] "=" handled ;   (* with: reveal, ADR 0063 *)
 let_in    = "let" [ "rec" ] [ "spec" ] binder { param } [ ret_annot ] { contract } "=" handled "in" seq ;
+let_pat   = "let" top_pattern "=" handled "in" seq ;   (* takes a value apart, ADR 0112 *)
 handled   = seq [ "handle" [ "|" ] arm { "|" arm } ] ;
 binder    = IDENT | SPLICE_IDENT ;
 param     = IDENT | SPLICE_IDENT
@@ -196,7 +197,9 @@ meta_operator = "let" "meta" "operator" "(" operator ")"
 
 A parameter whose type is a function type may end with contracts, which belong to its innermost arrow and may name the arrow's parameters and `result`: `(f : (x : u8) -> u8 requires x < 255 ensures result > x)`. Only a parameter's annotation takes them; after an item's result type, contracts are the item's own.
 
-`let` followed by `(` is a function literal, a lambda. Like a named function, it may give its result type and contracts before the `=>`, as in `let (x : u8) : u8 requires x < 255 => x + 1` ([ADR 0044](adr/0044-function-values-and-lambdas.md)). `let` followed by a name is a binding. Pia has no tuple destructuring in `let` today; if it is added, the `=>` still tells the two apart.
+`let` followed by `(` is a function literal, a lambda. Like a named function, it may give its result type and contracts before the `=>`, as in `let (x : u8) : u8 requires x < 255 => x + 1` ([ADR 0044](adr/0044-function-values-and-lambdas.md)). `let` followed by a name is a binding. `let` followed by a pattern takes a value apart ([ADR 0112](adr/0112-core-tuples-and-multiple-results.md)): `let q, r = divmod a b in ...`, `let (x, (y : u8)) = t in ...` or `let { at; found } = e in ...`. A pattern there is a name and a comma, a `{`, or parentheses that hold a comma or are followed by one, so `let (x) => ...` and `let (x : u8) : u8 => ...` stay function literals. It is the one-arm `match e with | p -> body`, so its pattern must match every value: a literal or a constructor in it is an error that says to use `match`.
+
+A function's result type may name a tuple's elements for its contracts, `: (q : u32, r : u32)`: `ensures r < b` there means `ensures result.1 < b`. The names are not part of the type, which is `(u32, u32)`.
 
 ### Annotations and types
 
@@ -224,7 +227,9 @@ type_atom  = IDENT
            | "{" field_decl { ";" field_decl } [ ";" ] "}"
            | "{" IDENT ":" type "|" stmt "}"      (* refinement *)
            | "(" type ")" | "(" ")"
+           | "(" tuple_elem "," tuple_elem { "," tuple_elem } ")"   (* a tuple type, ADR 0112 *)
            | SPLICE_IDENT | "$(" expr ")" ;
+tuple_elem = [ IDENT ":" ] type ;                 (* a name, in a result type only: (q : u32, r : u32) *)
 targ       = type | elem | IDENT "=" elem ;
 field_decl = [ "spec" ] IDENT ":" annot { attribute } ;   (* attributes a derive reads; spec: ADR 0058 *)
 ```
@@ -289,6 +294,7 @@ application = postfix { postfix } { "?" } ;   (* f x? is (f x)? *)
 
 postfix = atom
         | postfix "." ( IDENT | SPLICE_IDENT )
+        | postfix "." INT                         (* t.0, a tuple's element *)
         | postfix ".[" seq "]"                    (* xs.[i], frame.[0 .. w] *)
         | postfix "<" targ { "," targ } ">" ;     (* sum<i64> *)
 
@@ -296,6 +302,7 @@ atom = IDENT | INT | FLOAT | STRING | "true" | "false"
      | IDENT "{" add_e ".." add_e "}"                (* a range type as a value: let percent = int{0..100} *)
      | QIDENT | "..."
      | "(" handled ")" | "(" ")" | "(" operator ")"
+     | "(" handled "," handled { "," handled } ")"   (* a tuple, ADR 0112 *)
      | "[" [ elem { ";" elem } [ ";" ] ] "]"
      | "[" elem "for" IDENT "<" elem "]"     (* spec comprehension, ADR 0088 *)
      | "{" field_init { ";" field_init } [ ";" ] "}"
@@ -309,7 +316,7 @@ quoted = let_item { [ SEP ] let_item }            (* items *)
        | seq ;                                     (* an expression *)
 
 match = "match" seq "with" [ "|" ] arm { "|" arm } ;
-arm   = pattern { ( "requires" | "ensures" ) stmt } "->" seq ;
+arm   = top_pattern { ( "requires" | "ensures" ) stmt } "->" seq ;
 ```
 
 `e?` passes an error on ([ADR 0028](adr/0028-error-propagation-and-cleanup.md)): it applies to the whole application before it, so `read_all m f?` is `(read_all m f)?`, and it binds tighter than every binary operator. `handle` ends the expression before it and attaches to what encloses it: a function body, a `let` value, a parenthesised expression (which is how a `let ... in` scope gets one) or a loop body. Its arms are parsed like a `match`'s. `defer e; rest` registers `e` as cleanup for `rest`, the rest of the sequence it starts; `defer` with nothing after it is an error.
@@ -321,12 +328,15 @@ pattern      = pattern_core [ "as" IDENT ] ;                          (* NoEntry
 pattern_core = IDENT pattern_atom { pattern_atom } | pattern_atom ;   (* Num n *)
 pattern_atom = IDENT | INT | STRING | "true" | "false" | SPLICE_IDENT
              | "(" pattern ":" type ")" | "(" pattern ")"
+             | "(" tpat "," tpat { "," tpat } ")"                  (* a tuple, ADR 0112 *)
              | "{" pfield { ";" pfield } [ ";" ] "}"
              | "[" pattern "]" | "[" pattern ";" pattern "]" ;       (* types *)
+tpat         = pattern [ ":" type ] ;
 pfield       = IDENT [ "=" pattern ] ;
+top_pattern  = pattern { "," pattern } ;                            (* a tuple without parentheses *)
 ```
 
-`_` is an ordinary identifier pattern that binds nothing. `p as x` matches `p` and also binds `x` to the whole value, as in a handler arm `| NoEntry as e -> Err (Wrapped e)`.
+A tuple pattern takes a tuple apart element by element, and a record pattern a record field by field; they nest, and a name in either may carry a type, `(q : u32)`. A tuple pattern must have as many elements as the tuple. In a `match`, an element or field may be a literal, which the arm tests, and the last arm must match every value. In a `let` every piece must match every value. `_` is an ordinary identifier pattern that binds nothing. `p as x` matches `p` and also binds `x` to the whole value, as in a handler arm `| NoEntry as e -> Err (Wrapped e)`.
 
 ### Modules and interfaces
 
@@ -379,7 +389,7 @@ The grammar is ambiguous in a few places. Each one is settled by a rule, and eac
 
 These are in the design's direction but have no syntax yet. Each will get an ADR when it is needed.
 
-- Tuple types, values and patterns, `let a, b = ...` and named results (designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md), building ADR 0040 section 9)
+- Binder modes in patterns (`moved x`, `borrowed x`, `inout x`), patterns in parameters and `for`, and a record pattern's `; _` ([ADR 0112](adr/0112-core-tuples-and-multiple-results.md), section 2)
 - Guards on match arms (`when`)
 - Placement and task-graph syntax beyond `spread` and `@place` (M12)
 - Doc comments

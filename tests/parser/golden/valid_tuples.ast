@@ -1,0 +1,315 @@
+(Program
+  (LetItem "divmod"
+    (Params
+      (Param "a"
+        (Annot
+          (Modifiers)
+          (TypeName "u32")
+          (None)
+        )
+      )
+      (Param "b"
+        (Annot
+          (Modifiers)
+          (TypeName "u32")
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeApp [names:q,r]
+          (TypeName "__pia_tuple2")
+          (TypeName "u32")
+          (TypeName "u32")
+        )
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts
+      (Requires
+        (Binary ">"
+          (Name "b")
+          (IntLit "0")
+        )
+      )
+      (Ensures
+        (Binary "&&"
+          (Binary "="
+            (Binary "+"
+              (Binary "*"
+                (Field "_0"
+                  (Name "result")
+                )
+                (Name "b")
+              )
+              (Field "_1"
+                (Name "result")
+              )
+            )
+            (Name "a")
+          )
+          (Binary "<"
+            (Field "_1"
+              (Name "result")
+            )
+            (Name "b")
+          )
+        )
+      )
+    )
+    (RecordLit [tuple]
+      (FieldInit "_0"
+        (Binary "/"
+          (Name "a")
+          (Name "b")
+        )
+      )
+      (FieldInit "_1"
+        (Binary "%"
+          (Name "a")
+          (Name "b")
+        )
+      )
+    )
+  )
+  (LetItem "swap"
+    (Params
+      (Param "t"
+        (Annot
+          (Modifiers)
+          (TypeApp
+            (TypeName "__pia_tuple2")
+            (TypeName "u32")
+            (TypeName "bool")
+          )
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeApp
+          (TypeName "__pia_tuple2")
+          (TypeName "bool")
+          (TypeName "u32")
+        )
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts)
+    (RecordLit [tuple]
+      (FieldInit "_0"
+        (Field "_1"
+          (Name "t")
+        )
+      )
+      (FieldInit "_1"
+        (Field "_0"
+          (Name "t")
+        )
+      )
+    )
+  )
+  (LetItem "first"
+    (Params
+      (Param "t"
+        (Annot
+          (Modifiers)
+          (TypeApp
+            (TypeName "__pia_tuple2")
+            (TypeApp
+              (TypeName "__pia_tuple2")
+              (TypeName "u8")
+              (TypeName "bool")
+            )
+            (TypeName "u32")
+          )
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeName "u8")
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts)
+    (Field "_0"
+      (Field "_0"
+        (Name "t")
+      )
+    )
+  )
+  (LetItem "use"
+    (Params
+      (Param "a"
+        (Annot
+          (Modifiers)
+          (TypeName "u32")
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeName "u32")
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts)
+    (Match [let]
+      (Apply
+        (Name "divmod")
+        (Name "a")
+        (IntLit "7")
+      )
+      (Arm
+        (PRecord [tuple]
+          (PField "_0"
+            (PVar "q")
+          )
+          (PField "_1"
+            (PVar "r")
+          )
+        )
+        (Match [let]
+          (Apply
+            (Name "divmod")
+            (Name "q")
+            (IntLit "3")
+          )
+          (Arm
+            (PRecord [tuple]
+              (PField "_0"
+                (PVar "x")
+              )
+              (PField "_1"
+                (PTyped
+                  (PVar "y")
+                  (TypeName "u32")
+                )
+              )
+            )
+            (Match [let]
+              (Apply
+                (Name "lookup")
+                (Name "a")
+              )
+              (Arm
+                (PRecord
+                  (PField "at"
+                    (None)
+                  )
+                  (PField "found"
+                    (PVar "f")
+                  )
+                )
+                (Match
+                  (Apply
+                    (Name "swap")
+                    (RecordLit [tuple]
+                      (FieldInit "_0"
+                        (Name "q")
+                      )
+                      (FieldInit "_1"
+                        (BoolLit "true")
+                      )
+                    )
+                  )
+                  (Arm
+                    (PRecord [tuple]
+                      (PField "_0"
+                        (PLit "false")
+                      )
+                      (PField "_1"
+                        (PVar "_")
+                      )
+                    )
+                    (Binary "+"
+                      (Name "r")
+                      (Name "y")
+                    )
+                  )
+                  (Arm
+                    (PRecord [tuple]
+                      (PField "_0"
+                        (PVar "b")
+                      )
+                      (PField "_1"
+                        (PVar "n")
+                      )
+                    )
+                    (Binary "+"
+                      (Name "n")
+                      (Name "x")
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+  (LetItem "checked"
+    (Params
+      (Param "p"
+        (Annot
+          (Modifiers)
+          (TypeApp
+            (TypeName "result")
+            (TypeApp
+              (TypeName "__pia_tuple2")
+              (TypeName "u32")
+              (TypeName "bool")
+            )
+            (TypeName "u8")
+          )
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeName "u32")
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts)
+    (Match
+      (Name "p")
+      (Arm
+        (PCtor "Ok"
+          (PRecord [tuple]
+            (PField "_0"
+              (PVar "n")
+            )
+            (PField "_1"
+              (PVar "_")
+            )
+          )
+        )
+        (Name "n")
+      )
+      (Arm
+        (PCtor "Err"
+          (PVar "_")
+        )
+        (IntLit "0")
+      )
+    )
+  )
+)

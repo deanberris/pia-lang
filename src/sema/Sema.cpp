@@ -153,6 +153,40 @@ mlir::Type specOnlyPart(mlir::Type t) {
   return {};
 }
 
+// `__pia_tuple2<u32, bool>`, the record a tuple is (ADR 0112), spelled as
+// it is written: `(u32, bool)`.
+static std::string spellTuples(llvm::StringRef name) {
+  static constexpr llvm::StringLiteral prefix = "__pia_tuple";
+  std::string out;
+  std::vector<bool> tuple; // per open '<': whether it opened a tuple
+  for (size_t i = 0; i < name.size();) {
+    if (name.substr(i).starts_with(prefix)) {
+      size_t j = i + prefix.size();
+      while (j < name.size() && llvm::isDigit(name[j]))
+        ++j;
+      if (j < name.size() && name[j] == '<') {
+        out += '(';
+        tuple.push_back(true);
+        i = j + 1;
+        continue;
+      }
+    }
+    char c = name[i++];
+    if (c == '<') {
+      tuple.push_back(false);
+    } else if (c == '>' && !tuple.empty()) {
+      bool closesTuple = tuple.back();
+      tuple.pop_back();
+      if (closesTuple) {
+        out += ')';
+        continue;
+      }
+    }
+    out += c;
+  }
+  return out;
+}
+
 std::string typeName(mlir::Type t) {
   if (!t) return "?";
   if (mlir::isa<mlir::NoneType>(t)) return "unit";
@@ -179,7 +213,11 @@ std::string typeName(mlir::Type t) {
            std::to_string(a.getLength()) + "]";
   if (auto s = mlir::dyn_cast<SliceType>(t))
     return "[" + typeName(s.getElementType()) + "]";
-  if (auto r = mlir::dyn_cast<RecordType>(t)) return r.getName().str();
+  if (auto r = mlir::dyn_cast<RecordType>(t)) {
+    if (r.getName().contains("__pia_tuple"))
+      return spellTuples(r.getName());
+    return r.getName().str();
+  }
   if (auto a = mlir::dyn_cast<AtomicType>(t))
     return "atomic " + typeName(a.getElementType());
   if (mlir::isa<UnboundedIntType>(t)) return "int";
