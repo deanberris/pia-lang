@@ -64,23 +64,23 @@ let after_lemma (x : u8) : u8
 // CHECK: opaque.pia:14:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample: x = {{-?[0-9]+}}
 // CHECK:   hint: 'small' is opaque here; 'with small' may prove it (ADR 0063)
-// CHECK: opaque.pia:22:5: proved: '+' does not overflow u8 [smt]
-// CHECK: opaque.pia:20:3: proved: the postcondition holds [smt]
-// CHECK: opaque.pia:28:18: proved: the assertion holds [smt]
-// CHECK: opaque.pia:29:5: proved: '+' does not overflow u8 [smt]
-// CHECK: opaque.pia:27:3: proved: the postcondition holds [smt]
-// CHECK: opaque.pia:33:3: proved: the postcondition holds [smt]
+// CHECK: opaque.pia:22:5: proved: '+' does not overflow u8 [presburger]
+// CHECK: opaque.pia:20:3: proved: the postcondition holds [presburger]
+// CHECK: opaque.pia:28:18: proved: the assertion holds [presburger]
+// CHECK: opaque.pia:29:5: proved: '+' does not overflow u8 [presburger]
+// CHECK: opaque.pia:27:3: proved: the postcondition holds [presburger]
+// CHECK: opaque.pia:33:3: proved: the postcondition holds [presburger]
 // CHECK: opaque.pia:38:27: proved: the index is within bounds [intervals]
 // CHECK: opaque.pia:39:3: proved: the assertion holds [smt]
 // CHECK: opaque.pia:40:5: proved: '*' does not overflow u16 [intervals]
-// CHECK: opaque.pia:37:3: proved: the postcondition holds [smt]
-// CHECK: opaque.pia:44:18: proved: the assertion holds [smt]
+// CHECK: opaque.pia:37:3: proved: the postcondition holds [presburger]
+// CHECK: opaque.pia:44:18: proved: the assertion holds [presburger]
 // CHECK: opaque.pia:45:3: failed: the assertion holds
 // CHECK-NEXT: counterexample: x = {{-?[0-9]+}}
 // CHECK:   hint: 'small' is opaque here; 'with small' may prove it (ADR 0063)
-// CHECK: opaque.pia:50:3: proved: the postcondition holds [smt]
-// CHECK: opaque.pia:57:3: proved: the precondition of 'reveal_in_lemma' holds [smt]
-// CHECK: opaque.pia:58:5: proved: '+' does not overflow u8 [smt]
-// CHECK: opaque.pia:56:3: proved: the postcondition holds [smt]
+// CHECK: opaque.pia:50:3: proved: the postcondition holds [presburger]
+// CHECK: opaque.pia:57:3: proved: the precondition of 'reveal_in_lemma' holds [presburger]
+// CHECK: opaque.pia:58:5: proved: '+' does not overflow u8 [presburger]
+// CHECK: opaque.pia:56:3: proved: the postcondition holds [presburger]
 // CHECK: 15 proved, 3 failed, 0 skipped
 *)

@@ -28,7 +28,7 @@ let scale (xs : [u16]) (i : usize) (k : u16) : u32
 
 ```console
 $ piac --verify scale.pia
-scale.pia:3:3: proved: the index is within bounds [smt]
+scale.pia:3:3: proved: the index is within bounds [presburger]
 scale.pia:3:10: proved: '*' does not overflow u32 [intervals]
 scale.pia:3:14: proved: the divisor is not zero [intervals]
 scale.pia:3:14: proved: '/' does not overflow u32 [intervals]
@@ -99,8 +99,8 @@ let plus3 (a : u8) (b : u8) (c : u8) : u8 = plus (plus a b) c
 
 ```console
 $ piac --verify calls.pia
-calls.pia:4:5: proved: '+' does not overflow u8 [smt]
-calls.pia:3:3: proved: the postcondition holds [smt]
+calls.pia:4:5: proved: '+' does not overflow u8 [presburger]
+calls.pia:3:3: proved: the postcondition holds [presburger]
 calls.pia:6:51: failed: the precondition of 'plus' holds
   counterexample: a = 255, b = 255, c = 0
 calls.pia:6:45: failed: the precondition of 'plus' holds
@@ -144,5 +144,5 @@ A skipped goal is not proved either, so `piac` refuses it too, and `piac --verif
 
 ## Where it goes next
 
-- **Presburger arithmetic for affine goals.** Subscripts such as `xs.[2*i + 1]`, aliasing between buffers and loop-carried dependence are linear integer problems. MLIR's Presburger library will decide them between intervals and Z3 ([ADR 0020](adr/0020-presburger-for-affine-goals.md)).
+- **Presburger arithmetic for more of the optimiser.** MLIR's Presburger library already decides affine goals, such as subscripts like `xs.[2*i + 1]`, aliasing between buffers and a `spread`'s ownership, between intervals and Z3 ([verifier.md](verifier.md#presburger)). Dependence distances for the vectoriser, and FPL's sample point as a counterexample, come next ([ADR 0020](adr/0020-presburger-for-affine-goals.md)).
 - **Modules and proof certificates.** Each compiled module carries a certificate naming the hashes of the interfaces it was proved against, the Pia ABI version and the piac and Z3 versions that proved it, and `pia-cert check` refuses a stale or mismatched one ([ADR 0010](adr/0010-modules-interfaces-and-proof-certificates.md), [ADR 0073](adr/0073-prover-identity-abi-version-and-advisories.md)). Advisories that revoke proofs made by a faulty piac come next.

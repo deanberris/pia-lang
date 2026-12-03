@@ -71,8 +71,8 @@ G.cases bump
 *)
 
 (* CHECK: test_gen_over.pia:56:18: note: no case of 'bump' makes this comparison false
-   CHECK: proved: case 1: 'Same.reflexive' holds of these values [smt]
-   CHECK: proved: case 16: 'Same.symmetric' holds of these values [smt]
+   CHECK: proved: case 1: 'Same.reflexive' holds of these values [presburger]
+   CHECK: proved: case 16: 'Same.symmetric' holds of these values [presburger]
    CHECK-NOT: failed
    CHECK: 89 proved, 0 failed, 0 skipped
 *)

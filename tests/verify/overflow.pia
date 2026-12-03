@@ -4,7 +4,7 @@
 
 (* With @overflow(saturate) there is nothing to prove about the sum, and the
    postcondition proves.
-// CHECK: overflow.pia:[[@LINE+3]]:3: proved: the postcondition holds [smt]
+// CHECK: overflow.pia:[[@LINE+3]]:3: proved: the postcondition holds [presburger]
 *)
 let add_px (a : u8) (b : u8) : u8 @overflow(saturate)
   ensures result >= a && result >= b

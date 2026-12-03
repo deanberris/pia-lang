@@ -31,7 +31,7 @@ let exact (a : f32) (b : f32) : f32
 = a + b
 
 (* `within` names a function elsewhere.
-// CHECK: tolerance.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [smt]
+// CHECK: tolerance.pia:[[@LINE+3]]:{{[0-9]+}}: proved: the postcondition holds [presburger]
 *)
 let within (x : u8) : bool
   ensures result = (x < 10)

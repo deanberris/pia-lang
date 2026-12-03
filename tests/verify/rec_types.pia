@@ -15,8 +15,8 @@ let rec tree = type
   | Node of { left : box tree; key : u32; right : box tree }
 
 (* Structural: `n.left.slot.[0]` is a component of `t`.
-// CHECK: rec_types.pia:[[@LINE+7]]:40: proved: the index is within bounds [smt]
-// CHECK: rec_types.pia:[[@LINE+6]]:89: proved: the recursion terminates: 't' is smaller in each recursive call [smt]
+// CHECK: rec_types.pia:[[@LINE+7]]:40: proved: the index is within bounds [presburger]
+// CHECK: rec_types.pia:[[@LINE+6]]:89: proved: the recursion terminates: 't' is smaller in each recursive call [presburger]
 *)
 let rec leftmost (t : tree) : u32 =
   match t with
@@ -44,7 +44,7 @@ let empty_key () : u32
   | Node n -> n.key
 
 (* A measure over the value's depth or size.
-// CHECK: rec_types.pia:[[@LINE+6]]:44: proved: the measure of 'rightmost' decreases [smt]
+// CHECK: rec_types.pia:[[@LINE+6]]:44: proved: the measure of 'rightmost' decreases [presburger]
 *)
 let rec rightmost (t : tree) : u32
   decreases size t
@@ -67,7 +67,7 @@ let bump (t : tree) : u32 =
 let rec spin (t : tree) : u32 = spin t
 
 (* Mutual recursion, through a vec: a rose's kids are a forest.
-// CHECK: rec_types.pia:[[@LINE+8]]:42: proved: the recursion terminates: 'r' is smaller in each recursive call [smt]
+// CHECK: rec_types.pia:[[@LINE+8]]:42: proved: the recursion terminates: 'r' is smaller in each recursive call [presburger]
 *)
 let rec forest = type | Trees of vec rose
 let rec rose = type | Rose of { label : u8; kids : forest }
@@ -78,7 +78,7 @@ let rec first_label (r : rose) : u8 =
     | Trees v -> if len v.items > 0 then first_label v.items.[0] else n.label)
 
 (* A generic recursive type, at u8.
-// CHECK: rec_types.pia:[[@LINE+8]]:99: proved: the recursion terminates: 'l' is smaller in each recursive call [smt]
+// CHECK: rec_types.pia:[[@LINE+8]]:99: proved: the recursion terminates: 'l' is smaller in each recursive call [presburger]
 *)
 let rec list = let (t : type) => type | Nil | Cons of cell t
 let rec cell = let (t : type) => type { head : t; tail : box (list t) }

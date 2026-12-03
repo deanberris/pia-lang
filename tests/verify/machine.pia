@@ -43,9 +43,9 @@ let lemma same_theory (c : Conn.conn) : unit
 // CHECK: machine.pia:25:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample in the model 'conn_states': c.tag = 0
 // CHECK: machine.pia:37:3: proved: the postcondition holds [smt]
-// CHECK: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #{{[0-9a-f]+}}>.start_at' [smt]
-// CHECK: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #{{[0-9a-f]+}}>.shutdown_from_Open' [smt]
-// CHECK: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #{{[0-9a-f]+}}>.close_from_Draining' [smt]
+// CHECK: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #{{[0-9a-f]+}}>.start_at' [presburger]
+// CHECK: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #{{[0-9a-f]+}}>.shutdown_from_Open' [presburger]
+// CHECK: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #{{[0-9a-f]+}}>.close_from_Draining' [presburger]
 *)
 
 (* The generated theory keeps its members' names and renames its binders,

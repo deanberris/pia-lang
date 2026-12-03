@@ -633,10 +633,10 @@ let meta facts (u : int) : item =
 facts 0
 
 (*
-// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [smt]
-// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [smt]
-// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [smt]
-// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [smt]
-// CHECK: long_chains.pia:{{[0-9]+}}:1: proved: the postcondition holds [smt]
+// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|presburger}}]
+// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|presburger}}]
+// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|presburger}}]
+// CHECK: long_chains.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|presburger}}]
+// CHECK: long_chains.pia:{{[0-9]+}}:1: proved: the postcondition holds [{{smt|presburger}}]
 // CHECK: 5 proved, 0 failed, 0 skipped
 *)

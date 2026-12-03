@@ -51,9 +51,9 @@ let lemma sealed (r : Gauge.reading) : unit
 // CHECK: models.pia:36:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample in the model 'levels': r.v = 100
 // CHECK: models.pia:45:3: failed: the postcondition holds
-// CHECK: models.pia:20:35: proved: the postcondition holds [smt]
-// CHECK: models.pia:13:39: proved: the model 'levels' meets the axiom 'Gauge.value_small' [smt]
-// CHECK: models.pia:16:5: proved: the model 'levels' meets the axiom 'Gauge.bump_grows' [smt]
+// CHECK: models.pia:20:35: proved: the postcondition holds [presburger]
+// CHECK: models.pia:13:39: proved: the model 'levels' meets the axiom 'Gauge.value_small' [presburger]
+// CHECK: models.pia:16:5: proved: the model 'levels' meets the axiom 'Gauge.bump_grows' [presburger]
 // CHECK: 10 proved, 2 failed, 0 skipped
 *)
 

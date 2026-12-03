@@ -118,7 +118,7 @@ $ piac --verify grow.pia
 ...
 grow.pia:10:40: failed: '+' does not overflow usize
   counterexample: len buf = 18221564092244557822, old_cap = 17996384110746009596, r.head = 1441151880758558720, r.tail = 14627691589472878591, result = 19437535991504568314
-grow.pia:10:48: proved: the index is within bounds [smt]
+grow.pia:10:48: proved: the index is within bounds [presburger]
 grow.pia:10:27: failed: the index is within bounds
   counterexample: len buf = 16233511021939330180, old_cap = 15098680658861804673, r.head = 3530892493789154496, r.tail = 4541436590208057858, index = 17879290520661494913, length = 16233511021939330180
 grow.pia:11:21: failed: '+' does not overflow usize
@@ -176,7 +176,7 @@ $ piac --verify reserve.pia
 ...
 reserve.pia:22:30: failed: the precondition of 'handle_cap_increase' holds
   counterexample: len buf = 16583426343899006287, old_cap = 16583426343899006287, r.head = 433509266868928512, r.tail = 0
-reserve.pia:22:30: proved: the precondition of 'handle_cap_increase' holds [smt]
+reserve.pia:22:30: proved: the precondition of 'handle_cap_increase' holds [presburger]
 15 proved, 1 failed, 0 skipped
 ```
 
@@ -226,7 +226,7 @@ $ piac --verify rust-vecdeque.pia.md
 ...
 rust-vecdeque.pia.md:199:3: proved: the postcondition holds [smt]
 ...
-rust-vecdeque.pia.md:217:3: proved: the postcondition holds [smt]
+rust-vecdeque.pia.md:217:3: proved: the postcondition holds [presburger]
 16 proved, 0 failed, 0 skipped
 ```
 

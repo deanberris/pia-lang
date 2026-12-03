@@ -141,7 +141,7 @@ Every goal on this page is proved:
 
 ```console
 $ piac --verify rust-str-repeat.pia.md
-rust-str-repeat.pia.md:133:3: proved: the postcondition holds [smt]
+rust-str-repeat.pia.md:133:3: proved: the postcondition holds [presburger]
 rust-str-repeat.pia.md:134:3: proved: the postcondition holds [smt]
 2 proved, 0 failed, 0 skipped
 ```

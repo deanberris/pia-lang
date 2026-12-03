@@ -43,14 +43,14 @@ let square (x : u8) : u16 =
 // CHECK: lambda_find.pia:9:3: proved: the postcondition holds [generic]
 // CHECK: lambda_find.pia:10:3: proved: the postcondition holds [generic]
 // CHECK: lambda_find.pia:11:3: proved: the postcondition holds [generic]
-// CHECK: lambda_find.pia:21:3: proved: the postcondition holds [smt]
+// CHECK: lambda_find.pia:21:3: proved: the postcondition holds [presburger]
 // CHECK: lambda_find.pia:22:3: proved: the postcondition holds [smt]
-// CHECK: lambda_find.pia:27:3: proved: the postcondition holds [smt]
+// CHECK: lambda_find.pia:27:3: proved: the postcondition holds [presburger]
 // CHECK: lambda_find.pia:8:1: proved: 'find[lambda@lambda_find.pia:23:12]' is an instance of the generic proof of 'find#proof' [generic]
 // CHECK: lambda_find.pia:28:67: proved: the divisor is not zero [intervals]
-// CHECK: lambda_find.pia:28:32: proved: the postcondition holds [smt]
+// CHECK: lambda_find.pia:28:32: proved: the postcondition holds [presburger]
 // CHECK: lambda_find.pia:8:1: proved: 'find[lambda@lambda_find.pia:28:12]' is an instance of the generic proof of 'find#proof' [generic]
 // CHECK: lambda_find.pia:32:59: proved: '*' does not overflow u16 [intervals]
-// CHECK: lambda_find.pia:32:31: proved: the postcondition holds [smt]
+// CHECK: lambda_find.pia:32:31: proved: the postcondition holds [presburger]
 // CHECK: 19 proved, 0 failed, 0 skipped
 *)

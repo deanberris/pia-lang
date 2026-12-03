@@ -28,15 +28,15 @@ let bad (xs : inout [cell]) : unit
 = (xs.[0].state <- 1)
 
 (* Expected report, in order.
-// CHECK: spec_buffers.pia:16:4: proved: the index is within bounds [smt]
-// CHECK: spec_buffers.pia:16:4: proved: the index is within bounds [smt]
+// CHECK: spec_buffers.pia:16:4: proved: the index is within bounds [presburger]
+// CHECK: spec_buffers.pia:16:4: proved: the index is within bounds [presburger]
 // CHECK: spec_buffers.pia:14:3: proved: the postcondition holds [smt]
-// CHECK: spec_buffers.pia:15:3: proved: the postcondition holds [smt]
-// CHECK: spec_buffers.pia:22:4: proved: the index is within bounds [smt]
-// CHECK: spec_buffers.pia:22:4: proved: the index is within bounds [smt]
+// CHECK: spec_buffers.pia:15:3: proved: the postcondition holds [presburger]
+// CHECK: spec_buffers.pia:22:4: proved: the index is within bounds [presburger]
+// CHECK: spec_buffers.pia:22:4: proved: the index is within bounds [presburger]
 // CHECK: spec_buffers.pia:21:3: proved: the postcondition holds [smt]
-// CHECK: spec_buffers.pia:28:4: proved: the index is within bounds [smt]
-// CHECK: spec_buffers.pia:28:4: proved: the index is within bounds [smt]
+// CHECK: spec_buffers.pia:28:4: proved: the index is within bounds [presburger]
+// CHECK: spec_buffers.pia:28:4: proved: the index is within bounds [presburger]
 // CHECK: spec_buffers.pia:27:3: failed: the postcondition holds
 // CHECK-NEXT: counterexample: lens xs.slot = {{-?[0-9]+}}, len xs.slot = {{-?[0-9]+}}
 // CHECK: 9 proved, 1 failed, 0 skipped

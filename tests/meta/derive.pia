@@ -45,10 +45,10 @@ let unchanged (x : wide) : bool
   ensures result
   = (x = x)
 
-(* CHECK: derive.pia:7:37: proved: the postcondition holds [smt]
-   CHECK: derive.pia:29:3: proved: the postcondition holds [smt]
-   CHECK: derive.pia:33:3: proved: the postcondition holds [smt]
-   CHECK: derive.pia:38:38: proved: the postcondition holds [smt]
-   CHECK: derive.pia:45:3: proved: the postcondition holds [smt]
+(* CHECK: derive.pia:7:37: proved: the postcondition holds [presburger]
+   CHECK: derive.pia:29:3: proved: the postcondition holds [presburger]
+   CHECK: derive.pia:33:3: proved: the postcondition holds [presburger]
+   CHECK: derive.pia:38:38: proved: the postcondition holds [presburger]
+   CHECK: derive.pia:45:3: proved: the postcondition holds [presburger]
    CHECK: 5 proved, 0 failed, 0 skipped
 *)

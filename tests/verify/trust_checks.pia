@@ -4,8 +4,8 @@
    core, the ones it used, and `--trust-report --why` lists them per
    trusted axiom. The cores live in the proof cache too.
 // RUN: not piac --verify --trust-report --why %s | FileCheck %s
-// RUN: rm -rf $TEST_TMPDIR/cache && not piac --verify --proof-cache=$TEST_TMPDIR/cache %s > /dev/null
-// RUN: not piac --verify --trust-report --why --verify-stats --proof-cache=$TEST_TMPDIR/cache %s 2>&1 | FileCheck %s --check-prefix=CACHED
+// RUN: rm -rf $TEST_TMPDIR/cache && not piac --verify --no-presburger --proof-cache=$TEST_TMPDIR/cache %s > /dev/null
+// RUN: not piac --verify --no-presburger --trust-report --why --verify-stats --proof-cache=$TEST_TMPDIR/cache %s 2>&1 | FileCheck %s --check-prefix=CACHED
 *)
 @trusted
 

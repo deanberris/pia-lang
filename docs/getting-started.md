@@ -59,8 +59,8 @@ let clamp (lo : i32) (hi : i32) (x : i32) : i32
 
 ```console
 $ piac --verify clamp.pia
-clamp.pia:3:3: proved: the postcondition holds [smt]
-clamp.pia:4:3: proved: the postcondition holds [smt]
+clamp.pia:3:3: proved: the postcondition holds [presburger]
+clamp.pia:4:3: proved: the postcondition holds [presburger]
 2 proved, 0 failed, 0 skipped
 ```
 
@@ -182,8 +182,8 @@ let fit (lo : i32) (hi : i32) (x : i32) : i32
 
 ```console
 $ piac --verify --iface-path=. fit.pia
-fit.pia:6:3: proved: the precondition of 'Clamp.clamp' holds [smt]
-fit.pia:5:3: proved: the postcondition holds [smt]
+fit.pia:6:3: proved: the precondition of 'Clamp.clamp' holds [presburger]
+fit.pia:5:3: proved: the postcondition holds [presburger]
 2 proved, 0 failed, 0 skipped
 ```
 

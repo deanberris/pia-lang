@@ -57,6 +57,6 @@ let lemma total_all (xs : [u8]) : unit
 
 // CHECK-DAG: proved: the Lean theorem 'Slices.total_le' proves 'total_le' [lean]
 // CHECK-DAG: proved: the Lean theorem 'Slices.count_le' proves 'count_le' [lean]
-// CHECK-DAG: slices.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|intervals}}]
+// CHECK-DAG: slices.pia:{{[0-9]+}}:3: proved: the postcondition holds [{{smt|intervals|presburger}}]
 // CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
 *)
