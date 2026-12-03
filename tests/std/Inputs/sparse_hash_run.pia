@@ -19,7 +19,7 @@ let added_one (r : region) (m : inout mutable Pia.Mem.SparseHash.flat_sparse_has
   requires Pia.Mem.SparseHash.valid m && Pia.Mem.SparseHash.lent m p
   ensures Pia.Mem.SparseHash.valid m && Pia.Mem.SparseHash.lent m p && p.id = old p.id && p.n = old p.n
 = match Pia.Mem.SparseHash.insert m p k v with
-  | Ok b -> if b then 1 else 0
+  | Ok (e, inserted) -> if inserted then 1 else 0
   | Err _ -> 0
 
 (* Erases 21 and takes 14 out: 0 when both go and every other key stays. *)

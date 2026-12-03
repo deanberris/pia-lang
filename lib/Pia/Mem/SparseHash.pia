@@ -141,6 +141,8 @@ interface SparseHashes = sig
   let spec kat : (k : type) -> (ks : [k]) -> (bs : [u64]) -> (ids : [u32]) -> (j : usize) -> k
     requires on (len ks) bs ids j
   let spec vat : (t : type) -> (vs : [t]) -> (bs : [u64]) -> (ids : [u32]) -> (j : usize) -> t
+  (** The full slot at holds a key the same as x. *)
+  let spec at_key : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (bs : [u64]) -> (ids : [u32]) -> (at : usize) -> (x : k) -> bool
     requires on (len vs) bs ids j
   (** ks, vs is ks0, vs0 with the c packed entries at o moved to o2, leaving a gap at rank r: what gap does. *)
   let spec gapped : (k : type) -> (t : type) -> (ks0 : [k]) -> (vs0 : [t]) -> (ks : [k]) -> (vs : [t]) -> (o : usize) -> (o2 : usize) -> (c : usize) -> (r : usize) -> bool
@@ -685,7 +687,7 @@ interface SparseHashes = sig
     ensures bs.[p >> 6] = 0 || Pia.Mem.Blocks.Blocks.live sp.heap ids.[p >> 6]
     ensures forall (q in 0 .. len ks). inblk ids.[p >> 6] q || (ks.[q] = old (ks.[q]) && vs.[q] = old (vs.[q]))
     ensures (match result with
-             | Ok -> bs.[p >> 6] <> 0 && tally bs (len bs) = tally (old bs) (len bs) + 1 && pairs ks vs bs ids x y
+             | Ok -> bs.[p >> 6] <> 0 && tally bs (len bs) = tally (old bs) (len bs) + 1 && pairs ks vs bs ids x y && at_key ks bs ids p x
                        && (forall (z : k). keyed ks bs ids z = (keyed (old ks) (old bs) (old ids) z || same x z))
                        && (forall (z : k) (w : t). pairs ks vs bs ids z w = (pairs (old ks) (old vs) (old bs) (old ids) z w || (same x z && w = y)))
              | Err _ -> sp.heap = old sp.heap && (forall (h in 0 .. len bs). bs.[h] = old (bs.[h]) && ids.[h] = old (ids.[h]))
@@ -707,7 +709,7 @@ interface SparseHashes = sig
     ensures (match result with
              | Ok -> forall (z : k). keyed m.keys m.bits m.ids z = (keyed (old m.keys) (old m.bits) (old m.ids) z || same x z)
              | Err _ -> forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z)
-    ensures (match result with | Ok -> pairs m.keys m.vals m.bits m.ids x y | Err _ -> true)
+    ensures (match result with | Ok -> pairs m.keys m.vals m.bits m.ids x y && at_key m.keys m.bits m.ids p x | Err _ -> true)
   (** clr clears bit p & 63. *)
   let lemma clr_is : (b : u64) -> (p : usize) -> unit
     ensures clr b p = (b & ~(1u64 << (p & 63)))
@@ -890,17 +892,17 @@ interface SparseHashes = sig
                        && (forall (j in 0 .. 64 * len m.bits). on (len m.keys) m.bits m.ids j = false || same (kat m.keys m.bits m.ids j) x = false)
                        && (m.len + 1) * 4 <= m.buckets * 3
              | Err _ -> true)
-  (** Adds x with value y, unless the map has a key the same as x; true when it added one. Every key stays, and a failed allocation leaves the map's keys as they were. *)
-  let insert : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ba : type where Pia.Mem.Alloc.Allocator ba u64 r) -> (ia : type where Pia.Mem.Alloc.Allocator ia u32 r) -> (m : inout mutable flat_sparse_hash_map k v ba ia r) -> (sp : inout mutable Pia.Mem.Slab.slab u8 r) -> (x : k) -> (y : v) -> result bool Pia.Mem.Alloc.oom
+  (** Adds x with value y, unless the map has a key the same as x, and gives x's slot and whether it added x: `let e, inserted = insert m sp x y ?` (ADR 0112, section 8). x is at e.at either way, so `e <- y2` overwrites. Every key stays, and a failed allocation leaves the map's keys as they were. *)
+  let insert : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ba : type where Pia.Mem.Alloc.Allocator ba u64 r) -> (ia : type where Pia.Mem.Alloc.Allocator ia u32 r) -> (m : inout mutable flat_sparse_hash_map k v ba ia r) -> (sp : inout mutable Pia.Mem.Slab.slab u8 r) -> (x : k) -> (y : v) -> result (Pia.Mem.Map.spot, bool) Pia.Mem.Alloc.oom
     requires valid m && lent m sp
     ensures valid m
     ensures lent m sp
     ensures len m.keys = old (len m.keys) && sp.id = old sp.id && sp.n = old sp.n
     ensures (match result with
-             | Ok b -> keyed m.keys m.bits m.ids x && b = (keyed (old m.keys) (old m.bits) (old m.ids) x = false)
+             | Ok (e, inserted) -> keyed m.keys m.bits m.ids x && at_key m.keys m.bits m.ids e.at x && e.found && inserted = (keyed (old m.keys) (old m.bits) (old m.ids) x = false)
                        && (forall (z : k). keyed (old m.keys) (old m.bits) (old m.ids) z ==> keyed m.keys m.bits m.ids z)
                        && (forall (z : k). keyed m.keys m.bits m.ids z ==> keyed (old m.keys) (old m.bits) (old m.ids) z || same x z)
-                       && (if b then m.len = old m.len + 1 && pairs m.keys m.vals m.bits m.ids x y else m.len = old m.len)
+                       && (if inserted then m.len = old m.len + 1 && pairs m.keys m.vals m.bits m.ids x y else m.len = old m.len)
              | Err _ -> m.len = old m.len && (forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z))
   (** Moves the value of x's key out and erases its entry. The key must be there, so a second take of it, with no insert between, is a failed precondition: a compile error (ADR 0103). *)
   let take : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ba : type) -> (ia : type) -> (r : region) -> (m : inout mutable flat_sparse_hash_map k v ba ia r) -> (sp : inout mutable Pia.Mem.Slab.slab u8 r) -> (x : k) -> v
@@ -948,8 +950,6 @@ interface SparseHashes = sig
              | Err _ -> forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z)
     ensures forall (z : k). keyed (old m.keys) (old m.bits) (old m.ids) z && same x z = false ==> keyed m.keys m.bits m.ids z
     ensures forall (z : k). keyed m.keys m.bits m.ids z ==> keyed (old m.keys) (old m.bits) (old m.ids) z || same e.key z
-  (** The full slot at holds a key the same as x. *)
-  let spec at_key : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (bs : [u64]) -> (ids : [u32]) -> (at : usize) -> (x : k) -> bool
   (** In a table of distinct keys, x is at one slot at most. *)
   let lemma only_slot : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (bs : [u64]) -> (ids : [u32]) -> (p : usize) -> (x : k) -> unit
     requires len bs <= 1099511627776 && distinct ks bs ids && at_key ks bs ids p x
@@ -975,6 +975,15 @@ interface SparseHashes = sig
     ensures forall (g in 0 .. len m.bits). m.bits.[g] = old (m.bits.[g]) && m.ids.[g] = old (m.ids.[g])
     ensures len m.bits = old (len m.bits) && len m.ids = old (len m.ids)
     ensures at_key m.keys m.bits m.ids at x && vat m.vals m.bits m.ids at = y
+    ensures pairs m.keys m.vals m.bits m.ids x y
+    ensures forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z
+  (** `e <- y` for `let e, inserted = insert m sp x y0 ?`: writes y as x's value in the slot e found. No entry moves, so every loan is kept (ADR 0103). *)
+  let put_at : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ba : type) -> (ia : type) -> (r : region) -> (@keeps m : inout mutable flat_sparse_hash_map k v ba ia r) -> (x : k) -> (e : Pia.Mem.Map.spot) -> (y : v) -> unit
+    requires valid m && at_key m.keys m.bits m.ids e.at x
+    ensures valid m && m.len = old m.len && len m.vals = old (len m.vals) && len m.keys = old (len m.keys)
+    ensures forall (g in 0 .. len m.bits). m.bits.[g] = old (m.bits.[g]) && m.ids.[g] = old (m.ids.[g])
+    ensures len m.bits = old (len m.bits) && len m.ids = old (len m.ids)
+    ensures at_key m.keys m.bits m.ids e.at x && vat m.vals m.bits m.ids e.at = y
     ensures pairs m.keys m.vals m.bits m.ids x y
     ensures forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z
   (** Exchanges two maps' contents, buffers, counts and allocators, in O(1) with no allocation. Each map's blocks stay in its slab, so the caller swaps the slabs too. It replaces both maps' buffers, so it ends every loan from either (ADR 0103). *)
@@ -1215,6 +1224,10 @@ let spec kat (k : type) (ks : [k]) (bs : [u64]) (ids : [u32]) (j : usize) : k
 let spec vat (t : type) (vs : [t]) (bs : [u64]) (ids : [u32]) (j : usize) : t
   requires on (len vs) bs ids j
 = vs.[pos bs ids j]
+
+(* The full slot at holds a key the same as x. *)
+let spec at_key (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (bs : [u64]) (ids : [u32]) (at : usize) (x : k) : bool =
+  if on (len ks) bs ids at then same (kat ks bs ids at) x else false
 
 (* ks, vs is ks0, vs0 with the c packed entries at o moved to o2, leaving
    a gap at rank r: what gap does. *)
@@ -2281,7 +2294,7 @@ let lodge (k : type where Pia.Core.Hash.Hash k) (t : type) (r : region) (ks : bo
   ensures bs.[p >> 6] = 0 || Pia.Mem.Blocks.Blocks.live sp.heap ids.[p >> 6]
   ensures forall (q in 0 .. len ks). inblk ids.[p >> 6] q || (ks.[q] = old (ks.[q]) && vs.[q] = old (vs.[q]))
   ensures (match result with
-           | Ok -> bs.[p >> 6] <> 0 && tally bs (len bs) = tally (old bs) (len bs) + 1 && pairs ks vs bs ids x y
+           | Ok -> bs.[p >> 6] <> 0 && tally bs (len bs) = tally (old bs) (len bs) + 1 && pairs ks vs bs ids x y && at_key ks bs ids p x
                      && (forall (z : k). keyed ks bs ids z = (keyed (old ks) (old bs) (old ids) z || same x z))
                      && (forall (z : k) (w : t). pairs ks vs bs ids z w = (pairs (old ks) (old vs) (old bs) (old ids) z w || (same x z && w = y)))
            | Err _ -> sp.heap = old sp.heap && (forall (h in 0 .. len bs). bs.[h] = old (bs.[h]) && ids.[h] = old (ids.[h]))
@@ -2342,7 +2355,7 @@ let land (k : type where Pia.Core.Hash.Hash k) (v : type) (ba : type) (ia : type
   ensures (match result with
            | Ok -> forall (z : k). keyed m.keys m.bits m.ids z = (keyed (old m.keys) (old m.bits) (old m.ids) z || same x z)
            | Err _ -> forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z)
-  ensures (match result with | Ok -> pairs m.keys m.vals m.bits m.ids x y | Err _ -> true)
+  ensures (match result with | Ok -> pairs m.keys m.vals m.bits m.ids x y && at_key m.keys m.bits m.ids p x | Err _ -> true)
 = let ks = m.keys in
   let vs = m.vals in
   let bs = m.bits in
@@ -2797,32 +2810,34 @@ let room (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ba : typ
      (if q < 64 * len m.bits then laid_elim (len m.keys) m.bits m.ids else ());
      if q < 64 * len m.bits && (m.len + 1) * 4 <= m.buckets * 3 then Ok q else Err OutOfMemory)
 
-(* Adds x with value y, unless the map has a key the same as x; true when
-   it added one. Every key stays, and a failed allocation leaves the
-   map's keys as they were. *)
-let insert (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ba : type where Pia.Mem.Alloc.Allocator ba u64 r) (ia : type where Pia.Mem.Alloc.Allocator ia u32 r) (m : inout mutable flat_sparse_hash_map k v ba ia r) (sp : inout mutable Pia.Mem.Slab.slab u8 r) (x : k) (y : v) : result bool Pia.Mem.Alloc.oom
+(* Adds x with value y, unless the map has a key the same as x, and
+   gives x's slot and whether it added x: `let e, inserted = insert m sp x
+   y ?` (ADR 0112, section 8). x is at e.at either way, so `e <- y2`
+   overwrites. Every key stays, and a failed allocation leaves the map's
+   keys as they were. *)
+let insert (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ba : type where Pia.Mem.Alloc.Allocator ba u64 r) (ia : type where Pia.Mem.Alloc.Allocator ia u32 r) (m : inout mutable flat_sparse_hash_map k v ba ia r) (sp : inout mutable Pia.Mem.Slab.slab u8 r) (x : k) (y : v) : result (Pia.Mem.Map.spot, bool) Pia.Mem.Alloc.oom
   requires valid m && lent m sp
   ensures valid m
   ensures lent m sp
   ensures len m.keys = old (len m.keys) && sp.id = old sp.id && sp.n = old sp.n
   ensures (match result with
-           | Ok b -> keyed m.keys m.bits m.ids x && b = (keyed (old m.keys) (old m.bits) (old m.ids) x = false)
+           | Ok (e, inserted) -> keyed m.keys m.bits m.ids x && at_key m.keys m.bits m.ids e.at x && e.found && inserted = (keyed (old m.keys) (old m.bits) (old m.ids) x = false)
                      && (forall (z : k). keyed (old m.keys) (old m.bits) (old m.ids) z ==> keyed m.keys m.bits m.ids z)
                      && (forall (z : k). keyed m.keys m.bits m.ids z ==> keyed (old m.keys) (old m.bits) (old m.ids) z || same x z)
-                     && (if b then m.len = old m.len + 1 && pairs m.keys m.vals m.bits m.ids x y else m.len = old m.len)
+                     && (if inserted then m.len = old m.len + 1 && pairs m.keys m.vals m.bits m.ids x y else m.len = old m.len)
            | Err _ -> m.len = old m.len && (forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z))
 = let p = probe m.keys m.bits m.ids m.buckets x in
   if p < 64 * len m.bits && full_at m.bits p then
     (laid_elim (len m.keys) m.bits m.ids;
      inside (len m.keys) m.bits m.ids p;
      keyed_by m.keys m.bits m.ids p;
-     Ok false)
+     Ok ({ at = p; found = true }, false))
   else
     ((if p < 64 * len m.bits then (laid_elim (len m.keys) m.bits m.ids) else ());
      keyed_none m.keys m.bits m.ids x;
      let q = room m sp x? in
      land m sp q x y?;
-     Ok true)
+     Ok ({ at = q; found = true }, true))
 
 (* Moves the value of x's key out and erases its entry. The key must be
    there, so a second take of it, with no insert between, is a failed
@@ -2913,10 +2928,6 @@ let update (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ba : t
      assert (keyed m.keys m.bits m.ids e.key);
      Ok ())
 
-(* The full slot at holds a key the same as x. *)
-let spec at_key (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (bs : [u64]) (ids : [u32]) (at : usize) (x : k) : bool =
-  if on (len ks) bs ids at then same (kat ks bs ids at) x else false
-
 (* In a table of distinct keys, x is at one slot at most. *)
 let lemma only_slot (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (bs : [u64]) (ids : [u32]) (p : usize) (x : k) : unit
   requires len bs <= 1099511627776 && distinct ks bs ids && at_key ks bs ids p x
@@ -2980,6 +2991,19 @@ let set (k : type where Pia.Core.Hash.Hash k) (v : type) (ba : type) (ia : type)
   let vs = m.vals in
   vs.[q] <- y;
   pairs_at m.keys m.vals m.bits m.ids at x
+
+(* `e <- y` for `let e, inserted = insert m sp x y0 ?`: writes y as x's
+   value in the slot e found. No entry moves, so every loan is kept
+   (ADR 0103). *)
+let put_at (k : type where Pia.Core.Hash.Hash k) (v : type) (ba : type) (ia : type) (r : region) (@keeps m : inout mutable flat_sparse_hash_map k v ba ia r) (x : k) (e : Pia.Mem.Map.spot) (y : v) : unit
+  requires valid m && at_key m.keys m.bits m.ids e.at x
+  ensures valid m && m.len = old m.len && len m.vals = old (len m.vals) && len m.keys = old (len m.keys)
+  ensures forall (g in 0 .. len m.bits). m.bits.[g] = old (m.bits.[g]) && m.ids.[g] = old (m.ids.[g])
+  ensures len m.bits = old (len m.bits) && len m.ids = old (len m.ids)
+  ensures at_key m.keys m.bits m.ids e.at x && vat m.vals m.bits m.ids e.at = y
+  ensures pairs m.keys m.vals m.bits m.ids x y
+  ensures forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z
+= set m x e.at y
 
 (* Exchanges two maps' contents, buffers, counts and allocators, in O(1)
    with no allocation. Each map's blocks stay in its slab, so the caller
@@ -3045,7 +3069,9 @@ let insert (k : type where Pia.Core.Hash.Hash k) (r : region) (ba : type where P
                      && (forall (z : k). holds s z ==> holds (old s) z || same x z)
                      && (if b then s.map.len = old s.map.len + 1 else s.map.len = old s.map.len)
            | Err _ -> s.map.len = old s.map.len && (forall (z : k). holds s z = holds (old s) z))
-= insert s.map sp x 0
+= match insert s.map sp x 0 with
+  | Ok (e, inserted) -> Ok inserted
+  | Err e -> Err e
 
 (* Removes x's key; true when the set had one. Every other key stays. *)
 let erase (k : type where Pia.Core.Hash.Hash k) (ba : type) (ia : type) (r : region) (s : inout mutable flat_sparse_hash_set k ba ia r) (sp : inout mutable Pia.Mem.Slab.slab u8 r) (x : k) : bool
@@ -3106,7 +3132,8 @@ let checks (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls
   let i2 = insert m p 5 1? in
   let y = take m p 5 in
   let z = consume m p 5 in
-  let i3 = insert m p 6 2? in
+  let e6, i3 = insert m p 6 2? in
+  put_at m 6 e6 3;
   update m p 6 { key = 8; val = 4 }?;
   m.[8] <- 5;
   assert m.[8] = 5;

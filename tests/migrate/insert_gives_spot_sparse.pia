@@ -1,0 +1,24 @@
+(* Migration rule insert-gives-spot on Pia.Mem.SparseHash (ADR 0112,
+   piac 0.0.0+940): a sparse map's insert takes the slab too, as
+   `insert m sp k v`, and is rewritten like any map's; a sparse set's
+   `insert s sp x` still gives a bool and is left alone. The rule reads
+   the syntax only, so this needs no interfaces.
+// RUN: cp %s %t.pia
+// RUN: not piac migrate --check %t.pia | FileCheck %s
+// RUN: piac migrate %t.pia
+// RUN: piac migrate --check %t.pia | FileCheck %s --allow-empty --check-prefix=NONE
+// RUN: FileCheck %s --check-prefix=MIGRATED < %t.pia
+*)
+
+let added (m : inout mutable map) (s : inout mutable set) (sp : inout mutable slab) : result bool oom =
+  let a = Pia.Mem.SparseHash.insert m sp 2 20? in
+  let b = Pia.Mem.SparseHash.insert s sp 9? in
+  Ok (a && b)
+
+(* Expected: a's insert is rewritten, and b's, a set's, is not.
+// CHECK: {{.*}}:14:3: [insert-gives-spot]
+// CHECK-NOT: insert-gives-spot
+// NONE-NOT: {{.}}
+// MIGRATED: let _, a = Pia.Mem.SparseHash.insert m sp 2 20? in
+// MIGRATED: let b = Pia.Mem.SparseHash.insert s sp 9? in
+*)
