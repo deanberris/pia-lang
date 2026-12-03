@@ -122,7 +122,7 @@ The self-check of section 2 is part of step 3.
 
 ## Questions for Dean
 
-1. **The compiler as attesting tool.** Keep the compiler's hash as a signed identity claim, with keys outside the binary, a start-up self-check and attested builders later (proposed); or derive keys from the hash as first suggested, accepting that it is a checksum anyone can forge?
+1. **The compiler as attesting tool.** Decided (Dean, 2026-12-03): the compiler's hash is a signed identity claim, keys stay outside the binary, piac self-checks at start, and attested builders come later (step 9).
 2. **Release key custody.** Our own offline Ed25519 root certifying a release key per series (proposed), or Sigstore keyless signing tied to the release workflow's GitHub identity?
 3. **Default for unsigned prebuilt modules.** Decided (Dean, 2026-12-03): refuse unless named with `--trust-unsigned`, which makes the module a trusted item in `--trust-report`.
 4. **Release split.** Steps 1 to 4 in 0.2.0 and the rest in 0.3.0 (proposed), or all in 0.3.0 to keep 0.2.0's scope?
