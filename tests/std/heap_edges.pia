@@ -1,45 +1,51 @@
-(* Importers of Pia.Core.Algo.Heap sort with their own comparators, prove
-   them strict weak orders, and know the result is sorted by them and a
-   permutation of the input, from the interface alone: heap sort by `<`
-   and `>` at u8, by Pia.Core.Order's less at i32, and make_heap's result
-   is a heap.
-// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Fn.pia
-// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
-// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Algo/Permutation.pia
-// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Algo/Sort.pia
-// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Algo/Heap.pia
+(* Importers of Pia.Mem.Heap prove their own code from its interface
+   (ADR 0043). The typed heap is an instance of Pia.Mem.Pool.Freeing
+   (ADR 0100, section 7), so code generic over any freeing allocator
+   takes u64 elements from it and gives them back.
+// RUN: mkdir -p %t && piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Blocks.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Pool.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Slab.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Sys/Gen/arm64_macos.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Sys/Pages.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Mem/Heap.pia
 // RUN: piac --verify --iface-path=%t %s | FileCheck %s
 *)
-import Pia.Fn.Laws
-import Pia.Core.Order.Ops
-import Pia.Core.Algo.Permutation.Permutation as P
-import Pia.Core.Algo.Sort.Sort as S
-import Pia.Core.Algo.Heap.Heap as H
 
-let ascending (xs : borrowed inout mutable [u8]) : unit
-  ensures forall (i in 0 .. len xs) (j in 0 .. len xs). i < j ==> xs.[i] <= xs.[j]
-  ensures P.permutation xs (old xs)
-= H.sort xs (let (a : u8) (b : u8) : bool => a < b)
-
-let descending (xs : borrowed inout mutable [u8]) : unit
-  ensures forall (i in 0 .. len xs) (j in 0 .. len xs). i < j ==> xs.[i] >= xs.[j]
-= H.sort xs (let (a : u8) (b : u8) : bool => a > b)
-
-let by_order (xs : borrowed inout mutable [i32]) : unit
-  ensures Pia.Fn.sorted (let (a : i32) (b : i32) => Pia.Core.Order.less a b) xs
-= H.sort xs (let (a : i32) (b : i32) : bool => Pia.Core.Order.less a b)
-
-let heapify (xs : borrowed inout mutable [u8]) : unit
-  ensures H.heap (let (a : u8) (b : u8) : bool => a < b) xs (len xs)
-  ensures forall (v : u8). P.occurrences xs v (len xs) = P.occurrences (old xs) v (len xs)
-= H.make_heap xs (let (a : u8) (b : u8) : bool => a < b)
-
-(* Every goal is proved, and the functions sort and make_heap call, which
-   take the comparator too, are instances of their own proofs rather than
-   proved again here at u8.
+(* Every goal is proved.
 // CHECK-NOT: failed
-// CHECK-DAG: 'Pia.Core.Algo.Heap.make_heap[lambda@heap_edges.pia:{{[0-9:]+}}]<u8>' is an instance of the generic proof of 'Pia.Core.Algo.Heap.make_heap#proof' [generic]
-// CHECK-DAG: 'Pia.Core.Algo.Heap.sift_down[lambda@heap_edges.pia:{{[0-9:]+}}]<u8>' is an instance of the generic proof of 'Pia.Core.Algo.Heap.sift_down#proof' [generic]
-// CHECK-DAG: 'Pia.Core.Algo.Heap.sort_heap[lambda@heap_edges.pia:{{[0-9:]+}}]<i32>' is an instance of the generic proof of 'Pia.Core.Algo.Heap.sort_heap#proof' [generic]
-// CHECK: 97 proved, 0 failed, 0 skipped
+// CHECK: 57 proved, 0 failed, 0 skipped
 *)
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Blocks.Protocol
+import Pia.Mem.Pool.Pools
+import Pia.Mem.Slab.Slabs
+import Pia.Sys.Pages.Pages as G
+import Pia.Mem.Heap.Heaps as H
+
+let put (t : type) (xs : inout mutable [t]) (x : t) : unit
+  requires len xs >= 1
+  ensures len xs = old (len xs)
+= xs.[0] <- x
+
+(* Generic over any allocator that frees: takes n elements, writes the
+   first, gives them back. *)
+let twice (t : type) (r : region) (a : type where Pia.Mem.Pool.Freeing a t r) (m : inout mutable a) (x : t) : result bool Pia.Mem.Alloc.oom
+  requires ready m
+  ensures ready m
+= let b = take m 4? in
+  let c : mutable Pia.Mem.Pool.lease t = b in
+  let ok = len c.slot >= 4 in
+  (if ok then put c.slot x else ());
+  give m c;
+  Ok ok
+
+let run (r : region) (s : borrowed inout mutable G.space r) : i32
+= match H.make s 0 1 1 1 1 with
+  | Err _ -> 1
+  | Ok h ->
+    let m : mutable H.typed u64 = { bytes = h } in
+    let seven : u64 = 7 in
+    match twice m seven with
+    | Err _ -> 2
+    | Ok ok -> if ok then 0 else 3

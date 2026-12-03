@@ -5034,8 +5034,10 @@ class Gen {
     {
       BindingPtr h = bind(hidden, s.value, s.type, false);
       h->lenders = lendersOf(*n.kids[0]);
-      h->writable = writable(*n.kids[0]);
       h->taken = ownsSlices(s.type);
+      // Taken apart, a lease's slices are the arm's alone, and its type
+      // lends them `mutable`, so they may be written.
+      h->writable = writable(*n.kids[0]) || h->taken;
     }
     R r = genExpr(chain, expected);
     popScope();
@@ -10608,13 +10610,57 @@ class Gen {
     // An exported function's symbols come from what the interfaces list,
     // never from private overloads (#204): a name exported once is linked
     // and entered by that name, and only a name exported with several
-    // overloads carries the parameter types, as `f(u8)`.
+    // overloads carries the parameter types, as `f(u8)`. A generic
+    // overload has no symbol of its own here, but importers see it in the
+    // interface, so it counts.
     std::map<std::string, unsigned> listed;
     for (const auto &[symbol, path] : exports_) ++listed[sigs_.at(symbol).source()];
+    for (const std::string &path : claimed)
+      if (auto it = interfaces.find(path); it != interfaces.end())
+        for (const syntax::NodePtr &r : it->second->kids)
+          if (r->kind == NodeKind::SigVal && r->flags != "meta" &&
+              listed.count(r->text))
+            for (const std::string &symbol : overloads_[r->text])
+              if (sigs_.at(symbol).isGeneric()) {
+                ++listed[r->text];
+                break;
+              }
     for (const auto &[symbol, path] : exports_) {
       const std::string &name = sigs_.at(symbol).source();
-      linkNames_[symbol] = listed[name] == 1 ? name : symbol;
+      linkNames_[symbol] = listed[name] == 1 ? name : importedSymbol(symbol);
     }
+  }
+
+  // An overload's symbol as an importer spells it: the module's own types
+  // among its parameter types carry the module's name, `take(M.heap, usize)`,
+  // since the importer reads them from the interface.
+  std::string importedSymbol(const std::string &symbol) const {
+    size_t open = symbol.find('(');
+    if (open == std::string::npos || moduleName_.empty())
+      return symbol;
+    std::string out = symbol.substr(0, open);
+    for (size_t i = open; i < symbol.size();) {
+      char c = symbol[i];
+      bool starts = std::isalpha(static_cast<unsigned char>(c)) || c == '_';
+      if (!starts) {
+        out += c;
+        ++i;
+        continue;
+      }
+      size_t j = i;
+      while (j < symbol.size() &&
+             (std::isalnum(static_cast<unsigned char>(symbol[j])) ||
+              symbol[j] == '_' || symbol[j] == '\''))
+        ++j;
+      std::string word = symbol.substr(i, j - i);
+      bool dotted = i > 0 && symbol[i - 1] == '.';
+      bool local = !dotted && (j == symbol.size() || symbol[j] != '.') &&
+                   llvm::any_of(typeItems_,
+                                [&](const auto &t) { return t.first == word; });
+      out += local ? moduleName_ + "." + word : word;
+      i = j;
+    }
+    return out;
   }
 
   // `@abi(c)` and `@within(Prefix)` are an interface's attributes.
@@ -11166,6 +11212,7 @@ class Gen {
     for (auto &[k, v] : sigs_) before.insert(k);
     checking_ = true;
     opaqueStandIn_ = false;
+    perInstance_.clear();
     // A signature that applies a type-level metaprogram to a type
     // parameter, as in `: widen t`, has a type that is only known for
     // each instance, so its body is checked in each instance instead
@@ -11182,7 +11229,9 @@ class Gen {
     // step 1). Otherwise only its instances are proved, and the report
     // says why.
     std::set<std::string> kept;
-    if (generated && diags_.count() == errors)
+    if (generated && diags_.count() == errors && !perInstance_.empty())
+      notParametric(generic, perInstance_);
+    else if (generated && diags_.count() == errors)
       keepGenericProof(generic, key, bound, pending, kept);
     else if (generated || opaqueStandIn_)
       notParametric(generic, "its signature applies a type-level "
@@ -14372,6 +14421,12 @@ class Gen {
     if (!t)
       return fail(a, "'size_of' takes a type, as in 'size_of u32'");
     uint64_t bytes = elementBytes(t);
+    // Checked over a stand-in, the size is known only at each instance,
+    // which is where the generic is then proved.
+    if (bytes == 0 && checking_ && standIns_.contains(t)) {
+      perInstance_ = "'size_of " + a.text + "' is known only at each instance";
+      bytes = 1;
+    }
     if (bytes == 0)
       return fail(a, "'size_of " + a.text +
                          "' is known only for integer, "
@@ -14396,6 +14451,12 @@ class Gen {
   R genCast(const Node &n, Type expected) {
     auto sl = mlir::dyn_cast_or_null<SliceType>(expected);
     uint64_t size = sl ? elementBytes(sl.getElementType()) : 0;
+    if (size == 0 && checking_ && sl &&
+        standIns_.contains(sl.getElementType())) {
+      perInstance_ =
+          "a 'cast' to " + typeName(sl) + " is made at each instance";
+      size = 1;
+    }
     if (size == 0)
       return fail(n, "'cast' needs its slice type from the context, a slice "
                      "of integers, floats or bools, as in 'let w : [u32] = "
@@ -14419,6 +14480,12 @@ class Gen {
       return b;
     auto bs = mlir::dyn_cast<SliceType>(b->type);
     uint64_t from = bs ? elementBytes(bs.getElementType()) : 0;
+    if (from == 0 && checking_ && bs &&
+        standIns_.contains(bs.getElementType())) {
+      perInstance_ =
+          "a 'cast' of " + typeName(b->type) + " is made at each instance";
+      from = 1;
+    }
     if (from == 0)
       return fail(arg, "'cast' views a slice of integers, floats or bools, "
                        "such as '[u8]', found " +
@@ -14452,6 +14519,15 @@ class Gen {
       }
       count = create<DivOp>(l, usize, have, k, mode);
     } else {
+      // A slice's bytes fit in the address space, so its length times its
+      // element's size is a usize: a fact of memory, not of the program.
+      if (!contract_ && !ghost_) {
+        llvm::APInt top =
+            mlir::cast<IntType>(usize).getHi().zextOrTrunc(kWidth).udiv(
+                llvm::APInt(kWidth, from));
+        derivedAssume(l, cmp(l, CmpPredicate::le, have,
+                             counterConst(l, top.getZExtValue())));
+      }
       count = create<MulOp>(l, usize, have, counterConst(l, from / size), mode);
     }
     Value at = create<FromIndexOp>(
@@ -18941,6 +19017,10 @@ class Gen {
   // Set when a type-level metaprogram is applied to a stand-in while a
   // definition is checked.
   bool opaqueStandIn_ = false;
+  // Why a generic's body is known only at each instance, such as a
+  // `size_of t` or a `cast` to `[t]`, found while checking it over stand-ins;
+  // empty when it is parametric so far.
+  std::string perInstance_;
   // Module name from ModuleHeader (ADR 0088), for resolving canonical
   // generated theory names inside the defining module.
   std::string moduleName_;
