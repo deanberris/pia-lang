@@ -132,6 +132,9 @@ struct Binding {
   // `r <- y` passes to the container's `set` (ADR 0103).
   const syntax::Node *refMap = nullptr;
   const syntax::Node *refKey = nullptr;
+  // A pattern's `borrowed` or `inout` binder (ADR 0112, section 2): a ref
+  // to an element of its lender, in place, which it may not consume.
+  std::string refMode;
 };
 using BindingPtr = std::shared_ptr<Binding>;
 
@@ -3647,15 +3650,31 @@ class Gen {
     if (n.flags.empty())
       if (BindingPtr b = lookup(n.text)) {
         if (!usable(b, n)) return std::nullopt;
+        if (!contract_ && !ghost_ && !inFieldChain_ && !matchSource_)
+          if (!wholeUsable(b, {}, n))
+            return std::nullopt;
         if (b->spec && !contract_ && !ghost_)
           return fail(n, specReadMessage(*b));
-        // A referenced capture is the lambda's alone while it is live.
+        // A referenced capture is the lambda's alone while it is live, as
+        // is a value an `inout` binder refers to.
         if (!contract_ && !ghost_)
-          if (auto [x, use] = writerOf(b, n); x)
+          if (auto [x, use] = writerOf(b, n); x) {
+            if (x->refMode == "inout")
+              return fail(n, "'" + b->name + "' is lent to '" + x->name +
+                                 "' as 'inout' until the last use of '" +
+                                 x->name +
+                                 "', where its writes go back "
+                                 "into '" +
+                                 b->name +
+                                 "', so it cannot be "
+                                 "read here; read '" +
+                                 x->name + "' instead, or read '" + b->name +
+                                 "' after that");
             return fail(n, "'" + b->name + "' is captured by '" + x->name +
                                "' as 'inout', so it cannot be read here; " +
                                stillUsed(x, n, use) + ", and its writes are "
                                "seen after its last use");
+          }
         consumeValue(b, n);
         TV v{b->value, b->type};
         // A ref, or a spot from `entry m k ?`, where its value is wanted,
@@ -3663,6 +3682,10 @@ class Gen {
         if (expected && expected != b->type &&
             (isRefType(b->type) || boundSpot(n, b->type)))
           return readRef(n, v);
+        // A ref binder's value that holds no buffer is read as a copy,
+        // which borrows nothing.
+        if (!b->refMode.empty() && !mayBorrow(b->type))
+          lent_[&n] = {};
         return v;
       }
     if (types_.isCtorName(n.text)) {
@@ -4754,7 +4777,13 @@ class Gen {
   // cover every constructor, and none may be redundant.
   R genMatch(const Node &n, Type expected) {
     lastEmptied_ = {};
+    // A named scrutinee may have parts moved out already: its pattern
+    // checks the parts it takes (genRecordMatch).
+    std::vector<std::string> path;
+    bool saved = matchSource_;
+    matchSource_ = placeOf(*n.kids[0], path) != nullptr;
     R s = genExpr(*n.kids[0], Type());
+    matchSource_ = saved;
     if (!s) return s;
     // A match on `take b d` or `consume b`: `b` is emptied in the `Ok`
     // arms only.
@@ -4806,6 +4835,11 @@ class Gen {
         return fail(pat, "this arm is never reached: an earlier arm "
                          "matches everything");
       if (pat.kind == NodeKind::PVar && !types_.isCtorName(pat.text)) {
+        if (pat.flags == "borrowed" || pat.flags == "inout")
+          return fail(pat, "a '" + pat.flags +
+                               "' binder on a variant is "
+                               "not supported yet; bind it by value, or "
+                               "'moved'");
         catchAll = true;
         if (pat.text != "_") a.bind = pat.text;
         else if (a.as.empty())
@@ -4853,6 +4887,12 @@ class Gen {
             arms.push_back(a);
             continue;
           }
+          if (sub.kind == NodeKind::PVar &&
+              (sub.flags == "borrowed" || sub.flags == "inout"))
+            return fail(sub, "a '" + sub.flags +
+                                 "' binder on a payload is "
+                                 "not supported yet; bind it by value, or "
+                                 "'moved'");
           if (!only && (sub.kind != NodeKind::PVar ||
                         types_.isCtorName(sub.text)))
             return fail(sub, "only a name, '_' or a variant's only "
@@ -5000,6 +5040,93 @@ class Gen {
       return fail(n, "the match does not cover every value of " + typeName(rt) +
                          "; end it with an arm that matches "
                          "every value, such as '_'");
+    // Binder modes (ADR 0112, section 2): what each binder consumes out of
+    // the matched value, or refers to in place.
+    std::vector<std::string> base;
+    BindingPtr root = contract_ || ghost_ ? nullptr : placeOf(*n.kids[0], base);
+    auto isRef = [](const RecordBind &b) {
+      return b.mode == "borrowed" || b.mode == "inout";
+    };
+    auto consumes = [&](const RecordBind &b) {
+      return !isRef(b) && owning(b.elem);
+    };
+    auto full = [&](const RecordBind &b) {
+      std::vector<std::string> p = base;
+      p.insert(p.end(), b.path.begin(), b.path.end());
+      return p;
+    };
+    bool refs = false, moves = false, whole = false;
+    for (const ArmShape &shape : shapes)
+      for (const RecordBind &b : shape.binds) {
+        if (contract_ || ghost_)
+          break;
+        if (isRef(b)) {
+          refs = true;
+          if (!root)
+            return failAt(b.at, "'" + b.name + "' is bound '" + b.mode +
+                                    "', a ref to the matched value in place, "
+                                    "but that value is a temporary, which "
+                                    "ends at 'in'; bind it with 'let' first, "
+                                    "or bind '" +
+                                    b.name + "' by value");
+          if (b.mode == "inout" && !root->isMutable && !writableValue(*root))
+            return failAt(b.at, "'" + b.name +
+                                    "' is bound 'inout', so its "
+                                    "writes go back into '" +
+                                    root->name +
+                                    "', which cannot be written; make it "
+                                    "'mutable', or take it 'inout'");
+          if (b.mode == "inout" && (!base.empty() || b.path.size() > 1))
+            return failAt(b.at, "an 'inout' binder takes an element of a "
+                                "named value for now; bind the value that "
+                                "holds this one 'inout' first, and take that "
+                                "apart");
+        }
+        if (!consumes(b))
+          continue;
+        moves = true;
+        if (full(b).empty())
+          whole = true;
+        if (root && root->isParam &&
+            !sema::hasModifier(root->modifiers, "moved"))
+          return failAt(b.at, "'" + root->name +
+                                  "' is borrowed by this "
+                                  "function, so '" +
+                                  b.name +
+                                  "' cannot "
+                                  "take " +
+                                  typeName(b.elem) +
+                                  " out of it; "
+                                  "bind it 'borrowed', or take '" +
+                                  root->name + "' as 'moved'");
+      }
+    if (refs && moves && shapes.size() > 1)
+      return fail(n, "a 'match' with several arms that both refers to and "
+                     "moves parts of its value is not supported yet; take "
+                     "the value apart with 'let' first");
+    // Matching a value marked @linear releases it whole, unless a ref
+    // keeps it.
+    bool release = markedLinear(rt) && !refs;
+    if (root) {
+      for (const ArmShape &shape : shapes) {
+        for (const RecordBind &b : shape.binds)
+          if (!wholeUsable(root, full(b), *n.kids[0]))
+            return std::nullopt;
+        for (auto &[path, lit] : shape.tests) {
+          std::vector<std::string> p = base;
+          p.insert(p.end(), path.begin(), path.end());
+          if (!wholeUsable(root, p, *n.kids[0]))
+            return std::nullopt;
+        }
+      }
+      if (!whole && (refs || (shapes.size() == 1 && !release)))
+        unconsume(*n.kids[0]);
+      if (!whole && shapes.size() == 1 && !release)
+        for (const RecordBind &b : shapes[0].binds)
+          if (consumes(b))
+            moved_[part(root, full(b))] =
+                Move{b.at, "moved out by a pattern", false, n.kids[0].get()};
+    }
     auto fieldPath = [&](const std::vector<std::string> &path,
                          syntax::SourceLoc l) {
       syntax::NodePtr e = syntax::makeNode(NodeKind::Name, l, hidden);
@@ -5017,6 +5144,8 @@ class Gen {
         addTails(*body);
       for (auto it = shape.binds.rbegin(); it != shape.binds.rend(); ++it) {
         auto let = syntax::makeNode(NodeKind::LetIn, it->at, it->name);
+        if (isRef(*it) && root)
+          refLets_[let.get()] = {root, full(*it), it->mode, n.kids[0].get()};
         let->add(syntax::makeNode(NodeKind::Params, it->at));
         if (it->type) {
           auto ret = syntax::makeNode(NodeKind::RetAnnot, it->at);
@@ -5090,6 +5219,8 @@ class Gen {
     std::vector<std::string> path;
     const Node *type = nullptr;
     syntax::SourceLoc at;
+    std::string mode; // "", "moved", "borrowed" or "inout"
+    Type elem;        // the type of what it binds
   };
 
   // That `rt` has no field `name`, or for a tuple, no element `_N`.
@@ -5135,7 +5266,7 @@ class Gen {
         }
         return true;
       }
-      binds.push_back({pat->text, path, type, pat->loc});
+      binds.push_back({pat->text, path, type, pat->loc, pat->flags, rt});
       return true;
     }
     if (pat->kind != NodeKind::PRecord) {
@@ -5147,6 +5278,11 @@ class Gen {
       return false;
     }
     bool tuple = pat->flags == "tuple";
+    // How a message names a field: "element 0" of a tuple, "'at'" of a
+    // record.
+    auto which = [&](const std::string &f) {
+      return tuple ? "element " + f.substr(1) : "the field '" + f + "'";
+    };
     if (tuple && pat->kids.size() != rt.getFieldNames().size()) {
       fail(*pat, "this pattern takes " + std::to_string(pat->kids.size()) +
                      " elements apart, but " + typeName(rt) + " has " +
@@ -5169,7 +5305,7 @@ class Gen {
       std::vector<std::string> sub = path;
       sub.push_back(f->text);
       if (f->kids.empty() || f->kids[0]->kind == NodeKind::None) {
-        binds.push_back({f->text, sub, nullptr, f->loc});
+        binds.push_back({f->text, sub, nullptr, f->loc, "", ft});
         continue;
       }
       const Node &sp = *f->kids[0];
@@ -5182,12 +5318,12 @@ class Gen {
           sp.kind == NodeKind::PTyped ? sp.kids[1].get() : nullptr;
       if (core.kind == NodeKind::PVar && !types_.isCtorName(core.text)) {
         if (core.text != "_") {
-          binds.push_back({core.text, sub, subType, core.loc});
+          binds.push_back({core.text, sub, subType, core.loc, core.flags, ft});
           continue;
         }
         if (isLinear(ft)) {
-          fail(*f, "'_' drops the @linear field '" + f->text +
-                       "'; bind it and consume it");
+          fail(*f, "'_' drops " + which(f->text) +
+                       ", which is @linear; bind it and consume it");
           return false;
         }
         continue;
@@ -5209,14 +5345,69 @@ class Gen {
                  "those");
       return false;
     }
-    for (auto [j, field] : llvm::enumerate(rt.getFieldNames()))
-      if (!seen.count(field.getValue().str()) &&
-          isLinear(rt.getFieldTypes()[j])) {
-        fail(*pat, "this pattern drops the @linear field '" +
-                       field.getValue().str() + "'; bind it and consume it");
+    // A record pattern names every field, or says with `; _` that it
+    // leaves the rest, so a field added later finds every pattern that
+    // meant to see them all (ADR 0112, section 2). Spec fields are not
+    // read by code, so a pattern need not name them.
+    for (auto [j, field] : llvm::enumerate(rt.getFieldNames())) {
+      std::string name = field.getValue().str();
+      if (seen.count(name))
+        continue;
+      if (isLinear(rt.getFieldTypes()[j])) {
+        fail(*pat, "this pattern drops " + which(name) +
+                       ", which is @linear; bind it and consume it");
         return false;
       }
+      if (!tuple && pat->flags != "rest" && !rt.isSpecField(j)) {
+        fail(*pat, "this pattern does not name the field '" + name + "' of " +
+                       typeName(rt) +
+                       "; name it, or end the "
+                       "pattern with '; _' to leave the other fields");
+        return false;
+      }
+    }
     return true;
+  }
+
+  // `body` of an `inout` binder `name`, with `back`, the write into its
+  // source, deferred to the end of the statements up to its last use at
+  // the top of `body`'s sequence: so the source may be read again after
+  // that, and every exit before it, such as a `?`, writes back too.
+  static syntax::NodePtr writtenBack(const Node &body, const Node &back,
+                                     const std::string &name) {
+    auto mentions = [&](const Node &n) {
+      return firstNode(n, [&](const Node &k) {
+               return k.kind == NodeKind::Name && k.text == name;
+             }) != nullptr;
+    };
+    // Splits the sequence `n` into the statements up to the last use and
+    // the rest, if any.
+    std::function<std::pair<syntax::NodePtr, syntax::NodePtr>(const Node &)>
+        split =
+            [&](const Node &n) -> std::pair<syntax::NodePtr, syntax::NodePtr> {
+      if (n.kind != NodeKind::Sequence || n.kids.size() != 2 ||
+          n.kids[0]->kind == NodeKind::Defer)
+        return {syntax::clone(n), nullptr};
+      if (!mentions(*n.kids[1]))
+        return {syntax::clone(*n.kids[0]), syntax::clone(*n.kids[1])};
+      auto [region, rest] = split(*n.kids[1]);
+      auto seq = syntax::makeNode(NodeKind::Sequence, n.loc);
+      seq->add(syntax::clone(*n.kids[0]));
+      seq->add(std::move(region));
+      return {std::move(seq), std::move(rest)};
+    };
+    auto [region, rest] = split(body);
+    auto defer = syntax::makeNode(NodeKind::Defer, back.loc);
+    defer->add(syntax::clone(back));
+    auto inner = syntax::makeNode(NodeKind::Sequence, body.loc);
+    inner->add(std::move(defer));
+    inner->add(std::move(region));
+    if (!rest)
+      return inner;
+    auto seq = syntax::makeNode(NodeKind::Sequence, body.loc);
+    seq->add(std::move(inner));
+    seq->add(std::move(rest));
+    return seq;
   }
 
   // An arm's contracts (ADR 0035) as assertions: each `requires` is proved
@@ -13214,7 +13405,19 @@ class Gen {
     if (std::optional<std::string> resolved = resolveTheoryInstanceMember(n))
       return genName(*keep(syntax::makeNode(NodeKind::Name, n.loc, *resolved)),
                      expected);
+    // `p.1` after `let moved a, _ = p`: the read checks its whole path
+    // against the parts moved out of `p` (ADR 0112, section 2).
+    if (!inFieldChain_ && !contract_ && !ghost_) {
+      std::vector<std::string> path;
+      if (BindingPtr r = placeOf(n, path))
+        if (!wholeUsable(r, path, n))
+          return std::nullopt;
+    }
+    bool saved = inFieldChain_;
+    inFieldChain_ =
+        n.kids[0]->kind == NodeKind::Name || n.kids[0]->kind == NodeKind::Field;
     R obj = genExpr(*n.kids[0], Type());
+    inFieldChain_ = saved;
     if (!obj) return obj;
     unconsume(*n.kids[0]);
     auto rt = mlir::dyn_cast<RecordType>(obj->type);
@@ -13294,6 +13497,14 @@ class Gen {
   }
 
   R genAssign(const Node &n) {
+    // An `inout` binder's write back into its source, at the end of its
+    // loan, which is what the loan was for.
+    if (n.flags == "writeback" && !writingBack_) {
+      writingBack_ = true;
+      R r = genAssign(n);
+      writingBack_ = false;
+      return r;
+    }
     const Node &place = *n.kids[0];
     const Node &valueNode = *n.kids[1];
     // `r <- y` through a ref, and `m.[k] <- y` on a container (ADR 0103).
@@ -13585,6 +13796,154 @@ class Gen {
     bool emptied = false;
   };
 
+  R failAt(syntax::SourceLoc at, const std::string &message) {
+    diags_.error(at, message);
+    return std::nullopt;
+  }
+
+  // `p.0.at`, the path `{_0, at}` from `p` as a reader writes it.
+  static bool isElement(const std::string &f) {
+    return f.size() > 1 && f[0] == '_' &&
+           std::all_of(f.begin() + 1, f.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+  }
+  static std::string spellPath(const std::string &root,
+                               const std::vector<std::string> &path) {
+    std::string out = root;
+    for (const std::string &f : path)
+      out += "." + (isElement(f) ? f.substr(1) : f);
+    return out;
+  }
+  static bool isPrefix(const std::vector<std::string> &a,
+                       const std::vector<std::string> &b) {
+    return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
+  }
+
+  // The binding that stands for the part of `b` at `path` in `moved_`.
+  BindingPtr part(const BindingPtr &b, const std::vector<std::string> &path) {
+    std::string key = llvm::join(path, ".");
+    auto it = parts_.find({b.get(), key});
+    if (it != parts_.end())
+      return it->second;
+    auto x = std::make_shared<Binding>();
+    x->name = spellPath(b->name, path);
+    x->loopDepth = b->loopDepth;
+    parts_[{b.get(), key}] = x;
+    return x;
+  }
+
+  // The part of `b` moved out where `path` is read: the part itself or
+  // one that holds it, or, when `inside`, one inside it too.
+  std::optional<std::pair<BindingPtr, Move>>
+  movedPart(const BindingPtr &b, const std::vector<std::string> &path,
+            bool inside) {
+    for (auto it = parts_.lower_bound({b.get(), ""});
+         it != parts_.end() && it->first.first == b.get(); ++it) {
+      auto m = moved_.find(it->second);
+      if (m == moved_.end())
+        continue;
+      std::vector<std::string> moved;
+      if (!it->first.second.empty()) {
+        llvm::SmallVector<llvm::StringRef> fs;
+        llvm::StringRef(it->first.second).split(fs, '.');
+        for (llvm::StringRef f : fs)
+          moved.push_back(f.str());
+      }
+      if (isPrefix(moved, path) || (inside && isPrefix(path, moved)))
+        return std::make_pair(it->second, m->second);
+    }
+    return std::nullopt;
+  }
+
+  // Whether `path` of `b` may be read whole at `n`: no part of it, and
+  // nothing that holds it, was moved out by a pattern.
+  bool wholeUsable(const BindingPtr &b, const std::vector<std::string> &path,
+                   const Node &n) {
+    auto m = movedPart(b, path, !matchSource_);
+    if (!m)
+      return true;
+    std::string whole = spellPath(b->name, path);
+    bool inside = m->first->name.size() > whole.size();
+    fail(n,
+         "'" + m->first->name + "' " +
+             (m->second.maybe ? "may have been" : "was") + " " +
+             m->second.what + " at " + std::to_string(m->second.at.line) + ":" +
+             std::to_string(m->second.at.column) + ", so " +
+             (inside ? "'" + whole +
+                           "' can no longer be used whole; its "
+                           "other parts can still be read"
+                     : "it can no longer be used here") +
+             (m->second.maybe ? " (it is moved on some paths to here)" : ""));
+    return false;
+  }
+
+  // Whether every @linear part of `b` at `path`, of type `t`, has been
+  // moved out by patterns.
+  bool partsConsumed(const BindingPtr &b, Type t,
+                     const std::vector<std::string> &path) {
+    if (!isLinear(t))
+      return true;
+    if (!path.empty()) {
+      auto it = parts_.find({b.get(), llvm::join(path, ".")});
+      if (it != parts_.end())
+        if (auto m = moved_.find(it->second); m != moved_.end())
+          return !m->second.maybe;
+    }
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt || types_.isVariant(rt) || markedLinear(t))
+      return false;
+    for (auto [j, f] : llvm::enumerate(rt.getFieldNames())) {
+      std::vector<std::string> sub = path;
+      sub.push_back(f.getValue().str());
+      if (!partsConsumed(b, rt.getFieldTypes()[j], sub))
+        return false;
+    }
+    return true;
+  }
+
+  // Whether a `t` owns something that copying it would duplicate: it is
+  // @linear, has a `drop`, or holds a field that does.
+  bool owning(Type t) {
+    if (!t || copied(t))
+      return false;
+    if (isLinear(t) || hasDrop(t))
+      return true;
+    auto rt = mlir::dyn_cast<RecordType>(t);
+    if (!rt || types_.isVariant(rt))
+      return false;
+    return llvm::any_of(rt.getFieldTypes(), [&](Type f) { return owning(f); });
+  }
+
+  // Whether `t` is itself marked `@linear`, rather than holding a field
+  // that is: matching it releases it whole.
+  bool markedLinear(Type t) {
+    if (linear_.count(t.getAsOpaquePointer()))
+      return true;
+    if (auto rt = mlir::dyn_cast<RecordType>(t)) {
+      llvm::StringRef name = rt.getName();
+      if (size_t lt = name.find('<'); lt != llvm::StringRef::npos)
+        if (linearGenerics_.count(name.substr(0, lt).str()))
+          return true;
+    }
+    return false;
+  }
+
+  // The local or parameter `n` names, with the field path read from it,
+  // as `p` and `{_0, at}` for `p.0.at`; null for any other expression.
+  BindingPtr placeOf(const Node &n, std::vector<std::string> &path) {
+    if (n.kind == NodeKind::Name) {
+      if (!n.flags.empty() || n.text.find('#') != std::string::npos)
+        return nullptr;
+      return lookup(n.text);
+    }
+    if (n.kind != NodeKind::Field || n.kids.empty())
+      return nullptr;
+    BindingPtr r = placeOf(*n.kids[0], path);
+    if (r)
+      path.push_back(n.text);
+    return r;
+  }
+
   struct Deeper {
     unsigned &depth;
     explicit Deeper(unsigned &d) : depth(d) { ++depth; }
@@ -13622,6 +13981,16 @@ class Gen {
     if (arg.kind != NodeKind::Name || !arg.flags.empty()) return true;
     BindingPtr b = lookup(arg.text);
     if (!b) return true;
+    if (!b->refMode.empty()) {
+      fail(arg,
+           "'" + arg.text + "' is bound '" + b->refMode +
+               "', a ref to "
+               "an element its lender still owns, so it cannot be moved to '" +
+               p.name + "' of '" + sig.name +
+               "'; bind the element by value "
+               "or 'moved' to own it");
+      return false;
+    }
     if (b->isParam && !sema::hasModifier(b->modifiers, "moved")) {
       fail(arg, "'" + arg.text + "' is borrowed by this function, so it "
                 "cannot be moved to '" + p.name + "' of '" + sig.name +
@@ -14523,7 +14892,8 @@ class Gen {
     // is called only when written: an implicit one at the end of its scope
     // would keep the loan alive to there.
     return !contract_ && !ghost_ && b->name.find('#') == std::string::npos &&
-           b->type != dropping_ && !isRefType(b->type) && hasDrop(b->type);
+           b->type != dropping_ && !isRefType(b->type) && b->refMode.empty() &&
+           hasDrop(b->type);
   }
 
   const Node *keep(syntax::NodePtr n) {
@@ -14857,6 +15227,16 @@ class Gen {
   // (ADR 0042): a mention of it later in its scope, in evaluation order,
   // which follows the source except around loops. In a loop opened after
   // `x` was bound, every use is later, so `at` itself is returned.
+  // The last source offset in `n`.
+  static size_t endOffset(const Node &n) {
+    size_t end = n.loc.offset;
+    syntax::preorder(n, [&](const Node &k) {
+      end = std::max<size_t>(end, k.loc.offset);
+      return true;
+    });
+    return end;
+  }
+
   const Node *usedAfter(const BindingPtr &x, const Node &at) {
     if (!x->scope || x->loopDepth < loopDepth_) return &at;
     std::set<const Node *> inside;
@@ -14889,6 +15269,16 @@ class Gen {
       // A `defer` in the source is generated from a copy of its scope, so
       // `at` may be a copy of a node here: it is the same node if it has
       // the same kind and place.
+      // A `defer` whose whole sequence ends before `at` has run by then,
+      // as an `inout` binder's write back has after its last use.
+      if (!later && k.kind == NodeKind::Sequence && k.kids.size() == 2 &&
+          k.kids[0]->kind == NodeKind::Defer && !holdsCopyOfAt(k) &&
+          endOffset(k) < at.loc.offset) {
+        for (const syntax::NodePtr &d : k.kids[0]->kids)
+          find(*d, false);
+        find(*k.kids[1], false);
+        return;
+      }
       if (k.kind == NodeKind::Defer && !holdsCopyOfAt(k)) later = true;
       for (size_t i = 0; i < k.kids.size(); ++i) {
         bool cleanup = k.kind == NodeKind::Cleanup && i > 0 &&
@@ -14907,8 +15297,9 @@ class Gen {
     for (const auto &scope : scopes_)
       for (const auto &[name, x] : scope)
         if (x != b && name.find('#') == std::string::npos &&
-            std::any_of(x->refs.begin(), x->refs.end(),
-                        [&](const auto &r) { return r.second == b; }))
+            (std::any_of(x->refs.begin(), x->refs.end(),
+                         [&](const auto &r) { return r.second == b; }) ||
+             (x->refMode == "inout" && llvm::is_contained(x->lenders, b))))
           if (const Node *use = usedAfter(x, at)) return {x, use};
     return {nullptr, nullptr};
   }
@@ -15031,7 +15422,8 @@ class Gen {
   }
 
   bool notLent(const BindingPtr &b, const Node &at, const std::string &how) {
-    if (contract_ || ghost_) return true;
+    if (contract_ || ghost_ || writingBack_)
+      return true;
     auto [x, use] = borrowerOf(b, at);
     if (!x) return true;
     fail(at, "'" + b->name + "' is lent to '" + x->name + "', so it cannot "
@@ -15122,11 +15514,28 @@ class Gen {
   // every path.
   bool consumed(const BindingPtr &b, syntax::SourceLoc at) {
     // Contracts and ghost code describe values; they consume nothing.
-    if (contract_ || ghost_ || b->name.find('#') != std::string::npos ||
-        !isLinear(b->type))
+    if (contract_ || ghost_ || b->name.find('#') != std::string::npos)
+      return true;
+    // A ref binder refers to its lender's element, which the lender still
+    // owns.
+    if (!b->refMode.empty()) {
+      auto m = moved_.find(b);
+      if (m == moved_.end())
+        return true;
+      diags_.error(m->second.at,
+                   "'" + b->name + "' is bound '" + b->refMode +
+                       "', a ref to an element its lender still owns, so it "
+                       "cannot be " +
+                       m->second.what +
+                       "; bind the element by value or 'moved' to own it");
+      return false;
+    }
+    if (!isLinear(b->type))
       return true;
     auto m = moved_.find(b);
     if (m != moved_.end() && !m->second.maybe) return true;
+    if (m == moved_.end() && partsConsumed(b, b->type, {}))
+      return true;
     diags_.error(at, "'" + b->name + "' has the @linear type " +
                          typeName(b->type) + ", so it must be consumed on "
                          "every path out of its scope, by passing it as "
@@ -18553,6 +18962,39 @@ class Gen {
       b->holds = heldBy(valueNode);
     b->writable = writable(valueNode);
     b->closure = valueNode.kind == NodeKind::Lambda;
+    // A pattern's `borrowed` or `inout` binder (ADR 0112, section 2) is a
+    // loan of its source and of each part on the way to its element, and
+    // of whatever the source borrows; an `inout` one writes back into its
+    // source at every exit from its scope.
+    const Node *writeBack = nullptr;
+    if (auto r = refLets_.find(&n); r != refLets_.end()) {
+      const RefLet &ref = r->second;
+      b->refMode = ref.mode;
+      b->writable = false;
+      b->holds.clear();
+      Lenders ls = {ref.source};
+      std::vector<std::string> pre;
+      for (const std::string &f : ref.path) {
+        pre.push_back(f);
+        ls.push_back(part(ref.source, pre));
+      }
+      addLenders(ls, ref.source->lenders);
+      b->lenders = std::move(ls);
+      if (ref.mode == "inout") {
+        b->isMutable = true;
+        syntax::NodePtr place = syntax::clone(*ref.place);
+        if (!ref.path.empty()) {
+          auto f = syntax::makeNode(NodeKind::Field, n.loc, ref.path[0]);
+          f->add(std::move(place));
+          place = std::move(f);
+        }
+        auto a = syntax::makeNode(NodeKind::Assign, n.loc);
+        a->flags = "writeback";
+        a->add(std::move(place));
+        a->add(syntax::makeNode(NodeKind::Name, n.loc, n.text));
+        writeBack = keep(std::move(a));
+      }
+    }
     // A closure that writes a capture is threaded through its calls.
     if (auto r = closureRefs_.find(&valueNode); r != closureRefs_.end() &&
                                                 !r->second.empty()) {
@@ -18576,9 +19018,15 @@ class Gen {
     // A value with a `drop` is dropped at every exit from its scope that
     // has not consumed it (#85), as if by a `defer` registered here.
     const Node *bodyNode = n.kids[4].get();
+    if (writeBack) {
+      bodyNode = keep(writtenBack(*bodyNode, *writeBack, n.text));
+      if (!frames_.empty() && frames_.back().tails.count(&n))
+        addTails(*bodyNode);
+    }
     const Node *drop = nullptr;
-    if (needsDrop(b)) {
+    if (needsDrop(b))
       drop = &dropNode(b, n.loc);
+    if (drop) {
       bodyNode = keep(withCleanup(*bodyNode, *drop));
       if (!frames_.empty()) {
         if (frames_.back().tails.count(&n)) addTails(*bodyNode);
@@ -18676,6 +19124,25 @@ class Gen {
   // The locals moved so far on the path being generated (`moved`), and the
   // loops open there.
   std::map<BindingPtr, Move> moved_;
+  // A part of a local or parameter that a pattern moved out (ADR 0112,
+  // section 2), by its lender and field path: it stands in `moved_` as a
+  // binding of its own, so branches and loops merge its moves as theirs.
+  std::map<std::pair<Binding *, std::string>, BindingPtr> parts_;
+  // Generating the object of a field read, `p` in `p.0`, whose path the
+  // read checks against moved parts; or the scrutinee of a `match`, whose
+  // pattern does.
+  bool inFieldChain_ = false;
+  bool matchSource_ = false;
+  // The `let`s a pattern's ref binders desugar to: what each refers to.
+  struct RefLet {
+    BindingPtr source;
+    std::vector<std::string> path;
+    std::string mode;            // "borrowed" or "inout"
+    const Node *place = nullptr; // the source as written
+  };
+  std::map<const Node *, RefLet> refLets_;
+  // The assignments that write an `inout` binder back into its source.
+  bool writingBack_ = false;
   // The box the last `take` or `consume` emptied, and its argument.
   std::pair<BindingPtr, const Node *> lastEmptied_;
   // The bodies of `Err` arms where that box is still full.

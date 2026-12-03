@@ -1,0 +1,37 @@
+(* Migration rule record-pattern-rest (ADR 0112, piac 0.1.0+945): before
+   it, a record pattern that named only some fields ignored the rest;
+   since, a record pattern names every field, or ends with `; _` to leave
+   the rest. `piac migrate` adds `; _` where a pattern may leave some,
+   which keeps the old meaning, and leaves alone one that names every
+   field of a record declared in the file. The result proves.
+// RUN: cp %s %t/old.pia
+// RUN: not piac migrate --check %t/old.pia | FileCheck %s
+// RUN: not piac --emit=mlir --no-lint %t/old.pia 2>&1 | FileCheck %s --check-prefix=REJECTED
+// RUN: piac migrate %t/old.pia
+// RUN: piac migrate --check %t/old.pia | FileCheck %s --allow-empty --check-prefix=NONE
+// RUN: piac --verify --no-lint %t/old.pia | FileCheck %s --check-prefix=PROVED
+// RUN: piac migrate --from=0.1.0+945 --check %s | FileCheck %s --allow-empty --check-prefix=NONE
+*)
+
+let point = type { x : u8; y : u8; z : u8 }
+
+let first (p : point) : u8
+  ensures result = p.x
+= match p with | { x } -> x
+
+let all (p : point) : u8
+  ensures result = p.z
+= match p with | { x; y; z } -> z
+
+let two (p : point) : u8
+  ensures result = p.y
+= match p with | { x = a; y = b; } -> b
+
+(* Expected: the first and third patterns, not the second.
+// CHECK: old.pia:20:18: [record-pattern-rest] a record pattern names every field, or ends with '; _' to leave the rest, since ADR 0112; this one may leave some (piac migrate rewrites it)
+// CHECK-NOT: old.pia:24
+// CHECK: old.pia:28:18: [record-pattern-rest]
+// REJECTED: error: this pattern does not name the field 'y' of point
+// NONE-NOT: {{.}}
+// PROVED: 0 failed
+*)

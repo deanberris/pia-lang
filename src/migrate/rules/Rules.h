@@ -20,6 +20,9 @@ Rule boxStates();
 // `@keeps`.
 Rule keepsLoans();
 
+// ADR 0112: a record pattern names every field, or ends with `; _`.
+Rule recordPatternRest();
+
 } // namespace pia::migrate
 
 #endif // PIA_MIGRATE_RULES_RULES_H

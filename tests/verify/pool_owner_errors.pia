@@ -15,7 +15,7 @@ let give (p : borrowed inout mutable pool) (b : moved block) : unit
   requires b.owner = p.id
   ensures p.id = old p.id
 = match b with
-  | { i } -> p.top <- p.top
+  | { i; _ } -> p.top <- p.top
 
 (* Right: each block back to its own pool. *)
 let own (p : borrowed inout mutable pool) (q : borrowed inout mutable pool) : unit
