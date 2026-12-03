@@ -64,6 +64,8 @@ The same solver, compiled to WebAssembly, then runs in the browser: UI component
 
 A third 0.5.x demo uses it on the desktop: `Pia.Gui`, a GUI library that opens its windows through Wayland, X11 and AppKit, draws with Pia compute kernels on Metal (macOS) and OpenGL (Linux), and lays out from contracts with the same solver. Its demo is a proof explorer for `piac`'s output, the same on both systems. These patch releases run beside the 1.0 work and do not gate it ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), accepted).
 
+A fourth 0.5.x track brings existing code to Pia without a frontier model: an open coding model fine-tuned on Pia ports C, C++ and Rust, working in the REPL, with each port proved by `piac` and checked against the original by a differential test ([ADR 0110](adr/0110-fine-tuning-an-open-coding-model-to-port-to-pia.md), proposed). It uses the embeddable REPL of 0.2.0 and the C++ interoperability of 0.4.0, and does not gate the tag.
+
 ## 1.0: Pia written in Pia
 
 Pia's front end is written in Pia, works over [Pia IR](adr/0079-pia-module-format.md), and lowers to MLIR and LLVM, so Pia keeps up with the open-source compiler state of the art.

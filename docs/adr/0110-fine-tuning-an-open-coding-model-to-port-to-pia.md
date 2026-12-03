@@ -4,6 +4,8 @@ Date: 2026-12-03
 
 Status: Proposed
 
+Release: 0.5.x (Dean, 2026-12-03), as a series demo beside the solver, not a gate of the 0.5.0 tag ([ADR 0084](0084-release-0-5-0-gates.md), amendment of 2026-12-03).
+
 Builds on [ADR 0031](0031-verified-repl-and-live-environment.md) (the REPL and `pia mcp`), [ADR 0056](0056-tests-generated-from-contracts-and-theories.md) (tests from contracts), [ADR 0067](0067-release-0-1-0-a-proved-small-llm.md) (the llama2.c port and its differential test), [ADR 0101](0101-property-based-tests.md) (property-based tests) and [ADR 0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) (a model trained from the verifier's verdicts). The porting guide is the `pia-porting` skill.
 
 ## Context
@@ -93,7 +95,7 @@ Dean asked (2026-12-03) how the REPL is used in all of this. It is the one place
 - Every port, by a person or a model, adds to the data, and the porting benchmark becomes a measure of the language's own usability: a construct the model keeps failing to port is a construct the porting guide or the language should improve.
 - The training directory, datasets with provenance, and weights as release assets, introduced by ADR 0109, gain a second model, with the same rules.
 - The port's report separates proved from tested, so no port is sold as more than it is.
-- C++ ports beyond what C-compatible interfaces allow depend on the C++ interoperability of 0.4.0 for their differential harness; until then, C++ is ported and tested through `extern "C"` wrappers.
+- Scheduling it for 0.5.x puts it after what it leans on: the embeddable REPL of 0.2.0, with many isolated sessions in one process for training rollouts (section 8), and the C++ interoperability of 0.4.0, which lets the differential harness call C++ originals directly rather than through `extern "C"` wrappers.
 
 ## Steps
 
