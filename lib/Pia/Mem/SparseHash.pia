@@ -795,6 +795,11 @@ interface SparseHashes = sig
     requires len ids = len bs && g <= len bs
     requires forall (h in g .. len bs). bs.[h] = 0 || (Pia.Mem.Blocks.Blocks.live hp ids.[h] && ids.[h] <> d)
     ensures forall (h in g .. len bs). bs.[h] = 0 || Pia.Mem.Blocks.Blocks.live (Pia.Mem.Blocks.Blocks.give hp d) ids.[h]
+  (** Gives back every nonempty group's block of a laid table. Generic over the slab's element type, so it has no C entry point, which could not hand back the slab's buffers. *)
+  let release : (t : type) -> (r : region) -> (bs : [u64]) -> (ids : [u32]) -> (n : usize) -> (sp : inout mutable Pia.Mem.Slab.slab t r) -> (nil : borrowed mutable [t]) -> unit
+    requires laid n bs ids && Pia.Mem.Slab.ok sp && owned bs ids sp.heap
+    ensures Pia.Mem.Slab.ok sp && sp.id = old sp.id && sp.n = old sp.n && len sp.mem = old (len sp.mem)
+    ensures forall (c : u32). Pia.Mem.Blocks.Blocks.live sp.heap c = (Pia.Mem.Blocks.Blocks.live (old sp.heap) c && free_of bs ids c)
   (** At the start the new table is empty, so the old one is kept. *)
   let lemma kept_start : (obs : [u64]) -> (oids : [u32]) -> (nbs : [u64]) -> (nids : [u32]) -> (hp : Pia.Mem.Blocks.Blocks.heap) -> unit
     requires owned obs oids hp && len nids = len nbs && (forall (h in 0 .. len nbs). nbs.[h] = 0)
@@ -2493,12 +2498,8 @@ let lemma still_live (bs : [u64]) (ids : [u32]) (g : usize) (hp : Pia.Mem.Blocks
   do (if bs.[h] <> 0 then assert (Pia.Mem.Blocks.Blocks.live (Pia.Mem.Blocks.Blocks.give hp d) ids.[h]) else ())
   done
 
-(* Gives back every nonempty group's block of a laid table. Not
-   exported: a C entry point cannot hand back the slab's buffers. *)
-let release (r : region) (bs : [u64]) (ids : [u32]) (n : usize) (sp : inout mutable Pia.Mem.Slab.slab u8 r) (nil : borrowed mutable [u8]) : unit
-  requires laid n bs ids && Pia.Mem.Slab.ok sp && owned bs ids sp.heap
-  ensures Pia.Mem.Slab.ok sp && sp.id = old sp.id && sp.n = old sp.n && len sp.mem = old (len sp.mem)
-  ensures forall (c : u32). Pia.Mem.Blocks.Blocks.live sp.heap c = (Pia.Mem.Blocks.Blocks.live (old sp.heap) c && free_of bs ids c)
+(* Gives back every nonempty group's block of a laid table. *)
+let release (t : type) (r : region) (bs : [u64]) (ids : [u32]) (n : usize) (sp : inout mutable Pia.Mem.Slab.slab t r) (nil : borrowed mutable [t]) : unit
 = laid_elim n bs ids;
   ids_apart n bs ids;
   for g in 0 .. len bs
