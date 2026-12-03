@@ -1,0 +1,370 @@
+(* Pia.Exec: senders and receivers, and fork and join proved equal to the
+   sequential fold (ADR 0106, steps 1 and 3). C++: std::execution
+   (P2300).
+
+   The protocol. A sender describes work and does nothing until it is
+   started. A receiver has three completions, and exactly one is called,
+   exactly once: `set_value` with what the work produced, `set_error`
+   with an error from its set, or `set_stopped` when it was cancelled.
+   Each takes the receiver `moved`, and a receiver type is `@linear`, so
+   "exactly once" is the linear check Pia already has: a path that
+   completes twice uses a moved value, and a path that never completes
+   leaves a linear value unconsumed. Both are build-time errors at the
+   instance.
+
+   - `completion t e` is how a synchronous sender completes, in place:
+     `Value`, `Error` or `Stopped`. `start` on a sender returns one, and
+     `deliver` hands it to a receiver, calling exactly one completion.
+   - `connect` pairs a sender with a receiver, as an operation that does
+     nothing until `start_op` runs it; `run` starts a sender and returns
+     its value as a `result`, its error or its cancellation as `Err`, for
+     `?` where the pipeline runs (ADR 0106, section 3).
+   - `just t e` is the sender of one value; `inline` is the scheduler
+     whose work completes in the caller's thread, before `schedule`
+     returns (ADR 0106, section 5).
+
+   Fork and join. `fork n cuts` cuts `0 .. n` into `len cuts - 1` parts
+   that do not overlap and together are the whole, as balanced as
+   integer division allows. `bulk f xs cuts parts` is the bulk sender: a
+   spread whose iteration `p` folds part `p` of `xs`, mapped by `f`, into
+   `parts.[p]`. `join parts` combines the parts in order. A join is a
+   fold, and equals the sequential fold when the combining function is
+   associative with an identity, so `bulk` and `join` require `Monoid`,
+   whose laws are proved for each instance, as every concept's are. The
+   theorem, proved once here for every monoid and every function, is
+   `join_fold`:
+
+     join (bulk f (fork xs k)) = fold_map f xs 0 (len xs)
+
+   which `reduce` states as its postcondition. A type with no proved laws
+   cannot be joined: the instance is refused, with the law that failed.
+   The parts are combined in order, so `Monoid` suffices; a join in
+   completion order will need `Commutative_monoid`, which this module
+   states for it.
+
+   Views, as ADR 0105 builds them, are senders that complete in place
+   (ADR 0106, section 2); a slice is the view this module forks. *)
+module Pia.Exec : Protocol, Fork
+
+interface Protocol = sig
+  (** How a sender completed: with a value, an error from its set, or
+      stopped. *)
+  let completion = let (t : type) (e : type) => type | Value of t | Error of e | Stopped
+  (** Why `run` gave no value: the sender's error, or it was stopped. *)
+  let failure = let (e : type) => type | Failed of e | Cancelled
+  (** The scheduler whose work completes in the caller's thread. *)
+  let inline = type | Inline
+  (** What a scheduler's sender completes with: only that it ran. *)
+  let tick = type | Tick
+  (** The sender of one value, which never fails or stops. *)
+  let just = let (t : type) (e : type) => type { v : t }
+  (** The sender `inline` schedules: it completes with `Tick`, at once. *)
+  let now = let (e : type) => type { at : inline }
+  (** A sender paired with its receiver, which nothing has started. *)
+  let operation = let (s : type) (r : type) => type { sender : s; receiver : r }
+  (** `Receiver r t e`: three completions, each taking `r` moved. *)
+  let meta Receiver : concept
+  (** `Sender s t e`: `start` runs the work and says how it completed. *)
+  let meta Sender : concept
+  (** `Scheduler c s`: `schedule` gives a sender that completes on `c`. *)
+  let meta Scheduler : concept
+  (** Calls exactly the completion `c` names, so `rc` is consumed once. *)
+  let deliver : (r : type) -> (t : type) -> (e : type where Receiver r t e) -> (rc : moved r) -> (c : completion t e) -> unit
+  (** Pairs a sender with a receiver; nothing runs until `start_op`. *)
+  let connect : (s : type) -> (r : type) -> (sn : moved s) -> (rc : moved r) -> operation s r
+  (** Starts the operation: its sender's completion goes to its receiver. *)
+  let start_op : (s : type) -> (r : type) -> (t : type) -> (e : type where Sender s t e && Receiver r t e) -> (op : moved operation s r) -> unit
+  (** Starts `sn` and returns its value, or why there is none. *)
+  let run : (s : type) -> (t : type) -> (e : type where Sender s t e) -> (sn : s) -> result t (failure e)
+  (** `just` completes with its value. *)
+  let start : (t : type) -> (e : type) -> (sn : just t e) -> completion t e
+    ensures result = Value sn.v
+  (** `now` completes with `Tick`. *)
+  let start : (e : type) -> (sn : now e) -> completion tick e
+    ensures result = Value Tick
+  (** `inline` schedules work to run at once, here. *)
+  let schedule : (e : type) -> (sc : inline) -> now e
+end
+
+interface Fork = sig
+  (** `Monoid t`: `combine` is associative, and `empty` is its identity on
+      both sides. *)
+  let meta Monoid : concept
+  (** `Commutative_monoid t`: a monoid whose `combine` also commutes, for
+      a join that combines parts in the order they finish. *)
+  let meta Commutative_monoid : concept
+  (** The fold of `xs.[lo .. hi]` from `empty`, left to right. *)
+  let spec fold : (t : type where Monoid t) -> (xs : [t]) -> (lo : usize) -> (hi : usize) -> t
+  (** The fold of `f` over `xs.[lo .. hi]`: `fold` of the mapped view. *)
+  let spec fold_map : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (lo : usize) -> (hi : usize) -> t
+  (** The fold of nothing is `empty`. *)
+  let lemma fold_nil : (t : type where Monoid t) -> (xs : [t]) -> (lo : usize) -> unit
+  (** One more element, combined on the right. *)
+  let lemma fold_step : (t : type where Monoid t) -> (xs : [t]) -> (lo : usize) -> (hi : usize) -> unit
+  (** A fold splits at any point: associativity, by induction. *)
+  let lemma split : (t : type where Monoid t) -> (xs : [t]) -> (lo : usize) -> (mid : usize) -> (hi : usize) -> unit
+  (** The mapped fold of nothing is `empty`. *)
+  let lemma map_nil : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (lo : usize) -> unit
+  (** One more element, mapped and combined on the right. *)
+  let lemma map_step : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (lo : usize) -> (hi : usize) -> unit
+  (** A mapped fold splits at any point. *)
+  let lemma map_split : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (lo : usize) -> (mid : usize) -> (hi : usize) -> unit
+  (** `cuts` cuts `0 .. n` into parts: it starts at 0, ends at `n`, and
+      never decreases, so part `p` is `cuts.[p] .. cuts.[p + 1]`. *)
+  let spec cut_ok : (cuts : [usize]) -> (n : usize) -> bool
+  (** A fork's cuts start at 0 and end at `n`. *)
+  let lemma cut_ends : (cuts : [usize]) -> (n : usize) -> unit
+    requires cut_ok cuts n
+    ensures len cuts >= 1 && cuts.[0] = 0 && cuts.[len cuts - 1] = n
+  (** Part `p` of a fork lies inside `0 .. n`. *)
+  let lemma cut_at : (cuts : [usize]) -> (n : usize) -> (p : usize) -> unit
+    requires cut_ok cuts n && p + 1 < len cuts
+    ensures cuts.[p] <= cuts.[p + 1] && cuts.[p + 1] <= n
+  (** Cuts `0 .. n` into `len cuts - 1` parts, as even as can be. *)
+  let fork : (n : usize) -> (cuts : out mutable [usize]) -> unit
+    requires len cuts >= 2
+    ensures cut_ok cuts n
+  (** The sequential fold of `f` over `xs.[lo .. hi]`. *)
+  let fold_with : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (lo : usize) -> (hi : usize) -> t
+    requires lo <= hi && hi <= len xs
+    ensures result = fold_map f xs lo hi
+  (** The bulk sender: each part folded at once, one spread iteration
+      each, into its cell of `parts`. *)
+  let bulk : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (cuts : [usize]) -> (parts : out mutable [t]) -> unit
+    requires len cuts = len parts + 1 && cut_ok cuts (len xs)
+    ensures forall (p in 0 .. len parts). parts.[p] = fold_map f xs cuts.[p] cuts.[p + 1]
+  (** The parts combined, in order. *)
+  let join : (t : type where Monoid t) -> (parts : [t]) -> t
+    ensures result = fold parts 0 (len parts)
+  (** The join theorem: the parts' fold up to part `j` is the mapped fold
+      up to `cuts.[j]`. *)
+  let lemma join_fold : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (cuts : [usize]) -> (parts : [t]) -> (j : usize) -> unit
+  (** `bulk`, then `join`: the sequential fold, computed in parallel. *)
+  let reduce : (a : type) -> (t : type where Monoid t) -> (f : (x : a) -> t) -> (xs : [a]) -> (cuts : [usize]) -> (parts : out mutable [t]) -> t
+    requires len cuts = len parts + 1 && cut_ok cuts (len xs)
+    ensures result = fold_map f xs 0 (len xs)
+end
+
+(* The protocol. *)
+
+let meta Receiver (r : type) (t : type) (e : type) : concept = sig
+  let set_value : (rc : moved r) -> (x : t) -> unit
+  let set_error : (rc : moved r) -> (x : e) -> unit
+  let set_stopped : (rc : moved r) -> unit
+end
+
+let meta Sender (s : type) (t : type) (e : type) : concept = sig
+  let start : (sn : s) -> completion t e
+end
+
+let meta Scheduler (c : type) (s : type) : concept = sig
+  let schedule : (sc : c) -> s
+end
+
+let deliver (r : type) (t : type) (e : type where Receiver r t e) (rc : moved r) (c : completion t e) : unit =
+  match c with
+  | Value x -> set_value rc x
+  | Error x -> set_error rc x
+  | Stopped -> set_stopped rc
+
+let connect (s : type) (r : type) (sn : moved s) (rc : moved r) : operation s r =
+  { sender = sn; receiver = rc }
+
+let start_op (s : type) (r : type) (t : type) (e : type where Sender s t e && Receiver r t e) (op : moved operation s r) : unit =
+  match op with
+  | { sender; receiver } -> deliver receiver (start sender)
+
+let run (s : type) (t : type) (e : type where Sender s t e) (sn : s) : result t (failure e) =
+  match start sn with
+  | Value x -> Ok x
+  | Error x -> Err (Failed x)
+  | Stopped -> Err Cancelled
+
+let start (t : type) (e : type) (sn : just t e) : completion t e
+  ensures result = Value sn.v
+= Value sn.v
+
+let start (e : type) (sn : now e) : completion tick e
+  ensures result = Value Tick
+= Value Tick
+
+let schedule (e : type) (sc : inline) : now e = { at = sc }
+
+(* Monoids and folds. *)
+
+let meta Monoid (t : type) : concept = sig
+  let combine : (a : t) -> (b : t) -> t
+  let empty : t
+  let lemma assoc (a : t) (b : t) (c : t)
+    ensures combine (combine a b) c = combine a (combine b c)
+  let lemma left_id (a : t) ensures combine empty a = a
+  let lemma right_id (a : t) ensures combine a empty = a
+end
+
+let meta Commutative_monoid (t : type) : concept = sig
+  include Monoid t
+  let lemma comm (a : t) (b : t) ensures combine a b = combine b a
+end
+
+(* Opaque, so that a goal about a part does not unfold every fold it
+   meets; fold_nil and fold_step reveal it one step at a time. *)
+let spec fold (t : type where Monoid t) (xs : [t]) (lo : usize) (hi : usize) : t @opaque
+  requires lo <= hi && hi <= len xs
+  decreases hi - lo
+= if lo = hi then empty else combine (fold xs lo (hi - 1)) xs.[hi - 1]
+
+(* Not opaque: a spec function over a function argument is specialised
+   for each one, and `with` names a single spec function. *)
+let spec fold_map (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (lo : usize) (hi : usize) : t
+  requires lo <= hi && hi <= len xs
+  decreases hi - lo
+= if lo = hi then empty else combine (fold_map f xs lo (hi - 1)) (f xs.[hi - 1])
+
+let lemma fold_nil (t : type where Monoid t) (xs : [t]) (lo : usize) : unit
+  requires lo <= len xs
+  ensures fold xs lo lo = empty
+  with fold
+= ()
+
+let lemma fold_step (t : type where Monoid t) (xs : [t]) (lo : usize) (hi : usize) : unit
+  requires lo < hi && hi <= len xs
+  ensures fold xs lo hi = combine (fold xs lo (hi - 1)) xs.[hi - 1]
+  with fold
+= ()
+
+let lemma split (t : type where Monoid t) (xs : [t]) (lo : usize) (mid : usize) (hi : usize) : unit
+  requires lo <= mid && mid <= hi && hi <= len xs
+  decreases hi - mid
+  ensures fold xs lo hi = combine (fold xs lo mid) (fold xs mid hi)
+= (if mid = hi then fold_nil xs mid
+   else (split xs lo mid (hi - 1); fold_step xs lo hi; fold_step xs mid hi))
+
+let lemma map_nil (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (lo : usize) : unit
+  requires lo <= len xs
+  ensures fold_map f xs lo lo = empty
+= ()
+
+let lemma map_step (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (lo : usize) (hi : usize) : unit
+  requires lo < hi && hi <= len xs
+  ensures fold_map f xs lo hi = combine (fold_map f xs lo (hi - 1)) (f xs.[hi - 1])
+= ()
+
+let lemma map_split (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (lo : usize) (mid : usize) (hi : usize) : unit
+  requires lo <= mid && mid <= hi && hi <= len xs
+  decreases hi - mid
+  ensures fold_map f xs lo hi = combine (fold_map f xs lo mid) (fold_map f xs mid hi)
+= (if mid = hi then map_nil f xs mid
+   else (map_split f xs lo mid (hi - 1); map_step f xs lo hi; map_step f xs mid hi))
+
+(* Fork. *)
+
+(* Opaque, so that its quantifier enters only the goals that call
+   cut_at, one part at a time. *)
+let spec cut_ok (cuts : [usize]) (n : usize) : bool @opaque =
+  if len cuts = 0 then false
+  else cuts.[0] = 0 && cuts.[len cuts - 1] = n &&
+       (forall (p in 0 .. len cuts - 1). cuts.[p] <= cuts.[p + 1] && cuts.[p + 1] <= n)
+
+let lemma cut_ends (cuts : [usize]) (n : usize) : unit
+  with cut_ok
+= ()
+
+let lemma cut_at (cuts : [usize]) (n : usize) (p : usize) : unit
+  with cut_ok
+= ()
+
+(* n / k and n % k behind contracts, so fork's loop goals carry no
+   division, which the solver gives up on. *)
+let share (n : usize) (k : usize) : usize
+  requires k > 0
+  ensures result <= n
+= n / k
+
+let spare (n : usize) (k : usize) : usize
+  requires k > 0
+  ensures result < k
+= n % k
+
+(* The cut after c: c + step, or n if that passes n. *)
+let advance (c : usize) (step : usize) (n : usize) : usize
+  requires c <= n
+  ensures c <= result && result <= n
+= if n - c < step then n else c + step
+
+(* The first n % k parts take one more element than the rest, so every
+   part has n / k or n / k + 1. The last cut is n whatever the steps
+   gave, so the parts cover the whole by construction. *)
+let fork (n : usize) (cuts : out mutable [usize]) : unit
+  with cut_ok
+= (let k = len cuts - 1 in
+  let q = share n k in
+  let r = spare n k in
+  let c : mutable usize = 0 in
+  for p in 0 .. k
+    invariant c <= n
+    invariant p > 0 || c = 0
+    invariant p = 0 || cuts.[0] = 0
+    invariant forall (j in 0 .. p). cuts.[j] <= c
+    invariant forall (j in 0 .. p). j + 1 < p ==> cuts.[j] <= cuts.[j + 1]
+  do
+    cuts.[p] <- c;
+    c <- advance c (if p < r && q < n then q + 1 else q) n
+  done;
+  cuts.[k] <- n)
+
+(* Join. *)
+
+let fold_with (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (lo : usize) (hi : usize) : t
+  requires lo <= hi && hi <= len xs
+  ensures result = fold_map f xs lo hi
+= let acc : mutable t = empty in
+  map_nil f xs lo;
+  for i in lo .. hi
+    invariant acc = fold_map f xs lo i
+  do
+    map_step f xs lo (i + 1);
+    acc <- combine acc (f xs.[i])
+  done;
+  acc
+
+let bulk (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (cuts : [usize]) (parts : out mutable [t]) : unit
+  requires len cuts = len parts + 1 && cut_ok cuts (len xs)
+  ensures forall (p in 0 .. len parts). parts.[p] = fold_map f xs cuts.[p] cuts.[p + 1]
+= spread p in 0 .. len parts
+    ensures parts.[p] = fold_map f xs cuts.[p] cuts.[p + 1]
+  do
+    cut_at cuts (len xs) p;
+    parts.[p] <- fold_with f xs cuts.[p] cuts.[p + 1]
+  done
+
+let join (t : type where Monoid t) (parts : [t]) : t
+  ensures result = fold parts 0 (len parts)
+= let acc : mutable t = empty in
+  fold_nil parts 0;
+  for i in 0 .. len parts
+    invariant acc = fold parts 0 i
+  do
+    fold_step parts 0 (i + 1);
+    acc <- combine acc parts.[i]
+  done;
+  acc
+
+let lemma join_fold (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (cuts : [usize]) (parts : [t]) (j : usize) : unit
+  requires len cuts = len parts + 1 && cut_ok cuts (len xs) && j <= len parts
+  requires forall (p in 0 .. len parts). parts.[p] = fold_map f xs cuts.[p] cuts.[p + 1]
+  decreases j
+  ensures fold parts 0 j = fold_map f xs 0 cuts.[j]
+= (cut_ends cuts (len xs);
+   if j = 0 then (fold_nil parts 0; map_nil f xs 0)
+   else (cut_at cuts (len xs) (j - 1);
+         join_fold f xs cuts parts (j - 1);
+         map_split f xs 0 cuts.[j - 1] cuts.[j];
+         fold_step parts 0 j))
+
+let reduce (a : type) (t : type where Monoid t) (f : (x : a) -> t) (xs : [a]) (cuts : [usize]) (parts : out mutable [t]) : t
+  requires len cuts = len parts + 1 && cut_ok cuts (len xs)
+  ensures result = fold_map f xs 0 (len xs)
+= bulk f xs cuts parts;
+  cut_ends cuts (len xs);
+  join_fold f xs cuts parts (len parts);
+  join parts

@@ -305,6 +305,41 @@ The codecs are proved total and safe on every input, and allocate nothing: the c
 | [`Pia.Sys.Gen.arm64_macos`](../lib/Pia/Sys/Gen/arm64_macos.pia) | The bindings for arm64 macOS, generated from the system headers by `tools/bindings/gen.py`, which CI checks are current |
 | [`Pia.Sys.Gen.x86_64_linux`](../lib/Pia/Sys/Gen/x86_64_linux.pia) | The same for x86_64 Linux |
 | [`Pia.Par`](../lib/Pia/Par.pia) | The collectives a `spread` body calls, each a proved `@collective` function over every iteration's argument: `sum`, `least`, `most`, `any`, `every` and the barrier `exchange`; `sum`'s contract is the exact sum, over the spec fold `sum_upto` ([ADR 0086](adr/0086-spread-collectives.md), [Collectives](tour.md#collectives)) |
+| [`Pia.Exec`](../lib/Pia/Exec.pia) | Senders, receivers and fork/join ([ADR 0106](adr/0106-senders-and-receivers.md), steps 1 and 3), C++'s `std::execution` with proofs. `Protocol`: the `Receiver`, `Sender` and `Scheduler` concepts, `completion t e` (`Value`, `Error`, `Stopped`), `connect`, `start_op` and `run`, the senders `just` and `now`, and the `inline` scheduler; a receiver is a `@linear` record its completions take `moved`, so each operation completes it exactly once. `Fork`: the `Monoid` and `Commutative_monoid` concepts, whose laws each instance proves, `fork` (cut points for `k` parts), `bulk` (a `spread` that folds each part), `join` and `reduce`, whose result is proved equal to the sequential `fold_map`, once for every monoid ([Fork and join](#fork-and-join)) |
 | [`Pia.Gpu`](../lib/Pia/Gpu.pia) | Devices, buffers and kernels on the GPU through a Metal host shim, which `--trust-report` lists as trusted ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)) |
 
 A spread marked `@place(gpu)` runs on the GPU without calling `Pia.Gpu` itself: [the GPU demo](placed.pia.md) shows one.
+
+### Fork and join
+
+A reduction runs in parallel when its operation is a monoid: an associative `combine` with an `empty` on both sides. `Pia.Exec.reduce` cuts its input into parts, folds each part in its own iteration of a `spread`, then joins the parts in order, and its contract says the result is the sequential fold, `fold_map f xs 0 (len xs)`. That theorem is proved once in `Pia.Exec`, for every monoid. An instance proves only the laws, at its own type, from its `combine`'s contract. A type's `empty` is a value, a definition with no parameters, and it may be overloaded by its type, so every monoid in a program calls its own `empty`.
+
+Its importer builds the interface first:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Exec.pia
+```
+
+<!-- example: smallest.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Exec.Fork
+
+let least = type u32
+
+let combine (a : least) (b : least) : least
+  ensures u32 result = (if u32 a < u32 b then u32 a else u32 b)
+= if u32 a < u32 b then a else b
+
+let empty : least = least (max u32)
+
+let as_least (x : u32) : least = least x
+
+let smallest (xs : [u32]) (cuts : out mutable [usize]) (parts : out mutable [least]) : least
+  requires len cuts = len parts + 1 && len parts >= 1
+  ensures result = Pia.Exec.fold_map as_least xs 0 (len xs)
+= Pia.Exec.fork (len xs) cuts;
+  Pia.Exec.reduce as_least xs cuts parts
+```
+
+`fork` writes the cut points, one more than the parts, and `reduce` fills `parts` before it joins them. A `combine` that breaks a law is refused where it is defined, naming the law: keeping the right-hand side, `combine a b = b`, is associative but has no right identity, so `the law 'right_id' of Pia.Exec.Monoid<last> holds` fails, and such a reduction stays a sequential loop. Senders and receivers are the same protocol as C++'s `std::execution`: `connect` a sender to a receiver, then `start_op` the operation, which calls exactly one of the receiver's `set_value`, `set_error` and `set_stopped`, or `run` a sender for its `result`.

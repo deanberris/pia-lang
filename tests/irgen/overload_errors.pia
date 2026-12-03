@@ -9,3 +9,11 @@ let size (x : u16) : u8 = 2
 *)
 let size (y : u8) : u8 = 3
 
+
+(* Values are told apart by their types (ADR 0106), so two of one type
+   are an error.
+// CHECK: overload_errors.pia:[[@LINE+4]]:{{[0-9]+}}: error: 'unit_of' is already defined; values with no parameters are told apart only by their types
+*)
+let unit_of : u8 = 1
+let unit_of : u16 = 1
+let unit_of : u8 = 2

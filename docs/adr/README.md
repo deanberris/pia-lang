@@ -2,6 +2,17 @@
 
 Each file records one decision: its context, the decision, and its consequences. See [ADR 0001](0001-record-architecture-decisions.md) for the process, and [`../design.md`](../design.md) for the readable overview.
 
+## Before you propose an ADR
+
+Check each of these, and say in the ADR how it holds:
+
+- **Strongest guarantee by default.** The default is the strongest guarantee Pia can prove ([ADR 0004](0004-strongest-guarantee-by-default.md)). Every relaxation is named, explicit and opt-in.
+- **Deferred steps.** List every step the ADR defers to a later release, and for each one, what ships without it. If that leaves a core abstraction weaker than its name (an allocator that never frees, a container that cannot erase, a check that is trusted), the deferral is Dean's decision, asked on its own decision card, never settled in the ADR.
+- **No workarounds in public APIs.** No parameter, type or function exists only to stand in for a concept that is missing. Build the concept or ask. A container takes its allocator once, at construction.
+- **Benchmarks do like-for-like work.** A benchmark the ADR promises frees what it allocates, does not presize, starts empty, matches the other language's work step for step, and reports build times ([build-times.md](../build-times.md)).
+
+## Records
+
 | ADR | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
