@@ -152,9 +152,18 @@ Dean (2026-12-03): "raw mapped memory is a byte range, we need a way to alias or
 
 The library's containers that make their own storage take the heap when the caller names no allocator: `vec`, `box`, the hash maps and sets, and the B+ tree map and set. One `heap` per element type per region serves them. An explicit allocator stays available everywhere (ADR 0026), and the bump stays for arenas that are freed all at once. Per-task caches and `shared` stay in 0.2.0. The 0.1.1 heap is for one thread, and a heap is not `send`.
 
+### 10. The heap works in metaprograms
+
+Dean (2026-12-03): "unsafe view will never allow heaps to be used in metaprograms which doesn't make sense." A metaprogram calls proved, compiled code at compile time (ADR 0097), so the heap, `cast` and everything built on them run there unchanged, since none of it is `unsafe`. Only `Pia.Sys.map` needs a compile-time backing:
+
+- **At compile time, `map` takes its bytes from the expansion's arena,** the fresh mapping that ADR 0097 gives each compile-time call. It is bounded by `--meta-memory`, and an exhausted arena is `Err OutOfMemory`, as at run time. The trusted fact is the same, fresh bytes that overlap nothing live, so no proof changes, and the run-time and compile-time backings are the only two implementations of it.
+- **Nothing outlives the expansion.** A heap made in a compile-time call dies with its arena. Values come back to the metaprogram as lists and records, as today, never as leases or addresses, so no address leaks into the program being compiled.
+- **Tests.** A compile-time call builds a B+ tree map on the default heap, inserts, erases and walks it, and returns its keys. Its proofs are the same proofs as at run time.
+
 ### Steps for this amendment
 
 5. **The `Freeing` concept** (section 7), with `pool` and `slab` proved as instances.
 6. **`Pia.Sys.map`, `cast`/`uncast` and the `Coerce` theory** (section 8), then **`Pia.Mem.Heap`** (section 8a), with tests for growth, the return of an empty span, a large block's run reused, a cast record buffer, and an importer.
 7. **Containers on the heap**: `vec` and `box` (step 3), then the B+ tree. Its node pools grow through `take` and `give`, and erase reuses dead nodes through a free stack in the pools., and the sparse hash map through block numbers. Then the other hash maps.
-8. **The B+ tree benchmark (#666) rerun**: Pia on the default heap, from capacity 1, against `std::map` and Rust's `BTreeMap`, with build times (ADR 0032).
+8. **The heap in a compile-time call** (section 10).
+9. **The B+ tree benchmark (#666) rerun**: Pia on the default heap, from capacity 1, against `std::map` and Rust's `BTreeMap`, with build times (ADR 0032).
