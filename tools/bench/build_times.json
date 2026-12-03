@@ -109,6 +109,12 @@
       "driver": "bench/codegen/base64/main.c",
       "control": "bench/codegen/base64/control.c",
       "c": "third_party/benchmarks/kostya/base64_test-nolib.c"
+    },
+    "btree": {
+      "pia": "bench/codegen/btree/btree.pia",
+      "driver": "bench/codegen/btree/main.c",
+      "cpp": "bench/codegen/btree/btree.cpp",
+      "rust": "bench/codegen/btree/btree.rs"
     }
   },
   "lean_receipts": {

@@ -1,0 +1,87 @@
+module Btree : Api
+
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.Btree.Btrees
+import Pia.Mem.BtreeSplit.Splits
+import Pia.Mem.BtreeGrow.Grows
+import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeRebalance.Rebalances
+import Pia.Mem.BtreeInner.Inners
+import Pia.Mem.BtreeErase.Erases
+import Pia.Mem.BtreeWalk.Walks
+import Pia.Mem.BtreeMap.BtreeMaps
+
+interface Api @abi(c) = sig
+  let bt_run : (n : int{0..10000000}) -> (kmem : borrowed mutable [u32]) -> (vmem : borrowed mutable [u64]) -> (umem : borrowed mutable [u32]) -> (zmem : borrowed mutable [usize]) -> (bmem : borrowed mutable [bool]) -> (res : borrowed inout mutable [u64]) -> i32
+    requires len res = 6
+end
+
+(* The i-th key: i times Knuth's multiplicative constant, mod 2^32. An odd
+   multiplier is a bijection mod 2^32, so keys 0 .. n are distinct and the
+   keys n .. 2n are none of them. *)
+let key (i : int{0..20000000}) : u32
+= let w : u64 = i in
+  (w * 2654435761) % 4294967296
+
+(* The B+ tree map of main.c's workload, on a bump allocator per element
+   type over the buffers C lends: n inserts of key i with value i, n hits
+   (the sum of the values found), n misses (the number found, 0), a walk in
+   key order from first by next (the keys seen and their sum), and n / 2
+   erases (every even i), then the size left. res gets the six numbers;
+   the result is 0, or 1 when an allocator ran out. *)
+let bt_run (n : int{0..10000000}) (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) (res : borrowed inout mutable [u64]) : i32
+= let km : Pia.Mem.Alloc.bump u32 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u64 = { mem = vmem; used = 0 } in
+  let um : Pia.Mem.Alloc.bump u32 = { mem = umem; used = 0 } in
+  let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
+  let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
+  match Pia.Mem.BtreeMap.with_capacity<u32, u64> km vm um zm bm n with
+  | Err _ -> 1
+  | Ok made ->
+    let m : mutable Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = made in
+    let ok : mutable bool = true in
+    for i in 0 .. n
+      invariant Pia.Mem.BtreeMap.valid m
+    do
+      let v : u64 = i in
+      match Pia.Mem.BtreeMap.insert m (key i) v with
+      | Ok _ -> ()
+      | Err _ -> ok <- false
+    done;
+    let hits : mutable u64 = 0 in
+    for i in 0 .. n do
+      match Pia.Mem.BtreeMap.get m (key i) with
+      | Some v -> hits <- hits +| v
+      | None -> ()
+    done;
+    let misses : mutable u64 = 0 in
+    for i in 0 .. n do
+      if Pia.Mem.BtreeMap.contains m (key (i + n)) then misses <- misses +| 1 else ()
+    done;
+    let seen : mutable u64 = 0 in
+    let sum : mutable u64 = 0 in
+    let cur : mutable Pia.Core.Option.option u32 = Pia.Mem.BtreeMap.first m in
+    for i in 0 .. n do
+      match cur with
+      | None -> ()
+      | Some x ->
+        seen <- seen +| 1;
+        sum <- sum +| x;
+        cur <- Pia.Mem.BtreeMap.next m x
+    done;
+    let erased : mutable u64 = 0 in
+    for i in 0 .. n
+      invariant Pia.Mem.BtreeMap.valid m
+    do
+      if i % 2 = 0 then (if Pia.Mem.BtreeMap.erase m (key i) then erased <- erased +| 1 else ()) else ()
+    done;
+    res.[0] <- Pia.Mem.BtreeMap.size m;
+    res.[1] <- hits;
+    res.[2] <- misses;
+    res.[3] <- seen;
+    res.[4] <- sum;
+    res.[5] <- erased;
+    if ok then 0 else 1
