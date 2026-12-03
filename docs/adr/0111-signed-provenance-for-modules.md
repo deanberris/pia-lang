@@ -77,6 +77,8 @@ The signatures say which compiler built a module and who vouches for it. They do
 
 HACL\* (`hacl-packages`, Apache 2.0 or MIT; generated from F\* proofs of correctness, memory safety and constant time) for Ed25519, SHA-2 and HMAC. Later, `Pia.Crypto`, proved in Pia and tested against HACL\* and the RFC vectors, replaces it in the runtime check.
 
+Decided (Dean, 2026-12-03): HACL\* goes in the compiler and its tools (piac, pia-cert, the runtime check). It is not BoringSSL, which stays a library dependency only where it is needed (networking and TLS) and only on platforms that support it.
+
 ## Options considered
 
 | | Signed statements with measured compilers (chosen) | Key seeded from piac's hash, or an HMAC key in piac | Platform code signing only | Sigstore keyless signing |

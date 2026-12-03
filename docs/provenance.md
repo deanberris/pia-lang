@@ -229,7 +229,7 @@ So the signatures answer "is this the compiler the Pia project built from this c
 ## Cryptography
 
 - **Ed25519 and SHA-256/SHA-512** for signatures and hashes; **HMAC-SHA-256** for the cache MACs.
-- **Implementation**: HACL\* (`hacl-packages`, Apache 2.0 or MIT), whose C code is generated from proofs in F\* of memory safety, functional correctness against the RFC, and secret-independent timing. It matches Pia's stance that a trusted component should be proved where possible. Nothing GPL.
+- **Implementation**: HACL\* (`hacl-packages`, Apache 2.0 or MIT), whose C code is generated from proofs in F\* of memory safety, functional correctness against the RFC, and secret-independent timing. It matches Pia's stance that a trusted component should be proved where possible. Nothing GPL. HACL\* lives in the compiler and its tools; BoringSSL stays a library dependency, used only where networking needs it and only on platforms that support it (Dean, 2026-12-03).
 - **Later**: `Pia.Crypto`, Ed25519 and SHA-2 written and proved in Pia against their specifications, as the GIF and inflate codecs are (ADR 0054), with HACL\* as the reference it is tested against. Once it proves equal on the RFC test vectors and property tests, the runtime's check can use it.
 
 ## Prior art
