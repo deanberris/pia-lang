@@ -1,4 +1,4 @@
-# 112. Core tuples: a function returns several values, and `let` takes them apart
+# 112. Core tuples and destructuring: a function returns several values, and patterns take values apart by copy, consume or ref
 
 Date: 2026-12-03
 
@@ -35,20 +35,61 @@ Everything in ADR 0040, section 9, and ADR 0051, section 1, stands. In brief: `(
 
 A tuple value always has its parentheses. Commas already separate attribute arguments, captures, `with` lists and import lists, and a tuple without parentheses would be read differently in each of them. Only a pattern may leave them out (section 2).
 
-### 2. `let` takes a tuple apart, with or without parentheses
+### 2. Destructuring: one pattern language for `let`, `match`, parameters and `for`
+
+A pattern takes a value apart and binds names to its pieces. Tuples need it, but it is not only for tuples: records and variants already have patterns in `match` (`| { c; b } -> ...`, `| Some x -> ...`), and this section makes one pattern language of them that every binding position takes.
 
 ```ocaml
-let e, inserted = insert m k v ? in
+let e, inserted = insert m k v ? in               (* a tuple, parentheses optional *)
 let (lo, hi) = bounds xs in
-let (q : usize), r = divmod a b in
-let (x, _), y = nested in
+let { at; found } = e in                          (* a record, by field name *)
+let { at = slot; _ } = e in                       (* renamed, and the rest ignored *)
+let (q : usize), r = divmod a b in                (* a typed binder *)
+let ((x, _), { len; _ }) = nested in              (* nested *)
+let { borrowed name; inout age; _ } = person in   (* refs into person's fields, see below *)
+let moved buf, n = packet in                      (* buf consumed out of packet *)
 ```
 
-- **A pattern after `let` is a name followed by a comma**, or a parenthesised list with a comma, ended by `=`. `let (x) => ...` and `let (x : u8) : u8 => ...` stay function literals: the parser tells them apart by what ends the head, `=` or `=>`, as ADR 0040 planned. `let e, inserted = ...` cannot be anything else today, so it needs no lookahead past the first comma.
-- **The same patterns go in `match` arms**, `| (a, b) -> ...`, where they may be refutable (`| (0, _) -> ...`). A `let` pattern is irrefutable: names, `_`, typed names `(q : usize)` and nested tuples only. A literal in a `let` pattern is an error that says to use `match`.
-- **Each name follows the rules of a single `let`.** No shadowing ([ADR 0022](0022-metaprogram-hygiene.md)), so every name must be fresh. Modifiers go on the name's own annotation: `let (buf : mutable [u8]), n = ...`. A name of a `@linear` element is consumed like any linear local, and `_` on a `@linear` element is an error, since nothing would consume it. `_` on an element whose type must be used (`result`) is an error for the same reason.
-- **Arity and element types are checked when compiled.** `let a, b = t` on a triple is a type error.
-- **There is one binding form still.** A tuple pattern is the left side of a `let`, not a new keyword or binder ([ADR 0002](0002-single-let-binding-form.md)).
+**Where patterns go.**
+
+- **`let`**: a pattern is a name followed by a comma, a parenthesised list with a comma, a record pattern `{ ... }`, or a binder with a mode (below), ended by `=`. `let (x) => ...` and `let (x : u8) : u8 => ...` stay function literals: the head ends in `=>`, not `=`, as ADR 0040 planned. `let e, inserted = ...` cannot be anything else today, so it needs no lookahead past the first comma.
+- **`match` arms**: the same patterns, which may be refutable there: `| (0, _) -> ...`, `| Some (k, v) -> ...`, `| Ok { at; found = true } -> ...`.
+- **Parameters**, of named functions and lambdas: `let dist ((x0, y0) : (f32, f32)) ((x1, y1) : (f32, f32)) : f32 = ...` and `map (let ((k, v)) => k) entries`. The pattern names the pieces and the parameter's type stays written whole, so signatures and interfaces are unchanged; contracts may name the pieces.
+- **`for`**: `for k, v in pairs do ... done` binds each element's pieces, with the same modes, so `for borrowed k, inout v in m do v <- v + 1 done` walks a map's entries in place once walks yield `(k, v)` pairs ([ADR 0105](0105-ranges-walks-and-set-operators.md)).
+
+**What a pattern can be.**
+
+- A name, `_`, or a typed name `(q : usize)`.
+- A tuple of patterns, `(p, q)`, or `p, q` at the top of a `let`, a `for` or an arm.
+- A record of field patterns, `{ at; found }`, where `at` means `at = at`, `{ at = slot }` binds `slot`, `{ at = (i, j) }` nests, and a mode goes before the field or the binder, `{ borrowed at }` or `{ at = borrowed slot }`. A record pattern names every field, or ends with `; _` to ignore the rest, so adding a field to a record finds every pattern that meant to see them all.
+- A variant constructor with a pattern for its payload, `Some p`, `Ok p`, `Leaf { key; _ }`, in `match` only, since it is refutable.
+- A literal, in `match` only.
+
+A `let`, a parameter or a `for` takes only irrefutable patterns: names, `_`, typed names, tuples and records, nested. A refutable piece there is an error that says to use `match`. Arity, field names and element types are checked when compiled, so `let a, b = t` on a triple or `{ atx }` on a `spot` is a type error, never a proof goal.
+
+**Modes: copy, consume or refer.** Each binder may carry one of the modes parameters and lambda captures already use ([ADR 0005](0005-parameter-modifiers.md), [ADR 0044](0044-function-values-and-lambdas.md)), so destructuring adds no keyword:
+
+| Binder | The name is | The source afterwards |
+| --- | --- | --- |
+| `x` | a copy, when the element's type is copyable; otherwise the element, consumed out of the source | unchanged when copied; that element moved when consumed |
+| `moved x` | the element, consumed out of the source, even when it is copyable (so a `@linear` or must-use element is visibly taken) | that element moved |
+| `borrowed x` | a read-only ref to the element, in place | whole, and lent to `x` until `x`'s last use |
+| `borrowed inout x` (or `inout x`) | a writable ref to the element, in place: `x <- v` writes the source's element | whole, written through `x`, and lent until `x`'s last use |
+
+- **Consuming is per element.** Tuples and records get partial moves checked element by element, which the `moved` check does not do for records today (#171 merges moves across branches but treats a record as one value): after `let moved buf, n = packet`, `packet.1` is still usable, and `packet` whole or `packet.0` is a moved-value error. A source whose every non-copyable element has been consumed is consumed. Consuming needs an owned source: a `moved` binder on a `borrowed` parameter's element is an error, as moving out of a borrow is today.
+- **A `@linear` element must be consumed exactly once.** A plain or `moved` binder consumes it, and the name is then a linear local. `_` on a linear or must-use (`result`) element is an error, since nothing would consume it; `borrowed` on one lends it without consuming it, so the source still owes that element's consumption. Matching a `@linear` record releases it, as it does today.
+- **Refs are loans of the source**, under the rules every loan follows: a `borrowed` binder keeps the source from being moved, assigned, or passed `out` or `inout` while it is live ([ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md)), unless the callee proves `@keeps` ([ADR 0103](0103-loans-end-at-writes-unless-kept.md)). Two `borrowed inout` binders into one source must name different elements, which the pattern shows when compiled, so they never alias. A ref binder needs a place to refer to: a named local, a parameter or a field path. On a temporary, such as a call's result, it is an error that says to bind the result first or bind by value, since the temporary would end at the `in`.
+- **Refs into a ref.** When the source is itself borrowed, a `borrowed` binder reborrows from the same lender, so `let borrowed k, borrowed v = m.[i]` holds `m` lent, not a temporary.
+- **A `ref` element stays a ref.** An element whose type is already a loan, such as `borrowed(m) spot` or `Pia.Mem.Map.ref v r`, is bound by value as that loan: `e` in `let e, inserted = insert m k v ?` is a loan of `m`, not of the tuple, and `e <- v2` writes through it as `m.[k] <- v2` does. The binder modes are about the tuple's own storage; the element's type says what it lends.
+- **Consuming a container's element** is a call, not a pattern: `consume m k` returns an `option v` and `take m k` the value ([ADR 0103](0103-loans-end-at-writes-unless-kept.md), section 4). Patterns then take the result apart: `match consume m k with | Some (moved buf) -> ... | None -> ...`, and `let moved k2, moved v2 = take_entry m k` for a call that returns both.
+
+**How each mode proves.** The verifier sees a destructuring as the reads and writes it stands for, through the paths records already take:
+
+- A copy or a consumed binder adds `x = s.0` (or `x = s.f`), and no goal.
+- A `borrowed` binder is the same fact; the loan checker, not the verifier, keeps `s` from changing while `x` is live, so the fact stays true.
+- A `borrowed inout` binder writes back as an `inout` argument does today ([irgen.md](../irgen.md), "`inout` and `out` scalars and records"): at the ref's last use, `s.0` becomes `x`'s final value, so after `let { inout age; _ } = person in age <- age + 1`, the verifier knows `person.age = old person.age + 1`, and contracts about `person` see it. A writable ref into a buffer's element goes through the existing write-through path for views (#824).
+
+**Rules every binder keeps.** No shadowing ([ADR 0022](0022-metaprogram-hygiene.md)): every name in a pattern must be fresh and distinct. A binder's type annotation carries modifiability, `let (buf : mutable [u8]), n = ...`, as a single `let` does. There is one binding form still: a pattern is the left side of a `let`, a parameter, a `for` or an arm, not a new keyword or binder ([ADR 0002](0002-single-let-binding-form.md)).
 
 ### 3. A function returns several values by returning a tuple
 
@@ -86,7 +127,7 @@ A tuple element may be borrowed: `: result (e : borrowed(m) spot, inserted : boo
 
 - After `let e, inserted = insert m k v ?`, `e` keeps `m` lent until its last use ([ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md)) or a write to `m` ends the loan ([ADR 0103](0103-loans-end-at-writes-unless-kept.md)), while `inserted` is a plain `bool` with no loan, so it can be read after `m` changes.
 - A tuple kept whole holds all its elements' loans until the tuple's last use, as a record does.
-- `t.0` moves the element out when its type is not copyable, and then `t` cannot be used whole again, which is the record rule. Taking a tuple apart moves every element, so it never leaves a partial move behind.
+- `t.0` moves the element out when its type is not copyable, as a `moved` binder does: the other elements stay usable, and `t` whole does not (section 2).
 
 For the maps this means the spot that `insert` and `entry` return becomes a real loan when tuples land: `e <- v2` goes through `put_at`, whose `@keeps` keeps the loan alive, and any other write to `m` between `insert` and `e <- v2` is an error when compiled, where today it is only a failed proof. That is the loan Dean described, and it lands with tuples in 0.1.1.
 
@@ -106,9 +147,9 @@ For the maps this means the spot that `insert` and `entry` return becomes a real
 
 ## Implementation steps
 
-1. **Syntax.** Tuple types, values and patterns in the parser, `let a, b = ...` and `let (a, b) = ...` told apart from function literals by `=`/`=>`, named result elements, `t.0`; grammar.md, with the "Not yet in the grammar" line removed. No existing source changes meaning, since `(a, b)` and `let a, b` are parse errors today.
-2. **Sema.** Tuple types as anonymous records with structural identity, `t.N` checked, irrefutable `let` patterns, arity and `_` rules, named results bound in contracts.
-3. **IRGen and the verifier** through the record paths: tuple values, destructuring as field reads with their facts, `?` on a tuple payload (genTry), per-element loans and moves.
+1. **Syntax.** Tuple types and values, `t.0`, named result elements, and the one pattern grammar (section 2) for `let`, `match`, parameters and `for`, with binder modes; `let a, b = ...` and `let (a, b) = ...` told apart from function literals by `=`/`=>`; grammar.md, with the "Not yet in the grammar" line removed. No existing source changes meaning, since `(a, b)`, `let a, b` and patterns outside `match` are parse errors today, and today's record and variant patterns in `match` keep their meaning (a record pattern that names fewer than all fields without `; _` is the one new error; the PR finds any in the tree and says `no-migration:` if there are none outside unreleased code).
+2. **Sema.** Tuple types as anonymous records with structural identity, `t.N` checked, irrefutable patterns where they are required, arity, field and `_` rules, binder modes checked against the source (owned for `moved`, a place for refs, distinct elements for two `inout` refs), named results bound in contracts.
+3. **IRGen, the loan checker and the verifier** through the record paths: tuple values, copy and consume binders as field reads with their facts, per-element moves (partial moves of tuples and records), `borrowed` binders as loans of the source, `inout` binders written back at their last use, `?` on a tuple payload (genTry), and patterns in parameters and `for`.
 4. **Codegen and the ABI**: layout, parameters, pointer results, the C header name, DWARF.
 5. **Structural `Eq`, `Ord` and `Hash`**, proved once.
 6. **Register results** for records and tuples of up to two words, measured by the codegen benchmarks.
@@ -119,7 +160,8 @@ Steps 1 to 5 and 7 make the feature and ship in 0.1.1, an exception Dean made to
 ## Consequences
 
 - `let e, inserted = insert m k v ?` works, and multiple returns are ordinary values that can be stored, passed, compared and put in buffers, unlike Go's.
-- No new keyword, and one binding form still: a tuple is a value, and a pattern is the left side of a `let`.
+- No new keyword, and one binding form still: a tuple is a value, and one pattern language, with the modes parameters and captures already use, takes values apart in every binding position.
+- Records and tuples get per-element partial moves, which records lacked, and in-place refs into a value's pieces, so taking a field by reference or consuming it no longer needs a helper function or a copy.
 - The verifier, loan checker and codegen reuse their record paths, so the new cost is mostly in the parser and Sema, and tuples prove as cheaply as records do.
 - Records that exist only to return two values, such as `Map.entry`, can go before any release depends on them.
 - Returning small records in registers (step 6) changes the C signature of existing functions with record results, so C callers relink against the new published layout.
