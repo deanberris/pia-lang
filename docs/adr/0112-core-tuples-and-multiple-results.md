@@ -2,7 +2,7 @@
 
 Date: 2026-12-03
 
-Status: Proposed. Dean answered both questions on 2026-12-03: tuples land in 0.1.1, as an exception to the minor-release rule, and result elements may be named (see "Answers").
+Status: Accepted (Dean, 2026-12-03). Dean answered both questions on 2026-12-03: tuples land in 0.1.1, as an exception to the minor-release rule, and result elements may be named (see "Answers"). He then asked for full destructuring with refs and consumes (section 2) and accepted the result.
 
 Builds [ADR 0040](0040-cpp23-standard-library-in-pia.md), section 9, and [ADR 0051](0051-variadic-generics-and-foreign-varargs.md), section 1 and step 2, which decided that tuples are a core type and never built them. Touches [ADR 0028](0028-error-propagation-and-cleanup.md) (`?`), [ADR 0030](0030-published-object-layouts.md) (layouts and the ABI), [ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md) and [ADR 0103](0103-loans-end-at-writes-unless-kept.md) (loans), and [ADR 0092](0092-maps-and-sets.md) (maps).
 
