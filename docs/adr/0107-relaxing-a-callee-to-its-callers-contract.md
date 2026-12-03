@@ -4,6 +4,8 @@ Date: 2026-12-03
 
 Status: Proposed
 
+Release: 0.3.x (Dean, 2026-12-03), beside the SQL DSL, whose queries are the boundaries section 8 is about; a series item, not a gate of the 0.3.0 tag ([ADR 0082](0082-release-0-3-0-gates.md), amendment of 2026-12-03).
+
 Builds on [ADR 0004](0004-strongest-guarantee-by-default.md) (the strongest guarantee is the default), [ADR 0012](0012-floating-point-reassociation.md) and [ADR 0038](0038-float-kernels-against-real-theories.md) (float licences and tolerance contracts), [ADR 0069](0069-pure-and-impure-functions.md) (computed purity), [ADR 0076](0076-transparent-exports.md) (transparent exports and the whole-program mode) and [ADR 0098](0098-optimising-from-proved-facts.md) (the optimiser uses only proved facts). The design, the definitions and the Lean proofs are on [Relaxing a callee to what its caller needs](../relaxation.md).
 
 ## Context

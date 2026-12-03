@@ -4,6 +4,8 @@ Date: 2026-12-03
 
 Status: Proposed
 
+Release: 0.3.x (Dean, 2026-12-03), with ADR 0107, so that its logs exist when the 0.5.x model of [ADR 0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) is trained; the `http` backend uses 0.2.0's HTTP/2 and TLS. Not a gate of the 0.3.0 tag ([ADR 0082](0082-release-0-3-0-gates.md), amendment of 2026-12-03).
+
 Builds on [ADR 0107](0107-relaxing-a-callee-to-its-callers-contract.md) (relaxing a callee at one caller through a proved clone), [ADR 0032](0032-parallel-sliced-cached-proving.md) (the proof cache), [ADR 0045](0045-json-derived-codecs-and-conforming-dom.md) (JSON), [ADR 0057](0057-posix-module-per-target-behind-one-interface.md) (`Pia.Sys.Posix`), [ADR 0061](0061-lean-proved-facts.md) (proofs checked outside the edit loop) and [ADR 0099](0099-continuous-performance-and-quality-gates.md) (counters gate, clocks trend). The design page is [Relaxing a callee to what its caller needs](../relaxation.md).
 
 ## Context

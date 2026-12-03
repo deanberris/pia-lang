@@ -4,7 +4,7 @@ Date: 2026-12-03
 
 Status: Proposed
 
-Release: 0.5.x (Dean, 2026-12-03), beside the porting model of [ADR 0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md), whose training directory, dataset format and REPL episodes it shares; a series demo, not a gate of the 0.5.0 tag ([ADR 0084](0084-release-0-5-0-gates.md), amendment of 2026-12-03). It needs `pia-relax` (ADR 0108) and its logs from an earlier release, so that the bootstrap dataset exists when training starts.
+Release: 0.5.x (Dean, 2026-12-03), beside the porting model of [ADR 0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md), whose training directory, dataset format and REPL episodes it shares; a series demo, not a gate of the 0.5.0 tag ([ADR 0084](0084-release-0-5-0-gates.md), amendment of 2026-12-03). It needs `pia-relax` (ADR 0108) and its logs, which come in 0.3.x, so that the bootstrap dataset exists when training starts.
 
 Builds on [ADR 0067](0067-release-0-1-0-a-proved-small-llm.md) (`Pia.Llm`, a Llama-architecture model run by Pia), [ADR 0099](0099-continuous-performance-and-quality-gates.md) (counters), [ADR 0107](0107-relaxing-a-callee-to-its-callers-contract.md) (relaxing a callee to one caller's contract) and [ADR 0108](0108-relaxation-hints-from-a-tool-written-in-pia.md) (`pia-relax`, its backends, and hints checked by piac). The design page is [Relaxing a callee to what its caller needs](../relaxation.md).
 

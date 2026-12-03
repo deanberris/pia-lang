@@ -48,6 +48,8 @@ A second demo follows in a 0.3.x or 0.4.x release: a small operating system writ
 
 The SQL server's shell is written in Pia with `Pia.Tui`, a terminal UI library whose layout rules are proved for every terminal size, over the `Pia.Ui` theory ([ADR 0096](adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md), accepted).
 
+Also in 0.3.x, the compiler learns to relax a callee to what one caller's contract needs, through a proved clone, so strict library code gets fast inside queries and other callers that state only their intent ([ADR 0107](adr/0107-relaxing-a-callee-to-its-callers-contract.md), proposed; [design](relaxation.md)). `pia-relax`, a tool written in Pia, proposes such relaxations from a model or a search and keeps only those `piac` proves and that measure faster ([ADR 0108](adr/0108-relaxation-hints-from-a-tool-written-in-pia.md), proposed). Neither gates the tag.
+
 ## 0.4.0: calling C++
 
 Pia binds to C++ interfaces, and the release shows that Pia can express everything a C++ interface can.
