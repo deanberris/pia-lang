@@ -1,0 +1,25 @@
+(* `double_probe` (ADR 0103): a membership test of a container followed by
+   a second search of it for the same key, where one `entry m k ?` would
+   search once.
+// RUN: piac --check %s 2>&1 | FileCheck %s
+// CHECK: double_probe.pia:[[@LINE+13]]:6: warning: 'm' is searched for 'k' here and again by 'get'; 'find m k' searches once, and is None on a miss [double_probe]
+// CHECK: double_probe.pia:[[@LINE+15]]:6: warning: 'm' is searched for '3' here and again by 'insert'; 'let e = entry m 3 ? in' searches once, and 'e.found' says which it found [double_probe]
+// CHECK-NOT: double_probe]
+*)
+let table = type { n : u8 }
+
+let contains (m : table) (k : u8) : bool = m.n = k
+
+let get (m : table) (k : u8) : u8 = m.n
+
+let insert (m : table) (k : u8) : table = { n = k }
+
+let bump (m : table) (k : u8) : u8
+= if contains m k then get m k else 0
+
+let fill (m : table) : table
+= if not (contains m 3) then insert m 3 else m
+
+(* A test of one key and a search for another is not a second search. *)
+let other (m : table) (k : u8) (j : u8) : u8
+= if contains m k then get m j else 0

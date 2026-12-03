@@ -35,6 +35,10 @@
      contracts tie the value to the container's model; a write through the
      slot alone would not reach it. `drop r` moves the ref, so it ends the
      loan where the reader can see it.
+   - `spot`: where `entry m k ?` found k's slot, or made room for it, and
+     whether k was there. `let e = entry m k ? in e <- v` inserts or
+     overwrites in one search, and `e` reads through to the value where k
+     is known to be there (ADR 0103, section 4).
 
    Not here yet: cursors and walks, the B-tree (`map`, step 2)
    and the hash containers (steps 4 to 6). *)
@@ -58,6 +62,8 @@ interface Maps = sig
     ensures d = Some x
   (** A value in place in its container, as `let r = m.[k]` lends it: a view of its one cell, and where the cell sits. *)
   let ref = let (v : type) (r : region) => type { slot : borrowed(r) mutable [v]; at : usize } where len slot = 1
+  (** Where `entry m k ?` found k, or made room for it: the slot, and whether k was there. *)
+  let spot = type { at : usize; found : bool }
   (** Ends a ref's loan here: `x` is moved, so it cannot be used again, and its container may be written from this line. *)
   let drop : (v : type) -> (r : region) -> (x : moved ref v r) -> unit
   (** b.[j] is less than the key after it. Opaque, so that a quantifier over it does not chase b.[j + 1] to b.[j + 2] and on. *)
@@ -218,6 +224,8 @@ end
 let ref = let (v : type) (r : region) => type { slot : borrowed(r) mutable [v]; at : usize } where len slot = 1
 
 let drop (v : type) (r : region) (x : moved ref v r) : unit = ()
+
+let spot = type { at : usize; found : bool }
 
 let assign (v : type) (d : inout mutable Pia.Core.Option.option v) (x : moved v) : unit
   ensures d = Some x

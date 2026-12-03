@@ -245,6 +245,22 @@ interface HashMaps = sig
   let read : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (x : k) -> (at : usize) -> v
     requires valid m && at_key m.keys m.tags at x
     ensures result = m.vals.[at] && paired m.keys m.vals m.tags x result
+  (** Upsert in one search (ADR 0103): x's slot, found = true, when the map has x; otherwise an empty slot made ready for it, growing the table if it must, so the write after cannot fail. Its one failure is OutOfMemory, here. *)
+  let entry : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> result Pia.Mem.Map.spot Pia.Mem.Alloc.oom
+    requires valid m
+    ensures valid m && m.len = old m.len
+    ensures forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z
+    ensures (match result with
+             | Ok e -> (if e.found then at_key m.keys m.tags e.at x else vacant m.keys m.tags m.buckets m.len e.at x)
+             | Err _ -> true)
+  (** `e <- y` for `let e = entry m x ?`: writes y as x's value at the place entry found or made, inserting x if it was not there. No entry moves, so every loan is kept. *)
+  let put_at : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (e : Pia.Mem.Map.spot) -> (y : v) -> unit
+    requires valid m && (if e.found then at_key m.keys m.tags e.at x else vacant m.keys m.tags m.buckets m.len e.at x)
+    ensures valid m && at_key m.keys m.tags e.at x && m.vals.[e.at] = y && paired m.keys m.vals m.tags x y
+    ensures m.len = (if e.found then old m.len else old m.len + 1)
+    ensures forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || same x z)
+  (** The empty slot at is where x, which the table lacks, goes, with room for one more entry under three quarters' load. *)
+  let spec vacant : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (b : usize) -> (n : usize) -> (at : usize) -> (x : k) -> bool
   (** `m.[x] <- y` and `r <- y`: writes y as x's value in its slot `at`, which `index` found, so with no second search. Every loan is kept, and so is the slot, for the next write. *)
   let set : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (at : usize) -> (y : v) -> unit
     requires valid m && at_key m.keys m.tags at x
@@ -383,6 +399,14 @@ let lemma full_step (tags : [u8]) (n : usize) : unit
 (* The full slot at holds a key the same as x. *)
 let spec at_key (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (at : usize) (x : k) : bool =
   if at < len ks && at < len tags then tags.[at] <> 0 && same ks.[at] x else false
+
+(* The empty slot at is where x, which the table lacks, goes, with room
+   for one more entry under three quarters' load: what room ensures. *)
+let spec vacant (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (b : usize) (n : usize) (at : usize) (x : k) : bool =
+  if b > 0 && b <= 1099511627776 && n <= 4398046511104 && len tags = len ks && at < len ks then
+    tags.[at] = 0 && home x b <= at && (forall (j in home x b .. at). tags.[j] <> 0)
+    && (forall (j in 0 .. len ks). tags.[j] = 0 || same ks.[j] x = false) && (n + 1) * 4 <= b * 3
+  else false
 
 (* In a table of unique keys, x is at one slot at most. *)
 let lemma only_slot (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (p : usize) (x : k) : unit
@@ -1237,7 +1261,7 @@ let take (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type
 
 (* take, for a key not proved present: None, and the map as it was, when
    it has no key the same as x. *)
-let consume (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) : Pia.Core.Option.option v
+let consume (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) : Pia.Core.Option.option v @allow(double_probe)
   requires valid m
   ensures valid m && stored m.keys m.tags x = false
   ensures (match result with
@@ -1249,7 +1273,7 @@ let consume (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : t
 
 (* take, into d: moves x's value into anything that meets Assignable, such
    as an option cell, and says whether there was one (ADR 0103). *)
-let move (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (c : type where Pia.Mem.Map.Assignable c v) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) (d : inout mutable c) : bool
+let move (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (c : type where Pia.Mem.Map.Assignable c v) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) (d : inout mutable c) : bool @allow(double_probe)
   requires valid m
   ensures valid m && stored m.keys m.tags x = false
   ensures result = stored (old m.keys) (old m.tags) x
@@ -1300,6 +1324,36 @@ let set (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type)
 = let vs = m.vals in
   vs.[at] <- y;
   paired_at m.keys m.vals m.tags at x
+
+(* Upsert in one search: x's slot when the map has x, or an empty slot
+   made ready for it, growing the table first if it must (ADR 0103). *)
+let entry (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) : result Pia.Mem.Map.spot Pia.Mem.Alloc.oom
+  requires valid m
+  ensures valid m && m.len = old m.len
+  ensures forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z
+  ensures (match result with
+           | Ok e -> (if e.found then at_key m.keys m.tags e.at x else vacant m.keys m.tags m.buckets m.len e.at x)
+           | Err _ -> true)
+= let p = probe m.keys m.tags m.buckets x in
+  if p < len m.keys && m.tags.[p] <> 0 then Ok { at = p; found = true }
+  else
+    (stored_none m.keys m.tags x;
+     let q = room m x? in
+     Ok { at = q; found = false })
+
+(* Writes y as x's value at the place entry found or made. *)
+let put_at (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (@keeps m : inout mutable flat_hash_map k v ka va ga r) (x : k) (e : Pia.Mem.Map.spot) (y : v) : unit
+  requires valid m && (if e.found then at_key m.keys m.tags e.at x else vacant m.keys m.tags m.buckets m.len e.at x)
+  ensures valid m && at_key m.keys m.tags e.at x && m.vals.[e.at] = y && paired m.keys m.vals m.tags x y
+  ensures m.len = (if e.found then old m.len else old m.len + 1)
+  ensures forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || same x z)
+= if e.found then (stored_by m.keys m.tags e.at; set m x e.at y)
+  else
+    (let ks = m.keys in
+     let vs = m.vals in
+     let gs = m.tags in
+     fill ks vs gs m.buckets e.at x y;
+     m.len <- m.len + 1)
 
 (* A lease of x's value: a view of its one slot, read and written in
    place, or None when the map has no key the same as x. While the view
@@ -1653,7 +1707,7 @@ let take (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : regi
 
 (* take, for a key not proved present: None, and the set as it was, when
    it has no key the same as x. *)
-let consume (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : inout mutable flat_hash_set k ka ga r) (x : k) : Pia.Core.Option.option k
+let consume (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (s : inout mutable flat_hash_set k ka ga r) (x : k) : Pia.Core.Option.option k @allow(double_probe)
   requires valid s
   ensures valid s && stored s.keys s.tags x = false
   ensures (match result with
@@ -1665,7 +1719,7 @@ let consume (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : r
 
 (* take, into d: moves the stored key the same as x into anything that
    meets Assignable, and says whether there was one. *)
-let move (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (c : type where Pia.Mem.Map.Assignable c k) (s : inout mutable flat_hash_set k ka ga r) (x : k) (d : inout mutable c) : bool
+let move (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (c : type where Pia.Mem.Map.Assignable c k) (s : inout mutable flat_hash_set k ka ga r) (x : k) (d : inout mutable c) : bool @allow(double_probe)
   requires valid s
   ensures valid s && stored s.keys s.tags x = false
   ensures result = stored (old s.keys) (old s.tags) x
@@ -1797,13 +1851,13 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (gmem
 
 (* The access operations of ADR 0103 at the module's instances, each in a
    function of its own so its goals stay small. *)
-let check_map_access (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : u64
+let check_map_access (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : u64 @allow(double_probe)
   requires valid m
 = (if contains m 1 then update m 1 { val = 11 } else ());
   let o = (match find m 1 with | Some w -> w.[0] | None -> 0) in
   o / 2
 
-let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : result u64 Pia.Mem.Alloc.oom
+let check_map_moves (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : result u64 Pia.Mem.Alloc.oom @allow(double_probe)
   requires valid m
 = let q = (match consume m 1 with | Some y -> y | None -> 0) in
   let w = (if contains m 2 then take m 2 else 0) in
@@ -1825,11 +1879,19 @@ let check_map_index (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump
   assert value m 1 = 6 && read m 1 r.at = 6;
   y / 2
 
+(* Upsert at the module's instances: a count, as count-words keeps one. *)
+let check_map_entry (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
+  requires valid m
+= let e = entry m 1? in
+  (if e.found then (let c = read m 1 e.at in put_at m 1 e (if c < 1000 then c + 1 else c)) else put_at m 1 e 1);
+  assert stored m.keys m.tags 1;
+  Ok ()
+
 let check_set_index (t : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : u32
   requires valid t && stored t.keys t.tags 6
 = index t 6 / 2 + value t 6 / 2
 
-let check_set_access (t : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : result u32 Pia.Mem.Alloc.oom
+let check_set_access (t : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : result u32 Pia.Mem.Alloc.oom @allow(double_probe)
   requires valid t
 = let j = (match find t 6 with | Some y -> y | None -> 0) in
   let l = (match consume t 7 with | Some y -> y | None -> 0) in
