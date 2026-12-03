@@ -107,7 +107,7 @@ Every other operator gets its precedence from the operator table. The table come
 | 5 | `..` (range) | none |
 | 5.5 | `<<` `>>` | left |
 | 6 | `+` `-` `+\|` `-\|` | left |
-| 6.3 | `\|` (bitwise or, inside brackets) | left |
+| 6.3 | `\|` (bitwise or, inside brackets or a loop header) | left |
 | 6.4 | `^` | left |
 | 6.5 | `&` | left |
 | 7 | `*` `/` `%` `mod` | left |
@@ -117,7 +117,7 @@ Every other operator gets its precedence from the operator table. The table come
 
 The levels match the design's `let meta operator ( + ) : prec 6 left`. A level may have one decimal place, as in `prec 6.5`. A user operator declared at a level above 7 binds tighter than `*` and looser than application.
 
-Unlike C, the bit operators bind tighter than comparisons, so `x & mask = 0` is `(x & mask) = 0`. Because `|` also separates variants and match arms, it is bitwise or only inside parentheses, brackets or braces, and not directly in a match arm's body there: `| A -> (x | y)` needs its parentheses. `~x` is the builtin `bnot x`. `a ~= e within b`, also spelled `a ≈ e within b`, is the tolerance form of a float against a real: `finite a && to_real a - e <= b && e - to_real a <= b` ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). `within` is a word only after a `~=`'s real, where it ends that expression, so it is free as a name elsewhere; the bound is an expression above the comparisons, so `&&` after it ends it. Without `within`, `a ~= e` in a function's `ensures` takes the bound derived from its body (src/syntax/Tolerance.cpp). The lexer reads a run of operator characters as one token, so `a&~b` is the operator `&~`; write `a & ~b`.
+Unlike C, the bit operators bind tighter than comparisons, so `x & mask = 0` is `(x & mask) = 0`. Because `|` also separates variants and match arms, it is bitwise or only inside parentheses, brackets or braces, and in a loop's header, as in `for x in a | b`, and not directly in a match arm's body there: `| A -> (x | y)` needs its parentheses. `~x` is the builtin `bnot x`. `a ~= e within b`, also spelled `a ≈ e within b`, is the tolerance form of a float against a real: `finite a && to_real a - e <= b && e - to_real a <= b` ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). `within` is a word only after a `~=`'s real, where it ends that expression, so it is free as a name elsewhere; the bound is an expression above the comparisons, so `&&` after it ends it. Without `within`, `a ~= e` in a function's `ensures` takes the bound derived from its body (src/syntax/Tolerance.cpp). The lexer reads a run of operator characters as one token, so `a&~b` is the operator `&~`; write `a & ~b`.
 
 ### Other punctuation
 
@@ -379,7 +379,7 @@ The grammar is ambiguous in a few places. Each one is settled by a rule, and eac
 
 These are in the design's direction but have no syntax yet. Each will get an ADR when it is needed.
 
-- Tuple types, values and patterns (planned in ADR 0040 section 9; an ADR of their own)
+- Tuple types, values and patterns, `let a, b = ...` and named results (designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md), building ADR 0040 section 9)
 - Guards on match arms (`when`)
 - Placement and task-graph syntax beyond `spread` and `@place` (M12)
 - Doc comments

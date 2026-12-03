@@ -39,6 +39,7 @@ Stop when the verdict says MET, when the turn budget runs out, or after five tri
 - **No weaker proofs.** No new `assume`, `@trusted`, `@allow`, `--allow-unproved` or trusted lowering. A faster program that proves less is not faster Pia.
 - **Same answers.** Every program prints what it printed; the proof goal's file still proves.
 - **On principle, never for the benchmark** (Dean, 2026-11-27). The change must not name the benchmark, its file or its inputs in `src/` or `lib/`, and must help every program with that shape. No flags, patterns, rules or library functions that exist for one benchmark. A codegen port may change only within ADR 0075's same-algorithm rules, and the log says why it is still the reference's algorithm.
+- **Like-for-like work** (Dean, 2026-12-03). The Pia side frees what it allocates, does not presize, starts empty, and does everything the reference does. Skipping work the reference does is cheating, whatever the number says.
 - **Nothing else gets worse.** No other metric of the suite regresses past its threshold in `tools/bench/gates.toml`. CI's quality gate checks the whole proof corpus on the PR.
 
 If a guardrail blocks the only way forward, stop and say so; do not add a `perf-accept:` line to get past a goal.

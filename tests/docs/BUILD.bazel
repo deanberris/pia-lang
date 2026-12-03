@@ -117,6 +117,7 @@ py_test(
     args = ["$(rootpath //tools/piac)", "$(rootpath //docs:library.md)"],
     data = [
         "//docs:library.md",
+        "//lib/Pia:Exec.pia",
         "//lib/Pia/Core:Option.pia",
         "//lib/Pia/Core:Order.pia",
         "//lib/Pia/Core:Hash.pia",

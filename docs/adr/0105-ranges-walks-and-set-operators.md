@@ -109,6 +109,14 @@ As built, step 1, walks (tests/std/hash_map_walk.pia, tests/irgen/walk_errors.pi
 - **The measure.** `left` may be a spec function: it appears only in the loop's `decreases`.
 - **`retain` and `extend`** (tests/std/hash_map_retain.pia), for hash maps and sets. `retain m f` requires `f` to give keys that are the `same` one answer, and states `stored` after as `stored` before and `f`. An erase shifts later entries back, so one sweep can pass an entry by: `retain` sweeps until a sweep erases nothing, never more than once a slot. Its pass loop is a bounded `for`, because a `while` around a call of a function that takes a function cannot be encoded yet. `extend m src ?` grows `m` once to hold both, then inserts each entry of `src` that `m` lacks. It does not promise that a failure leaves `m` as it was: a failure leaves `m` valid with every key it had and some of `src`'s, and `Ok` states the union.
 
+As built, step 2, set operators over hash sets and maps (tests/std/hash_set_ops.pia):
+
+- **Walk forms, no view value** (Dean, 2026-12-03, on a card). `for x in a & b`, `a - b`, `a | b` and `a ^ b` call the module's walk functions with both containers and the operator's number, `begin a b 0` for `&`, 1 for `-`, 2 for `|` and 3 for `^`, as a key range passes its bounds. `extend s (a | b) ?` calls `extend s a b 2`. An operator is not a value: `let v = a & b` stays the prelude's `band`. First-class views wait for the verifier to read through a view to its lender, and replace these forms with no change to source written this way.
+- **The cursor** runs over `a`'s slots and then `b`'s and stops at each element of the operation, probing the other set. `a | b` and `a ^ b` visit `b`'s elements that `a` lacks, so no element comes twice. `item`'s contract is the operation's model: `stored a x && stored b x` for `&`.
+- **`|` in a loop header.** It is bitwise or there, as inside brackets, so `for x in a | b` needs no parentheses.
+- **Loans.** As for walks, the operands are not yet lent: a write to either in the body leaves the cursor's invariant unproved instead of being rejected at build time.
+- **Maps** (tests/std/hash_map_ops.pia) take the operators by key. Where both maps have a key, `a & b` and `a | b` give `b`'s value, and `a - b` and `a ^ b` the value of the one map that has it. `extend m (a | b) ?` inserts `b`'s entries first, so a key `m` lacks gets the value the walk gives, and a key `m` has keeps its own, as `extend m src ?` does.
+
 ## Consequences
 
 - Ranges, walks and set algebra reuse ADR 0103's loan rule, so no view or walk outlives a write that moves entries.

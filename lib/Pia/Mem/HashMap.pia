@@ -288,6 +288,31 @@ interface HashMaps = sig
   let left : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : borrowed flat_hash_map k v ka va ga r) -> (c : usize) -> usize
     requires valid m && cursor m c
     ensures result = len m.keys - c
+  (** Walks of the set operators over maps, by key (ADR 0105, section 4), numbered as the sets' are. Where both maps have a key, `a & b` and `a | b` give b's value. *)
+  let spec pick : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : flat_hash_map k v ka va ga r) -> (b : flat_hash_map k v ka va ga r) -> (op : u8) -> (c : usize) -> bool
+  let spec cursor : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : flat_hash_map k v ka va ga r) -> (b : flat_hash_map k v ka va ga r) -> (op : u8) -> (c : usize) -> bool
+  let seek : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_map k v ka va ga r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (op : u8) -> (c : usize) -> usize
+    requires valid a && valid b && op <= 3 && c <= len a.keys + len b.keys
+    ensures cursor a b op result && c <= result && result <= len a.keys + len b.keys
+  let begin : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_map k v ka va ga r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (op : u8) -> usize
+    requires valid a && valid b && op <= 3
+    ensures cursor a b op result
+  let more : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_map k v ka va ga r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (op : u8) -> (c : usize) -> bool
+    requires valid a && valid b && op <= 3 && cursor a b op c
+    ensures result <==> c < len a.keys + len b.keys
+  let item : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_map k v ka va ga r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (op : u8) -> (c : usize) -> Pia.Mem.Map.entry k v
+    requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+    ensures (op = 0 ==> stored a.keys a.tags result.key && stored b.keys b.tags result.key)
+       && (op = 1 ==> stored a.keys a.tags result.key && stored b.keys b.tags result.key = false)
+       && (op = 2 ==> stored a.keys a.tags result.key || stored b.keys b.tags result.key)
+       && (op = 3 ==> (stored a.keys a.tags result.key && stored b.keys b.tags result.key = false) || (stored b.keys b.tags result.key && stored a.keys a.tags result.key = false))
+    ensures (if stored b.keys b.tags result.key && (op = 0 || op = 2 || stored a.keys a.tags result.key = false) then paired b.keys b.vals b.tags result.key result.value else paired a.keys a.vals a.tags result.key result.value)
+  let advance : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_map k v ka va ga r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (op : u8) -> (c : usize) -> usize
+    requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+    ensures cursor a b op result && c < result && result <= len a.keys + len b.keys
+  let left : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_map k v ka va ga r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (op : u8) -> (c : usize) -> usize
+    requires valid a && valid b && op <= 3 && cursor a b op c
+    ensures result = len a.keys + len b.keys - c
   (** `m.[x] <- y` and `r <- y`: writes y as x's value in its slot `at`, which `index` found, so with no second search. Every loan is kept, and so is the slot, for the next write. *)
   let set : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (at : usize) -> (y : v) -> unit
     requires valid m && at_key m.keys m.tags at x
@@ -335,6 +360,18 @@ interface HashMaps = sig
     ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || stored src.keys src.tags z
     ensures (match result with
              | Ok -> forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || stored src.keys src.tags z)
+             | Err _ -> true)
+  (** Inserts every key of a set operation over maps: `extend m (a | b) ?` is op 2, numbered as for the walks (ADR 0105, section 4). A key m lacks that both have gets b's value. *)
+  let extend : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (a : borrowed flat_hash_map k v ka va ga r) -> (b : borrowed flat_hash_map k v ka va ga r) -> (op : u8) -> result unit Pia.Mem.Alloc.oom
+    requires valid m && valid a && valid b && op <= 3
+    ensures valid m
+    ensures forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z
+    ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || stored a.keys a.tags z || stored b.keys b.tags z
+    ensures (match result with
+             | Ok -> forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || ((op = 0 ==> (stored a.keys a.tags z && stored b.keys b.tags z))
+                   && (op = 1 ==> (stored a.keys a.tags z && stored b.keys b.tags z = false))
+                   && (op = 2 ==> (stored a.keys a.tags z || stored b.keys b.tags z))
+                   && (op = 3 ==> ((stored a.keys a.tags z && stored b.keys b.tags z = false) || (stored b.keys b.tags z && stored a.keys a.tags z = false)))))
              | Err _ -> true)
   (** Exchanges two maps' contents, buffers, counts and allocators, in O(1) with no allocation. It replaces both maps' buffers, so it ends every loan from either (ADR 0103). *)
   let swap : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (a : inout mutable flat_hash_map k v ka va ga r) -> (b : inout mutable flat_hash_map k v ka va ga r) -> unit
@@ -402,6 +439,30 @@ interface HashMaps = sig
   let left : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (s : borrowed flat_hash_set k ka ga r) -> (c : usize) -> usize
     requires valid s && cursor s c
     ensures result = len s.keys - c
+  (** Walks of the set operators (ADR 0105, section 4): `for x in a & b` calls these with op 0 for `&`, 1 for `-`, 2 for `|` and 3 for `^`, over a's slots and then b's. *)
+  let spec pick : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : flat_hash_set k ka ga r) -> (b : flat_hash_set k ka ga r) -> (op : u8) -> (c : usize) -> bool
+  let spec cursor : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : flat_hash_set k ka ga r) -> (b : flat_hash_set k ka ga r) -> (op : u8) -> (c : usize) -> bool
+  let seek : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_set k ka ga r) -> (b : borrowed flat_hash_set k ka ga r) -> (op : u8) -> (c : usize) -> usize
+    requires valid a && valid b && op <= 3 && c <= len a.keys + len b.keys
+    ensures cursor a b op result && c <= result && result <= len a.keys + len b.keys
+  let begin : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_set k ka ga r) -> (b : borrowed flat_hash_set k ka ga r) -> (op : u8) -> usize
+    requires valid a && valid b && op <= 3
+    ensures cursor a b op result
+  let more : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_set k ka ga r) -> (b : borrowed flat_hash_set k ka ga r) -> (op : u8) -> (c : usize) -> bool
+    requires valid a && valid b && op <= 3 && cursor a b op c
+    ensures result <==> c < len a.keys + len b.keys
+  let item : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_set k ka ga r) -> (b : borrowed flat_hash_set k ka ga r) -> (op : u8) -> (c : usize) -> k
+    requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+    ensures (op = 0 ==> stored a.keys a.tags result && stored b.keys b.tags result)
+       && (op = 1 ==> stored a.keys a.tags result && stored b.keys b.tags result = false)
+       && (op = 2 ==> stored a.keys a.tags result || stored b.keys b.tags result)
+       && (op = 3 ==> (stored a.keys a.tags result && stored b.keys b.tags result = false) || (stored b.keys b.tags result && stored a.keys a.tags result = false))
+  let advance : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_set k ka ga r) -> (b : borrowed flat_hash_set k ka ga r) -> (op : u8) -> (c : usize) -> usize
+    requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+    ensures cursor a b op result && c < result && result <= len a.keys + len b.keys
+  let left : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : borrowed flat_hash_set k ka ga r) -> (b : borrowed flat_hash_set k ka ga r) -> (op : u8) -> (c : usize) -> usize
+    requires valid a && valid b && op <= 3 && cursor a b op c
+    ensures result = len a.keys + len b.keys - c
   (** Replaces the element x with y, in one operation: an element cannot be written in place, since it hashes to its slot (ADR 0103). x must be there, and y must not be another element the set has. y is inserted first, so a failed allocation leaves every element as it was, and then x is taken. An element the same as x stays as it is. *)
   let update : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (x : k) -> (y : k) -> result unit Pia.Mem.Alloc.oom
   (** Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
@@ -429,6 +490,18 @@ interface HashMaps = sig
     ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || stored src.keys src.tags z
     ensures (match result with
              | Ok -> forall (z : k). stored s.keys s.tags z = (stored (old s.keys) (old s.tags) z || stored src.keys src.tags z)
+             | Err _ -> true)
+  (** Inserts every element of a set operation: `extend s (a | b) ?` is op 2, numbered as for the walks (ADR 0105, section 4). *)
+  let extend : (k : type where Pia.Core.Hash.Hash k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (s : inout mutable flat_hash_set k ka ga r) -> (a : borrowed flat_hash_set k ka ga r) -> (b : borrowed flat_hash_set k ka ga r) -> (op : u8) -> result unit Pia.Mem.Alloc.oom
+    requires valid s && valid a && valid b && op <= 3
+    ensures valid s
+    ensures forall (z : k). stored (old s.keys) (old s.tags) z ==> stored s.keys s.tags z
+    ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || stored a.keys a.tags z || stored b.keys b.tags z
+    ensures (match result with
+             | Ok -> forall (z : k). stored s.keys s.tags z = (stored (old s.keys) (old s.tags) z || ((op = 0 ==> (stored a.keys a.tags z && stored b.keys b.tags z))
+                   && (op = 1 ==> (stored a.keys a.tags z && stored b.keys b.tags z = false))
+                   && (op = 2 ==> (stored a.keys a.tags z || stored b.keys b.tags z))
+                   && (op = 3 ==> ((stored a.keys a.tags z && stored b.keys b.tags z = false) || (stored b.keys b.tags z && stored a.keys a.tags z = false)))))
              | Err _ -> true)
   (** Exchanges two sets' contents in O(1) with no allocation, ending every loan from either. *)
   let swap : (k : type where Pia.Core.Hash.Hash k) -> (ka : type) -> (ga : type) -> (r : region) -> (a : inout mutable flat_hash_set k ka ga r) -> (b : inout mutable flat_hash_set k ka ga r) -> unit
@@ -1465,6 +1538,84 @@ let left (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type
   ensures result = len m.keys - c
 = len m.keys - c
 
+(* Walks of the set operators over maps, by key (ADR 0105, section 4),
+   as the sets' are. Values fold from left to right: where both maps
+   have a key, `a & b` and `a | b` give b's value. *)
+let spec pick (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : flat_hash_map k v ka va ga r) (b : flat_hash_map k v ka va ga r) (op : u8) (c : usize) : bool =
+  if len a.tags = len a.keys && len b.tags = len b.keys && len a.keys <= 4398046511104 && len b.keys <= 4398046511104 then
+    (if c < len a.keys then
+       a.tags.[c] <> 0 && (if op = 0 then stored b.keys b.tags a.keys.[c]
+                           else if op = 2 then true
+                           else stored b.keys b.tags a.keys.[c] = false)
+     else if c - len a.keys < len b.keys then
+       b.tags.[c - len a.keys] <> 0 && op >= 2 && stored a.keys a.tags b.keys.[c - len a.keys] = false
+     else false)
+  else false
+
+let spec cursor (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : flat_hash_map k v ka va ga r) (b : flat_hash_map k v ka va ga r) (op : u8) (c : usize) : bool =
+  if len a.keys <= 4398046511104 && len b.keys <= 4398046511104 then
+    c <= len a.keys + len b.keys && (c = len a.keys + len b.keys || pick a b op c)
+  else false
+
+let seek (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : borrowed flat_hash_map k v ka va ga r) (b : borrowed flat_hash_map k v ka va ga r) (op : u8) (c : usize) : usize
+  requires valid a && valid b && op <= 3 && c <= len a.keys + len b.keys
+  ensures cursor a b op result && c <= result && result <= len a.keys + len b.keys
+= let n = len a.keys + len b.keys in
+  let i : mutable usize = c in
+  let found : mutable bool = false in
+  while i < n && found = false
+    invariant c <= i && i <= n
+    invariant found ==> i < n && pick a b op i
+    decreases n - i + (if found then 0 else 1)
+  do
+    if i < len a.keys then
+      (if a.tags.[i] <> 0 && (if op = 0 then contains b a.keys.[i] else if op = 2 then true else contains b a.keys.[i] = false)
+       then found <- true else i <- i + 1)
+    else
+      (if b.tags.[i - len a.keys] <> 0 && op >= 2 && contains a b.keys.[i - len a.keys] = false
+       then found <- true else i <- i + 1)
+  done;
+  i
+
+let begin (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : borrowed flat_hash_map k v ka va ga r) (b : borrowed flat_hash_map k v ka va ga r) (op : u8) : usize
+  requires valid a && valid b && op <= 3
+  ensures cursor a b op result
+= seek a b op 0
+
+let more (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : borrowed flat_hash_map k v ka va ga r) (b : borrowed flat_hash_map k v ka va ga r) (op : u8) (c : usize) : bool
+  requires valid a && valid b && op <= 3 && cursor a b op c
+  ensures result <==> c < len a.keys + len b.keys
+= c < len a.keys + len b.keys
+
+let item (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : borrowed flat_hash_map k v ka va ga r) (b : borrowed flat_hash_map k v ka va ga r) (op : u8) (c : usize) : Pia.Mem.Map.entry k v
+  requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+  ensures (op = 0 ==> stored a.keys a.tags result.key && stored b.keys b.tags result.key)
+     && (op = 1 ==> stored a.keys a.tags result.key && stored b.keys b.tags result.key = false)
+     && (op = 2 ==> stored a.keys a.tags result.key || stored b.keys b.tags result.key)
+     && (op = 3 ==> (stored a.keys a.tags result.key && stored b.keys b.tags result.key = false) || (stored b.keys b.tags result.key && stored a.keys a.tags result.key = false))
+  ensures (if stored b.keys b.tags result.key && (op = 0 || op = 2 || stored a.keys a.tags result.key = false) then paired b.keys b.vals b.tags result.key result.value else paired a.keys a.vals a.tags result.key result.value)
+= if c < len a.keys then
+    (let x = a.keys.[c] in
+     stored_by a.keys a.tags c;
+     if (op = 0 || op = 2) && contains b x then { key = x; value = value b x }
+     else (paired_at a.keys a.vals a.tags c x; { key = x; value = a.vals.[c] }))
+  else
+    (let j = c - len a.keys in
+     let x = b.keys.[j] in
+     stored_by b.keys b.tags j;
+     paired_at b.keys b.vals b.tags j x;
+     { key = x; value = b.vals.[j] })
+
+let advance (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : borrowed flat_hash_map k v ka va ga r) (b : borrowed flat_hash_map k v ka va ga r) (op : u8) (c : usize) : usize
+  requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+  ensures cursor a b op result && c < result && result <= len a.keys + len b.keys
+= seek a b op (c + 1)
+
+let left (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (a : borrowed flat_hash_map k v ka va ga r) (b : borrowed flat_hash_map k v ka va ga r) (op : u8) (c : usize) : usize
+  requires valid a && valid b && op <= 3 && cursor a b op c
+  ensures result = len a.keys + len b.keys - c
+= len a.keys + len b.keys - c
+
 (* Writes y as x's value in the slot at, which index found: no search, no
    entry moves, and every loan is kept (ADR 0103). *)
 let set (k : type where Pia.Core.Hash.Hash k) (v : type) (ka : type) (va : type) (ga : type) (r : region) (@keeps m : inout mutable flat_hash_map k v ka va ga r) (x : k) (at : usize) (y : v) : unit
@@ -1693,6 +1844,64 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
         | Err _ -> failed <- true))
   done;
   early_all src.keys src.vals src.tags;
+  if failed then Err OutOfMemory else Ok ()
+
+(* Inserts every key of a set operation over maps, `extend m (a | b) ?`
+   for op 2, numbered as for the walks (ADR 0105, section 4). b's
+   entries go in first, so where both maps have a key that m lacks, it
+   gets b's value, as values fold from left to right; a key m has keeps
+   its value. *)
+let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (m : inout mutable flat_hash_map k v ka va ga r) (a : borrowed flat_hash_map k v ka va ga r) (b : borrowed flat_hash_map k v ka va ga r) (op : u8) : result unit Pia.Mem.Alloc.oom
+  requires valid m && valid a && valid b && op <= 3
+  ensures valid m
+  ensures forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z
+  ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || stored a.keys a.tags z || stored b.keys b.tags z
+  ensures (match result with
+           | Ok -> forall (z : k). stored m.keys m.tags z = (stored (old m.keys) (old m.tags) z || ((op = 0 ==> (stored a.keys a.tags z && stored b.keys b.tags z))
+                 && (op = 1 ==> (stored a.keys a.tags z && stored b.keys b.tags z = false))
+                 && (op = 2 ==> (stored a.keys a.tags z || stored b.keys b.tags z))
+                 && (op = 3 ==> ((stored a.keys a.tags z && stored b.keys b.tags z = false) || (stored b.keys b.tags z && stored a.keys a.tags z = false)))))
+           | Err _ -> true)
+= early_none a.keys a.vals a.tags;
+  early_none b.keys b.vals b.tags;
+  let failed : mutable bool = false in
+  for j in 0 .. len b.keys
+    invariant valid m
+    invariant forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z
+    invariant forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || (stored b.keys b.tags z && op <> 1 && (op = 2 || (op = 0) = stored a.keys a.tags z))
+    invariant failed = false ==> forall (z : k). early b.keys b.tags j z && op <> 1 && (op = 2 || (op = 0) = stored a.keys a.tags z) ==> stored m.keys m.tags z
+  do
+    early_step b.keys b.vals b.tags j;
+    (if failed || b.tags.[j] = 0 || op = 1 then ()
+     else
+       (stored_by b.keys b.tags j;
+        let x = b.keys.[j] in
+        if op = 2 || (op = 0) = contains a x then
+          (match insert m x b.vals.[j] with
+           | Ok _ -> ()
+           | Err _ -> failed <- true)
+        else ()))
+  done;
+  early_all b.keys b.vals b.tags;
+  for i in 0 .. len a.keys
+    invariant valid m
+    invariant forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z
+    invariant forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || (stored b.keys b.tags z && op <> 1 && (op = 2 || (op = 0) = stored a.keys a.tags z)) || (stored a.keys a.tags z && op <> 0 && (op = 2 || stored b.keys b.tags z = false))
+    invariant failed = false ==> forall (z : k). (stored b.keys b.tags z && op <> 1 && (op = 2 || (op = 0) = stored a.keys a.tags z)) ==> stored m.keys m.tags z
+    invariant failed = false ==> forall (z : k). early a.keys a.tags i z && op <> 0 && (op = 2 || stored b.keys b.tags z = false) ==> stored m.keys m.tags z
+  do
+    early_step a.keys a.vals a.tags i;
+    (if failed || a.tags.[i] = 0 || op = 0 then ()
+     else
+       (stored_by a.keys a.tags i;
+        let x = a.keys.[i] in
+        if op = 2 || contains b x = false then
+          (match insert m x a.vals.[i] with
+           | Ok _ -> ()
+           | Err _ -> failed <- true)
+        else ()))
+  done;
+  early_all a.keys a.vals a.tags;
   if failed then Err OutOfMemory else Ok ()
 
 (* Exchanges two maps' contents, buffers, counts and allocators, in O(1)
@@ -2040,6 +2249,82 @@ let left (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : regi
   ensures result = len s.keys - c
 = len s.keys - c
 
+(* Walks of the set operators (ADR 0105, section 4): `for x in a & b`
+   calls these with op 0 for `&`, 1 for `-`, 2 for `|` and 3 for `^`.
+   The cursor runs over a's slots and then b's, from len a.keys, and
+   stops at the elements of the operation: an element of a that b has
+   (`&`) or lacks (`-`, `^`), every element of a (`|`), then each element
+   of b that a lacks (`|`, `^`). Nothing is allocated. *)
+(* Whether slot c of the two tables holds an element of the operation. *)
+let spec pick (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : flat_hash_set k ka ga r) (b : flat_hash_set k ka ga r) (op : u8) (c : usize) : bool =
+  if len a.tags = len a.keys && len b.tags = len b.keys && len a.keys <= 4398046511104 && len b.keys <= 4398046511104 then
+    (if c < len a.keys then
+       a.tags.[c] <> 0 && (if op = 0 then stored b.keys b.tags a.keys.[c]
+                           else if op = 2 then true
+                           else stored b.keys b.tags a.keys.[c] = false)
+     else if c - len a.keys < len b.keys then
+       b.tags.[c - len a.keys] <> 0 && op >= 2 && stored a.keys a.tags b.keys.[c - len a.keys] = false
+     else false)
+  else false
+
+let spec cursor (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : flat_hash_set k ka ga r) (b : flat_hash_set k ka ga r) (op : u8) (c : usize) : bool =
+  if len a.keys <= 4398046511104 && len b.keys <= 4398046511104 then
+    c <= len a.keys + len b.keys && (c = len a.keys + len b.keys || pick a b op c)
+  else false
+
+let seek (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : borrowed flat_hash_set k ka ga r) (b : borrowed flat_hash_set k ka ga r) (op : u8) (c : usize) : usize
+  requires valid a && valid b && op <= 3 && c <= len a.keys + len b.keys
+  ensures cursor a b op result && c <= result && result <= len a.keys + len b.keys
+= let n = len a.keys + len b.keys in
+  let i : mutable usize = c in
+  let found : mutable bool = false in
+  while i < n && found = false
+    invariant c <= i && i <= n
+    invariant found ==> i < n && pick a b op i
+    decreases n - i + (if found then 0 else 1)
+  do
+    if i < len a.keys then
+      (if a.tags.[i] <> 0 && (if op = 0 then contains b a.keys.[i] else if op = 2 then true else contains b a.keys.[i] = false)
+       then found <- true else i <- i + 1)
+    else
+      (if b.tags.[i - len a.keys] <> 0 && op >= 2 && contains a b.keys.[i - len a.keys] = false
+       then found <- true else i <- i + 1)
+  done;
+  i
+
+let begin (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : borrowed flat_hash_set k ka ga r) (b : borrowed flat_hash_set k ka ga r) (op : u8) : usize
+  requires valid a && valid b && op <= 3
+  ensures cursor a b op result
+= seek a b op 0
+
+let more (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : borrowed flat_hash_set k ka ga r) (b : borrowed flat_hash_set k ka ga r) (op : u8) (c : usize) : bool
+  requires valid a && valid b && op <= 3 && cursor a b op c
+  ensures result <==> c < len a.keys + len b.keys
+= c < len a.keys + len b.keys
+
+let item (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : borrowed flat_hash_set k ka ga r) (b : borrowed flat_hash_set k ka ga r) (op : u8) (c : usize) : k
+  requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+  ensures (op = 0 ==> stored a.keys a.tags result && stored b.keys b.tags result)
+     && (op = 1 ==> stored a.keys a.tags result && stored b.keys b.tags result = false)
+     && (op = 2 ==> stored a.keys a.tags result || stored b.keys b.tags result)
+     && (op = 3 ==> (stored a.keys a.tags result && stored b.keys b.tags result = false) || (stored b.keys b.tags result && stored a.keys a.tags result = false))
+= if c < len a.keys then
+    (stored_by a.keys a.tags c;
+     a.keys.[c])
+  else
+    (stored_by b.keys b.tags (c - len a.keys);
+     b.keys.[c - len a.keys])
+
+let advance (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : borrowed flat_hash_set k ka ga r) (b : borrowed flat_hash_set k ka ga r) (op : u8) (c : usize) : usize
+  requires valid a && valid b && op <= 3 && cursor a b op c && c < len a.keys + len b.keys
+  ensures cursor a b op result && c < result && result <= len a.keys + len b.keys
+= seek a b op (c + 1)
+
+let left (k : type where Pia.Core.Hash.Hash k) (ka : type) (ga : type) (r : region) (a : borrowed flat_hash_set k ka ga r) (b : borrowed flat_hash_set k ka ga r) (op : u8) (c : usize) : usize
+  requires valid a && valid b && op <= 3 && cursor a b op c
+  ensures result = len a.keys + len b.keys - c
+= len a.keys + len b.keys - c
+
 (* Replaces the element x with y, in one operation: an element cannot
    be written in place, since it hashes to its slot (ADR 0103). x must
    be there, and y must not be another element the set has. y is
@@ -2144,6 +2429,62 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
         | Err _ -> failed <- true))
   done;
   early_all src.keys src.keys src.tags;
+  if failed then Err OutOfMemory else Ok ()
+
+(* Inserts every element of a set operation, `extend s (a | b) ?` for
+   op 2 (ADR 0105, section 4; op as for the walks): the elements of a
+   that the operation keeps, then those of b. *)
+let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (s : inout mutable flat_hash_set k ka ga r) (a : borrowed flat_hash_set k ka ga r) (b : borrowed flat_hash_set k ka ga r) (op : u8) : result unit Pia.Mem.Alloc.oom
+  requires valid s && valid a && valid b && op <= 3
+  ensures valid s
+  ensures forall (z : k). stored (old s.keys) (old s.tags) z ==> stored s.keys s.tags z
+  ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || stored a.keys a.tags z || stored b.keys b.tags z
+  ensures (match result with
+           | Ok -> forall (z : k). stored s.keys s.tags z = (stored (old s.keys) (old s.tags) z || ((op = 0 ==> (stored a.keys a.tags z && stored b.keys b.tags z))
+                 && (op = 1 ==> (stored a.keys a.tags z && stored b.keys b.tags z = false))
+                 && (op = 2 ==> (stored a.keys a.tags z || stored b.keys b.tags z))
+                 && (op = 3 ==> ((stored a.keys a.tags z && stored b.keys b.tags z = false) || (stored b.keys b.tags z && stored a.keys a.tags z = false)))))
+           | Err _ -> true)
+= early_none a.keys a.keys a.tags;
+  early_none b.keys b.keys b.tags;
+  let failed : mutable bool = false in
+  for i in 0 .. len a.keys
+    invariant valid s
+    invariant forall (z : k). stored (old s.keys) (old s.tags) z ==> stored s.keys s.tags z
+    invariant forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || (stored a.keys a.tags z && (op = 2 || (op = 0) = stored b.keys b.tags z))
+    invariant failed = false ==> forall (z : k). early a.keys a.tags i z && (op = 2 || (op = 0) = stored b.keys b.tags z) ==> stored s.keys s.tags z
+  do
+    early_step a.keys a.keys a.tags i;
+    (if failed || a.tags.[i] = 0 then ()
+     else
+       (stored_by a.keys a.tags i;
+        let x = a.keys.[i] in
+        if op = 2 || (op = 0) = contains b x then
+          (match insert s x with
+           | Ok _ -> ()
+           | Err _ -> failed <- true)
+        else ()))
+  done;
+  early_all a.keys a.keys a.tags;
+  for j in 0 .. len b.keys
+    invariant valid s
+    invariant forall (z : k). stored (old s.keys) (old s.tags) z ==> stored s.keys s.tags z
+    invariant forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || (stored a.keys a.tags z && (op = 2 || (op = 0) = stored b.keys b.tags z)) || (op >= 2 && stored b.keys b.tags z && stored a.keys a.tags z = false)
+    invariant failed = false ==> forall (z : k). stored a.keys a.tags z && (op = 2 || (op = 0) = stored b.keys b.tags z) ==> stored s.keys s.tags z
+    invariant failed = false ==> forall (z : k). early b.keys b.tags j z && op >= 2 && stored a.keys a.tags z = false ==> stored s.keys s.tags z
+  do
+    early_step b.keys b.keys b.tags j;
+    (if failed || b.tags.[j] = 0 || op < 2 then ()
+     else
+       (stored_by b.keys b.tags j;
+        let x = b.keys.[j] in
+        if contains a x then ()
+        else
+          (match insert s x with
+           | Ok _ -> ()
+           | Err _ -> failed <- true)))
+  done;
+  early_all b.keys b.keys b.tags;
   if failed then Err OutOfMemory else Ok ()
 
 (* Exchanges two sets' contents in O(1) with no allocation: each buffer
@@ -2284,6 +2625,42 @@ let check_set_retain (s : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u3
   requires valid s && stored s.keys s.tags 4 && stored s.keys s.tags 5
 = retain s (let (x : u32) => x % 2 = 0);
   assert stored s.keys s.tags 4 && stored s.keys s.tags 5 = false
+
+let check_set_ops (a : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) (b : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) : usize
+  requires valid a && valid b
+= let n : mutable usize = 0 in
+  let c : mutable usize = begin a b 0 in
+  while more a b 0 c
+    invariant cursor a b 0 c && n <= c
+    decreases left a b 0 c
+  do
+    (let x = item a b 0 c in
+     assert stored a.keys a.tags x && stored b.keys b.tags x;
+     n <- n + 1;
+     c <- advance a b 0 c)
+  done;
+  n
+
+let check_set_extend_op (r : region) (s : inout mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) (a : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) (b : borrowed flat_hash_set u32 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) : result unit Pia.Mem.Alloc.oom
+  requires valid s && valid a && valid b && stored a.keys a.tags 1 && stored b.keys b.tags 1 && stored a.keys a.tags 2
+= extend s a b 0?;
+  assert stored s.keys s.tags 1;
+  Ok ()
+
+let check_map_ops (a : borrowed flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) (b : borrowed flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : usize
+  requires valid a && valid b
+= let n : mutable usize = 0 in
+  for e in a & b invariant n <= 65535 do
+    assert stored a.keys a.tags e.key && paired b.keys b.vals b.tags e.key e.value;
+    n <- (if n < 65535 then n + 1 else n)
+  done;
+  n
+
+let check_map_extend_op (r : region) (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u64 r) (Pia.Mem.Alloc.bump u8 r) r) (a : borrowed flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u64 r) (Pia.Mem.Alloc.bump u8 r) r) (b : borrowed flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u64 r) (Pia.Mem.Alloc.bump u8 r) r) : result unit Pia.Mem.Alloc.oom
+  requires valid m && valid a && valid b && stored a.keys a.tags 1 && stored b.keys b.tags 2
+= extend m a b 2?;
+  assert stored m.keys m.tags 1 && stored m.keys m.tags 2;
+  Ok ()
 
 let check_map_entry (m : inout mutable flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
   requires valid m
