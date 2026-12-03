@@ -115,3 +115,12 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) | A model trained to relax Pia contracts, from the verifier's own verdicts, and run by Pia | Accepted |
 | [0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) | Fine-tune an open coding model to port C, C++ and Rust to Pia, checked by piac and by differential tests | Proposed |
 | [0111](0111-signed-provenance-for-modules.md) | Modules carry signed provenance: who vouches for them, which measured compiler built them, and who rebuilt them | Accepted |
+
+## Before you propose an ADR
+
+Check each of these, and say in the ADR how it holds:
+
+- **Strongest guarantee by default.** The default is the strongest guarantee Pia can prove ([ADR 0004](0004-strongest-guarantee-by-default.md)). Every relaxation is named, explicit and opt-in.
+- **Deferred steps.** List every step the ADR defers to a later release, and for each one, what ships without it. If that leaves a core abstraction weaker than its name (an allocator that never frees, a container that cannot erase, a check that is trusted), the deferral is Dean's decision, asked on its own decision card, never settled in the ADR.
+- **No workarounds in public APIs.** No parameter, type or function exists only to stand in for a concept that is missing. Build the concept or ask. A container takes its allocator once, at construction.
+- **Benchmarks do like-for-like work.** A benchmark the ADR promises frees what it allocates, does not presize, starts empty, matches the other language's work step for step, and reports build times ([build-times.md](../build-times.md)).
