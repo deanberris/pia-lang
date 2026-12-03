@@ -2,7 +2,7 @@
 
 Date: 2026-12-03
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-03)
 
 Release: 0.3.x (Dean, 2026-12-03), beside the SQL DSL, whose queries are the boundaries section 8 is about; a series item, not a gate of the 0.3.0 tag ([ADR 0082](0082-release-0-3-0-gates.md), amendment of 2026-12-03).
 
