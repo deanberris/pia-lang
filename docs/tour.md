@@ -660,6 +660,26 @@ let by_branch (x : u8) : u8
 
 Their `requires` clauses must be ordered, each overload's including every clause of a less specific one, so the most specific is always well defined. Between two generics that both fit, the one whose parameter types are an instance of the other's wins (`pair t t` over `pair a b`), and then the one whose constraints entail the other's: a `rank` for `Ord t` beats a `rank` for `Same t` when the type meets both, because `Ord` includes `Same`. Two concepts that require the same functions and state no laws entail each other, whatever their names, so two overloads that differ only by them are an error at the second.
 
+A requirement may be a value instead of a function, `let origin : t`, as a monoid's `empty` is ([ADR 0106](adr/0106-senders-and-receivers.md)). A value is a definition with no parameters, and values may share a name when their types differ: a call picks the one of the type it is expected to have, and in a generic body, the one of the type parameter's type. Two values of one name and one type are an error.
+
+```ocaml
+let meta Pointed (t : type) : concept = sig
+  let origin : t
+end
+
+let origin : u8 = 0
+
+let origin : u16 = 1
+
+let first (t : type where Pointed t) (x : t) : t = origin
+
+let low (a : u8) : u8 = first a
+
+let wide (b : u16) : u16 = first b
+
+let start : u16 = origin
+```
+
 ### Boxes over concepts
 
 A generic function is compiled once per type it is used with, so every call is direct. Sometimes the type is only known at run time: a list of shapes that holds squares and rectangles side by side, a widget tree, or an error that may be of any type. For those, a box can hold a value of any type that meets a concept. `box Shape` holds a square or a rectangle, and code that takes a `box Shape` calls `Shape`'s requirements through it, proved from `Shape`'s contracts alone ([ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)):

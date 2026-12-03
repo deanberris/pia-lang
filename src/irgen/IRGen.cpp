@@ -1244,6 +1244,29 @@ class Gen {
     int64_t length = 0;
   };
 
+  // Whether `sig` is the equality @derive(eq) wrote for a record of
+  // integers and bools: its contract is then exactly that every field is
+  // equal, which is the solver's equality of the record, so an instance of
+  // a generic that compares values of a type parameter calls it where the
+  // generic proof has `=` (ADR 0043; Pia.Exec's monoids, ADR 0106).
+  // Floats are left out, since IEEE `=` is not identity.
+  bool isStructuralEq(const sema::FuncSig &sig) const {
+    if (sig.params.size() != 2 || sig.params[0].type != sig.params[1].type ||
+        !sig.item)
+      return false;
+    auto r = mlir::dyn_cast<RecordType>(sig.params[0].type);
+    if (!r || sig.source() != "eq_" + r.getName().str())
+      return false;
+    std::string doc = "Field-by-field equality for " + r.getName().str() +
+                      ", made by @derive(eq).";
+    bool derived = llvm::any_of(sig.item->comments, [&](const NodePtr &c) {
+      return c->text.find(doc) != std::string::npos;
+    });
+    return derived && llvm::all_of(r.getFieldTypes(), [](Type f) {
+             return mlir::isa<IntType>(f) || f.isInteger(1);
+           });
+  }
+
   void genFunction(const std::string &name) {
     auto it = sigs_.find(name);
     if (it == sigs_.end() || it->second.isGeneric()) return;
@@ -1336,6 +1359,8 @@ class Gen {
     // contract, not the body (ADR 0071, section 3).
     if (proxies_.count(sig.name))
       fn->setAttr("pia.proxy", b_.getUnitAttr());
+    if (isStructuralEq(sig))
+      fn->setAttr("pia.structural_eq", b_.getUnitAttr());
     // A box's pack and calls (ADR 0046, the cache-line amendment): their
     // bodies are the box's own ops, and callers see only their contracts,
     // which the use check at widen justifies.
@@ -1543,6 +1568,16 @@ class Gen {
                   b_.getStringAttr("the model '" + o->second.first +
                                    "' meets the axiom '" + o->second.second +
                                    "'"));
+    // A concept's law at a type says which law it is (requirementsUnmet).
+    if (auto l = lawClaims_.find(sig.name); l != lawClaims_.end()) {
+      fn->setAttr("pia.obligation", b_.getStringAttr(l->second));
+      fn->setAttr(
+          "pia.case_failure",
+          b_.getStringAttr("the functions that meet the concept break this law "
+                           "at these values, so the types do not meet it: fix "
+                           "them, or call a function that does not ask for the "
+                           "concept, such as a sequential loop"));
+    }
     // A frame lemma that piac wrote for a `reads` clause (ADR 0060,
     // section 3) says what it checks.
     if (llvm::StringRef(sig.name).ends_with("'frame") &&
@@ -8120,9 +8155,12 @@ class Gen {
                        Type expected) {
     // A spec function over function values, such as a law, is what
     // contracts call (ADR 0044, section 5).
-    if ((contract_ || ghost_) && !hasFlag(*hof.item, "spec"))
-      return fail(n, "only a spec function that takes a function can be "
-                     "called in a contract (ADR 0044)");
+    // A lemma over function values is ghost code too, called as a step
+    // of a proof, as `map_split` is in Pia.Exec's join theorem (ADR 0106).
+    if ((contract_ || ghost_) && !hasFlag(*hof.item, "spec") &&
+        !hasFlag(*hof.item, "lemma"))
+      return fail(n, "only a spec function or a lemma that takes a "
+                     "function can be called in a contract (ADR 0044)");
     std::vector<const Node *> valueParams = valueParamsOf(hof);
     if (args.size() != valueParams.size())
       return fail(n, "'" + hof.source() + "' takes " +
@@ -8356,6 +8394,21 @@ class Gen {
     return h;
   }
 
+  // The values a name may be when it names more than one, as each
+  // monoid's `empty` (ADR 0106): an argument of an overloaded call is
+  // then made at its parameter's type, which picks one. Empty otherwise.
+  std::vector<sema::FuncSig *> valuesOf(const Node &a) {
+    if (a.kind != NodeKind::Name || !a.flags.empty() || lookup(a.text))
+      return {};
+    std::vector<sema::FuncSig *> set = overloadSet(a.text);
+    if (set.size() < 2 || !llvm::all_of(set, [](const sema::FuncSig *s) {
+          return !s->isGeneric() && s->params.empty() && s->item &&
+                 s->item->kids[0]->kids.empty();
+        }))
+      return {};
+    return set;
+  }
+
   std::vector<sema::FuncSig *> overloadSet(const std::string &name) {
     std::vector<sema::FuncSig *> out;
     // An instance made through an adapter calls the adapter's functions,
@@ -8514,7 +8567,8 @@ class Gen {
         callable[i] = callableOf(*args[i]);
       if (callable[i])
         continue;
-      if (!isLiteral(*args[i]) && !untypedRecord(*args[i])) {
+      if (!isLiteral(*args[i]) && !untypedRecord(*args[i]) &&
+          valuesOf(*args[i]).empty()) {
         early[i] = genExpr(*args[i], Type());
         if (!early[i]) return std::nullopt;
       }
@@ -8632,6 +8686,12 @@ class Gen {
           score = 0;
         else if (!early[i] && untypedRecord(*args[i]))
           score = hasExactlyFields(want, *args[i]) ? 2 : 0;
+        else if (!early[i] && !valuesOf(*args[i]).empty())
+          score = llvm::any_of(
+                      valuesOf(*args[i]),
+                      [&](const sema::FuncSig *v) { return v->result == want; })
+                      ? 2
+                      : 0;
         else if (!early[i])
           score = mlir::isa<IntType>(want) ? 2 : 0;
         else if (early[i]->type == want)
@@ -8676,6 +8736,19 @@ class Gen {
       std::string why = "no overload of '" + name + "' takes " + argTypes();
       for (const std::string &r : rejected) why += "; " + r;
       return fail(n, why);
+    }
+    // A call with no arguments, as of the constant a concept requires
+    // (a monoid's `empty`), is told apart by the type its context expects
+    // (ADR 0106, section 4).
+    // With no type expected, a generic body means its own requirement,
+    // whose type is one of its type parameters.
+    if (args.empty() && viable.size() > 1) {
+      auto fits = [&](const Candidate &c) {
+        return expected ? c.sig->result == expected
+                        : checking_ && archetypes_.count(c.sig->result) > 0;
+      };
+      if (llvm::any_of(viable, fits))
+        llvm::erase_if(viable, [&](const Candidate &c) { return !fits(c); });
     }
     auto beats = [&](const Candidate &a, const Candidate &b) {
       bool better = false;
@@ -9481,11 +9554,10 @@ class Gen {
       for (const syntax::NodePtr &r : body.kids) {
         if (r->kind == NodeKind::SigVal) {
           const Node &annot = *r->kids[0];
+          // A requirement that is not an arrow is a constant, as a
+          // monoid's `let empty : t`: met by a top-level `let` of that
+          // type, a function of no parameters (ADR 0106, section 4).
           if (annot.kids[1]->kind != NodeKind::ArrowType) {
-            error(r->loc, "the requirement '" + r->text +
-                                     "' must be a function, as in 'let " +
-                                     r->text + " : (a : t) -> bool'");
-            ok = false;
           } else if (!r->kids[2]->kids.empty()) {
             for (const Node *d = annot.kids[1].get();
                  d->kind == NodeKind::ArrowType; d = d->kids[1].get())
@@ -9906,6 +9978,7 @@ class Gen {
   std::optional<std::string> requirementsUnmet(
       const Node &item, const std::string &key,
       const std::map<std::string, Type> &scope, const AdapterInfo *via) {
+    size_t matched = matchedLog_.size();
     for (const syntax::NodePtr &r : item.kids[3]->kids) {
       if (r->kind == NodeKind::SigInclude) {
         std::vector<Type> args;
@@ -9939,10 +10012,24 @@ class Gen {
           full->add(syntax::makeNode(NodeKind::Name, r->loc, "full"));
           full->add(syntax::makeNode(NodeKind::Name, r->loc, p->text));
         }
-        queueLemma(key + "." + r->text, syntax::clone(*r->kids[0]),
-                   std::move(contracts),
-                   syntax::makeNode(NodeKind::Unit, r->loc), scope, r->loc,
-                   via);
+        // A law that fails is the instance's fault, not the concept's, so
+        // it is reported at the first function that met a requirement, in
+        // this program, and named, since an imported concept's law has no
+        // line here (ADR 0106, section 3).
+        syntax::SourceLoc at = r->loc;
+        NodePtr params = syntax::clone(*r->kids[0]);
+        if (matchedLog_.size() > matched) {
+          const sema::FuncSig &by = sigs_.at(matchedLog_[matched]);
+          if (by.item && fromModule(*by.item).empty()) {
+            at = by.item->loc;
+            relocateTree(*params, at);
+            relocateTree(*contracts, at);
+          }
+        }
+        std::string symbol = key + "." + r->text;
+        lawClaims_[symbol] = "the law '" + r->text + "' of " + key + " holds";
+        queueLemma(symbol, std::move(params), std::move(contracts),
+                   syntax::makeNode(NodeKind::Unit, at), scope, at, via);
       }
     }
     return std::nullopt;
@@ -11625,6 +11712,9 @@ class Gen {
       for (const std::string &sym : symbols) {
         const sema::FuncSig &f = sigs_.at(sym);
         if (f.isGeneric()) continue;
+        // Values are told apart by their types instead (Sema).
+        if (f.item && f.item->kids[0]->kids.empty())
+          continue;
         std::vector<Type> ts;
         for (const sema::Param &p : f.params) ts.push_back(p.type);
         auto it = std::find_if(byTypes.begin(), byTypes.end(),
@@ -17825,6 +17915,8 @@ class Gen {
   std::map<std::string, std::optional<std::string>> met_;
   // Lemmas made for concepts' laws and requirement contracts.
   std::deque<syntax::NodePtr> synthesized_;
+  // Each law lemma's goal, naming the law and the concept's arguments.
+  std::map<std::string, std::string> lawClaims_;
   // Those of the function being generated.
   std::map<std::string, std::vector<std::string>> adapted_;
   std::map<std::string, std::string> adapterFor_;

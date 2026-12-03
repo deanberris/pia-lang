@@ -8,6 +8,7 @@ load("//tools/piac:targets.bzl", "PIA_TARGETS")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "Exec.pia",
     "Fn.pia",
     "Gpu.pia",
     "Linalg.pia",
@@ -53,6 +54,15 @@ pia_library(
 pia_library(
     name = "math",
     src = "Math.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Exec (ADR 0106, steps 1 and 3): senders, receivers and schedulers,
+# and fork/join over a proved monoid. tests/std/exec.pia checks its goal
+# report and tests/std/exec_edges.pia proves an importer's instances.
+pia_library(
+    name = "exec",
+    src = "Exec.pia",
     target_compatible_with = PIA_TARGETS,
 )
 

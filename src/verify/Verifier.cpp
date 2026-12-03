@@ -7746,7 +7746,13 @@ static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
   auto proof = module.lookupSymbol<mlir::func::FuncOp>("definition of " + generic);
   if (!proof) return false;
   llvm::SmallVector<mlir::func::CallOp> mine, theirs;
-  inst.walk([&](mlir::func::CallOp c) { mine.push_back(c); });
+  // Where the proof has `=` on a stand-in, the instance at a record calls
+  // the record's derived equality, which is the same relation.
+  inst.walk([&](mlir::func::CallOp c) {
+    auto callee = module.lookupSymbol<mlir::func::FuncOp>(c.getCallee());
+    if (!callee || !callee->hasAttr("pia.structural_eq"))
+      mine.push_back(c);
+  });
   proof.walk([&](mlir::func::CallOp c) {
     auto callee = module.lookupSymbol<mlir::func::FuncOp>(c.getCallee());
     if (!callee || !callee->hasAttr("pia.generic_eq")) theirs.push_back(c);
