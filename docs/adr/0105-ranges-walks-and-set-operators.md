@@ -105,6 +105,8 @@ As built, step 1, walks (tests/std/hash_map_walk.pia, tests/irgen/walk_errors.pi
 - **The container, not a view.** A walk's functions take the container and its cursor. A view would be a record that holds the container's buffers, and the verifier does not yet tie the elements of a buffer inside a returned record to its lender (ADR 0103, section 3), so `item`'s contract would say nothing about the map. `all m` is `m` itself. Views of their own (ranges, the set operators) wait for the verifier to read through a view to its lender.
 - **Elements.** A map's walk gives `Pia.Mem.Map.entry k v` by value, so `e.value` is a copy; writing through `e.val` follows with views. Each entry's contract says the map holds it.
 - **Loans.** The walk does not yet lend `m`: a write to `m` in the body that moves entries leaves the cursor's invariant unproved, instead of being rejected at build time.
+- **Key ranges.** `for e in m.[lo .. hi]` calls the same functions with the bounds after the container, `begin m lo hi`, `more m lo hi c` and so on, each bound evaluated once as the container's key type, so an ordered container walks a range with no view record (tests/verify/walks.pia). Open ends wait for the parser.
+- **The measure.** `left` may be a spec function: it appears only in the loop's `decreases`.
 - `retain` and `extend` follow in their own change.
 
 ## Consequences

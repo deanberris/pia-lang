@@ -14932,8 +14932,21 @@ class Gen {
     const Node *src = n.kids[1].get();
     const Node &annots = *n.kids[3];
     const Node &body = *n.kids[4];
+    // `m.[lo .. hi]` walks the keys from lo up to hi of an ordered
+    // container: the same functions, with the bounds after m, each
+    // evaluated once (ADR 0105, section 1).
+    const Node *range = nullptr;
+    if (src->kind == NodeKind::Index && src->kids.size() == 2 &&
+        src->kids[1]->kind == NodeKind::Range) {
+      range = src->kids[1].get();
+      src = src->kids[0].get();
+      if (range->kids.size() != 2 || range->kids[0]->kind == NodeKind::None ||
+          range->kids[1]->kind == NodeKind::None)
+        return fail(*range, "a walk over a key range takes both bounds, "
+                            "'m.[lo .. hi]', for now");
+    }
     // `all m` is m's every entry, which is m itself (ADR 0105, section 1).
-    if (src->kind == NodeKind::Apply && src->kids.size() == 2) {
+    if (!range && src->kind == NodeKind::Apply && src->kids.size() == 2) {
       llvm::StringRef f = src->kids[0]->text;
       if (src->kids[0]->flags.empty() && (f == "all" || f.ends_with(".all")))
         src = src->kids[1].get();
@@ -14959,14 +14972,23 @@ class Gen {
                               "' is not defined, which the Iterable concept "
                               "needs (ADR 0105)");
     std::string cursor = "#walk" + std::to_string(walkCount_++);
+    std::string lo = cursor + "lo", hi = cursor + "hi";
     syntax::SourceLoc at = n.loc;
     auto name = [&](const std::string &text) {
       return syntax::makeNode(NodeKind::Name, at, text);
     };
+    // m, then a range's bounds, then the cursor unless this is `begin`.
+    auto args = [&](syntax::NodePtr &c) {
+      c->add(syntax::clone(*src));
+      if (range) {
+        c->add(name(lo));
+        c->add(name(hi));
+      }
+    };
     auto call = [&](const std::string &f) {
       syntax::NodePtr c = syntax::makeNode(NodeKind::Apply, at);
       c->add(name(f));
-      c->add(syntax::clone(*src));
+      args(c);
       c->add(name(cursor));
       return c;
     };
@@ -15006,13 +15028,31 @@ class Gen {
     loop->add(std::move(seq));
     const Node &whileNode = *keep(std::move(loop));
 
+    pushScope();
+    if (range) {
+      // The bounds are keys: of the container's first type argument.
+      const sema::Instance *inst = types_.instanceOf(rt);
+      Type key = inst && !inst->args.empty() ? inst->args[0] : Type();
+      for (auto [bound, hidden] : {std::pair(range->kids[0].get(), lo),
+                                   std::pair(range->kids[1].get(), hi)}) {
+        R v = genExpr(*bound, key);
+        if (v && key)
+          v = coerce(*v, key, *bound);
+        if (!v) {
+          popScope();
+          return v;
+        }
+        bind(hidden, v->value, v->type, false);
+      }
+    }
     syntax::NodePtr begin = syntax::makeNode(NodeKind::Apply, at);
     begin->add(name(fn("begin")));
-    begin->add(syntax::clone(*src));
+    args(begin);
     R c = genExpr(*keep(std::move(begin)), Type());
-    if (!c)
+    if (!c) {
+      popScope();
       return c;
-    pushScope();
+    }
     bind(cursor, c->value, c->type, true);
     R w = genExpr(whileNode, Type());
     popScope();
