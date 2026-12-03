@@ -24,6 +24,7 @@ python3 tools/codemap/outline.py --grep <word> src/irgen/IRGen.cpp
 - **Staging never hollows out a default.** If a plan or ADR defers a step and what ships without it is weaker than its name says (an allocator that never frees, a map that cannot erase, a proof that is trusted), do not decide that in the ADR. Ask Dean with a decision card, one question, with a recommendation. Until Dean answers, keep building the step.
 - **No workarounds in public APIs.** When a concept is missing, build it or ask; never thread a stand-in through a signature. Containers take their allocator once, at construction, never per call.
 - **Benchmarks do like-for-like work.** The Pia side frees what it allocates, does not presize, starts empty, and does everything the C, C++ or Rust side does. Every comparison gives build times beside run times (below).
+- **File a perf bug the moment you find it** (Dean, 2026-12-04). A proof that is slow or times out, a counter past its gate, a gap to C, C++ or Rust, a slow phase, or a `perf-accept` line for a cost this PR did not cause: open a GitHub issue before you move on, not at the end of the task. Search open `performance` issues first and add to the one that covers it. Label it `performance`, one `area: …` label (`verifier`, `irgen`, `frontend`, `codegen`, `library`, `repl`, `gpu`, `bench`), and a priority and `release: …` label when you know them. Give the repro, the numbers before and after, and the commit or PR. A daily triage ranks the open ones so they get worked on.
 
 **House rules:**
 
