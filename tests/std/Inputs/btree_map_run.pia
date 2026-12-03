@@ -16,6 +16,7 @@ import Pia.Mem.BtreeInsert.Inserts
 import Pia.Mem.BtreeRebalance.Rebalances
 import Pia.Mem.BtreeInner.Inners
 import Pia.Mem.BtreeErase.Erases
+import Pia.Mem.BtreeWalk.Walks
 import Pia.Mem.BtreeMap.BtreeMaps
 
 (* 1 when the key was added. *)
@@ -64,6 +65,31 @@ let erased (m : inout mutable Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Alloc.
      done;
      if bad <> 0 then bad else if Pia.Mem.BtreeMap.size m <> z then 33 else 0)
 
+(* 1 when o holds w. *)
+let off (o : Pia.Core.Option.option u32) (w : u32) : int{0..1} =
+  match o with
+  | Some z -> if z = w then 0 else 1
+  | None -> 1
+
+(* 1 when o is empty. *)
+let full (o : Pia.Core.Option.option u32) : int{0..1} =
+  match o with
+  | Some _ -> 1
+  | None -> 0
+
+(* Walks the keys 0 to 597 by 3, with 15 erased: the next and previous
+   key around a key and between keys, the first and the last, and none
+   past either end. 0, or 40 for a wrong step. *)
+let walked (m : Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool)) : i32
+  requires Pia.Mem.BtreeMap.valid m
+= let bad : u32 =
+    off (Pia.Mem.BtreeMap.next m 21) 24 + off (Pia.Mem.BtreeMap.next m 22) 24
+    + off (Pia.Mem.BtreeMap.next m 12) 18 + off (Pia.Mem.BtreeMap.prev m 18) 12
+    + off (Pia.Mem.BtreeMap.prev m 22) 21 + off (Pia.Mem.BtreeMap.first m) 0
+    + off (Pia.Mem.BtreeMap.last m) 597 + full (Pia.Mem.BtreeMap.next m 597)
+    + full (Pia.Mem.BtreeMap.prev m 0) in
+  if bad = 0 then 0 else 40
+
 let maps (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : i32 =
   let km : Pia.Mem.Alloc.bump u32 = { mem = kmem; used = 0 } in
   let vm : Pia.Mem.Alloc.bump u64 = { mem = vmem; used = 0 } in
@@ -110,7 +136,9 @@ let maps (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (umem :
                         else if Pia.Mem.BtreeMap.erase m 15 then 17
                         else if Pia.Mem.BtreeMap.erase m 600 then 18
                         else if Pia.Mem.BtreeMap.contains m 18 = false then 19
-                        else erased m 0))))
+                        else
+                          (let wk = walked m in
+                           if wk <> 0 then wk else erased m 0)))))
 
 let sets (kmem : borrowed mutable [u32]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : i32 =
   let km : Pia.Mem.Alloc.bump u32 = { mem = kmem; used = 0 } in
@@ -129,6 +157,7 @@ let sets (kmem : borrowed mutable [u32]) (umem : borrowed mutable [u32]) (zmem :
       (let t : mutable Pia.Mem.BtreeMap.btree_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = s in
        if Pia.Mem.BtreeMap.erase t 9 = false then 25
        else if Pia.Mem.BtreeMap.contains t 9 || Pia.Mem.BtreeMap.contains t 2 = false then 26
+       else if off (Pia.Mem.BtreeMap.next t 2) 5 <> 0 || off (Pia.Mem.BtreeMap.last t) 5 <> 0 || full (Pia.Mem.BtreeMap.prev t 2) <> 0 then 27
        else 0)
 
 let main () : i32 =

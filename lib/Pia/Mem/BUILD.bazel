@@ -22,6 +22,7 @@ exports_files([
     "BtreeMap.pia",
     "BtreeRebalance.pia",
     "BtreeSplit.pia",
+    "BtreeWalk.pia",
     "HashMap.pia",
     "Map.pia",
     "Pool.pia",
@@ -149,12 +150,14 @@ pia_library(
     ],
 )
 
-# The ordered map and set as a B+ tree (ADR 0092, step 2), in five
+# The ordered map and set as a B+ tree (ADR 0092, step 2), in nine
 # modules so each proves on its own: the pools, invariant and model
 # (btree), a leaf split's facts (btree_split), an internal split and a new
 # root (btree_grow), the top-down insert (btree_insert), taking a key out
 # (btree_erase), leaf borrow and merge with the parent's separators
-# (btree_rebalance), the same for internal nodes (btree_inner), and btree_map and btree_set (btree_map). tests/std/btree*.pia check their goals;
+# (btree_rebalance), the same for internal nodes (btree_inner), the
+# ordered walks next, prev, first and last (btree_walk), and btree_map and
+# btree_set (btree_map). tests/std/btree*.pia check their goals;
 # tests/std/btree_map_edges.pia and :btree_map_run test them through their
 # interfaces.
 pia_library(
@@ -261,6 +264,22 @@ pia_library(
 )
 
 pia_library(
+    name = "btree_walk",
+    src = "BtreeWalk.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":btree",
+        ":btree_grow",
+        ":btree_insert",
+        ":btree_split",
+        ":map",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
+)
+
+pia_library(
     name = "btree_map",
     src = "BtreeMap.pia",
     target_compatible_with = PIA_TARGETS,
@@ -273,6 +292,7 @@ pia_library(
         ":btree_insert",
         ":btree_rebalance",
         ":btree_split",
+        ":btree_walk",
         ":map",
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",

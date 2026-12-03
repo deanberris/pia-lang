@@ -1,0 +1,19 @@
+(* Pia.Mem.BtreeWalk (ADR 0092, step 2, #661): the B+ tree's ordered
+   walks, the next and previous live key around any key and the first and
+   last, proved once for every ordered key type.
+// RUN: FileCheck %s < %S/../../lib/Pia/Mem/btree_walk.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Btree.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeInsert.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeWalk.pia
+*)
+
+(*
+// CHECK-NOT: failed
+// CHECK: 779 proved, 0 failed, 0 skipped
+*)

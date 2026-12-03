@@ -2500,6 +2500,9 @@ let lemma still_live (bs : [u64]) (ids : [u32]) (g : usize) (hp : Pia.Mem.Blocks
 
 (* Gives back every nonempty group's block of a laid table. *)
 let release (t : type) (r : region) (bs : [u64]) (ids : [u32]) (n : usize) (sp : inout mutable Pia.Mem.Slab.slab t r) (nil : borrowed mutable [t]) : unit
+  requires laid n bs ids && Pia.Mem.Slab.ok sp && owned bs ids sp.heap
+  ensures Pia.Mem.Slab.ok sp && sp.id = old sp.id && sp.n = old sp.n && len sp.mem = old (len sp.mem)
+  ensures forall (c : u32). Pia.Mem.Blocks.Blocks.live sp.heap c = (Pia.Mem.Blocks.Blocks.live (old sp.heap) c && free_of bs ids c)
 = laid_elim n bs ids;
   ids_apart n bs ids;
   for g in 0 .. len bs
