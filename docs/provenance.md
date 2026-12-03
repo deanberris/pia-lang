@@ -190,11 +190,27 @@ A module **passes** when:
 
 **Order matters for safety:** piac checks the envelope and the hashes *before* it parses the `.piai`, IR or certificate the statement covers, so untrusted bytes reach the parser only after they are known to be the bytes someone trusted signed.
 
-**Defaults.** Following [ADR 0004](adr/0004-strongest-guarantee-by-default.md), the strongest guarantee is the default, and every relaxation is explicit and narrow:
+**Defaults.** Following [ADR 0004](adr/0004-strongest-guarantee-by-default.md), the strongest guarantee is the default. Because a module ships its Pia IR and its proof obligations ([ADR 0079](adr/0079-pia-module-format.md)), the strongest guarantee does not need the producer at all: the importer can prove the module again itself.
 
-- Modules built in the same build (the same Bazel invocation, or the same `piac` run) need no signature. They were built by the compiler that is checking them.
-- Modules that ship with piac are covered by its release statement. Libraries released from their own repositories are covered by their root-certified library keys, within their module prefix.
-- Any other prebuilt module that is unsigned, signed by an unknown key, or built by a piac no trusted release names, is refused. `--trust-unsigned=<Module>` lets one through by name, and that becomes a trusted item in `--trust-report`, exactly as `--accept-advisory` does in ADR 0073.
+- **Trusted modules are used as shipped.** Modules built in the same build (the same Bazel invocation, or the same `piac` run) were built by the compiler that is checking them. Modules that ship with piac are covered by its release statement. Libraries released from their own repositories are covered by their root-certified library keys, within their module prefix. Any other module passes when it meets the six conditions above.
+- **Untrusted modules are reproved and rebuilt, with a warning.** A module that is unsigned, signed by an unknown or revoked key, built by a piac no trusted release names, or whose bytes do not match its signature, is not refused. piac discards its proof table and object, reproves every goal from its Pia IR, generates code from that IR itself, and warns:
+
+  ```text
+  warning: Acme.Codec is not signed by a trusted key; reproved 412 goals from its Pia IR and rebuilt it (3.1 s) [reproved_prebuild]
+  ```
+
+  The result is as sound as building the module from source with the importing piac. It is cached by module hash, so each version is reproved once. So **soundness never rests on a signature**: a signature saves this time, records provenance, and vouches for machine code the importer does not rebuild.
+- **Trusted items are not proofs**, so they are never reproved: `extern` contracts, `@assume`s, lowerings and `--allow-unproved` goals stay in `--trust-report`, signed or not.
+- **`[reprove] mode`** in the policy is `untrusted` (default), `always` (reprove everything, for audits and CI) or `never` (refuse untrusted modules rather than spend proof time).
+
+**When a module cannot be reproved**, piac refuses it and says why. `--trust-unsigned=<Module>` lets one through by name: it accepts the shipped certificate and object as they are and makes the module a trusted item in `--trust-report`, exactly as `--accept-advisory` does in ADR 0073. It is needed only when:
+
+- the module shipped **no Pia IR**, only an object and a `.piai`;
+- a goal **fails or runs out of rlimit** under the importer's piac, Z3 or rlimit (raise `--rlimit` first);
+- a **Lean-proved item** needs a Lean toolchain and Mathlib the importer does not have;
+- the program **loads the shipped machine code** (a shared library at run time) instead of linking the importer's rebuild. Reproving the IR says nothing about the producer's binary.
+
+**Prebuilds ship their Pia IR.** Reproving needs the IR, so every module the Pia project signs (piac's release and every library key) must ship its Pia IR and proof obligations, and the release workflow refuses to sign a statement without an `ir` line. Publishing with `pia_library` writes it by default. An untrusted module with no IR is refused, unless named with `--trust-unsigned`.
 
 ## Revocation
 

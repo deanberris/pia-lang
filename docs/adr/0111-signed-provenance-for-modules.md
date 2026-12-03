@@ -59,11 +59,30 @@ An offline **Pia root** key (Ed25519 on two hardware tokens held by Dean) certif
 
 How to split the libraries is not designed here.
 
-### 5. Verification policy, strongest by default
+### 5. Verification policy: trusted prebuilds are used, untrusted ones are reproved
 
 piac, `pia-cert check`, the link step and (later) the launch check read a **trust policy**, `pia-trust.toml`: which signers may vouch for which module prefixes, whether the compiler must be a released, reproduced piac, and how many rebuilder signatures each module needs. Envelopes and hashes are checked before any covered bytes are parsed.
 
-By default ([ADR 0004](0004-strongest-guarantee-by-default.md)): modules built in the same build need no signature; modules shipped with piac are covered by its release statement, and libraries released on their own by their root-certified library keys; any other prebuilt module that is unsigned, signed by an unknown key, or built by a piac no trusted release names is **refused**. `--trust-unsigned=<Module>` admits one by name and makes it a trusted item in `--trust-report`, as `--accept-advisory` does.
+**Untrusted prebuilds are rebuilt and reproved, not refused** (Dean, 2026-12-03: "because the modules can ship the bytecode too, an untrusted proof or prebuild just means the compiler can rebuild and reprove with a warning"). A module ships its Pia IR and proof obligations ([ADR 0079](0079-pia-module-format.md)), so an importer never has to take a stranger's word for a proof: it can redo it.
+
+- **Trusted** (built in the same build; shipped with piac and covered by its release statement; signed by a root-certified library key within its prefix; or signed by a policy signer, built by a trusted piac release and not revoked): used as shipped, with no reproof.
+- **Untrusted** (unsigned, an unknown key, a piac no trusted release names, a revoked key or compiler, or hashes that do not match the signature): piac discards the shipped proof table and object, **reproves every goal from the shipped Pia IR with its own verifier, and generates code from that IR itself**, then warns: `warning: Acme.Codec is not signed by a trusted key; reproved 412 goals from its Pia IR and rebuilt it (3.1 s) [reproved_prebuild]`. The result is exactly as sound as a module built from source by the importing piac. The reproved module is cached under its module hash, so the cost is paid once.
+- **Soundness never rests on a signature.** A signature saves the reproof and rebuild time and records provenance, and it is the only check available for code the importer does not rebuild (below). It never makes an unproved goal count as proved.
+- **Trusted items are not reproved**, because they are not proofs: a module's `extern` contracts, `@assume`s, lowerings and `--allow-unproved` goals stay trusted items in `--trust-report`, signed or not.
+- `[reprove] mode` in the policy is `untrusted` (the default), `always` (reprove even signed modules, for audits and CI), or `never` (refuse what is untrusted instead of reproving it, for deployments that must not spend proof time at build).
+
+**When reproving is not possible**, the strongest default is to refuse, naming the module and the reason, and `--trust-unsigned=<Module>` is the explicit, narrow way past it. It accepts that module's shipped certificate and object as they are, and makes the module a trusted item in `--trust-report` (as `--accept-advisory` does). It is needed only when:
+
+- **No Pia IR was shipped**: only an object and a `.piai`. There is nothing to reprove from.
+- **A goal fails or runs out of rlimit** under the importer's piac (a different piac, Z3 or rlimit can disagree with the producer's). The error lists the goals; raising `--rlimit` and trying again is the first remedy.
+- **A Lean-proved item** needs the Lean toolchain and Mathlib its receipt names, and the importer does not have them.
+- **The machine code is loaded, not rebuilt**: a shared library that the program loads at run time is the producer's code, whatever the importer reproved. The importer can link its own rebuild instead; if it loads the shipped library, only a signature or `--trust-unsigned` vouches for it.
+
+**Prebuilds ship their Pia IR** (Dean, 2026-12-03: the fallback "only works if we have the bytecode too"). So:
+
+- Every module the Pia project signs (piac's release and every root-certified library key) **must** ship its Pia IR and proof obligations. The release workflow refuses to sign a module statement without an `ir` line, so anyone can audit a signed release with `[reprove] mode = "always"`, and a revoked key or compiler never strands a library.
+- `pia_library` and `piac --emit=ir` write the IR by default for anything published; third parties are encouraged but not required to ship it.
+- An **untrusted module with no IR is refused**, naming the module and that it shipped no IR. The only way past is `--trust-unsigned=<Module>`, which shows in `--trust-report`.
 
 ### 6. Revocation
 
@@ -105,8 +124,9 @@ Sigstore is a sound choice for the project's own release artifacts and can be ad
 
 ## Consequences
 
-- An importer can refuse a prebuilt module that no trusted party vouched for, or that a piac the Pia project did not release built, and the refusal names which.
-- Producers that publish prebuilt Pia libraries must sign them, or their users must name each one with `--trust-unsigned`.
+- An importer never relies on a stranger's proof: an untrusted prebuilt module is reproved and rebuilt from its Pia IR, with a warning naming why it was untrusted.
+- Signing is an optimisation and a provenance record for whole-IR modules, and a requirement only for shipped machine code the importer loads without rebuilding. Producers who ship Pia IR need not sign for their users to be safe.
+- Reproving depends on ADR 0079: Pia IR, its proof obligations and reading them back (its steps 1, 3 and 6). Until those land, an untrusted prebuild can only be refused or admitted with `--trust-unsigned`.
 - Reproducibility becomes a tested property of piac and of every module, not a hope. Changes that add a path or a timestamp to output fail CI.
 - The project takes on key custody: an offline root, a release key per series, and the release workflow's protected environment.
 - Certificate format 5 adds a `statement` line (the hash the signatures cover), so `pia-cert dump` shows it and the link check can tie certificate and signature together. The interface hash does not change, so signing never changes a witness symbol.
@@ -121,7 +141,7 @@ This changes what piac and pia-cert accept, so it goes to a minor release, never
 1. **Reproducible modules.** Objects without paths or timestamps; the twice-built comparison over `tests/verify` in CI.
 2. **Statements and envelopes.** HACL\* as a Bazel module; the module statement, the envelope, `__PIA_SIG,__sig` / `.pia_sig` / `.piasig`; `pia-cert sign`, `pia-cert verify`, `pia-cert dump` showing signatures; certificate format 5's `statement` line. Skills: `piac-build`. Docs: this page and abi.md's trust model.
 3. **Releases.** The Pia root and the 0.2 release key; the release statement; `security/releases/`; two-builder reproduction in the release workflow, which refuses to sign otherwise.
-4. **Policy.** `pia-trust.toml`, `--trust-policy`, `--trust-unsigned`, checks in piac's import path, `pia-cert check` and the Bazel rules; signers and compilers in `--trust-report`.
+4. **Policy.** `pia-trust.toml`, `--trust-policy`, `--trust-unsigned`, reproving untrusted prebuilds from Pia IR with the `reproved_prebuild` warning and `[reprove] mode` (needs ADR 0079's reader), checks in piac's import path, `pia-cert check` and the Bazel rules; signers and compilers in `--trust-report`.
 5. **Revocation.** `pia-revoke`, `security/revocations/`, advisories by measurement.
 6. **Rebuilders.** Rebuilder signatures and the quorum; a `pia-cert rebuild` that rebuilds a module from its statement and signs if the bytes match.
 7. **Diverse output check** for piac in a nightly job.
@@ -134,5 +154,5 @@ The self-check of section 2 is part of step 3.
 
 1. **The compiler as attesting tool.** Decided (Dean, 2026-12-03): the compiler's hash is a signed identity claim, keys stay outside the binary, piac self-checks at start, and attested builders come later (step 9).
 2. **Release key custody.** Decided (Dean, 2026-12-03): our own offline Ed25519 root on two hardware tokens, certifying a release key per minor series. Sigstore may be added for the release tarballs, but piac's checks do not depend on it.
-3. **Default for unsigned prebuilt modules.** Decided (Dean, 2026-12-03): refuse unless named with `--trust-unsigned`, which makes the module a trusted item in `--trust-report`.
+3. **Default for unsigned prebuilt modules.** Decided (Dean, 2026-12-03), first as "refuse unless named with `--trust-unsigned`", then revised the same day: since modules ship their Pia IR, an untrusted prebuild is rebuilt and reproved from it with a warning. Refusal, and `--trust-unsigned`, remain only for modules that cannot be reproved (section 5).
 4. **Release split.** Decided (Dean, 2026-12-03): steps 1 to 4 in 0.2.0, steps 5 to 9 in 0.3.0.
