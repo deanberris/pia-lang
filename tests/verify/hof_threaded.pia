@@ -1,0 +1,24 @@
+(* A function that takes a function threads its `inout` record argument
+   like any other call: called in a loop or a branch, the record is
+   carried out of it. Such a function is kept apart from the overloads
+   and instantiated for each function passed, and the loop once lost the
+   record ("does not dominate this use").
+// RUN: piac --verify %s | FileCheck %s
+*)
+let box = type { n : u8 }
+
+let step (b : inout mutable box) (f : u8 -> bool) : bool
+= if f b.n then (b.n <- 0; true) else false
+
+let run (b : inout mutable box) (f : u8 -> bool) : unit
+= let again : mutable bool = true in
+  let k : mutable u8 = 3 in
+  while again && k > 0 decreases k do (again <- step b f; k <- k - 1) done;
+  (if k = 0 then (let x = step b f in ()) else ())
+
+let go (b : inout mutable box) : unit
+= run b (let (x : u8) => x > 3)
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

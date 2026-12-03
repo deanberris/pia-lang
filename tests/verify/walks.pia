@@ -1,0 +1,46 @@
+(* The walk protocol (ADR 0105, section 2) on a container of this file's
+   own: `for x in b` calls `begin`, `more`, `item`, `advance` and `left`
+   with the spec `cursor` as the loop's invariant, and `for x in b.[lo ..
+   hi]` passes the bounds after the container. A loop's own invariant
+   holds across the walk, and each item's contract is known in the body.
+// RUN: piac --verify %s | FileCheck %s
+*)
+let bag = type { xs : [u8; 8]; n : int{0..8} }
+
+let spec cursor (b : bag) (c : usize) : bool = c <= b.n
+let begin (b : bag) : usize ensures cursor b result = 0
+let more (b : bag) (c : usize) : bool requires cursor b c ensures result <==> c < b.n = c < b.n
+let item (b : bag) (c : usize) : u8 requires cursor b c && c < b.n ensures result = b.xs.[c] = b.xs.[c]
+let advance (b : bag) (c : usize) : usize requires cursor b c && c < b.n ensures cursor b result && result = c + 1 = c + 1
+let spec left (b : bag) (c : usize) : usize requires cursor b c = b.n - c
+
+(* The same over positions lo up to hi. *)
+let spec cursor (b : bag) (lo : usize) (hi : usize) (c : usize) : bool = lo <= c && c <= hi && hi <= b.n
+let begin (b : bag) (lo : usize) (hi : usize) : usize requires lo <= hi && hi <= b.n ensures cursor b lo hi result = lo
+let more (b : bag) (lo : usize) (hi : usize) (c : usize) : bool requires cursor b lo hi c ensures result <==> c < hi = c < hi
+let item (b : bag) (lo : usize) (hi : usize) (c : usize) : u8 requires cursor b lo hi c && c < hi ensures result = b.xs.[c] = b.xs.[c]
+let advance (b : bag) (lo : usize) (hi : usize) (c : usize) : usize requires cursor b lo hi c && c < hi ensures cursor b lo hi result && result = c + 1 = c + 1
+let spec left (b : bag) (lo : usize) (hi : usize) (c : usize) : usize requires cursor b lo hi c = hi - c
+
+(* Every item is one of the bag's. *)
+let small (b : bag) : bool
+  requires forall (i in 0 .. 8). b.xs.[i] < 10
+= let ok : mutable bool = true in
+  for x in b do
+    assert x < 10;
+    ok <- ok && x < 10
+  done;
+  ok
+
+(* A sum over a range, bounded by an invariant. *)
+let some (b : bag) : u32
+  requires b.n = 8
+= let t : mutable u32 = 0 in
+  for x in b.[2 .. 5] invariant t <= 1000 do
+    t <- (if t < 700 then t + x else t)
+  done;
+  t
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

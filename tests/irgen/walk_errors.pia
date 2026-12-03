@@ -1,0 +1,23 @@
+(* What a walk refuses (ADR 0105, section 2): a value that is not a
+   container, a container whose module defines no cursor, and a
+   container that is not named.
+// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+*)
+let pair = type { a : u8; b : u8 }
+
+let mk (x : u8) : pair = { a = x; b = x }
+
+(* CHECK: walk_errors.pia:[[@LINE+3]]:12: error: a for loop walks a range 'lo..hi' or an Iterable container, not u8
+*)
+let scalar (x : u8) : unit
+= for e in x do () done
+
+(* CHECK: walk_errors.pia:[[@LINE+3]]:12: error: pair cannot be walked: 'begin' is not defined, which the Iterable concept needs (ADR 0105)
+*)
+let plain (p : pair) : unit
+= for e in p do () done
+
+(* CHECK: walk_errors.pia:[[@LINE+3]]:12: error: a for loop walks a range 'lo..hi', or a container by name, as in 'for e in m' or 'for e in all m'
+*)
+let unnamed (x : u8) : unit
+= for e in mk x do () done
