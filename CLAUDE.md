@@ -18,9 +18,16 @@ python3 tools/codemap/outline.py --grep <word> src/irgen/IRGen.cpp
 
 **Writing Pia?** Load the `pia-language` skill, and `pia-porting` when translating from another language. For lints, use `pia-idioms`; for failed goals, `pia-contracts`. To run the prover, use `piac-verify` and `pia-fast-proofs`; to compile and link, `piac-build`; and to work cell by cell, `pia-repl` or `pia-mcp`. The skills are in `skills/`, linked from `.claude/skills`. For a working example of a feature, look in `tests/verify/<feature>.pia`.
 
+**Design gaps** (Dean, 2026-12-03, after ADR 0100 deferred freeing and containers shipped on allocators that never free). These come before every other rule:
+
+- **The strongest provable guarantee is the default; every relaxation is explicit and opt-in** ([ADR 0004](docs/adr/0004-strongest-guarantee-by-default.md)).
+- **Staging never hollows out a default.** If a plan or ADR defers a step and what ships without it is weaker than its name says (an allocator that never frees, a map that cannot erase, a proof that is trusted), do not decide that in the ADR. Ask Dean with a decision card, one question, with a recommendation. Until Dean answers, keep building the step.
+- **No workarounds in public APIs.** When a concept is missing, build it or ask; never thread a stand-in through a signature. Containers take their allocator once, at construction, never per call.
+- **Benchmarks do like-for-like work.** The Pia side frees what it allocates, does not presize, starts empty, and does everything the C, C++ or Rust side does. Every comparison gives build times beside run times (below).
+
 **House rules:**
 
-- Every change goes through a pull request. Design changes start as an ADR in `docs/adr/` (see `docs/adr/README.md`).
+- Every change goes through a pull request. Design changes start as an ADR in `docs/adr/`; go through the checklist in `docs/adr/README.md` before proposing one.
 - C++ follows [docs/style.md](docs/style.md): the LLVM Coding Standards with MLIR naming, early returns, and comments that say why. CI runs `git clang-format` on the lines you changed.
 - Every `ocaml` block in the tested docs and skills is proved, and every `$ piac` console block must match real output (`tests/docs`). Get that output from a real run, never by hand.
 - If you add, move or delete a file, update its line in `CODEMAP.md` in the same PR. `python3 tools/codemap/check.py` says what is missing.

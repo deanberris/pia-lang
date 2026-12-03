@@ -437,6 +437,54 @@ let set_alpha (xs : inout mutable [pixel]) (i : usize) (v : u8) : unit
 = xs.[i].a <- v
 ```
 
+### Tuples
+
+A tuple holds a few values without naming a record for them: `(a, b)` is a tuple, and `(u32, bool)` its type. `t.0` and `t.1` read its elements. A function returns several values by returning a tuple, and may name them for its contracts, though not for its type, which stays `(u32, u32)`. A `let` takes a tuple apart, with or without parentheses, and patterns nest:
+
+```ocaml
+let divmod (a : u32) (b : u32) : (q : u32, r : u32)
+  requires b > 0
+  ensures q * b + r = a && r < b
+= (a / b, a % b)
+
+let last_digit (a : u32) : u32
+  ensures result <= a
+= let q, r = divmod a 10 in
+  r
+
+let first (p : ((u8, bool), u32)) : u8
+  ensures result = p.0.0
+= let ((x, _), _) = p in
+  x
+```
+
+A `match` arm may test elements against literals, as long as a later arm matches every value. A payload that is a tuple is taken apart where it is matched, so `?` and a pattern together read several results of a call that can fail:
+
+```ocaml
+let oom = type | OutOfMemory
+
+let divmod (a : u32) (b : u32) : (q : u32, r : u32)
+  requires b > 0
+  ensures q * b + r = a && r < b
+= (a / b, a % b)
+
+let classify (t : (u32, bool)) : u32
+  ensures t.1 = false ==> result = 0
+= match t with
+  | (_, false) -> 0
+  | n, _ -> n
+
+let checked (a : u32) (b : u32) : result (u32, u32) oom
+  ensures (match result with | Ok (q, r) -> r < b | Err _ -> b = 0)
+= if b = 0 then Err OutOfMemory else Ok (divmod a b)
+
+let tens (a : u32) : result u32 oom
+= let q, r = checked a 10 ? in
+  Ok q
+```
+
+A tuple is the anonymous record whose elements are its fields, so it proves as a record does, and two tuples with the same element types have the same type wherever they are written. Taking an element by reference (`borrowed x`, `inout x`) or moving one out (`moved x`), and patterns in parameters and `for`, are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
+
 ## Variants and match
 
 A variant type lists its constructors, each with at most one payload. `match` takes a value apart. Its arms must cover every constructor, or end with `_`, and an arm that can never be reached is an error. The verifier knows which constructor built a value, so a match on a known constructor picks its arm:
@@ -456,7 +504,7 @@ let roundtrip (x : u32) : u32
   | None -> 0
 ```
 
-A payload's type can be an integer, `bool`, a record, another variant or `unit`. Arrays and slices inside a variant are not supported yet. Patterns are a constructor with a name or `_` for its payload, `()` for a unit payload, a name that matches anything, or `_`.
+A payload's type can be an integer, `bool`, a record, another variant or `unit`. Arrays and slices inside a variant are not supported yet. Patterns are a constructor with a name, `_`, or a [tuple](#tuples) or record pattern for its payload, `()` for a unit payload, a name that matches anything, or `_`.
 
 ### Recursive types
 
@@ -659,6 +707,26 @@ let by_branch (x : u8) : u8
 ```
 
 Their `requires` clauses must be ordered, each overload's including every clause of a less specific one, so the most specific is always well defined. Between two generics that both fit, the one whose parameter types are an instance of the other's wins (`pair t t` over `pair a b`), and then the one whose constraints entail the other's: a `rank` for `Ord t` beats a `rank` for `Same t` when the type meets both, because `Ord` includes `Same`. Two concepts that require the same functions and state no laws entail each other, whatever their names, so two overloads that differ only by them are an error at the second.
+
+A requirement may be a value instead of a function, `let origin : t`, as a monoid's `empty` is ([ADR 0106](adr/0106-senders-and-receivers.md)). A value is a definition with no parameters, and values may share a name when their types differ: a call picks the one of the type it is expected to have, and in a generic body, the one of the type parameter's type. Two values of one name and one type are an error.
+
+```ocaml
+let meta Pointed (t : type) : concept = sig
+  let origin : t
+end
+
+let origin : u8 = 0
+
+let origin : u16 = 1
+
+let first (t : type where Pointed t) (x : t) : t = origin
+
+let low (a : u8) : u8 = first a
+
+let wide (b : u16) : u16 = first b
+
+let start : u16 = origin
+```
 
 ### Boxes over concepts
 

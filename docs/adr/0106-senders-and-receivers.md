@@ -83,6 +83,8 @@ A lint, `unfused`, fires when a sequential pipeline does not lower to a single l
 4. Schedulers over the existing CPU and GPU placement (section 5).
 5. `wait` on a sender in coroutines, once ADR 0027's tasks are built (section 6).
 
+**Steps 1 and 3 as built (2026-12-03).** `lib/Pia/Exec.pia` holds both. A receiver is a `@linear` record whose completions take it `moved`, so completing it twice or on only some paths is the existing linear error (`tests/std/exec_errors.pia`). The synchronous sender's `start` returns a `completion t e`, so senders and `run` need no closures. `Monoid`'s `empty` is a value, so concepts gained value requirements, and values with no parameters may be overloaded by their types. `fork` writes cut points rather than computing `i * n / k`, which kept Z3 off nonlinear bit-vector goals. The join theorem, `join_fold`, and `reduce` are proved once for every monoid and every mapped function; the recursive lemmas over a function argument are still proved again at each importer's instance, where they also hold. A law that fails at an instance is named at that instance's first function (`tests/std/exec_laws.pia`). Views as senders wait on ADR 0105's `Iterable`, and step 2 follows them.
+
 ## Consequences
 
 - One protocol covers sequential, parallel and async pipelines; a view is its simplest case and costs nothing more than it did.

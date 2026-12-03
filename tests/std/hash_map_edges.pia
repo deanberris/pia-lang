@@ -26,11 +26,11 @@ let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (gmem :
   let gm : Pia.Mem.Alloc.bump u8 = { mem = gmem; used = 0 } in
   let m : mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8) = Pia.Mem.HashMap.with_capacity<u16, u8> km vm gm 1? in
   let a = Pia.Mem.HashMap.insert m 20 2? in
-  assert a && Pia.Mem.HashMap.size m = 1;
+  assert a.found = false && Pia.Mem.HashMap.size m = 1;
   let b = Pia.Mem.HashMap.insert m 10 1? in
-  assert b && Pia.Mem.HashMap.size m = 2;
+  assert b.found = false && Pia.Mem.HashMap.size m = 2;
   let c = Pia.Mem.HashMap.insert m 30 3? in
-  assert c && Pia.Mem.HashMap.size m = 3;
+  assert c.found = false && Pia.Mem.HashMap.size m = 3;
   assert Pia.Mem.HashMap.contains m 10 && Pia.Mem.HashMap.contains m 20 && Pia.Mem.HashMap.contains m 30;
   assert Pia.Mem.HashMap.contains m 15 = false;
   let d = Pia.Mem.HashMap.erase m 10 in
@@ -49,13 +49,30 @@ let again (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (gmem :
   let gm : Pia.Mem.Alloc.bump u8 = { mem = gmem; used = 0 } in
   let m : mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8) = Pia.Mem.HashMap.with_capacity<u16, u8> km vm gm 2? in
   let a = Pia.Mem.HashMap.insert m 7 70? in
-  assert a && Pia.Mem.HashMap.size m = 1;
+  assert a.found = false && Pia.Mem.HashMap.size m = 1;
   let b = Pia.Mem.HashMap.insert m 7 71? in
-  assert b = false && Pia.Mem.HashMap.size m = 1;
+  assert b.found && Pia.Mem.HashMap.size m = 1;
   let c = Pia.Mem.HashMap.erase m 8 in
   assert c = false && Pia.Mem.HashMap.size m = 1;
   let d = Pia.Mem.HashMap.erase m 7 in
   assert d && Pia.Mem.HashMap.size m = 0 && Pia.Mem.HashMap.contains m 7 = false;
+  Ok ()
+
+(* insert gives the key's spot, so `e <- y` after it overwrites the value
+   with no second search, whether the insert added the key or found it. *)
+let overwrite (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (gmem : borrowed mutable [u8]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let gm : Pia.Mem.Alloc.bump u8 = { mem = gmem; used = 0 } in
+  let m : mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8) = Pia.Mem.HashMap.with_capacity<u16, u8> km vm gm 2? in
+  let e = Pia.Mem.HashMap.insert m 7 70? in
+  assert e.found = false && Pia.Mem.HashMap.size m = 1;
+  e <- 71;
+  assert Pia.Mem.HashMap.size m = 1 && Pia.Mem.HashMap.paired m.keys m.vals m.tags 7 71;
+  let f = Pia.Mem.HashMap.insert m 7 72? in
+  assert f.found && Pia.Mem.HashMap.size m = 1;
+  f <- 73;
+  assert Pia.Mem.HashMap.size m = 1 && Pia.Mem.HashMap.paired m.keys m.vals m.tags 7 73;
   Ok ()
 
 (* An insert that cannot get memory leaves the map's keys as they were. *)
@@ -65,9 +82,9 @@ let full (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (gmem : 
   let gm : Pia.Mem.Alloc.bump u8 = { mem = gmem; used = 0 } in
   let m : mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8) = Pia.Mem.HashMap.with_capacity<u16, u8> km vm gm 1? in
   let a = Pia.Mem.HashMap.insert m 1 1? in
-  assert a;
+  assert a.found = false;
   (match Pia.Mem.HashMap.insert m 2 2 with
-   | Ok b -> assert b && Pia.Mem.HashMap.contains m 1 && Pia.Mem.HashMap.contains m 2
+   | Ok e -> assert e.found = false && Pia.Mem.HashMap.contains m 1 && Pia.Mem.HashMap.contains m 2
    | Err _ -> assert Pia.Mem.HashMap.size m = 1 && Pia.Mem.HashMap.contains m 1 && Pia.Mem.HashMap.contains m 2 = false);
   Ok ()
 
