@@ -3747,7 +3747,8 @@ class Encoder {
       arrays[v.getResult()] = declare(sort, "", false);
       lengths[v.getResult()] = in[1];
       // A foreign `@length(n)` result: `n` elements, or none when C failed.
-      if (v->hasAttr("pia.may_fail")) {
+      // So is `cast b` (pia.align): bytes not aligned for its elements.
+      if (v->hasAttr("pia.may_fail") || v->hasAttr("pia.align")) {
         Value got = declare(bvType(), "", false);
         assertTerm(orOf(eq(got, in[1]), eq(got, bv(0))));
         lengths[v.getResult()] = got;

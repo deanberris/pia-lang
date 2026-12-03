@@ -1,0 +1,20 @@
+(* `cast b` (ADR 0100, amended): bytes seen as a type every bit pattern
+   of which is a value, which the context gives, lent from named bytes.
+// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+*)
+
+(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' needs its slice type from the context, a slice of whole integer types or floats, of which every bit pattern is a value, as in 'let w : [u32] = cast b'
+*)
+let untyped (b : [u8]) : usize = let w = cast b in len w
+
+(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' needs its slice type from the context, a slice of whole integer types or floats, of which every bit pattern is a value, as in 'let w : [u32] = cast b'
+*)
+let ranged (b : [u8]) : usize = let w : [int{0..9}] = cast b in len w
+
+(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' needs its slice type from the context, a slice of whole integer types or floats, of which every bit pattern is a value, as in 'let w : [u32] = cast b'
+*)
+let flags (b : [u8]) : usize = let w : [bool] = cast b in len w
+
+(* CHECK: cast_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'cast' views bytes, a '[u8]', found [u32]
+*)
+let words (b : [u32]) : usize = let w : [u64] = cast b in len w

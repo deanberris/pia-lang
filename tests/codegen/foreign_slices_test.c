@@ -5,6 +5,8 @@
 #include <stdlib.h>
 
 uint64_t run(uint32_t n, uint8_t v);
+uint64_t words(uint32_t n);
+uint64_t skewed(uint32_t n);
 
 static void *last;
 
@@ -34,5 +36,22 @@ int main(void) {
   bad |= check(4096, 255, 4096ull * 255);
   bad |= check(1u << 20, 3, (1ull << 20) * 3);
   bad |= check(2u << 20, 3, 999999999);
+  for (uint32_t n = 0; n <= 4096; n += 1024) {
+    uint64_t got = words(n), want = (uint64_t)n * (n ? n - 1 : 0) / 2;
+    free(last);
+    last = NULL;
+    if (got != want) {
+      fprintf(stderr, "words(%u) = %llu, want %llu\n", n,
+              (unsigned long long)got, (unsigned long long)want);
+      bad = 1;
+    }
+  }
+  uint64_t got = skewed(64);
+  free(last);
+  last = NULL;
+  if (got != 0) {
+    fprintf(stderr, "skewed(64) = %llu, want 0\n", (unsigned long long)got);
+    bad = 1;
+  }
   return bad;
 }

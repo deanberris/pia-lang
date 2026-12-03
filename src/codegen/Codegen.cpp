@@ -2033,6 +2033,19 @@ struct ViewLowering : mlir::OpConversionPattern<ViewOp> {
       Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
       len = make<mlir::arith::SelectOp>(rw, loc, failed, none, len);
     }
+    // `cast b`: bytes not aligned for the elements give an empty view.
+    if (auto align = op->getAttrOfType<mlir::IntegerAttr>("pia.align")) {
+      Location loc = op.getLoc();
+      Value mask = make<mlir::arith::ConstantOp>(
+          rw, loc, rw.getI64IntegerAttr(align.getInt() - 1));
+      Value zero =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(0));
+      Value low = make<mlir::arith::AndIOp>(rw, loc, addr, mask);
+      Value aligned = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, low, zero);
+      Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      len = make<mlir::arith::SelectOp>(rw, loc, aligned, len, none);
+    }
     rw.replaceOp(op, sliceAt(rw, op.getLoc(), type, addr, len));
     return mlir::success();
   }

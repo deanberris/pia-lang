@@ -1,12 +1,16 @@
 (* A foreign function whose result is a slice, `@length(n)`, run: C's
    pointer becomes a slice of n bytes, written and read back, and a null
    pointer becomes an empty slice. Linked with foreign_slices_test.c,
-   whose test_take is malloc refusing more than 1 MiB.
+   whose test_take is malloc refusing more than 1 MiB. `words` sees the
+   bytes as u32s with `cast` (ADR 0100, amended), and `skewed` casts
+   bytes one past an aligned address, which gives an empty view.
 *)
 module ForeignSlices : Runs
 
 interface Runs @abi(c) = sig
   let run : (n : int{0..2097152}) -> (v : u8) -> u64
+  let words : (n : int{0..262144}) -> u64
+  let skewed : (n : int{8..262144}) -> u64
 end
 
 (* Where the bytes are borrowed from. *)
@@ -29,3 +33,24 @@ let fill (r : region) (s : borrowed inout mutable space r) (n : int{0..2097152})
 let run (n : int{0..2097152}) (v : u8) : u64
 = let sp : mutable space = { taken = 0 } in
   fill sp n v
+
+(* n words of C's bytes, word i set to i, summed: n * (n - 1) / 2. *)
+let words (n : int{0..262144}) : u64
+= let sp : mutable space = { taken = 0 } in
+  let b = test_take sp (n * 4) in
+  if len b = n * 4 then
+    (let w : [u32] = cast b in
+     if len w = n then
+       (for i in 0 .. n invariant forall (j in 0 .. i). w.[j] < 262144 do w.[i] <- i done;
+        let total : mutable u64 = 0 in
+        for i in 0 .. n invariant total <= i * 262144 do total <- total + w.[i] done;
+        total)
+     else 999999998)
+  else 999999999
+
+(* The words of the bytes from 1, which malloc's alignment puts one past
+   a word: none. *)
+let skewed (n : int{8..262144}) : u64
+= let sp : mutable space = { taken = 0 } in
+  let b = test_take sp n in
+  if len b = n then (let w : [u32] = cast b.[1 .. 5] in len w) else 999999999

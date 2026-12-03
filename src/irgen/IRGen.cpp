@@ -6205,6 +6205,12 @@ class Gen {
           return fail(n, "'" + fn.text + "' takes one argument");
         return genFloatBits(n, fn.text, *n.kids[1], expected);
       }
+      if (fn.text == "cast" && overloadSet("cast").empty()) {
+        if (argc != 1)
+          return fail(n, "'cast' takes one argument, the bytes, as in 'let "
+                         "w : [u32] = cast b'");
+        return genCast(n, expected);
+      }
       if (fn.text == "len") {
         if (argc != 1) return fail(n, "'len' takes one argument");
         R buf = genExpr(*n.kids[1], Type());
@@ -13179,6 +13185,8 @@ class Gen {
         fillElement(create<StoreOp>(loc(n), c->value, buf->value, *idx), elem);
         if (rb && !wroteThrough(obj, rb, buf->value, elem))
           return std::nullopt;
+        if (rb)
+          forgetBorrowers(loc(n), rb, elem);
         return unit();
       }
       if (obj.kind != NodeKind::Name)
@@ -13234,6 +13242,7 @@ class Gen {
       fillElement(create<StoreOp>(loc(n), c->value, b->value, *idx), elem);
       if (!wroteThrough(obj, b, b->value, elem))
         return std::nullopt;
+      forgetBorrowers(loc(n), b, elem);
       return unit();
     }
     return fail(place, "only a name or an element can be assigned");
@@ -14187,6 +14196,84 @@ class Gen {
     return TV{op.getResult(), sl};
   }
 
+  // `cast b`: the bytes `b` seen as elements of the slice type the context
+  // gives, `let w : [u32] = cast b` (ADR 0100, amendment, section 8). Only
+  // integers and floats, of which every bit pattern is a value. The bytes
+  // must be a whole number of elements, a goal. Alignment is checked when
+  // the cast runs, a mask and a compare, since the verifier does not
+  // follow addresses: bytes not aligned for the elements give an empty
+  // view, so a caller tests the view's length, as for a foreign
+  // `@length`. The view is a loan of `b`, so `b` keeps still while it is
+  // live, and what is written through it reaches `b`.
+  R genCast(const Node &n, Type expected) {
+    auto sl = mlir::dyn_cast_or_null<SliceType>(expected);
+    Type et = sl ? sl.getElementType() : Type();
+    unsigned bits = 0;
+    if (auto it = mlir::dyn_cast_or_null<IntType>(et)) {
+      // Every bit pattern of its storage must be a value: `u32` or `i32`,
+      // not `int{0..9}`.
+      unsigned w = it.getStorageWidth();
+      llvm::APInt lo = it.getLo().sextOrTrunc(kWidth),
+                  hi = it.getHi().sextOrTrunc(kWidth);
+      bool whole =
+          (lo.isZero() && hi == llvm::APInt::getMaxValue(w).zext(kWidth)) ||
+          (lo == llvm::APInt::getSignedMinValue(w).sext(kWidth) &&
+           hi == llvm::APInt::getSignedMaxValue(w).sext(kWidth));
+      if (whole)
+        bits = w;
+    } else if (auto ft = mlir::dyn_cast_or_null<mlir::FloatType>(et)) {
+      bits = ft.getWidth();
+    }
+    if (!sl || bits == 0)
+      return fail(n, "'cast' needs its slice type from the context, a slice "
+                     "of whole integer types or floats, of which every bit "
+                     "pattern is a value, as in 'let w : [u32] = cast b'");
+    const Node &arg = *n.kids[1];
+    R b = genExpr(arg, Type());
+    if (!b)
+      return b;
+    auto bs = mlir::dyn_cast<SliceType>(b->type);
+    auto bt = bs ? mlir::dyn_cast<IntType>(bs.getElementType()) : IntType();
+    if (!bt || bt.getStorageWidth() != 8 || bt.getLo().isNegative())
+      return fail(arg,
+                  "'cast' views bytes, a '[u8]', found " + typeName(b->type));
+    Location l = loc(n);
+    // As codegen lays the elements out: a power of two of bytes.
+    uint64_t size = llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
+    Type usize = types_.usize();
+    auto mode = OverflowModeAttr::get(&ctx_, overflow_);
+    Value bytes = create<FromIndexOp>(
+        l, usize, create<LenOp>(l, b_.getIndexType(), b->value));
+    Value k = counterConst(l, size);
+    Value zero = counterConst(l, 0);
+    std::string what = typeName(et);
+    if (!contract_ && !ghost_) {
+      auto whole = create<contract::AssertOp>(
+          l, cmp(l, CmpPredicate::eq, create<RemOp>(l, usize, bytes, k, mode),
+                 zero));
+      whole->setAttr("pia.claim",
+                     b_.getStringAttr("the bytes are a whole number of '" +
+                                      what + "' (" + std::to_string(size) +
+                                      " bytes each)"));
+    }
+    Value at = create<FromIndexOp>(
+        l, usize, create<AddressOp>(l, b_.getIndexType(), b->value));
+    Value count = toIndex(l, create<DivOp>(l, usize, bytes, k, mode));
+    auto op = create<ViewOp>(l, sl, at, count);
+    op->setAttr("pia.align", b_.getI64IntegerAttr(size));
+    if (!contract_ && !ghost_) {
+      Lenders lenders = storageOf(arg);
+      if (lenders.empty())
+        return fail(arg, "'cast' lends its view from the bytes, so they must "
+                         "be a named value, whose scope the loan can end in; "
+                         "bind them with 'let' first");
+      lent_[&n] = std::move(lenders);
+      if (writable(arg))
+        writable_.insert(&n);
+    }
+    return TV{op.getResult(), sl};
+  }
+
   // --- `drop` (#85) -----------------------------------------------------
 
   // A type has a drop when a `drop (x : moved t) : unit` is in scope: the
@@ -14712,6 +14799,33 @@ class Gen {
     }
   }
 
+  // An element of `lender`'s storage was just written, of type `elem`, so
+  // what a live loan of it knew of that storage is stale: each borrower's
+  // buffers of that element type take unknown elements, and every buffer
+  // of a borrower of a plain slice, which may view it as another type
+  // (`cast`, ADR 0100). Before this, a read through the loan could prove
+  // the value it held before the write.
+  void forgetBorrowers(Location l, const BindingPtr &lender, Type elem) {
+    if (contract_ || ghost_ || !lender)
+      return;
+    bool bytes = mlir::isa<SliceType>(lender->type);
+    std::vector<BindingPtr> work = {lender};
+    std::set<Binding *> seen = {lender.get()};
+    while (!work.empty()) {
+      BindingPtr from = work.back();
+      work.pop_back();
+      for (const auto &scope : scopes_)
+        for (const auto &[name, x] : scope) {
+          if (!x || seen.count(x.get()) || x->closure ||
+              !llvm::is_contained(x->lenders, from))
+            continue;
+          seen.insert(x.get());
+          work.push_back(x);
+          forgetBuffers(l, x->value, x->type, bytes ? Type() : elem);
+        }
+    }
+  }
+
   // `b` is a view lent from its lenders, and `at` just wrote `buffer`
   // through it, so it wrote their storage too (#824). A lender a caller
   // lent read-only may not be written. Views are not yet modelled as
@@ -14736,7 +14850,10 @@ class Gen {
                      "written through; take '" + x->name + "' 'inout'");
         return false;
       }
-      forgetBuffers(loc(at), x->value, x->type, elem, self);
+      // A plain slice may be viewed as another type (`cast`), so all of
+      // it is forgotten, not only buffers of the written element type.
+      forgetBuffers(loc(at), x->value, x->type,
+                    mlir::isa<SliceType>(x->type) ? Type() : elem, self);
       work.insert(work.end(), x->lenders.begin(), x->lenders.end());
     }
     return true;
