@@ -379,7 +379,7 @@ The grammar is ambiguous in a few places. Each one is settled by a rule, and eac
 
 These are in the design's direction but have no syntax yet. Each will get an ADR when it is needed.
 
-- Tuple types, values and patterns (planned in ADR 0040 section 9; an ADR of their own)
+- Tuple types, values and patterns, `let a, b = ...` and named results (designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md), building ADR 0040 section 9)
 - Guards on match arms (`when`)
 - Placement and task-graph syntax beyond `spread` and `@place` (M12)
 - Doc comments
