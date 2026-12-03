@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Accepted (Dean, 2026-12-01)
+Status: Accepted (Dean, 2026-12-01); amended 2026-12-03 (Dean): steps 2 and 4 in 0.1.1, and the page heap is the default
 
 Builds on [ADR 0026](0026-memory-manager.md) (explicit, fallible allocators and the free-list reuse test), [ADR 0041](0041-allocator-semantics-as-a-theory.md) (allocator semantics as laws, spec-only state, owners), [ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md) (loans end at last use) and [ADR 0048](0048-buffers-whose-elements-hold-slices.md) (values that own their slices).
 
@@ -100,8 +100,8 @@ Both allocators work over buffers that their caller passes in: `mem`, and the me
 
 1. **`Pia.Mem.Blocks`** (the protocol as a theory, modelled in Lean), **`Pia.Mem.Pool`** (`lease` and `pool`) and **`Pia.Mem.Slab`** (`slab`), both refining it, and the borrow rule of section 2. Tests in `tests/std/pool.pia` and `slab.pia` (goals), `pool_edges.pia` (an importer) and `pool_errors.pia` (the use after free refused). The slab is what #664 needs, in 0.1.1.
 2. **A `Freeing a t r` concept**, with `take`, `give` and a `heap` of the `Blocks` theory of section 5, so generic containers are proved once against it (ADR 0043).
-3. **`vec` and `box` over a freeing allocator**: a growth gives the old buffer back, and a box's `drop` gives its slot back (ADR 0046). 0.1.1 if the concept lands in time, else 0.2.0.
-4. **Spans from pages**: a slab that grows by mapping pages, and returns empty spans, which is ADR 0026's `general`. 0.2.0, with the per-task caches and `shared`.
+3. **`vec` and `box` over a freeing allocator**: a growth gives the old buffer back, and a box's `drop` gives its slot back (ADR 0046). 0.1.1, by the amendment below.
+4. **Spans from pages**: a slab that grows by mapping pages, and returns empty spans, which is ADR 0026's `general`. 0.1.1 by the amendment below. The per-task caches and `shared` stay in 0.2.0.
 
 ## Consequences
 
@@ -111,3 +111,43 @@ Both allocators work over buffers that their caller passes in: `mem`, and the me
 - Freeing allocators need the caller to size them up front, until step 4.
 - A lease can still be forged by a record literal that copies a live lease's fields, since the owner is spec-only and the type's fields are public. That needs abstract types that importers can hold (ADR 0039), which closes it for leases and boxes alike.
 - The borrow rule of section 2 rejects some programs that it accepted before: a slice read from a linear or dropped record and used after the record is moved. None in the repository did.
+
+## Amendment, 2026-12-03: steps 2 and 4 in 0.1.1, and the page heap is the default
+
+Dean (2026-12-03), on the B+ tree benchmark that compared a Pia map over a bump allocator with `std::map` and Rust's `BTreeMap`: "Not using an allocator that frees is cheating", and then "I thought we already completed an allocator that worked like TCMalloc with size classes and a freelist? Why isn't that the default heap allocator, backed by mmap'ed pages?" He chose, on a decision card, to build the `Freeing` concept (step 2) and the page heap (step 4) in 0.1.1, and to make that heap the default.
+
+The slab of section 4 already has TCMalloc's size classes and free masks. Three things kept it from being a heap: it carves one buffer that its caller sizes and never grows, its largest block is 64 slots, and generic code cannot call `give`, because the `Allocator` concept has only `alloc`.
+
+### 7. The `Freeing` concept
+
+```ocaml
+let meta Freeing (a : type) (t : type) (r : region) : concept = sig
+  let spec heap : (m : a) -> Pia.Mem.Blocks.Blocks.heap
+  let spec id : (m : a) -> int
+  let take : (m : inout mutable a) -> (n : usize) -> result (lease t r) oom
+  let give : (m : inout mutable a) -> (l : moved lease t r) -> unit
+end
+```
+
+Its laws are the table of section 5, with `heap m` and `id m` for `p.heap` and `p.id`, and `take` also ensures `len l.slot >= n`. `pool`, `slab` and `heap` are its instances. A generic container is proved once against the concept (ADR 0043), so it frees through any of them, and a test can still run it over a pool of a fixed size.
+
+### 8. `heap t r`: a slab that grows by mapping pages, with large blocks mapped alone
+
+`Pia.Mem.Heap` serves blocks of any length of one element type, the way TCMalloc serves bytes:
+
+- **Small blocks, 1 to 64 slots, come from size classes.** These are the slab's classes and masks. The spans live in chunks of 64 spans, and each chunk is one mapping. When a class has no free block and no chunk has an unused span, the heap maps another chunk. The per-span metadata grows the way a `vec` does, by mapping a larger buffer and unmapping the old one.
+- **An empty span goes back to the page heap.** When `give` frees a span's last block, the span leaves its class's list and joins a list of empty spans, which any class can take. Section 4's "memory never moves between classes" becomes "a span keeps its class while it holds a block". A chunk whose spans are all empty is unmapped.
+- **Large blocks are mapped alone.** A block of more than 64 slots is its own mapping, rounded up to whole pages, and `give` unmaps it. This is what a `vec`'s growth and a B+ tree's node pools need. The old array really goes back to the system, not into a list that only the next array of the same size can use.
+- **Block numbers.** A small block keeps the slab's packing (span, place, class). A large block sets the top bit, and the rest indexes a table of its mappings. Both kinds refine `Blocks` through the same opaque `agree`, as section 5 does.
+- **The trusted part is one place.** `mmap` and `munmap` come from `Pia.Sys`, and turning a mapping into a slice is one `unsafe view`. The heap trusts one fact about them: a successful mapping is `n` bytes that overlap no live mapping. That fact is stated as an axiom next to the two calls, and every other step is proved. A failed mapping is `Err OutOfMemory`, as for any allocator.
+
+### 9. The default
+
+The library's containers that make their own storage take the heap when the caller names no allocator: `vec`, `box`, the hash maps and sets, and the B+ tree map and set. One `heap` per element type per region serves them. An explicit allocator stays available everywhere (ADR 0026), and the bump stays for arenas that are freed all at once. Per-task caches and `shared` stay in 0.2.0. The 0.1.1 heap is for one thread, and a heap is not `send`.
+
+### Steps for this amendment
+
+5. **The `Freeing` concept** (section 7), with `pool` and `slab` proved as instances.
+6. **`Pia.Mem.Heap`** (section 8), with tests for growth, the return of an empty span, a large block unmapped, and an importer.
+7. **Containers on the heap**: `vec` and `box` (step 3), then the B+ tree. Its node pools grow through `take` and `give`, and erase reuses dead nodes through a free stack in the pools. Then the hash maps.
+8. **The B+ tree benchmark (#666) rerun**: Pia on the default heap, from capacity 1, against `std::map` and Rust's `BTreeMap`, with build times (ADR 0032).
