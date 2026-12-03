@@ -104,7 +104,7 @@ Sigstore is a sound choice for the project's own release artifacts and can be ad
 
 ## Release
 
-This changes what piac and pia-cert accept, so it goes to a minor release, never a patch. Proposed: steps 1 to 4 in **0.2.0**, steps 5 to 8 in **0.3.0**.
+This changes what piac and pia-cert accept, so it goes to a minor release, never a patch. Decided (Dean, 2026-12-03): steps 1 to 4 in **0.2.0**, steps 5 to 9 in **0.3.0**.
 
 ## Steps
 
@@ -125,4 +125,4 @@ The self-check of section 2 is part of step 3.
 1. **The compiler as attesting tool.** Decided (Dean, 2026-12-03): the compiler's hash is a signed identity claim, keys stay outside the binary, piac self-checks at start, and attested builders come later (step 9).
 2. **Release key custody.** Decided (Dean, 2026-12-03): our own offline Ed25519 root on two hardware tokens, certifying a release key per minor series. Sigstore may be added for the release tarballs, but piac's checks do not depend on it.
 3. **Default for unsigned prebuilt modules.** Decided (Dean, 2026-12-03): refuse unless named with `--trust-unsigned`, which makes the module a trusted item in `--trust-report`.
-4. **Release split.** Steps 1 to 4 in 0.2.0 and the rest in 0.3.0 (proposed), or all in 0.3.0 to keep 0.2.0's scope?
+4. **Release split.** Decided (Dean, 2026-12-03): steps 1 to 4 in 0.2.0, steps 5 to 9 in 0.3.0.
