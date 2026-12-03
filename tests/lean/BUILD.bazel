@@ -80,7 +80,8 @@ lean_check_test(
 
 # Relaxing a callee to what one caller's contract needs (ADR 0107): sound
 # through a proved clone, invisible where the caller's contract is
-# functional, unsound in place, and with no weakest choice across calls.
+# functional, unsound in place, with no weakest choice across calls, and
+# sound with candidates from any source when a sound oracle accepts them.
 lean_check_test(
     name = "relax_test",
     src = "Relax.lean",

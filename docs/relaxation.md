@@ -81,6 +81,7 @@ That is, `a`'s contract refines `D`, in the sense of `CallRule.lean`'s `Refines`
 | `relax_visible` | If it does not, the relaxed `b` can return another value that also meets its contract: 0 where the original returned 5, under `ensures result >= 0`. `Visible.is_instance` shows this is a real instance of `relax_verified`, not a broken one. |
 | `in_place_unsound` | Relaxing `a` itself, instead of a clone, breaks another caller of `a` whose contract needs `a`'s full `ensures`. |
 | `stale_fact` | The clone's result need not meet `a`'s `ensures`, so any fact emitted at the call from `a`'s contract would be false. |
+| `oracle_sound`, `oracle_verified`, `unsound_oracle_breaks` | A pipeline that takes candidates from any source and keeps the first one a sound oracle accepts keeps every contract, whatever was suggested, and leaves a verified program for the next call. An oracle that accepts without checking does not. |
 | `partial_clone_diverges`, `diverging_clone_rejected` | A clone proved only for partial correctness may never return, and `b` with it. The termination goal the verifier already raises rejects such a clone. |
 
 The model is deliberately small, as `CallRule.lean`'s is: one parameter and one result per function, bodies as trees of calls with Lean functions as continuations. It is faithful to the call rule, which is all the theorems are about. Loops, buffers and floats are not modelled; they are what the subsumption goal and the clone's proof are about, and those are ordinary goals the verifier proves.
@@ -126,6 +127,20 @@ With two or more relaxed calls in `b` there is no weakest choice (`no_weakest`),
 - **Fast math under `@fp` (ADR 0012, ADR 0038).** The float case is the largest win: strict library kernels vectorise inside `@relax` callers without changing anyone else. It also settles #627. Inlining a licensed callee into a licensed caller and reassociating across the call is a relaxation of the callee's result to the order-free bound at that call. Where the caller's subsumption goal proves with that bound, the reassociation is sound and needs no fence; where it does not, the fence stays.
 - **Modularity.** A caller's proof normally depends only on its callees' contracts (`modular` in `CallRule.lean`). A clone is a copy of `a`'s body, so `b`'s object now depends on that body too, as an inlined body does (`strongest_not_modular`). Within a module they are rebuilt together; across modules the body is in the interface hash already, for the same reason.
 - **Cost bounds (ADR 0062).** A `costs` clause is part of `b`'s contract, so a relaxed `b` must still meet it, and a clone states its own. A relaxation that only makes code cheaper never breaks one, but the check is the subsumption goal like any other.
+
+## Suggestions from anywhere, checked by an oracle
+
+Dean asked (2026-12-03) whether the flow stays sound when the relaxations come from somewhere the compiler cannot trust, such as an LLM that proposes them, with an oracle that says whether each one is sound. It does, and the proof separates the two roles exactly.
+
+- **The suggester is untrusted.** It proposes candidates, each a contract `D` and a clone body. It may be a heuristic, a search, a model, or an adversary. `oracle_sound` quantifies over every list of suggestions, so nothing it proposes can make the result wrong. It can only make it slower or faster.
+- **The oracle must be sound and need not be complete.** It answers yes or no for a candidate, and yes must mean that the subsumption goal and the clone's goals hold. It may say no to a good candidate, or run out of time, and that costs only the optimisation: the pipeline falls back to calling `a` (`identity_relaxes`). In Pia the oracle is the verifier. A suggester may also bring its own proof, a Lean proof or a lemma for Z3, and then the oracle is the checker of that proof, as `by lean` lemmas are checked today (ADR 0061).
+- **An unchecked oracle breaks it.** An oracle that accepts whatever it is shown, such as a model asked "is this relaxation fine?" with nothing checking its answer, lets through a clone that returns -1 under `ensures result >= 0` (`unsound_oracle_breaks`). So a model may propose but never decide.
+
+`oracle_verified` shows the result is again a verified program whose contracts agree with the original everywhere but the new clone, so the pipeline can run edge after edge with a fresh suggester each time.
+
+This answers the worry that relaxation search is hard. Searching for the best relaxation is hard in general: the demand may not be expressible as a contract or decidable, and with several calls there is no weakest choice (`no_weakest`). But soundness never rests on the search. Hard instances only mean the oracle says no, and the program keeps the code it had. The search can therefore be as speculative as tokens allow, which is the case for using a model for it: most real programs are in the tractable part, and the cases where the search fails cost an optimisation, never a proof.
+
+Two views of a program's correctness meet here. A contract at the operation level says what may not happen: anything outside it is wrong. A contract at a boundary that matters, such as `b`'s, says what is enough: anything inside it is right. Relaxation widens the first towards the second, one call at a time, and at a single call the two meet exactly, since the weakest relaxation is the demand (`relax_iff_demand`). Across several calls they meet only as a choice of split.
 
 ## Where it goes further
 

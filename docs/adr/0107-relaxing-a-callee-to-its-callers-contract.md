@@ -69,7 +69,11 @@ With two relaxed calls there is no weakest choice (`no_weakest`): an error budge
 
 A clone needs `a`'s body and the verifier. So relaxation runs within a module; across modules for transparent exports (ADR 0076, section 1), whose bodies are already in the interface hash; and under `--whole-program` (section 6). LTO cannot relax, because contracts are erased before it runs.
 
-### 7. What it reports
+### 7. Who proposes a relaxation does not matter; only the verifier decides
+
+The candidates in section 5 come from the compiler, but nothing in the proof depends on that. `oracle_sound` proves that a pipeline taking candidates from any source, and keeping the first one a sound oracle accepts, keeps every contract whatever was suggested; `oracle_verified` that it leaves a verified program for the next call. `unsound_oracle_breaks` shows the oracle cannot be skipped. So the rule is fixed now, before anything else proposes relaxations: a suggester, whether a search, a profile or an LLM, is untrusted and may propose only. Only the verifier, or a proof checker for a proof the suggester supplies (ADR 0061), may accept. An accepted relaxation is recorded like any other, with its goals, whatever proposed it. Building a suggester is not part of this ADR.
+
+### 8. What it reports
 
 `--trust-report` lists each relaxed call: the caller, the callee, the clone's kind, and the licence that allowed it. `--verify-stats` counts candidates tried and kept, and their solver cost, beside #685's probes. Each clone is a function with its own DWARF entry, and `.debug_pia_facts` records the relaxation with the other facts (ADR 0098, section 6). The certificate lists the clones' goals and the subsumption goals like any others.
 

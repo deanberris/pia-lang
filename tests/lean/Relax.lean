@@ -41,6 +41,11 @@ trace a call leaves as well as its result. This file proves:
 7. `partial_clone_diverges`, `diverging_clone_rejected`: a clone proved for
    partial correctness alone may never return; the termination goal the
    verifier raises rejects it.
+8. `oracle_sound`, `oracle_verified`: a pipeline that takes candidates
+   from any source (a heuristic, a search, an LLM) and keeps the first one a
+   sound oracle accepts keeps every contract, whatever was suggested, and
+   leaves a verified program to run again. `unsound_oracle_breaks`: an
+   oracle that accepts without checking does not.
 -/
 
 namespace Pia.Relax
@@ -624,6 +629,120 @@ theorem diverging_clone_rejected (C : Contracts Int) (rank : Fn → Nat)
   intro ⟨_, hR, _⟩
   rcases hR with h | ⟨_, _, h⟩ <;> omega
 
+
+/-! ## 7. An untrusted source of suggestions and a sound oracle
+
+Who proposes a relaxation does not matter to soundness. A suggester (a
+heuristic, a search, an LLM) proposes candidates, each a contract `D` and a
+clone body; an oracle answers yes or no for each. If the oracle is sound
+(yes means both the subsumption goal and the clone's goals hold), then
+whatever the suggester proposes, adversarial or wrong, the program the
+pipeline produces keeps every contract. The oracle need not be complete: a
+"no" or a timeout only costs an optimisation, because the pipeline falls
+back to calling `a`. In Pia the oracle is the verifier, or a proof
+checker for a certificate the suggester supplies. -/
+
+/-- A suggested relaxation: a weaker contract for `a`, and a clone body. -/
+structure Candidate (V : Type) where
+  D : Spec V
+  impl : V → Body V
+
+/-- What a candidate must satisfy: the subsumption goal and the clone's
+goals, the hypotheses of `relax_verified`. -/
+def Acceptable {V : Type} (C : Contracts V) (rank : Fn → Nat) (μ : Fn → V → Int)
+    (P : Program V) (a b c : Fn) (s : Candidate V) : Prop :=
+  (∀ x, (C b).pre x →
+      wpT (upd C a s.D) (Descends rank μ) (b, x) (P.body b x) ((C b).post x)) ∧
+    (∀ x, s.D.pre x →
+      wpT (relaxedC C c s.D) (relaxedR rank μ a c) (c, x) (s.impl x) (s.D.post x))
+
+/-- An oracle is sound when every candidate it accepts is acceptable. It
+may reject acceptable candidates. -/
+def SoundOracle {V : Type} (C : Contracts V) (rank : Fn → Nat) (μ : Fn → V → Int)
+    (P : Program V) (a b c : Fn) (check : Candidate V → Bool) : Prop :=
+  ∀ s, check s = true → Acceptable C rank μ P a b c s
+
+/-- The first suggestion the oracle accepts, if any: a budget is a finite
+list of suggestions. -/
+def choose {V : Type} (check : Candidate V → Bool) : List (Candidate V) → Option (Candidate V)
+  | [] => none
+  | s :: ss => if check s then some s else choose check ss
+
+theorem choose_accepted {V : Type} (check : Candidate V → Bool) :
+    ∀ ss s, choose check ss = some s → check s = true := by
+  intro ss
+  induction ss with
+  | nil => intro s h; cases h
+  | cons t ts ih =>
+    intro s h
+    by_cases ht : check t = true
+    · simp only [choose, ht, ite_true, Option.some.injEq] at h
+      subst h
+      exact ht
+    · simp only [choose, ht] at h
+      exact ih s h
+
+/-- The pipeline: relax b's call to the clone of the first accepted
+suggestion, or leave the program as it is. -/
+def pipeline {V : Type} (P : Program V) (a b c : Fn) (check : Candidate V → Bool)
+    (ss : List (Candidate V)) : Program V :=
+  match choose check ss with
+  | some s => relaxed P a b c s.impl
+  | none => P
+
+/-- **Any suggester, a sound oracle: every contract holds.** For every list
+of suggestions, whatever produced it, every function but the clone meets
+its original contract in the program the pipeline returns. -/
+theorem oracle_sound {V : Type} (C : Contracts V) (rank : Fn → Nat)
+    (μ : Fn → V → Int) (P : Program V) (hv : VerifiedT C (Descends rank μ) P)
+    (a b c : Fn) (hca : c ≠ a) (hcb : c ≠ b) (hfresh : ∀ f x, NoCall c (P.body f x))
+    (check : Candidate V → Bool) (hsound : SoundOracle C rank μ P a b c check)
+    (ss : List (Candidate V)) :
+    ∀ f x, f ≠ c → (C f).pre x →
+      ∃ v, Exec (pipeline P a b c check ss) ((pipeline P a b c check ss).body f x) v ∧
+        (C f).post x v := by
+  intro f x hfc hpre
+  unfold pipeline
+  cases h : choose check ss with
+  | none => exact total_sound C _ (lex_descends rank μ) P hv f x hpre
+  | some s =>
+    obtain ⟨hsub, himpl⟩ := hsound s (choose_accepted check ss s h)
+    exact relax_sound C rank μ P hv a b c s.D s.impl hca hcb hfresh hsub himpl f x hfc hpre
+
+/-- And the result is again a verified program under a `Descends` order
+whose contracts agree with the original's everywhere but the clone, so the
+pipeline can run again on the next call edge. -/
+theorem oracle_verified {V : Type} (C : Contracts V) (rank : Fn → Nat)
+    (μ : Fn → V → Int) (P : Program V) (hv : VerifiedT C (Descends rank μ) P)
+    (a b c : Fn) (hca : c ≠ a) (hcb : c ≠ b) (hfresh : ∀ f x, NoCall c (P.body f x))
+    (check : Candidate V → Bool) (hsound : SoundOracle C rank μ P a b c check)
+    (ss : List (Candidate V)) :
+    ∃ (C' : Contracts V) (rank' : Fn → Nat) (μ' : Fn → V → Int),
+      VerifiedT C' (Descends rank' μ') (pipeline P a b c check ss) ∧
+        ∀ f, f ≠ c → C' f = C f := by
+  unfold pipeline
+  cases h : choose check ss with
+  | none => exact ⟨C, rank, μ, hv, fun _ _ => rfl⟩
+  | some s =>
+    obtain ⟨hsub, himpl⟩ := hsound s (choose_accepted check ss s h)
+    exact ⟨relaxedC C c s.D, upd rank c (rank a), upd μ c (μ a),
+      relax_verified C rank μ P hv a b c s.D s.impl hca hcb hfresh hsub himpl,
+      fun f hf => upd_other C c s.D f hf⟩
+
+/-- **The oracle has to be sound; the suggester does not.** An oracle that
+accepts whatever it is shown (an LLM asked "is this fine?", with nothing
+checking its answer) lets through a clone that returns -1 for the example
+of section 5, and b, whose contract says `result >= 0`, returns -1. -/
+theorem unsound_oracle_breaks :
+    let bad : Candidate Int := ⟨Visible.contracts 3, fun _ => .ret (-1)⟩
+    let P' := pipeline Visible.prog 0 1 3 (fun _ => true) [bad]
+    Exec P' (P'.body 1 5) (-1) ∧ ¬ (Visible.contracts 1).post 5 (-1) := by
+  refine ⟨?_, ?_⟩
+  · show Exec (relaxed Visible.prog 0 1 3 (fun _ => .ret (-1)))
+      (Body.call 3 5 (fun r => (Body.ret r).retarget 0 3)) (-1)
+    exact Exec.call Exec.ret Exec.ret
+  · show ¬ ((0 : Int) ≤ -1); decide
+
 end Pia.Relax
 
 -- The proofs use only Lean's own axioms; CI fails on `sorryAx`.
@@ -640,3 +759,6 @@ end Pia.Relax
 #print axioms Pia.Relax.stale_fact
 #print axioms Pia.Relax.partial_clone_diverges
 #print axioms Pia.Relax.diverging_clone_rejected
+#print axioms Pia.Relax.oracle_sound
+#print axioms Pia.Relax.oracle_verified
+#print axioms Pia.Relax.unsound_oracle_breaks
