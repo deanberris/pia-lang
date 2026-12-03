@@ -118,6 +118,7 @@ nav:
       - "The C++23 standard library in Pia": cpp-std.md
       - Shared libraries and certificates: abi.md
       - Advisories: advisories.md
+      - Signed provenance: provenance.md
       - Migrations: migrations.md
       - Module initialisation: init.md
       - Coroutines, races and deadlocks: concurrency.md
@@ -243,3 +244,4 @@ nav:
       - adr/0108-relaxation-hints-from-a-tool-written-in-pia.md
       - adr/0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md
       - adr/0110-fine-tuning-an-open-coding-model-to-port-to-pia.md
+      - adr/0111-signed-provenance-for-modules.md

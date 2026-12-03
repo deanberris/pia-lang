@@ -2,7 +2,7 @@
 
 Date: 2026-12-03
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-03)
 
 Release: 0.5.x (Dean, 2026-12-03), beside the porting model of [ADR 0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md), whose training directory, dataset format and REPL episodes it shares; a series demo, not a gate of the 0.5.0 tag ([ADR 0084](0084-release-0-5-0-gates.md), amendment of 2026-12-03). It needs `pia-relax` (ADR 0108) and its logs, which come in 0.3.x, so that the bootstrap dataset exists when training starts.
 
