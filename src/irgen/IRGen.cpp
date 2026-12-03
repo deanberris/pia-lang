@@ -128,6 +128,10 @@ struct Binding {
   // `(xs : [t; r])`: the range parameter whose positions index it, so
   // `xs.[k]` is its cell `k - r.lo` (ADR 0086).
   std::shared_ptr<Binding> over;
+  // `let r = m.[k]`: the container and key a ref was lent for, which
+  // `r <- y` passes to the container's `set` (ADR 0103).
+  const syntax::Node *refMap = nullptr;
+  const syntax::Node *refKey = nullptr;
 };
 using BindingPtr = std::shared_ptr<Binding>;
 
@@ -593,6 +597,11 @@ class Gen {
                       "such reference; a reference with a contract goes in "
                       "a distinct arrow type (ADR 0071)");
     if (v.type == target) return v;
+    // A ref reads through where its value is wanted (ADR 0103).
+    if (isRefType(v.type) && target &&
+        elementType(mlir::cast<RecordType>(v.type).getFieldTypes()[0]) ==
+            target)
+      return readRef(at, v);
     // An array passes as a slice of all of it.
     if (auto a = mlir::dyn_cast<ArrayType>(v.type))
       if (auto sl = mlir::dyn_cast<SliceType>(target))
@@ -3623,13 +3632,22 @@ class Gen {
         (isLiteral(lhs) && suffixed(rhs) && !suffixed(lhs))) {
       R r = genExpr(rhs, expected);
       if (!r) return std::nullopt;
+      r = throughRef(rhs, *r);
+      if (!r)
+        return std::nullopt;
       R l = genExpr(lhs, litType(r->type));
       if (!l) return std::nullopt;
       return std::make_pair(*l, *r);
     }
     R l = genExpr(lhs, expected);
     if (!l) return std::nullopt;
+    l = throughRef(lhs, *l);
+    if (!l)
+      return std::nullopt;
     R r = genExpr(rhs, rhsType(*l, rhs, op));
+    if (!r)
+      return std::nullopt;
+    r = throughRef(rhs, *r);
     if (!r)
       return std::nullopt;
     return std::make_pair(*l, *r);
@@ -3869,6 +3887,9 @@ class Gen {
       noteLenders(below, *v);
       const Link &link = spine[i];
       R r = genExpr(*link.rhs, rhsType(*v, *link.rhs, link.op));
+      if (!r)
+        return r;
+      r = throughRef(*link.rhs, *r);
       if (!r)
         return r;
       v = genArith(*link.node, link.op, *v, *r, *link.lhs, *link.rhs,
@@ -12217,7 +12238,155 @@ class Gen {
     return toIndex(loc(index), i->value);
   }
 
+  // `Pia.Mem.Map.ref<v>`: the proxy a container's `index` lends for one
+  // of its values (ADR 0103, section 4).
+  static bool isRefType(Type t) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt)
+      return false;
+    llvm::StringRef name = rt.getName();
+    return name == "Pia.Mem.Map.ref" || name.starts_with("Pia.Mem.Map.ref<");
+  }
+
+  // The value a ref lends: its slot's one cell, which the type's invariant
+  // keeps in bounds. A ref reads through wherever a value is wanted. A ref
+  // bound here from `m.[k]` is read with the container's `read m k r.at`
+  // instead, whose contract ties the value to the container's model; a
+  // slot's elements are not tied to it (ADR 0103, section 3).
+  R readRef(const Node &at, const TV &r) {
+    if (at.kind == NodeKind::Name && at.flags.empty())
+      if (BindingPtr b = lookup(at.text); b && b->refMap) {
+        BindingPtr m = lookup(b->refMap->text);
+        std::string from = m ? moduleOf(m->type) : "";
+        std::string fn = from.empty() ? "read" : from + ".read";
+        if (m && !overloadSet(fn).empty()) {
+          syntax::NodePtr pos = syntax::makeNode(NodeKind::Field, at.loc, "at");
+          pos->add(syntax::makeNode(NodeKind::Name, at.loc, b->name));
+          const Node &posNode = *keep(std::move(pos));
+          return genExpr(synthCall(at, fn, {b->refMap, b->refKey, &posNode}),
+                         Type());
+        }
+      }
+    return readThrough(loc(at), r);
+  }
+
+  TV readThrough(Location l, const TV &r) {
+    auto rt = mlir::cast<RecordType>(r.type);
+    Type st = rt.getFieldTypes()[*rt.fieldIndex("slot")];
+    Value slot = create<FieldOp>(l, st, r.value, "slot");
+    Type elem = elementType(st);
+    Value zero = create<mlir::arith::ConstantIndexOp>(l, 0);
+    return TV{create<LoadOp>(l, elem, slot, zero), elem};
+  }
+
+  R throughRef(const Node &at, const TV &v) {
+    return isRefType(v.type) ? readRef(at, v) : R(v);
+  }
+
+  // `f a b ...` at `at`, a call that a construct such as `m.[k]` means.
+  const Node &synthCall(const Node &at, const std::string &fn,
+                        const std::vector<const Node *> &args) {
+    syntax::NodePtr call = syntax::makeNode(NodeKind::Apply, at.loc);
+    call->add(syntax::makeNode(NodeKind::Name, at.loc, fn));
+    for (const Node *a : args)
+      call->add(syntax::clone(*a));
+    return *keep(std::move(call));
+  }
+
+  // A key `m.[k]` passes to both `index` and `set`, so evaluated twice: a
+  // literal, or a name that cannot change, or a field of one.
+  bool stableKey(const Node &k) {
+    if (isLiteral(k) || k.kind == NodeKind::BoolLit)
+      return true;
+    if (k.kind == NodeKind::Field && !k.kids.empty())
+      return stableKey(*k.kids[0]);
+    if (k.kind != NodeKind::Name || !k.flags.empty())
+      return false;
+    BindingPtr b = lookup(k.text);
+    return b && !b->isMutable && !(b->isParam && writableValue(*b));
+  }
+
+  // `m.[k]` on a container (ADR 0103, section 4): `let r = m.[k]` calls
+  // `index` from the module that defines the container's type, which
+  // lends a ref; read as a value, it calls that module's `value`, which
+  // reads it in one search. Nothing when `m` is not a named record.
+  std::optional<R> genContainerIndex(const Node &n, bool wantRef) {
+    const Node &obj = *n.kids[0];
+    if (obj.kind != NodeKind::Name || !obj.flags.empty() ||
+        n.kids[1]->kind == NodeKind::Range)
+      return std::nullopt;
+    BindingPtr b = lookup(obj.text);
+    if (!b)
+      return std::nullopt;
+    auto rt = mlir::dyn_cast<RecordType>(b->type);
+    if (!rt || isRefType(rt))
+      return std::nullopt;
+    std::string from = moduleOf(rt);
+    std::string what = wantRef ? "index" : "value";
+    std::string fn = from.empty() ? what : from + "." + what;
+    if (overloadSet(fn).empty())
+      return R(fail(n, typeName(rt) + " cannot be indexed: '" + fn +
+                           "' is not defined, which the Indexable concept "
+                           "needs (ADR 0103)"));
+    const Node &call = synthCall(n, fn, {&obj, n.kids[1].get()});
+    R c = genExpr(call, Type());
+    if (!c)
+      return c;
+    passLenders(n, call);
+    return c;
+  }
+
+  // `r <- y` for `let r = m.[k]`, and `m.[k] <- y`: a call of the
+  // container's `set m k r.at y`, which writes the slot `index` found with
+  // no second search, and whose contract says what the container holds
+  // after it. A write through the slot alone would not reach the
+  // container's model (#824).
+  R genRefWrite(const Node &n, const Node &mapNode, const Node &keyNode,
+                const std::string &ref) {
+    BindingPtr m = lookup(mapNode.text);
+    if (!m)
+      return fail(mapNode, "unknown name '" + mapNode.text + "'");
+    std::string from = moduleOf(m->type);
+    std::string fn = from.empty() ? "set" : from + ".set";
+    if (overloadSet(fn).empty())
+      return fail(n, typeName(m->type) + " lends refs but defines no '" + fn +
+                         "' to write them (ADR 0103)");
+    syntax::NodePtr at = syntax::makeNode(NodeKind::Field, n.loc, "at");
+    at->add(syntax::makeNode(NodeKind::Name, n.loc, ref));
+    const Node &atNode = *keep(std::move(at));
+    const Node &call =
+        synthCall(n, fn, {&mapNode, &keyNode, &atNode, n.kids[1].get()});
+    return genExpr(call, Type());
+  }
+
+  // `m.[k] <- y`: the ref `index` lends, written at once.
+  R genIndexWrite(const Node &n) {
+    const Node &place = *n.kids[0];
+    if (!stableKey(*place.kids[1]))
+      return fail(*place.kids[1],
+                  "the key of 'm.[k] <- v' is passed to both 'index' and "
+                  "'set'; bind it first, as in 'let k = ... in m.[k] <- v'");
+    std::optional<R> r = genContainerIndex(place, true);
+    if (!*r)
+      return std::nullopt;
+    if (!isRefType((*r)->type))
+      return fail(n, "an element of " +
+                         typeName(lookup(place.kids[0]->text)->type) +
+                         " is read-only: writing it would change its hash, "
+                         "and so its slot; take it and insert the new one "
+                         "(ADR 0103)");
+    std::string name = "#ref" + std::to_string(refCount_++);
+    pushScope();
+    BindingPtr b = bind(name, (*r)->value, (*r)->type, false);
+    b->lenders = lendersOf(place);
+    R w = genRefWrite(n, *place.kids[0], *place.kids[1], name);
+    popScope();
+    return w;
+  }
+
   R genIndex(const Node &n) {
+    if (std::optional<R> c = genContainerIndex(n, refLet_ == &n))
+      return *c;
     R buf = genExpr(*n.kids[0], Type());
     if (!buf) return buf;
     unconsume(*n.kids[0]);
@@ -12641,6 +12810,22 @@ class Gen {
   R genAssign(const Node &n) {
     const Node &place = *n.kids[0];
     const Node &valueNode = *n.kids[1];
+    // `r <- y` through a ref, and `m.[k] <- y` on a container (ADR 0103).
+    if (place.kind == NodeKind::Name && place.flags.empty())
+      if (BindingPtr r = lookup(place.text); r && isRefType(r->type)) {
+        if (!r->refMap)
+          return fail(place, "'" + r->name +
+                                 "' is a ref not bound here "
+                                 "from 'm.[k]', so it cannot be written yet; "
+                                 "write 'm.[k] <- v'");
+        return genRefWrite(n, *r->refMap, *r->refKey, r->name);
+      }
+    if (place.kind == NodeKind::Index &&
+        place.kids[0]->kind == NodeKind::Name && place.kids[0]->flags.empty() &&
+        place.kids[1]->kind != NodeKind::Range)
+      if (BindingPtr m = lookup(place.kids[0]->text);
+          m && mlir::isa<RecordType>(m->type) && !isRefType(m->type))
+        return genIndexWrite(n);
     if (place.kind == NodeKind::Field) {
       // `p.r <- v` rebuilds the record `p` with one field replaced.
       const Node &obj = *place.kids[0];
@@ -12818,6 +13003,8 @@ class Gen {
         R c = coerce(*v, elem, valueNode);
         if (!c) return c;
         fillElement(create<StoreOp>(loc(n), c->value, buf->value, *idx), elem);
+        if (rb && !wroteThrough(obj, rb, buf->value, elem))
+          return std::nullopt;
         return unit();
       }
       if (obj.kind != NodeKind::Name)
@@ -12871,6 +13058,8 @@ class Gen {
       R c = coerce(*v, elem, valueNode);
       if (!c) return c;
       fillElement(create<StoreOp>(loc(n), c->value, b->value, *idx), elem);
+      if (!wroteThrough(obj, b, b->value, elem))
+        return std::nullopt;
       return unit();
     }
     return fail(place, "only a name or an element can be assigned");
@@ -13834,8 +14023,11 @@ class Gen {
   }
 
   bool needsDrop(const BindingPtr &b) {
+    // A ref's `drop` only ends its loan where the reader can see it, so it
+    // is called only when written: an implicit one at the end of its scope
+    // would keep the loan alive to there.
     return !contract_ && !ghost_ && b->name.find('#') == std::string::npos &&
-           b->type != dropping_ && hasDrop(b->type);
+           b->type != dropping_ && !isRefType(b->type) && hasDrop(b->type);
   }
 
   const Node *keep(syntax::NodePtr n) {
@@ -14271,10 +14463,15 @@ class Gen {
     }
   }
 
-  void forgetBuffers(Location l, Value v, Type t) {
+  void forgetBuffers(Location l, Value v, Type t, Type elem = Type(),
+                     Value except = Value()) {
     if (!v || !t)
       return;
-    if (mlir::isa<SliceType>(t)) {
+    if (auto st = mlir::dyn_cast<SliceType>(t)) {
+      if (elem && st.getElementType() != elem)
+        return;
+      if (except && sameStorage(fieldSource(bufferOf(v)), except))
+        return;
       auto h = create<contract::HavocOthersOp>(l, v, v, Value());
       h->setAttr("pia.lent", b_.getUnitAttr());
       return;
@@ -14286,8 +14483,39 @@ class Gen {
       Type ft = rt.getFieldTypes()[j];
       if (rt.isSpecField(j) || !holdsSlice(ft))
         continue;
-      forgetBuffers(l, create<FieldOp>(l, ft, v, name).getResult(), ft);
+      forgetBuffers(l, create<FieldOp>(l, ft, v, name).getResult(), ft, elem,
+                    except);
     }
+  }
+
+  // `b` is a view lent from its lenders, and `at` just wrote `buffer`
+  // through it, so it wrote their storage too (#824). A lender a caller
+  // lent read-only may not be written. Views are not yet modelled as
+  // their lender and an offset (ADR 0103, section 3), so each lender's
+  // buffers of the written element type take unknown elements, all but
+  // the written buffer itself.
+  bool wroteThrough(const Node &at, const BindingPtr &b, Value buffer,
+                    Type elem) {
+    if (!b || contract_ || ghost_ || b->lenders.empty())
+      return true;
+    Value self = fieldSource(bufferOf(buffer));
+    std::vector<BindingPtr> work(b->lenders.begin(), b->lenders.end());
+    std::set<Binding *> seen = {b.get()};
+    while (!work.empty()) {
+      BindingPtr x = work.back();
+      work.pop_back();
+      if (!x || !seen.insert(x.get()).second || x->region || x->arena)
+        continue;
+      if (x->isParam && !writableValue(*x)) {
+        fail(at, "'" + b->name + "' is lent from '" + x->name + "', which " +
+                     "this function borrows read-only, so it cannot be " +
+                     "written through; take '" + x->name + "' 'inout'");
+        return false;
+      }
+      forgetBuffers(loc(at), x->value, x->type, elem, self);
+      work.insert(work.end(), x->lenders.begin(), x->lenders.end());
+    }
+    return true;
   }
 
   // `place`, of type `t`, is about to be replaced. When it is, or is part
@@ -14375,7 +14603,9 @@ class Gen {
                        false, &n};
       return;
     }
-    if (!(isLinear(b->type) || hasDrop(b->type)))
+    // A ref is a handle on its container's value, read through where it
+    // is used: only `drop r` moves it (ADR 0103).
+    if (!(isLinear(b->type) || hasDrop(b->type)) || isRefType(b->type))
       return;
     moved_[b] = Move{n.loc, "consumed by its use as a value", false, &n};
   }
@@ -17533,7 +17763,12 @@ class Gen {
       v = genExpr(valueNode, declared);
       contract_ = false;
     } else {
+      // `let r = m.[k]` binds the ref itself (ADR 0103).
+      const Node *savedRefLet = refLet_;
+      if (valueNode.kind == NodeKind::Index)
+        refLet_ = &valueNode;
       v = genExpr(valueNode, declared);
+      refLet_ = savedRefLet;
       // Arrays are values: a local bound to another array's storage, a
       // name or a field of one, gets a copy, so a later write to the
       // other does not reach it.
@@ -17578,6 +17813,17 @@ class Gen {
       if (valueNode.kind != NodeKind::Name)
         b->arrowType = types_.bareArrow(ft);
     b->lenders = lendersOf(valueNode);
+    if (isRefType(v->type) && valueNode.kind == NodeKind::Index) {
+      if (!stableKey(*valueNode.kids[1]))
+        return fail(*valueNode.kids[1], "the key of 'let " + n.text +
+                                            " = m.[k]' is passed to "
+                                            "'set' again when '" +
+                                            n.text +
+                                            "' is written; bind it "
+                                            "first, as in 'let k = ... in'");
+      b->refMap = valueNode.kids[0].get();
+      b->refKey = valueNode.kids[1].get();
+    }
     if (holdsBuffer(v->type))
       b->holds = heldBy(valueNode);
     b->writable = writable(valueNode);
@@ -17722,6 +17968,9 @@ class Gen {
   std::map<std::string, BindingPtr> regionBindings_;  // per function
   std::set<const void *> lentTypes_;  // the types borrowed results borrow
   std::set<const Node *> writable_;    // borrowed buffers that may be written
+  // `let r = m.[k]`'s value, which lends the ref itself (ADR 0103).
+  const Node *refLet_ = nullptr;
+  unsigned refCount_ = 0;               // the hidden refs `m.[k] <- v` binds
   std::vector<Value> threadedResults_;  // the last call's threaded values
   // The callee's cost bound being generated at a call (boundAt). Only an
   // `old` in its own syntax reads the call's operands; a generic body it
