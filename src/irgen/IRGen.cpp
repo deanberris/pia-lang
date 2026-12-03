@@ -5104,9 +5104,9 @@ class Gen {
       return fail(n, "a 'match' with several arms that both refers to and "
                      "moves parts of its value is not supported yet; take "
                      "the value apart with 'let' first");
-    // Matching a value marked @linear releases it whole, unless a ref
-    // keeps it.
-    bool release = markedLinear(rt) && !refs;
+    // Matching a value marked @linear, or one with a `drop`, releases it
+    // whole, so its drop does not run, unless a ref keeps it.
+    bool release = (markedLinear(rt) || hasDrop(rt)) && !refs;
     if (root) {
       for (const ArmShape &shape : shapes) {
         for (const RecordBind &b : shape.binds)
