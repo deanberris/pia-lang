@@ -12,6 +12,7 @@ import Pia.Mem.BtreeRebalance.Rebalances
 import Pia.Mem.BtreeInner.Inners
 import Pia.Mem.BtreeErase.Erases
 import Pia.Mem.BtreeWalk.Walks
+import Pia.Mem.BtreeRange.Ranges
 import Pia.Mem.BtreeMap.BtreeMaps
 
 interface Api @abi(c) = sig
