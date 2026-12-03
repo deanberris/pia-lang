@@ -110,3 +110,4 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0104](0104-hardware-attacks-are-theories.md) | Hardware attacks are theories: leakage, speculation and faults are modelled per target, programs are proved against them, mitigations are proved lowerings, and the final object is checked | Accepted |
 | [0105](0105-ranges-walks-and-set-operators.md) | Ranges, walks, set operators and a range DSL over containers: views that lend, so operators never allocate | Accepted |
 | [0106](0106-senders-and-receivers.md) | Senders and receivers: one protocol for sequential, parallel and async pipelines, with joins proved equal to the sequential fold | Accepted |
+| [0111](0111-signed-provenance-for-modules.md) | Modules carry signed provenance: who vouches for them, which measured compiler built them, and who rebuilt them | Proposed |

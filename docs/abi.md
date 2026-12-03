@@ -302,7 +302,7 @@ What a valid certificate tells you depends on what you trust. The design is expl
 | The signer's compiler, plus the trusted items in the report | The program as a whole meets its top-level contracts, by assume-guarantee over every image |
 | Only `pia-cert audit` and your own Z3 | Interface hashes, refinements and (with a bundle) the obligations re-checked independently. The compiler that generated obligations and machine code is still trusted |
 
-What the certificate does **not** protect against: a malicious producer who signs a library whose code does not match its certificate. Hashes cannot catch that, only a re-check of the machine code can. Pia's position is the same as OCaml's and Rust's: certificates make honest-but-buggy builds safe to combine, and code signing decides whose builds you accept. Reproducible builds let anyone rebuild a library from source and compare it with the shipped one, which is the practical way to stop trusting a specific signer.
+What the certificate does **not** protect against: a malicious producer who signs a library whose code does not match its certificate. Hashes cannot catch that, only a re-check of the machine code can. Pia's position is the same as OCaml's and Rust's: certificates make honest-but-buggy builds safe to combine, and code signing decides whose builds you accept. Reproducible builds let anyone rebuild a library from source and compare it with the shipped one, which is the practical way to stop trusting a specific signer. [Signed provenance](provenance.md) ([ADR 0111](adr/0111-signed-provenance-for-modules.md), proposed) designs how a module says, in a form another piac checks, who vouches for it and which measured compiler built it.
 
 ## Platforms
 

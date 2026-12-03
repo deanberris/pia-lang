@@ -118,6 +118,7 @@ nav:
       - "The C++23 standard library in Pia": cpp-std.md
       - Shared libraries and certificates: abi.md
       - Advisories: advisories.md
+      - Signed provenance: provenance.md
       - Migrations: migrations.md
       - Module initialisation: init.md
       - Coroutines, races and deadlocks: concurrency.md
@@ -238,3 +239,4 @@ nav:
       - adr/0104-hardware-attacks-are-theories.md
       - adr/0105-ranges-walks-and-set-operators.md
       - adr/0106-senders-and-receivers.md
+      - adr/0111-signed-provenance-for-modules.md
