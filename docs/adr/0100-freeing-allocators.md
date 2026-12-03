@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 
-Status: Accepted (Dean, 2026-12-01); amended 2026-12-03 (Dean): steps 2 and 4 in 0.1.1, and the page heap is the default
+Status: Accepted (Dean, 2026-12-01); amended 2026-12-03 (Dean): steps 2 and 4 in 0.1.1, a coercion theory over mapped bytes, and the page heap is the default
 
 Builds on [ADR 0026](0026-memory-manager.md) (explicit, fallible allocators and the free-list reuse test), [ADR 0041](0041-allocator-semantics-as-a-theory.md) (allocator semantics as laws, spec-only state, owners), [ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md) (loans end at last use) and [ADR 0048](0048-buffers-whose-elements-hold-slices.md) (values that own their slices).
 
@@ -112,7 +112,7 @@ Both allocators work over buffers that their caller passes in: `mem`, and the me
 - A lease can still be forged by a record literal that copies a live lease's fields, since the owner is spec-only and the type's fields are public. That needs abstract types that importers can hold (ADR 0039), which closes it for leases and boxes alike.
 - The borrow rule of section 2 rejects some programs that it accepted before: a slice read from a linear or dropped record and used after the record is moved. None in the repository did.
 
-## Amendment, 2026-12-03: steps 2 and 4 in 0.1.1, and the page heap is the default
+## Amendment, 2026-12-03: steps 2 and 4 in 0.1.1, a coercion theory over mapped bytes, and the page heap is the default
 
 Dean (2026-12-03), on the B+ tree benchmark that compared a Pia map over a bump allocator with `std::map` and Rust's `BTreeMap`: "Not using an allocator that frees is cheating", and then "I thought we already completed an allocator that worked like TCMalloc with size classes and a freelist? Why isn't that the default heap allocator, backed by mmap'ed pages?" He chose, on a decision card, to build the `Freeing` concept (step 2) and the page heap (step 4) in 0.1.1, and to make that heap the default.
 
@@ -131,16 +131,22 @@ end
 
 Its laws are the table of section 5, with `heap m` and `id m` for `p.heap` and `p.id`, and `take` also ensures `len l.slot >= n`. `pool`, `slab` and `heap` are its instances. A generic container is proved once against the concept (ADR 0043), so it frees through any of them, and a test can still run it over a pool of a fixed size.
 
-### 8. `heap t r`: a slab over one reserved range of pages, which grows in place
+### 8. Mapped memory is bytes, and a coercion theory retypes it
 
-`Pia.Mem.Heap` serves blocks of any length of one element type, the way TCMalloc serves bytes from a page heap:
+Dean (2026-12-03): "raw mapped memory is a byte range, we need a way to alias or re-type or at least tag memory (even just during compilation for proof purposes) with a coercion theory." So the heap does not widen `unsafe view`. It trusts one fact, and proves the rest:
 
-- **One reservation, one slice.** At construction a heap maps one large anonymous range: the caller gives its size, or takes a default of a few GiB of address space. That range is the heap's `mem`. The system commits a page when it is first touched, so the reservation costs address space, not memory. The heap carves spans of 64 slots from the front as it grows, and a block never moves, so every block is a range of the one slice. That keeps the slab's arithmetic, and the `apart` lemma, for every block.
-- **Small blocks, 1 to 64 slots, come from size classes.** These are the slab's classes and masks.
-- **Large blocks are runs of spans.** A block of more than 64 slots is a run of whole spans, found in a list of free runs, or carved from the front.
-- **Empty spans go back to the page heap.** When `give` frees a span's last block, or a whole run, the spans join the free runs, merged with their neighbours. Any class or large block can take them. The heap tells the system, with `madvise`, that their pages may be dropped. Section 4's "memory never moves between classes" becomes "a span keeps its class while it holds a block".
-- **Two ways to use it.** It is an instance of `Freeing` (section 7), handing out leases, which `vec`, `box` and the B+ tree use. It also hands out block numbers with spec `base` and `size` over its `mem`, for containers that lay out many small blocks in one buffer and index them directly, such as the sparse hash groups of ADR 0092. Both keep `Blocks` as the model of what is live.
-- **The trusted part is one place.** `mmap` and `madvise` come from `Pia.Sys`, and turning the reservation into a slice is one `unsafe view`. A failed reservation is `Err OutOfMemory`, as is a heap whose range is used up.
+- **The trusted fact.** `Pia.Sys.map n` returns `n` fresh bytes, `[u8]`, that overlap no live memory, or an error. It sits in one place in `Pia.Sys`, and the trust report lists it once.
+- **`cast t n b` retypes a byte block as `[t]`.** It is a Pia function lowered by `@lower` (#487), so there is no new keyword. It requires `len b >= n * size_of t` and that the block's address, spec-only state at no run-time cost, is a multiple of `align_of t`. The result is `out`, so nothing is read before it is written. That makes the cast sound for every type, including `bool` and ranged integers, whose bit patterns are not all valid.
+- **Layout follows ADR 0030.** A buffer of records is one buffer per field. `cast` splits the byte range into one range per leaf field, largest first, so that each field is aligned, and the compiler and the proofs read the same `layout t n` spec for the offsets.
+- **Aliasing is ruled out by ownership.** `cast` takes the byte lease `moved` and lends the `[t]` from it, by the borrow rule of section 2, so the bytes and the typed slice are never both live. `uncast` gives the bytes back once the typed lease comes back. Only then can the block be freed or cast to another type.
+- **The theory.** `Coerce`, modelled in Lean like `Blocks`, says that `uncast (cast b) = b` on the block, gives the lengths and the layout, and says that casts of disjoint blocks are disjoint. A typed lease carries a spec-only tag, its byte block and `t`, and `give` requires it.
+
+### 8a. `Pia.Mem.Heap`: one byte heap per process, like TCMalloc
+
+- **Size classes are in bytes,** powers of two up to a span, over spans carved from one large reservation of mapped pages that never moves. A block of `2^c` bytes at a multiple of `2^c` is aligned to `min(2^c, page)`, which proves `cast`'s alignment by arithmetic.
+- **Large blocks are runs of spans.** Empty spans and freed runs go back to a list of free runs, merged with their neighbours, and `madvise` tells the system that their pages may be dropped. A span keeps its class only while it holds a block.
+- **Typed use.** `take t n` takes `n * size_of t` bytes at `align_of t` and casts them. That is the `Freeing` instance (section 7) that `vec`, `box` and the B+ tree use. The block numbers, `base` and `size`, are also available for containers that lay out many small blocks in one buffer, such as the sparse hash groups of ADR 0092. Those containers cast one byte buffer for each element type.
+- A failed map, or a used-up reservation, is `Err OutOfMemory`.
 
 ### 9. The default
 
@@ -149,6 +155,6 @@ The library's containers that make their own storage take the heap when the call
 ### Steps for this amendment
 
 5. **The `Freeing` concept** (section 7), with `pool` and `slab` proved as instances.
-6. **`Pia.Mem.Heap`** (section 8), with tests for growth, the return of an empty span, a large block's run reused, and an importer.
+6. **`Pia.Sys.map`, `cast`/`uncast` and the `Coerce` theory** (section 8), then **`Pia.Mem.Heap`** (section 8a), with tests for growth, the return of an empty span, a large block's run reused, a cast record buffer, and an importer.
 7. **Containers on the heap**: `vec` and `box` (step 3), then the B+ tree. Its node pools grow through `take` and `give`, and erase reuses dead nodes through a free stack in the pools., and the sparse hash map through block numbers. Then the other hash maps.
 8. **The B+ tree benchmark (#666) rerun**: Pia on the default heap, from capacity 1, against `std::map` and Rust's `BTreeMap`, with build times (ADR 0032).
