@@ -20,6 +20,9 @@ Rule boxStates();
 // `@keeps`.
 Rule keepsLoans();
 
+// ADR 0103, section 4: a map's `insert m k v` gives k's spot, not a bool.
+Rule insertGivesSpot();
+
 } // namespace pia::migrate
 
 #endif // PIA_MIGRATE_RULES_RULES_H

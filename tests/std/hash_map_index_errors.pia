@@ -1,7 +1,8 @@
 (* What indexing a hash map or set refuses (ADR 0103): a set's element is
    read-only, since writing it would move it; a key passed to both
    `index` and `set` must not change between them, nor one passed to
-   both `entry` and `put_at`; and a ref not bound from `m.[k]` here, or a
+   both `entry` or `insert` and `put_at`; a spot is read through only by
+   its container's `read`; and a ref not bound from `m.[k]` here, or a
    spot not bound from `entry m k ?`, has no container to write through.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
@@ -42,7 +43,21 @@ let upsert (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Allo
   e <- 1;
   Ok ()
 
-(* CHECK: hash_map_index_errors.pia:[[@LINE+3]]:3: error: 'e' is a spot not bound here from 'entry m k ?', so it cannot be written; bind it with 'let e = entry m k ? in'
+(* CHECK: hash_map_index_errors.pia:[[@LINE+4]]:36: error: the key of 'let f = insert m k v ?' is passed to 'put_at' again when 'f' is written; bind it first, as in 'let k = ... in'
+*)
+let reinsert (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
+= let j : mutable u16 = 7 in
+  let f = Pia.Mem.HashMap.insert m j 0 ? in
+  f <- 1;
+  Ok ()
+
+(* CHECK: hash_map_index_errors.pia:[[@LINE+4]]:6: error: 'g' is a spot, and its container has no 'read' to read its value through it; 'g.found' says whether the key was there
+*)
+let counted (m : inout mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : result bool Pia.Mem.Alloc.oom
+= let g = Pia.Mem.Map.insert m 7 0 ? in
+  Ok g
+
+(* CHECK: hash_map_index_errors.pia:[[@LINE+3]]:3: error: 'e' is a spot not bound here from 'entry m k ?' or 'insert m k v ?', so it cannot be written; bind it with 'let e = entry m k ? in'
 *)
 let fills (e : Pia.Mem.Map.spot) : unit
 = e <- 1
