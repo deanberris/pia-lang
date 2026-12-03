@@ -27,6 +27,7 @@ import Pia.Mem.BtreeRebalance.Rebalances
 import Pia.Mem.BtreeInner.Inners
 import Pia.Mem.BtreeErase.Erases
 import Pia.Mem.BtreeWalk.Walks
+import Pia.Mem.BtreeRange.Ranges
 
 interface BtreeMaps = sig
   (** Leaf pool b is pool a widened: the same up to a's length, and no leaf live after. Opaque. *)
@@ -340,6 +341,13 @@ interface BtreeMaps = sig
   let last : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_map k v ka va ua za ba r) -> Pia.Core.Option.option k
     requires valid m
     ensures lasts m result
+  (** The keys the map has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::map::lower_bound(lo), std::map::lower_bound(hi)). *)
+  let keys_in : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_map k v ka va ua za ba r) -> (lo : k) -> (hi : k) -> (dst : borrowed inout mutable [k]) -> usize
+    requires valid m
+    ensures result <= len dst && len dst = old (len dst)
+    ensures Pia.Mem.Map.sorted dst result
+    ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+    ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
   (** Doubles the map's pools, keeping its entries; true when it did. *)
   let widen : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) -> (za : type where Pia.Mem.Alloc.Allocator za usize r) -> (ba : type where Pia.Mem.Alloc.Allocator ba bool r) -> (m : inout mutable btree_map k v ka va ua za ba r) -> result bool Pia.Mem.Alloc.oom
     requires valid m
@@ -445,6 +453,13 @@ interface BtreeMaps = sig
   let last : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> Pia.Core.Option.option k
     requires valid m
     ensures lasts m result
+  (** The keys the set has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::set::lower_bound(lo), std::set::lower_bound(hi)). *)
+  let keys_in : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : borrowed btree_set k ka ua za ba r) -> (lo : k) -> (hi : k) -> (dst : borrowed inout mutable [k]) -> usize
+    requires valid m
+    ensures result <= len dst && len dst = old (len dst)
+    ensures Pia.Mem.Map.sorted dst result
+    ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+    ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
   (** Doubles the set's pools, keeping its keys; true when it did. *)
   let widen : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) -> (za : type where Pia.Mem.Alloc.Allocator za usize r) -> (ba : type where Pia.Mem.Alloc.Allocator ba bool r) -> (m : inout mutable btree_set k ka ua za ba r) -> result bool Pia.Mem.Alloc.oom
     requires valid m
@@ -1186,6 +1201,16 @@ let last (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type
   if s < len m.keys then (Pia.Mem.BtreeWalk.last_has m.keys m.cnt m.llive s; Some m.keys.[s])
   else (Pia.Mem.BtreeWalk.empty_has m.keys m.cnt m.llive; None)
 
+(* The keys the map has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::map::lower_bound(lo), std::map::lower_bound(hi)). *)
+let keys_in (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_map k v ka va ua za ba r) (lo : k) (hi : k) (dst : borrowed inout mutable [k]) : usize
+  requires valid m
+  ensures result <= len dst && len dst = old (len dst)
+  ensures Pia.Mem.Map.sorted dst result
+  ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+  ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  Pia.Mem.BtreeRange.pool_range m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st lo hi dst
+
 (* Doubles the map's pools, keeping its entries; true when it did. *)
 let widen (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) (za : type where Pia.Mem.Alloc.Allocator za usize r) (ba : type where Pia.Mem.Alloc.Allocator ba bool r) (m : inout mutable btree_map k v ka va ua za ba r) : result bool Pia.Mem.Alloc.oom
   requires valid m
@@ -1488,6 +1513,16 @@ let last (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : typ
   if s < len m.keys then (Pia.Mem.BtreeWalk.last_has m.keys m.cnt m.llive s; Some m.keys.[s])
   else (Pia.Mem.BtreeWalk.empty_has m.keys m.cnt m.llive; None)
 
+(* The keys the set has from lo up to, not including, hi, in order, written to the front of dst; how many. When fewer than len dst, those are all of them. C++: copying [std::set::lower_bound(lo), std::set::lower_bound(hi)). *)
+let keys_in (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_set k ka ua za ba r) (lo : k) (hi : k) (dst : borrowed inout mutable [k]) : usize
+  requires valid m
+  ensures result <= len dst && len dst = old (len dst)
+  ensures Pia.Mem.Map.sorted dst result
+  ensures forall (i in 0 .. result). less dst.[i] lo = false && less dst.[i] hi && holds m dst.[i]
+  ensures result < len dst ==> (forall (z : k). holds m z && less z lo = false && less z hi ==> (exists (i in 0 .. result). Pia.Mem.Map.equiv dst.[i] z))
+= Pia.Mem.BtreeInsert.pool_ok_at m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st;
+  Pia.Mem.BtreeRange.pool_range m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals m.st lo hi dst
+
 (* Doubles the set's pools, keeping its keys; true when it did. *)
 let widen (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (ua : type where Pia.Mem.Alloc.Allocator ua u32 r) (za : type where Pia.Mem.Alloc.Allocator za usize r) (ba : type where Pia.Mem.Alloc.Allocator ba bool r) (m : inout mutable btree_set k ka ua za ba r) : result bool Pia.Mem.Alloc.oom
   requires valid m
@@ -1713,9 +1748,12 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (umem
           && (match prev s 4 with | Some _ -> true | None -> false)
           && (match first s with | Some _ -> true | None -> false)
           && (match last s with | Some _ -> true | None -> false) in
+  let buf : mutable [u32; 4] = zeros in
+  let n = keys_in m 0 10 buf.[0 .. 4] in
+  let n2 = keys_in s 0 10 buf.[0 .. 4] in
   let e = erase m 3 in
   let f = erase s 3 in
-  Ok (ok && w && e && f && contains m 3 = false)
+  Ok (ok && w && n <= 4 && n2 <= 4 && e && f && contains m 3 = false)
 
 
 
