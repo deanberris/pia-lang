@@ -105,6 +105,18 @@ let elements (s : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump
   requires Pia.Mem.HashMap.valid s && Pia.Mem.HashMap.stored s.keys s.tags 7
 = s.[7] / 2
 
+(* `entry m k ?` upserts in one probe: it finds k's slot, or makes room
+   for it, so its one failure is at the `?`. `e.found` says which; where
+   it is found, `e` reads through to the value, and `e <- v` writes it,
+   or inserts k with v, and cannot fail. Afterwards `m.[k]` needs no
+   proof of its own that the key is there. *)
+let counts (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8)) (w : u16) : result u32 Pia.Mem.Alloc.oom
+  requires Pia.Mem.HashMap.valid m
+  ensures Pia.Mem.HashMap.valid m
+= let e = Pia.Mem.HashMap.entry m w ? in
+  (if e.found then e <- (if e < 4000000000 then e + 1 else e) else e <- 1);
+  Ok m.[w]
+
 (*
 // CHECK: 0 failed, 0 skipped
 *)
