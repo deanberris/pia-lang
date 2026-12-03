@@ -1,4 +1,4 @@
-(* Migration rule record-pattern-rest (ADR 0112, piac 0.1.0+945): before
+(* Migration rule record-pattern-rest (ADR 0112, piac 0.0.0+946): before
    it, a record pattern that named only some fields ignored the rest;
    since, a record pattern names every field, or ends with `; _` to leave
    the rest. `piac migrate` adds `; _` where a pattern may leave some,
@@ -10,7 +10,7 @@
 // RUN: piac migrate %t/old.pia
 // RUN: piac migrate --check %t/old.pia | FileCheck %s --allow-empty --check-prefix=NONE
 // RUN: piac --verify --no-lint %t/old.pia | FileCheck %s --check-prefix=PROVED
-// RUN: piac migrate --from=0.1.0+945 --check %s | FileCheck %s --allow-empty --check-prefix=NONE
+// RUN: piac migrate --from=0.0.0+946 --check %s | FileCheck %s --allow-empty --check-prefix=NONE
 *)
 
 let point = type { x : u8; y : u8; z : u8 }

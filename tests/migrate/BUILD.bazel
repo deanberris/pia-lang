@@ -6,6 +6,12 @@ load("//tests/lit:lit.bzl", "lit_tests")
 lit_tests(
     name = "migrate_tests",
     srcs = glob(["*.pia"]),
+    data = [
+        "//lib/Pia/Core:Option.pia",
+        "//lib/Pia/Core:Order.pia",
+        "//lib/Pia/Mem:Alloc.pia",
+        "//lib/Pia/Mem:Map.pia",
+    ],
     tools = ["//tools/piac"],
 )
 

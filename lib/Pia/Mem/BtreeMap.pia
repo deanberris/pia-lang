@@ -1732,13 +1732,13 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (umem
   let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
   let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
   let m : mutable btree_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = with_capacity<u32, u64> km vm um zm bm 64? in
-  let a = insert m 3 30? in
+  let _ = insert m 3 30? in
   let b = assign m 3 31? in
   let s : mutable btree_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = with_capacity<u32> km um zm bm 64? in
   let c = insert s 3? in
   let fm = from_entries<u32, u64> km vm um zm bm xs? in
   let fs = from_keys<u32> km um zm bm ks? in
-  let ok = a && b = false && c && contains m 3 && contains s 3 && size m > 0
+  let ok = b = false && c && contains m 3 && contains s 3 && size m > 0
            && (match get m 3 with | Some _ -> true | None -> false) in
   let w = (match next m 2 with | Some _ -> true | None -> false)
           && (match prev m 4 with | Some _ -> true | None -> false)

@@ -102,7 +102,7 @@ void find(const Rule &rule, const Node &program, std::string_view source,
 
 Rule recordPatternRest() {
   return {"record-pattern-rest",
-          "0.1.0+945",
+          "0.0.0+946",
           "a record pattern names every field, or ends with `; _`",
           "ADR 0112",
           /*inBuilds=*/false,
