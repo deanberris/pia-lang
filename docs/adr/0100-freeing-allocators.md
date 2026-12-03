@@ -133,9 +133,9 @@ Its laws are the table of section 5, with `heap m` and `id m` for `p.heap` and `
 
 ### 8. Mapped memory is bytes, and a coercion theory retypes it
 
-Dean (2026-12-03): "raw mapped memory is a byte range, we need a way to alias or re-type or at least tag memory (even just during compilation for proof purposes) with a coercion theory." So the heap does not widen `unsafe view`. It trusts one fact, and proves the rest:
+Dean (2026-12-03): "raw mapped memory is a byte range, we need a way to alias or re-type or at least tag memory (even just during compilation for proof purposes) with a coercion theory." So the heap does not widen `unsafe view`, and it adds nothing to what Pia trusts:
 
-- **The trusted fact.** `Pia.Sys.map n` returns `n` fresh bytes, `[u8]`, that overlap no live memory, or an error. It sits in one place in `Pia.Sys`, and the trust report lists it once.
+- **`Pia.Sys.map n` is an ordinary contracted function.** Its postcondition says it returns `n` bytes, `out`, or an error. That the bytes are fresh and overlap no live buffer is not an extra assumption, because the verifier gives every buffer a function returns its own array, and overlap cannot be stated. At run time the body is the `mmap` call, so the contract rests on the kernel, exactly as `read` and `write` in `Pia.Sys` do. At compile time the body is proved Pia code (section 10).
 - **`cast t n b` retypes a byte block as `[t]`.** It is a Pia function lowered by `@lower` (#487), so there is no new keyword. It requires `len b >= n * size_of t` and that the block's address, spec-only state at no run-time cost, is a multiple of `align_of t`. The result is `out`, so nothing is read before it is written. That makes the cast sound for every type, including `bool` and ranged integers, whose bit patterns are not all valid.
 - **Layout follows ADR 0030.** A buffer of records is one buffer per field. `cast` splits the byte range into one range per leaf field, largest first, so that each field is aligned, and the compiler and the proofs read the same `layout t n` spec for the offsets.
 - **Aliasing is ruled out by ownership.** `cast` takes the byte lease `moved` and lends the `[t]` from it, by the borrow rule of section 2, so the bytes and the typed slice are never both live. `uncast` gives the bytes back once the typed lease comes back. Only then can the block be freed or cast to another type.
@@ -156,7 +156,7 @@ The library's containers that make their own storage take the heap when the call
 
 Dean (2026-12-03): "unsafe view will never allow heaps to be used in metaprograms which doesn't make sense." A metaprogram calls proved, compiled code at compile time (ADR 0097), so the heap, `cast` and everything built on them run there unchanged, since none of it is `unsafe`. Only `Pia.Sys.map` needs a compile-time backing:
 
-- **At compile time, `map` takes its bytes from the expansion's arena,** the fresh mapping that ADR 0097 gives each compile-time call. It is bounded by `--meta-memory`, and an exhausted arena is `Err OutOfMemory`, as at run time. The trusted fact is the same, fresh bytes that overlap nothing live, so no proof changes, and the run-time and compile-time backings are the only two implementations of it.
+- **At compile time, `map` takes its bytes from the expansion's arena,** the fresh mapping that ADR 0097 gives each compile-time call. It is bounded by `--meta-memory`, and an exhausted arena is `Err OutOfMemory`, as at run time. Its contract is the same, so no proof changes, and there it is proved, not resting on the kernel: `map` carves the arena like a bump.
 - **Nothing outlives the expansion.** A heap made in a compile-time call dies with its arena. Values come back to the metaprogram as lists and records, as today, never as leases or addresses, so no address leaks into the program being compiled.
 - **Tests.** A compile-time call builds a B+ tree map on the default heap, inserts, erases and walks it, and returns its keys. Its proofs are the same proofs as at run time.
 
