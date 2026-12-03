@@ -12658,9 +12658,11 @@ class Gen {
     return b && b->refMap ? b : nullptr;
   }
 
-  // `m` and `k` when `n` is `entry m k ?`, or `M.entry m k ?`. By the
-  // time a `let` binds it, genTry has replaced the `?` with the payload of
-  // its hidden result, `#payload #tryN Ok`.
+  // `m` and `k` when `n` is `entry m k ?`, `insert m k v ?`, or either
+  // through a path such as `M.entry m k ?`: both give k's spot, which
+  // `e <- v` writes with `put_at`. By the time a `let` binds it, genTry
+  // has replaced the `?` with the payload of its hidden result,
+  // `#payload #tryN Ok`.
   std::optional<std::pair<const Node *, const Node *>>
   entryCall(const Node &n) {
     const Node *t = &n;
@@ -12671,19 +12673,38 @@ class Gen {
     if (t->kind != NodeKind::Try || t->kids.empty())
       return std::nullopt;
     const Node &call = *t->kids[0];
-    if (call.kind != NodeKind::Apply || call.kids.size() != 3)
+    if (call.kind != NodeKind::Apply ||
+        (call.kids.size() != 3 && call.kids.size() != 4))
       return std::nullopt;
     // `entry`, or a path to it such as `Pia.Mem.HashMap.entry`: one
-    // dotted name once resolved, or fields of a name before.
+    // dotted name once resolved, or fields of a name before. A map's
+    // `insert` takes the value too; a set's, with none, gives a bool.
     const Node *fn = call.kids[0].get();
     llvm::StringRef name = fn->text;
-    if (!(name == "entry" || name.ends_with(".entry")) || !fn->flags.empty())
+    llvm::StringRef want = call.kids.size() == 3 ? "entry" : "insert";
+    if (!(name == want || name.ends_with(("." + want).str())) ||
+        !fn->flags.empty())
       return std::nullopt;
     while (fn->kind == NodeKind::Field && fn->kids.size() == 1)
       fn = fn->kids[0].get();
     if (fn->kind != NodeKind::Name)
       return std::nullopt;
     return std::make_pair(call.kids[1].get(), call.kids[2].get());
+  }
+
+  // Which call made the spot that entryCall found in `n`, for an error to
+  // name: "entry" or "insert", or with `whole`, "entry m k" or
+  // "insert m k v".
+  std::string spotMaker(const Node &n, bool whole) {
+    const Node *t = &n;
+    if (n.kind == NodeKind::Apply && n.kids.size() == 3 &&
+        n.kids[0]->text == "#payload")
+      if (auto it = tryNodes_.find(n.kids[1]->text); it != tryNodes_.end())
+        t = it->second;
+    if (t->kind == NodeKind::Try && !t->kids.empty() &&
+        t->kids[0]->kids.size() == 4)
+      return whole ? "insert m k v" : "insert";
+    return whole ? "entry m k" : "entry";
   }
 
   // The value a ref lends: its slot's one cell, which the type's invariant
@@ -12705,6 +12726,13 @@ class Gen {
                          Type());
         }
       }
+    // A spot has no slot of its own to read: only its container's `read`
+    // reads through it.
+    if (!isRefType(r.type))
+      return fail(at, "'" + at.text +
+                          "' is a spot, and its container has no 'read' to "
+                          "read its value through it; '" +
+                          at.text + ".found' says whether the key was there");
     return readThrough(loc(at), r);
   }
 
@@ -13311,7 +13339,8 @@ class Gen {
         if (!e->refMap)
           return fail(place, "'" + e->name +
                                  "' is a spot not bound here from "
-                                 "'entry m k ?', so it cannot be written; "
+                                 "'entry m k ?' or 'insert m k v ?', so it "
+                                 "cannot be written; "
                                  "bind it with 'let " +
                                  e->name + " = entry m k ? in'");
         return genSpotWrite(n, *e);
@@ -18536,12 +18565,14 @@ class Gen {
     if (auto mk = entryCall(valueNode); mk && isSpotType(v->type)) {
       auto [mapNode, keyNode] = *mk;
       if (mapNode->kind != NodeKind::Name || !mapNode->flags.empty())
-        return fail(*mapNode, "'entry' takes the container by name, so "
-                              "that '" +
+        return fail(*mapNode, "'" + spotMaker(valueNode, false) +
+                                  "' takes the container by name, so "
+                                  "that '" +
                                   n.text + "' can write through it later");
       if (!stableKey(*keyNode))
-        return fail(*keyNode, "the key of 'let " + n.text +
-                                  " = entry m k ?' is passed to 'put_at' "
+        return fail(*keyNode, "the key of 'let " + n.text + " = " +
+                                  spotMaker(valueNode, true) +
+                                  " ?' is passed to 'put_at' "
                                   "again when '" +
                                   n.text +
                                   "' is written; bind it first, as in "

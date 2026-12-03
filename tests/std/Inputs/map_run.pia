@@ -8,12 +8,12 @@ import Pia.Core.Option.Optional
 import Pia.Mem.Alloc.Allocators
 import Pia.Mem.Map.Maps
 
-(* 1 when the key was added. *)
+(* 1 when the key was added: it was not there before. *)
 let added_one (m : inout mutable Pia.Mem.Map.flat_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64)) (k : u32) (v : u64) : int{0..1}
   requires Pia.Mem.Map.valid m
   ensures Pia.Mem.Map.valid m
 = match Pia.Mem.Map.insert m k v with
-  | Ok b -> if b then 1 else 0
+  | Ok e -> if e.found then 0 else 1
   | Err _ -> 0
 
 let maps (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) : i32 =
