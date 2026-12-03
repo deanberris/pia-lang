@@ -144,7 +144,7 @@ Dean (2026-12-03): "raw mapped memory is a byte range, we need a way to alias or
 ### 8a. `Pia.Mem.Heap`: one byte heap per process, like TCMalloc
 
 - **Size classes are in bytes,** powers of two up to a span, over spans carved from one large reservation of mapped pages that never moves. A block of `2^c` bytes at a multiple of `2^c` is aligned to `min(2^c, page)`, which proves `cast`'s alignment by arithmetic.
-- **Large blocks are runs of spans.** Empty spans and freed runs go back to a list of free runs, merged with their neighbours, and `madvise` tells the system that their pages may be dropped. A span keeps its class only while it holds a block.
+- **Large blocks are runs of spans.** Empty spans and freed runs go back to a list of free runs, merged with their neighbours, and `madvise` tells the system that their pages may be dropped. A span keeps its class only while it holds a block. The reservation is never unmapped while the process runs: after `madvise(MADV_DONTNEED)` a read sees zeros and a write faults a fresh page in, so a slice into a freed span is still memory, never a fault. `munmap` waits for a `@linear` mapping record, since moving a slice does not end its caller's use of it, and a slice that outlives `munmap` would fault.
 - **Typed use.** `take t n` takes `n * size_of t` bytes at `align_of t` and casts them. That is the `Freeing` instance (section 7) that `vec`, `box` and the B+ tree use. The block numbers, `base` and `size`, are also available for containers that lay out many small blocks in one buffer, such as the sparse hash groups of ADR 0092. Those containers cast one byte buffer for each element type.
 - A failed map, or a used-up reservation, is `Err OutOfMemory`.
 

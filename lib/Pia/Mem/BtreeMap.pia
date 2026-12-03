@@ -224,6 +224,12 @@ interface BtreeMaps = sig
     requires forall (i in 0 .. len lva). lvb.[i] = lva.[i]
     requires forall (i in 0 .. len lvb). i < len lva || lvb.[i] = false
     ensures Pia.Mem.BtreeGrow.bare lvb
+  (** Copy a free stack and its positions into longer arrays. *)
+  let copy_stack : (sa : [u32]) -> (pa : [u32]) -> (sb : borrowed inout mutable [u32]) -> (pb : borrowed inout mutable [u32]) -> unit
+    requires len sa <= len sb && len pa <= len pb
+    ensures len sb = old (len sb) && len pb = old (len pb)
+    ensures forall (i in 0 .. len sa). sb.[i] = sa.[i]
+    ensures forall (n in 0 .. len pa). pb.[n] = pa.[n]
   (** Copy leaf pool a, with its values, into the longer pool b; b's other leaves are not live. *)
   let copy_leaves : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (keysa : [k]) -> (cnta : [usize]) -> (lpara : [u32]) -> (lloa : [k]) -> (llopa : [bool]) -> (lhia : [k]) -> (lhopa : [bool]) -> (llivea : [bool]) -> (valsa : [v]) -> (keysb : borrowed inout mutable [k]) -> (cntb : borrowed inout mutable [usize]) -> (lparb : borrowed inout mutable [u32]) -> (llob : borrowed inout mutable [k]) -> (llopb : borrowed inout mutable [bool]) -> (lhib : borrowed inout mutable [k]) -> (lhopb : borrowed inout mutable [bool]) -> (lliveb : borrowed inout mutable [bool]) -> (valsb : borrowed inout mutable [v]) -> unit
     requires len cnta <= 4294967295 && len keysa = 8 * len cnta
@@ -235,6 +241,7 @@ interface BtreeMaps = sig
     ensures len valsb = old (len valsb)
     ensures wl keysa cnta lpara lloa llopa lhia lhopa llivea keysb cntb lparb llob llopb lhib lhopb lliveb
     ensures forall (i in 0 .. len valsa). valsb.[i] = valsa.[i]
+    ensures forall (n in 0 .. len llivea). lliveb.[n] = llivea.[n]
   (** Copy internal pool a into the longer pool b; b's other nodes are not live. *)
   let copy_inner : (k : type where Pia.Core.Order.Ord k) -> (sepsa : [k]) -> (kidsa : [u32]) -> (dega : [usize]) -> (hta : [usize]) -> (ipara : [u32]) -> (iloa : [k]) -> (ilopa : [bool]) -> (ihia : [k]) -> (ihopa : [bool]) -> (ilivea : [bool]) -> (sepsb : borrowed inout mutable [k]) -> (kidsb : borrowed inout mutable [u32]) -> (degb : borrowed inout mutable [usize]) -> (htb : borrowed inout mutable [usize]) -> (iparb : borrowed inout mutable [u32]) -> (ilob : borrowed inout mutable [k]) -> (ilopb : borrowed inout mutable [bool]) -> (ihib : borrowed inout mutable [k]) -> (ihopb : borrowed inout mutable [bool]) -> (iliveb : borrowed inout mutable [bool]) -> unit
     requires len dega <= 4294967295 && len sepsa = 8 * len dega && len kidsa = 8 * len dega
@@ -246,7 +253,7 @@ interface BtreeMaps = sig
     ensures wi sepsa kidsa dega hta ipara iloa ilopa ihia ihopa ilivea sepsb kidsb degb htb iparb ilob ilopb ihib ihopb iliveb
   (** What wl and wi say at the root and the free nodes, in pool_ok's terms. *)
   let lemma root_w : (k : type where Pia.Core.Order.Ord k) -> (sepsa : [k]) -> (kidsa : [u32]) -> (dega : [usize]) -> (hta : [usize]) -> (ipara : [u32]) -> (iloa : [k]) -> (ilopa : [bool]) -> (ihia : [k]) -> (ihopa : [bool]) -> (ilivea : [bool]) -> (keysa : [k]) -> (cnta : [usize]) -> (lpara : [u32]) -> (lloa : [k]) -> (llopa : [bool]) -> (lhia : [k]) -> (lhopa : [bool]) -> (llivea : [bool]) -> (sepsb : [k]) -> (kidsb : [u32]) -> (degb : [usize]) -> (htb : [usize]) -> (iparb : [u32]) -> (ilob : [k]) -> (ilopb : [bool]) -> (ihib : [k]) -> (ihopb : [bool]) -> (iliveb : [bool]) -> (keysb : [k]) -> (cntb : [usize]) -> (lparb : [u32]) -> (llob : [k]) -> (llopb : [bool]) -> (lhib : [k]) -> (lhopb : [bool]) -> (lliveb : [bool]) -> (st : [usize]) -> unit
-    requires len dega <= 4294967295 && len sepsa = 8 * len dega && len kidsa = 8 * len dega && len hta = len dega && len ipara = len dega && len iloa = len dega && len ilopa = len dega && len ihia = len dega && len ihopa = len dega && len ilivea = len dega && len cnta <= 4294967295 && len keysa = 8 * len cnta && len lpara = len cnta && len lloa = len cnta && len llopa = len cnta && len lhia = len cnta && len lhopa = len cnta && len llivea = len cnta && len degb <= 4294967295 && len sepsb = 8 * len degb && len kidsb = 8 * len degb && len htb = len degb && len iparb = len degb && len ilob = len degb && len ilopb = len degb && len ihib = len degb && len ihopb = len degb && len iliveb = len degb && len cntb <= 4294967295 && len keysb = 8 * len cntb && len lparb = len cntb && len llob = len cntb && len llopb = len cntb && len lhib = len cntb && len lhopb = len cntb && len lliveb = len cntb && len st = 4
+    requires len dega <= 4294967295 && len sepsa = 8 * len dega && len kidsa = 8 * len dega && len hta = len dega && len ipara = len dega && len iloa = len dega && len ilopa = len dega && len ihia = len dega && len ihopa = len dega && len ilivea = len dega && len cnta <= 4294967295 && len keysa = 8 * len cnta && len lpara = len cnta && len lloa = len cnta && len llopa = len cnta && len lhia = len cnta && len lhopa = len cnta && len llivea = len cnta && len degb <= 4294967295 && len sepsb = 8 * len degb && len kidsb = 8 * len degb && len htb = len degb && len iparb = len degb && len ilob = len degb && len ilopb = len degb && len ihib = len degb && len ihopb = len degb && len iliveb = len degb && len cntb <= 4294967295 && len keysb = 8 * len cntb && len lparb = len cntb && len llob = len cntb && len llopb = len cntb && len lhib = len cntb && len lhopb = len cntb && len lliveb = len cntb && len st = 5
     requires wi sepsa kidsa dega hta ipara iloa ilopa ihia ihopa ilivea sepsb kidsb degb htb iparb ilob ilopb ihib ihopb iliveb && wl keysa cnta lpara lloa llopa lhia lhopa llivea keysb cntb lparb llob llopb lhib lhopb lliveb
     requires st.[2] <= len dega && Pia.Mem.BtreeInsert.free ilivea st.[2] && st.[3] <= len cnta && Pia.Mem.BtreeInsert.free llivea st.[3] && st.[1] <= 1
     requires st.[1] = 1 ==> Pia.Mem.BtreeGrow.bare ilivea && st.[0] < len cnta && llivea.[st.[0]] && llopa.[st.[0]] && lhopa.[st.[0]]
@@ -264,8 +271,9 @@ interface BtreeMaps = sig
     ensures Pia.Mem.BtreeInsert.pool_ok sepsb kidsb degb htb iparb ilob ilopb ihib ihopb iliveb keysb cntb lparb llob llopb lhib lhopb lliveb st
     ensures forall (z : k). Pia.Mem.Btree.has keysb cntb lliveb z = Pia.Mem.Btree.has keysa cnta llivea z
     ensures forall (i in 0 .. len valsa). valsb.[i] = valsa.[i]
+    ensures forall (n in 0 .. len llivea). lliveb.[n] = llivea.[n]
   (** An ordered map as a B+ tree over two pools of nodes, each array from its element type's allocator. C++: std::map. *)
-  let btree_map = let (k : type) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; valloc : va; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [v]; st : borrowed(r) mutable [usize]; len : usize }
+  let btree_map = let (k : type) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; valloc : va; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [v]; lstk : borrowed(r) mutable [u32]; lpos : borrowed(r) mutable [u32]; st : borrowed(r) mutable [usize]; len : usize }
   (** The map's invariant: both pools route and are in order, the free nodes are free, and the root is a live leaf with no internal node, or the tallest live internal node. Its range is open at both ends. *)
   let spec valid : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> bool
   (** The map's model: it has a key equivalent to x. *)
@@ -383,7 +391,7 @@ interface BtreeMaps = sig
                        && (forall (z : k). holds m z ==> holds (old m) z || Pia.Mem.Map.equiv x z)
              | Err _ -> forall (z : k). holds m z = holds (old m) z)
   (** An ordered set as a B+ tree: btree_map's pools, with one byte per slot in place of a value. C++: std::set. *)
-  let btree_set = let (k : type) (ka : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [bool]; st : borrowed(r) mutable [usize]; len : usize }
+  let btree_set = let (k : type) (ka : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [bool]; lstk : borrowed(r) mutable [u32]; lpos : borrowed(r) mutable [u32]; st : borrowed(r) mutable [usize]; len : usize }
   (** The set's invariant: both pools route and are in order, the free nodes are free, and the root is a live leaf with no internal node, or the tallest live internal node. Its range is open at both ends. *)
   let spec valid : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (ua : type) -> (za : type) -> (ba : type) -> (r : region) -> (m : btree_set k ka ua za ba r) -> bool
   (** The set's model: it has a key equivalent to x. *)
@@ -906,6 +914,7 @@ let copy_leaves (k : type where Pia.Core.Order.Ord k) (v : type) (keysa : [k]) (
   ensures len valsb = old (len valsb)
   ensures wl keysa cnta lpara lloa llopa lhia lhopa llivea keysb cntb lparb llob llopb lhib lhopb lliveb
   ensures forall (i in 0 .. len valsa). valsb.[i] = valsa.[i]
+  ensures forall (n in 0 .. len llivea). lliveb.[n] = llivea.[n]
 =
   for i in 0 .. len keysa
     invariant len keysb = old (len keysb) && len cntb = old (len cntb) && len lparb = old (len lparb) && len llob = old (len llob) && len llopb = old (len llopb) && len lhib = old (len lhib) && len lhopb = old (len lhopb) && len lliveb = old (len lliveb)
@@ -973,7 +982,7 @@ let copy_inner (k : type where Pia.Core.Order.Ord k) (sepsa : [k]) (kidsa : [u32
 
 (* What wl and wi say at the root and the free nodes, in pool_ok's terms. *)
 let lemma root_w (k : type where Pia.Core.Order.Ord k) (sepsa : [k]) (kidsa : [u32]) (dega : [usize]) (hta : [usize]) (ipara : [u32]) (iloa : [k]) (ilopa : [bool]) (ihia : [k]) (ihopa : [bool]) (ilivea : [bool]) (keysa : [k]) (cnta : [usize]) (lpara : [u32]) (lloa : [k]) (llopa : [bool]) (lhia : [k]) (lhopa : [bool]) (llivea : [bool]) (sepsb : [k]) (kidsb : [u32]) (degb : [usize]) (htb : [usize]) (iparb : [u32]) (ilob : [k]) (ilopb : [bool]) (ihib : [k]) (ihopb : [bool]) (iliveb : [bool]) (keysb : [k]) (cntb : [usize]) (lparb : [u32]) (llob : [k]) (llopb : [bool]) (lhib : [k]) (lhopb : [bool]) (lliveb : [bool]) (st : [usize]) : unit
-  requires len dega <= 4294967295 && len sepsa = 8 * len dega && len kidsa = 8 * len dega && len hta = len dega && len ipara = len dega && len iloa = len dega && len ilopa = len dega && len ihia = len dega && len ihopa = len dega && len ilivea = len dega && len cnta <= 4294967295 && len keysa = 8 * len cnta && len lpara = len cnta && len lloa = len cnta && len llopa = len cnta && len lhia = len cnta && len lhopa = len cnta && len llivea = len cnta && len degb <= 4294967295 && len sepsb = 8 * len degb && len kidsb = 8 * len degb && len htb = len degb && len iparb = len degb && len ilob = len degb && len ilopb = len degb && len ihib = len degb && len ihopb = len degb && len iliveb = len degb && len cntb <= 4294967295 && len keysb = 8 * len cntb && len lparb = len cntb && len llob = len cntb && len llopb = len cntb && len lhib = len cntb && len lhopb = len cntb && len lliveb = len cntb && len st = 4
+  requires len dega <= 4294967295 && len sepsa = 8 * len dega && len kidsa = 8 * len dega && len hta = len dega && len ipara = len dega && len iloa = len dega && len ilopa = len dega && len ihia = len dega && len ihopa = len dega && len ilivea = len dega && len cnta <= 4294967295 && len keysa = 8 * len cnta && len lpara = len cnta && len lloa = len cnta && len llopa = len cnta && len lhia = len cnta && len lhopa = len cnta && len llivea = len cnta && len degb <= 4294967295 && len sepsb = 8 * len degb && len kidsb = 8 * len degb && len htb = len degb && len iparb = len degb && len ilob = len degb && len ilopb = len degb && len ihib = len degb && len ihopb = len degb && len iliveb = len degb && len cntb <= 4294967295 && len keysb = 8 * len cntb && len lparb = len cntb && len llob = len cntb && len llopb = len cntb && len lhib = len cntb && len lhopb = len cntb && len lliveb = len cntb && len st = 5
   requires wi sepsa kidsa dega hta ipara iloa ilopa ihia ihopa ilivea sepsb kidsb degb htb iparb ilob ilopb ihib ihopb iliveb && wl keysa cnta lpara lloa llopa lhia lhopa llivea keysb cntb lparb llob llopb lhib lhopb lliveb
   requires st.[2] <= len dega && Pia.Mem.BtreeInsert.free ilivea st.[2] && st.[3] <= len cnta && Pia.Mem.BtreeInsert.free llivea st.[3] && st.[1] <= 1
   requires st.[1] = 1 ==> Pia.Mem.BtreeGrow.bare ilivea && st.[0] < len cnta && llivea.[st.[0]] && llopa.[st.[0]] && lhopa.[st.[0]]
@@ -988,6 +997,25 @@ let lemma root_w (k : type where Pia.Core.Order.Ord k) (sepsa : [k]) (kidsa : [u
   (if st.[1] = 1 then wl_at keysa cnta lpara lloa llopa lhia lhopa llivea keysb cntb lparb llob llopb lhib lhopb lliveb st.[0] else wi_at sepsa kidsa dega hta ipara iloa ilopa ihia ihopa ilivea sepsb kidsb degb htb iparb ilob ilopb ihib ihopb iliveb st.[0])
 
 
+(* Copies a leaf stack and its positions into longer buffers, zeros
+   after. *)
+let copy_stack (sa : [u32]) (pa : [u32]) (sb : borrowed inout mutable [u32]) (pb : borrowed inout mutable [u32]) : unit
+  requires len sa <= len sb && len pa <= len pb
+  ensures len sb = old (len sb) && len pb = old (len pb)
+  ensures forall (i in 0 .. len sa). sb.[i] = sa.[i]
+  ensures forall (n in 0 .. len pa). pb.[n] = pa.[n]
+=
+  for i in 0 .. len sb
+    invariant len sb = old (len sb) && (forall (e in 0 .. i). e >= len sa || sb.[e] = sa.[e])
+  do
+    sb.[i] <- (if i < len sa then sa.[i] else 0)
+  done;
+  for n in 0 .. len pb
+    invariant len pb = old (len pb) && (forall (e in 0 .. n). e >= len pa || pb.[e] = pa.[e])
+  do
+    pb.[n] <- (if n < len pa then pa.[n] else 0)
+  done
+
 (* Copy the tree st names into the longer pools b: the same tree, the same
    keys and values, with more room. *)
 let pool_widen (k : type where Pia.Core.Order.Ord k) (v : type) (sepsa : [k]) (kidsa : [u32]) (dega : [usize]) (hta : [usize]) (ipara : [u32]) (iloa : [k]) (ilopa : [bool]) (ihia : [k]) (ihopa : [bool]) (ilivea : [bool]) (keysa : [k]) (cnta : [usize]) (lpara : [u32]) (lloa : [k]) (llopa : [bool]) (lhia : [k]) (lhopa : [bool]) (llivea : [bool]) (valsa : [v]) (sepsb : borrowed inout mutable [k]) (kidsb : borrowed inout mutable [u32]) (degb : borrowed inout mutable [usize]) (htb : borrowed inout mutable [usize]) (iparb : borrowed inout mutable [u32]) (ilob : borrowed inout mutable [k]) (ilopb : borrowed inout mutable [bool]) (ihib : borrowed inout mutable [k]) (ihopb : borrowed inout mutable [bool]) (iliveb : borrowed inout mutable [bool]) (keysb : borrowed inout mutable [k]) (cntb : borrowed inout mutable [usize]) (lparb : borrowed inout mutable [u32]) (llob : borrowed inout mutable [k]) (llopb : borrowed inout mutable [bool]) (lhib : borrowed inout mutable [k]) (lhopb : borrowed inout mutable [bool]) (lliveb : borrowed inout mutable [bool]) (valsb : borrowed inout mutable [v]) (st : [usize]) : unit
@@ -999,6 +1027,7 @@ let pool_widen (k : type where Pia.Core.Order.Ord k) (v : type) (sepsa : [k]) (k
   ensures Pia.Mem.BtreeInsert.pool_ok sepsb kidsb degb htb iparb ilob ilopb ihib ihopb iliveb keysb cntb lparb llob llopb lhib lhopb lliveb st
   ensures forall (z : k). Pia.Mem.Btree.has keysb cntb lliveb z = Pia.Mem.Btree.has keysa cnta llivea z
   ensures forall (i in 0 .. len valsa). valsb.[i] = valsa.[i]
+  ensures forall (n in 0 .. len llivea). lliveb.[n] = llivea.[n]
 =
   Pia.Mem.BtreeInsert.pool_ok_at sepsa kidsa dega hta ipara iloa ilopa ihia ihopa ilivea keysa cnta lpara lloa llopa lhia lhopa llivea st;
   copy_leaves keysa cnta lpara lloa llopa lhia lhopa llivea valsa keysb cntb lparb llob llopb lhib lhopb lliveb valsb;
@@ -1014,14 +1043,14 @@ let pool_widen (k : type where Pia.Core.Order.Ord k) (v : type) (sepsa : [k]) (k
 
 (* An ordered map as a B+ tree over two pools of nodes, each array from
    its element type's allocator. C++: std::map. *)
-let btree_map = let (k : type) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; valloc : va; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [v]; st : borrowed(r) mutable [usize]; len : usize }
+let btree_map = let (k : type) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; valloc : va; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [v]; lstk : borrowed(r) mutable [u32]; lpos : borrowed(r) mutable [u32]; st : borrowed(r) mutable [usize]; len : usize }
 
 (* The map's invariant: both pools route and are in order, the free nodes
    are free, and the root is a live leaf with no internal node, or the
    tallest live internal node. Its range is open at both ends. *)
 let spec valid (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_map k v ka va ua za ba r) : bool =
-  if len m.deg <= 4294967295 && len m.cnt <= 4294967295 && len m.st = 4 then
-   (if len m.seps = 8 * len m.deg && len m.kids = 8 * len m.deg && len m.ht = len m.deg && len m.ipar = len m.deg && len m.ilo = len m.deg && len m.ilop = len m.deg && len m.ihi = len m.deg && len m.ihop = len m.deg && len m.ilive = len m.deg && len m.keys = 8 * len m.cnt && len m.vals = len m.keys && len m.lpar = len m.cnt && len m.llo = len m.cnt && len m.llop = len m.cnt && len m.lhi = len m.cnt && len m.lhop = len m.cnt && len m.llive = len m.cnt then Pia.Mem.BtreeInsert.pool_ok m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st else false)
+  if len m.deg <= 4294967295 && len m.cnt <= 4294967295 && len m.st = 5 then
+   (if len m.seps = 8 * len m.deg && len m.kids = 8 * len m.deg && len m.ht = len m.deg && len m.ipar = len m.deg && len m.ilo = len m.deg && len m.ilop = len m.deg && len m.ihi = len m.deg && len m.ihop = len m.deg && len m.ilive = len m.deg && len m.keys = 8 * len m.cnt && len m.vals = len m.keys && len m.lpar = len m.cnt && len m.llo = len m.cnt && len m.llop = len m.cnt && len m.lhi = len m.cnt && len m.lhop = len m.cnt && len m.llive = len m.cnt then Pia.Mem.BtreeInsert.pool_ok m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st && Pia.Mem.BtreeInsert.stack_ok m.llive m.lstk m.lpos m.st.[4] m.st.[3] else false)
   else false
 
 (* The map's model: it has a key equivalent to x. *)
@@ -1057,6 +1086,8 @@ let with_capacity (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) 
   let kids = alloc u (8 * ni)? in
   let ipar = alloc u ni? in
   let lpar = alloc u nl? in
+  let lstk = alloc u nl? in
+  let lpos = alloc u nl? in
   let deg = alloc z ni? in
   let ht = alloc z ni? in
   let cnt = alloc z nl? in
@@ -1066,14 +1097,22 @@ let with_capacity (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) 
   let llop = alloc c nl? in
   let lhop = alloc c nl? in
   let llive = alloc c nl? in
-  let st = alloc z 4? in
+  let st = alloc z 5? in
   Pia.Mem.BtreeInsert.pool_init seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive;
   st.[0] <- 0;
   st.[1] <- 1;
   st.[2] <- 0;
   st.[3] <- 1;
+  st.[4] <- 0;
   Pia.Mem.BtreeInsert.pool_ok_by seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st;
-  Ok { kalloc = a; valloc = b; ualloc = u; zalloc = z; balloc = c; seps = seps; kids = kids; deg = deg; ht = ht; ipar = ipar; ilo = ilo; ilop = ilop; ihi = ihi; ihop = ihop; ilive = ilive; keys = keys; cnt = cnt; lpar = lpar; llo = llo; llop = llop; lhi = lhi; lhop = lhop; llive = llive; vals = vals; st = st; len = 0 })
+  for i in 0 .. nl
+    invariant len lstk = nl && len lpos = nl
+  do
+    lstk.[i] <- 0;
+    lpos.[i] <- 0
+  done;
+  Pia.Mem.BtreeInsert.stack_empty llive lstk lpos 1;
+  Ok { kalloc = a; valloc = b; ualloc = u; zalloc = z; balloc = c; seps = seps; kids = kids; deg = deg; ht = ht; ipar = ipar; ilo = ilo; ilop = ilop; ihi = ihi; ihop = ihop; ilive = ilive; keys = keys; cnt = cnt; lpar = lpar; llo = llo; llop = llop; lhi = lhi; lhop = lhop; llive = llive; vals = vals; lstk = lstk; lpos = lpos; st = st; len = 0 })
 
 (* How many entries the map holds. *)
 let size (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_map k v ka va ua za ba r) : usize
@@ -1234,6 +1273,8 @@ let widen (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
   let kids = alloc u (8 * ni)? in
   let ipar = alloc u ni? in
   let lpar = alloc u nl? in
+  let lstk = alloc u nl? in
+  let lpos = alloc u nl? in
   let deg = alloc z ni? in
   let ht = alloc z ni? in
   let cnt = alloc z nl? in
@@ -1244,6 +1285,10 @@ let widen (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
   let lhop = alloc c nl? in
   let llive = alloc c nl? in
   pool_widen m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals m.st;
+  Pia.Mem.BtreeInsert.stack_lens m.llive m.lstk m.lpos m.st.[4] m.st.[3];
+  assert (len m.lstk = len m.llive && len m.lpos = len m.llive && len m.llive <= len llive && len lstk = len llive && len lpos = len llive);
+  copy_stack m.lstk m.lpos lstk lpos;
+  Pia.Mem.BtreeInsert.stack_grow m.llive llive m.lstk lstk m.lpos lpos m.st.[4] m.st.[3];
   m.kalloc <- a;
   m.valloc <- b;
   m.ualloc <- u;
@@ -1262,6 +1307,8 @@ let widen (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
   m.keys <- keys;
   m.cnt <- cnt;
   m.lpar <- lpar;
+  m.lstk <- lstk;
+  m.lpos <- lpos;
   m.llo <- llo;
   m.llop <- llop;
   m.lhi <- lhi;
@@ -1282,7 +1329,7 @@ let place (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
                      && ((b || over) ==> holds_value m x y)
            | Err _ -> forall (z : k). holds m z = holds (old m) z)
 =
-  let w : result bool Pia.Mem.Alloc.oom = if Pia.Mem.BtreeInsert.has_room m.deg m.ht m.cnt m.st.[0] (m.st.[1] = 1) m.st.[2] m.st.[3] then Ok false else widen m in
+  let w : result bool Pia.Mem.Alloc.oom = if Pia.Mem.BtreeInsert.has_room m.deg m.ht m.cnt m.st.[0] (m.st.[1] = 1) m.st.[2] (Pia.Mem.BtreeInsert.pick m.lstk m.st.[4] m.st.[3]) then Ok false else widen m in
   let grew = w? in
   let seps = m.seps in
   let kids = m.kids in
@@ -1304,9 +1351,15 @@ let place (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
   let llive = m.llive in
   let vals = m.vals in
   let st = m.st in
+  let lstk = m.lstk in
+  let lpos = m.lpos in
   Pia.Mem.BtreeInsert.pool_ok_at seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st;
-  if Pia.Mem.BtreeInsert.has_room deg ht cnt st.[0] (st.[1] = 1) st.[2] st.[3] then (
-    let a = Pia.Mem.BtreeInsert.pool_put seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st x y over in
+  if Pia.Mem.BtreeInsert.has_room deg ht cnt st.[0] (st.[1] = 1) st.[2] (Pia.Mem.BtreeInsert.pick lstk st.[4] st.[3]) then (
+    assert (len st = 5 && len vals = len keys);
+    assert (Pia.Mem.BtreeInsert.stack_ok llive lstk lpos st.[4] st.[3]);
+    assert (Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st);
+    assert (Pia.Mem.BtreeInsert.room deg ht cnt st.[0] (st.[1] = 1) st.[2] (Pia.Mem.BtreeInsert.picks lstk st.[4] st.[3]));
+    let a = Pia.Mem.BtreeInsert.pool_put seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st lstk lpos x y over in
     (if a && m.len < 18446744073709551615 then m.len <- m.len + 1 else ());
     Ok a)
   else Err Pia.Mem.Alloc.OutOfMemory
@@ -1341,14 +1394,14 @@ let assign (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : t
 
 (* An ordered set as a B+ tree: btree_map's pools, with one byte per slot
    in place of a value. C++: std::set. *)
-let btree_set = let (k : type) (ka : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [bool]; st : borrowed(r) mutable [usize]; len : usize }
+let btree_set = let (k : type) (ka : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; ualloc : ua; zalloc : za; balloc : ba; seps : borrowed(r) mutable [k]; kids : borrowed(r) mutable [u32]; deg : borrowed(r) mutable [usize]; ht : borrowed(r) mutable [usize]; ipar : borrowed(r) mutable [u32]; ilo : borrowed(r) mutable [k]; ilop : borrowed(r) mutable [bool]; ihi : borrowed(r) mutable [k]; ihop : borrowed(r) mutable [bool]; ilive : borrowed(r) mutable [bool]; keys : borrowed(r) mutable [k]; cnt : borrowed(r) mutable [usize]; lpar : borrowed(r) mutable [u32]; llo : borrowed(r) mutable [k]; llop : borrowed(r) mutable [bool]; lhi : borrowed(r) mutable [k]; lhop : borrowed(r) mutable [bool]; llive : borrowed(r) mutable [bool]; vals : borrowed(r) mutable [bool]; lstk : borrowed(r) mutable [u32]; lpos : borrowed(r) mutable [u32]; st : borrowed(r) mutable [usize]; len : usize }
 
 (* The set's invariant: both pools route and are in order, the free nodes
    are free, and the root is a live leaf with no internal node, or the
    tallest live internal node. Its range is open at both ends. *)
 let spec valid (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : btree_set k ka ua za ba r) : bool =
-  if len m.deg <= 4294967295 && len m.cnt <= 4294967295 && len m.st = 4 then
-   (if len m.seps = 8 * len m.deg && len m.kids = 8 * len m.deg && len m.ht = len m.deg && len m.ipar = len m.deg && len m.ilo = len m.deg && len m.ilop = len m.deg && len m.ihi = len m.deg && len m.ihop = len m.deg && len m.ilive = len m.deg && len m.keys = 8 * len m.cnt && len m.vals = len m.keys && len m.lpar = len m.cnt && len m.llo = len m.cnt && len m.llop = len m.cnt && len m.lhi = len m.cnt && len m.lhop = len m.cnt && len m.llive = len m.cnt then Pia.Mem.BtreeInsert.pool_ok m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st else false)
+  if len m.deg <= 4294967295 && len m.cnt <= 4294967295 && len m.st = 5 then
+   (if len m.seps = 8 * len m.deg && len m.kids = 8 * len m.deg && len m.ht = len m.deg && len m.ipar = len m.deg && len m.ilo = len m.deg && len m.ilop = len m.deg && len m.ihi = len m.deg && len m.ihop = len m.deg && len m.ilive = len m.deg && len m.keys = 8 * len m.cnt && len m.vals = len m.keys && len m.lpar = len m.cnt && len m.llo = len m.cnt && len m.llop = len m.cnt && len m.lhi = len m.cnt && len m.lhop = len m.cnt && len m.llive = len m.cnt then Pia.Mem.BtreeInsert.pool_ok m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.st && Pia.Mem.BtreeInsert.stack_ok m.llive m.lstk m.lpos m.st.[4] m.st.[3] else false)
   else false
 
 (* The set's model: it has a key equivalent to x. *)
@@ -1383,6 +1436,8 @@ let with_capacity (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type 
   let kids = alloc u (8 * ni)? in
   let ipar = alloc u ni? in
   let lpar = alloc u nl? in
+  let lstk = alloc u nl? in
+  let lpos = alloc u nl? in
   let deg = alloc z ni? in
   let ht = alloc z ni? in
   let cnt = alloc z nl? in
@@ -1392,14 +1447,22 @@ let with_capacity (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type 
   let llop = alloc c nl? in
   let lhop = alloc c nl? in
   let llive = alloc c nl? in
-  let st = alloc z 4? in
+  let st = alloc z 5? in
   Pia.Mem.BtreeInsert.pool_init seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive;
   st.[0] <- 0;
   st.[1] <- 1;
   st.[2] <- 0;
   st.[3] <- 1;
+  st.[4] <- 0;
   Pia.Mem.BtreeInsert.pool_ok_by seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st;
-  Ok { kalloc = a; ualloc = u; zalloc = z; balloc = c; seps = seps; kids = kids; deg = deg; ht = ht; ipar = ipar; ilo = ilo; ilop = ilop; ihi = ihi; ihop = ihop; ilive = ilive; keys = keys; cnt = cnt; lpar = lpar; llo = llo; llop = llop; lhi = lhi; lhop = lhop; llive = llive; vals = vals; st = st; len = 0 })
+  for i in 0 .. nl
+    invariant len lstk = nl && len lpos = nl
+  do
+    lstk.[i] <- 0;
+    lpos.[i] <- 0
+  done;
+  Pia.Mem.BtreeInsert.stack_empty llive lstk lpos 1;
+  Ok { kalloc = a; ualloc = u; zalloc = z; balloc = c; seps = seps; kids = kids; deg = deg; ht = ht; ipar = ipar; ilo = ilo; ilop = ilop; ihi = ihi; ihop = ihop; ilive = ilive; keys = keys; cnt = cnt; lpar = lpar; llo = llo; llop = llop; lhi = lhi; lhop = lhop; llive = llive; vals = vals; lstk = lstk; lpos = lpos; st = st; len = 0 })
 
 (* How many keys the set holds. *)
 let size (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : type) (ba : type) (r : region) (m : borrowed btree_set k ka ua za ba r) : usize
@@ -1545,6 +1608,8 @@ let widen (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pi
   let kids = alloc u (8 * ni)? in
   let ipar = alloc u ni? in
   let lpar = alloc u nl? in
+  let lstk = alloc u nl? in
+  let lpos = alloc u nl? in
   let deg = alloc z ni? in
   let ht = alloc z ni? in
   let cnt = alloc z nl? in
@@ -1555,6 +1620,10 @@ let widen (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pi
   let lhop = alloc c nl? in
   let llive = alloc c nl? in
   pool_widen m.seps m.kids m.deg m.ht m.ipar m.ilo m.ilop m.ihi m.ihop m.ilive m.keys m.cnt m.lpar m.llo m.llop m.lhi m.lhop m.llive m.vals seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals m.st;
+  Pia.Mem.BtreeInsert.stack_lens m.llive m.lstk m.lpos m.st.[4] m.st.[3];
+  assert (len m.lstk = len m.llive && len m.lpos = len m.llive && len m.llive <= len llive && len lstk = len llive && len lpos = len llive);
+  copy_stack m.lstk m.lpos lstk lpos;
+  Pia.Mem.BtreeInsert.stack_grow m.llive llive m.lstk lstk m.lpos lpos m.st.[4] m.st.[3];
   m.kalloc <- a;
   m.ualloc <- u;
   m.zalloc <- z;
@@ -1572,6 +1641,8 @@ let widen (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pi
   m.keys <- keys;
   m.cnt <- cnt;
   m.lpar <- lpar;
+  m.lstk <- lstk;
+  m.lpos <- lpos;
   m.llo <- llo;
   m.llop <- llop;
   m.lhi <- lhi;
@@ -1592,7 +1663,7 @@ let place (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pi
                      && ((b || over) ==> holds_value m x y)
            | Err _ -> forall (z : k). holds m z = holds (old m) z)
 =
-  let w : result bool Pia.Mem.Alloc.oom = if Pia.Mem.BtreeInsert.has_room m.deg m.ht m.cnt m.st.[0] (m.st.[1] = 1) m.st.[2] m.st.[3] then Ok false else widen m in
+  let w : result bool Pia.Mem.Alloc.oom = if Pia.Mem.BtreeInsert.has_room m.deg m.ht m.cnt m.st.[0] (m.st.[1] = 1) m.st.[2] (Pia.Mem.BtreeInsert.pick m.lstk m.st.[4] m.st.[3]) then Ok false else widen m in
   let grew = w? in
   let seps = m.seps in
   let kids = m.kids in
@@ -1614,9 +1685,15 @@ let place (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pi
   let llive = m.llive in
   let vals = m.vals in
   let st = m.st in
+  let lstk = m.lstk in
+  let lpos = m.lpos in
   Pia.Mem.BtreeInsert.pool_ok_at seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st;
-  if Pia.Mem.BtreeInsert.has_room deg ht cnt st.[0] (st.[1] = 1) st.[2] st.[3] then (
-    let a = Pia.Mem.BtreeInsert.pool_put seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st x y over in
+  if Pia.Mem.BtreeInsert.has_room deg ht cnt st.[0] (st.[1] = 1) st.[2] (Pia.Mem.BtreeInsert.pick lstk st.[4] st.[3]) then (
+    assert (len st = 5 && len vals = len keys);
+    assert (Pia.Mem.BtreeInsert.stack_ok llive lstk lpos st.[4] st.[3]);
+    assert (Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st);
+    assert (Pia.Mem.BtreeInsert.room deg ht cnt st.[0] (st.[1] = 1) st.[2] (Pia.Mem.BtreeInsert.picks lstk st.[4] st.[3]));
+    let a = Pia.Mem.BtreeInsert.pool_put seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive vals st lstk lpos x y over in
     (if a && m.len < 18446744073709551615 then m.len <- m.len + 1 else ());
     Ok a)
   else Err Pia.Mem.Alloc.OutOfMemory
@@ -1780,7 +1857,7 @@ let erase (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : typ
   let lhop = m.lhop in
   let llive = m.llive in
   let vals = m.vals in
-  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht ipar ilo m.ilop ihi ihop ilive keys cnt lpar llo m.llop lhi lhop llive vals m.st x in
+  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht ipar ilo m.ilop ihi ihop ilive keys cnt lpar llo m.llop lhi lhop llive vals m.st m.lstk m.lpos x in
   (if gone && m.len > 0 then m.len <- m.len - 1 else ());
   gone
 
@@ -1807,6 +1884,6 @@ let erase (k : type where Pia.Core.Order.Ord k) (ka : type) (ua : type) (za : ty
   let lhop = m.lhop in
   let llive = m.llive in
   let vals = m.vals in
-  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht ipar ilo m.ilop ihi ihop ilive keys cnt lpar llo m.llop lhi lhop llive vals m.st x in
+  let gone = Pia.Mem.BtreeErase.pool_erase seps kids deg m.ht ipar ilo m.ilop ihi ihop ilive keys cnt lpar llo m.llop lhi lhop llive vals m.st m.lstk m.lpos x in
   (if gone && m.len > 0 then m.len <- m.len - 1 else ());
   gone
