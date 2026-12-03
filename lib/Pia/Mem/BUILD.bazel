@@ -20,6 +20,7 @@ exports_files([
     "BtreeInsert.pia",
     "BtreeInner.pia",
     "BtreeMap.pia",
+    "BtreeRange.pia",
     "BtreeRebalance.pia",
     "BtreeSplit.pia",
     "BtreeWalk.pia",
@@ -27,6 +28,7 @@ exports_files([
     "Map.pia",
     "Pool.pia",
     "Slab.pia",
+    "SparseHash.pia",
     "Vec.pia",
 ])
 
@@ -128,14 +130,35 @@ pia_library(
     ],
 )
 
-# The ordered map and set as a B+ tree (ADR 0092, step 2), in nine
+# The sparse unordered map and set, flat_sparse_hash_map and
+# flat_sparse_hash_set, groups of 64 slots whose blocks a Slab lends:
+# tests/std/sparse_hash.pia checks its goals;
+# tests/std/sparse_hash_edges.pia and :sparse_hash_run test it through its
+# interface.
+pia_library(
+    name = "sparse_hash",
+    src = "SparseHash.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":blocks",
+        ":map",
+        ":pool",
+        ":slab",
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
+)
+
+# The ordered map and set as a B+ tree (ADR 0092, step 2), in ten
 # modules so each proves on its own: the pools, invariant and model
 # (btree), a leaf split's facts (btree_split), an internal split and a new
 # root (btree_grow), the top-down insert (btree_insert), taking a key out
 # (btree_erase), leaf borrow and merge with the parent's separators
 # (btree_rebalance), the same for internal nodes (btree_inner), the
-# ordered walks next, prev, first and last (btree_walk), and btree_map and
-# btree_set (btree_map). tests/std/btree*.pia check their goals;
+# ordered walks next, prev, first and last (btree_walk), the walk over a
+# key range (btree_range), and btree_map and btree_set (btree_map). tests/std/btree*.pia check their goals;
 # tests/std/btree_map_edges.pia and :btree_map_run test them through their
 # interfaces.
 pia_library(
@@ -258,6 +281,23 @@ pia_library(
 )
 
 pia_library(
+    name = "btree_range",
+    src = "BtreeRange.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":btree",
+        ":btree_grow",
+        ":btree_insert",
+        ":btree_split",
+        ":btree_walk",
+        ":map",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+    ],
+)
+
+pia_library(
     name = "btree_map",
     src = "BtreeMap.pia",
     target_compatible_with = PIA_TARGETS,
@@ -268,6 +308,7 @@ pia_library(
         ":btree_grow",
         ":btree_inner",
         ":btree_insert",
+        ":btree_range",
         ":btree_rebalance",
         ":btree_split",
         ":btree_walk",

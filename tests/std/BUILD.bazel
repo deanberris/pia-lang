@@ -73,10 +73,12 @@ filegroup(
         "//lib/Pia/Mem:btree_rebalance",
         "//lib/Pia/Mem:btree_split",
         "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:hash_map",
         "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:pool",
         "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
         "//lib/Pia/Mem:vec",
         "//lib/Pia/Sys:fs",
         "//lib/Pia/Text/Json:dom",
@@ -189,10 +191,12 @@ lit_tests(
         "//lib/Pia/Mem:BtreeRebalance.pia",
         "//lib/Pia/Mem:BtreeSplit.pia",
         "//lib/Pia/Mem:BtreeWalk.pia",
+        "//lib/Pia/Mem:BtreeRange.pia",
         "//lib/Pia/Mem:HashMap.pia",
         "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Pool.pia",
         "//lib/Pia/Mem:Slab.pia",
+        "//lib/Pia/Mem:SparseHash.pia",
         "//lib/Pia/Mem:Vec.pia",
         "//lib/Pia/Sys:Fs.pia",
         "//lib/Pia/Sys/Gen:arm64_macos.pia",
@@ -218,6 +222,9 @@ lit_tests(
         "json_shape_records.pia": "large",
         "json_shape_tagged.pia": "large",
         "json_shape_variants.pia": "large",
+        # It proves Pia.Mem.SparseHash's records again at its own
+        # instance (ADR 0043): 663 goals, 263 s on the Linux CI runner.
+        "sparse_hash_edges.pia": "large",
         "time_civil.pia": "large",
     },
     tools = ["//tools/piac"],
@@ -971,6 +978,31 @@ sh_test(
 )
 
 pia_binary(
+    name = "sparse_hash_run",
+    src = "Inputs/sparse_hash_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:map",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
+    ],
+)
+
+sh_test(
+    name = "sparse_hash_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :sparse_hash_run)"],
+    data = [":sparse_hash_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
     name = "btree_map_run",
     src = "Inputs/btree_map_run.pia",
     target_compatible_with = PIA_TARGETS,
@@ -987,6 +1019,7 @@ pia_binary(
         "//lib/Pia/Mem:btree_rebalance",
         "//lib/Pia/Mem:btree_split",
         "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:map",
     ],
 )
