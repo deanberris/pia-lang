@@ -1,6 +1,7 @@
 (* What a walk refuses (ADR 0105, section 2): a value that is not a
    container, a container whose module defines no cursor, and a
-   container that is not named.
+   container that is not named, and a set operation of two that are not
+   both named containers of one type.
 // RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
 *)
 let pair = type { a : u8; b : u8 }
@@ -21,3 +22,15 @@ let plain (p : pair) : unit
 *)
 let unnamed (x : u8) : unit
 = for e in mk x do () done
+
+(* A set operation walks two containers of one type, each by name
+   (ADR 0105, section 4).
+   CHECK: walk_errors.pia:[[@LINE+3]]:16: error: a set operation walks two containers of one type, and 'x' is u8, not pair
+*)
+let mixed (p : pair) (x : u8) : unit
+= for e in p & x do () done
+
+(* CHECK: walk_errors.pia:[[@LINE+3]]:16: error: a walk of a set operation takes two containers by name, as in 'for x in a & b'
+*)
+let computed (p : pair) (x : u8) : unit
+= for e in p | mk x do () done

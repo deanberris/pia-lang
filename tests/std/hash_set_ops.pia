@@ -1,0 +1,69 @@
+(* The set operators as walks (ADR 0105, section 4): `for x in a & b`
+   visits the elements both sets have, `a - b` those of a that b lacks,
+   `a | b` every element of either once, and `a ^ b` those of exactly
+   one. Each element is proved to be one of the operation's, and nothing
+   is allocated; `extend s (a | b) ?` builds one into a set.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/HashMap.pia
+// RUN: piac --verify --no-lint --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+(* How many elements both have: each is in a and in b. *)
+let common (a : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) (b : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : usize
+  requires Pia.Mem.HashMap.valid a && Pia.Mem.HashMap.valid b
+= let n : mutable usize = 0 in
+  for x in a & b invariant n <= 65535 do
+    assert Pia.Mem.HashMap.stored a.keys a.tags x && Pia.Mem.HashMap.stored b.keys b.tags x;
+    n <- (if n < 65535 then n + 1 else n)
+  done;
+  n
+
+(* Whether some element of a is missing from b. *)
+let lacks (a : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) (b : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : bool
+  requires Pia.Mem.HashMap.valid a && Pia.Mem.HashMap.valid b
+= let found : mutable bool = false in
+  for x in a - b do
+    assert Pia.Mem.HashMap.stored b.keys b.tags x = false;
+    found <- true
+  done;
+  found
+
+(* The largest element of either. *)
+let top (a : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) (b : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : u16
+  requires Pia.Mem.HashMap.valid a && Pia.Mem.HashMap.valid b
+= let t : mutable u16 = 0 in
+  for x in a | b do
+    assert Pia.Mem.HashMap.stored a.keys a.tags x || Pia.Mem.HashMap.stored b.keys b.tags x;
+    t <- (if x > t then x else t)
+  done;
+  t
+
+(* Elements of exactly one: never one of both. *)
+let odd (a : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) (b : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : unit
+  requires Pia.Mem.HashMap.valid a && Pia.Mem.HashMap.valid b
+= for x in a ^ b do
+    assert (Pia.Mem.HashMap.stored a.keys a.tags x && Pia.Mem.HashMap.stored b.keys b.tags x) = false
+  done
+
+(* Builds a set operation into a set with one fallible call:
+   `extend s (a | b) ?` inserts every element of either. *)
+let union (r : region) (s : inout mutable Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u8 r) r) (a : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u8 r) r) (b : borrowed Pia.Mem.HashMap.flat_hash_set u16 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u8 r) r) : result unit Pia.Mem.Alloc.oom
+  requires Pia.Mem.HashMap.valid s && Pia.Mem.HashMap.valid a && Pia.Mem.HashMap.valid b
+  requires Pia.Mem.HashMap.stored a.keys a.tags 1 && Pia.Mem.HashMap.stored b.keys b.tags 2
+= Pia.Mem.HashMap.extend s (a | b)?;
+  assert Pia.Mem.HashMap.stored s.keys s.tags 1 && Pia.Mem.HashMap.stored s.keys s.tags 2;
+  Ok ()
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)
