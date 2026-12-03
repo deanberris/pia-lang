@@ -1,0 +1,108 @@
+# 108. Relaxation hints come from a separate tool written in Pia; piac only checks them
+
+Date: 2026-12-03
+
+Status: Proposed
+
+Builds on [ADR 0107](0107-relaxing-a-callee-to-its-callers-contract.md) (relaxing a callee at one caller through a proved clone), [ADR 0032](0032-parallel-sliced-cached-proving.md) (the proof cache), [ADR 0045](0045-json-derived-codecs-and-conforming-dom.md) (JSON), [ADR 0057](0057-posix-module-per-target-behind-one-interface.md) (`Pia.Sys.Posix`), [ADR 0061](0061-lean-proved-facts.md) (proofs checked outside the edit loop) and [ADR 0099](0099-continuous-performance-and-quality-gates.md) (counters gate, clocks trend). The design page is [Relaxing a callee to what its caller needs](../relaxation.md).
+
+## Context
+
+ADR 0107 proves that it does not matter who proposes a relaxation: a pipeline that keeps only what a sound oracle accepts keeps every contract, whatever was suggested (`oracle_sound` in `tests/lean/Relax.lean`). The compiler's own candidates (a licensed clone, a context clone) are cheap and few. The interesting ones, such as a cheaper algorithm for a weaker contract, a different loop structure, or code a person would write once they knew what the caller needed, come from search, and the best searcher available today is a language model.
+
+Dean asked (2026-12-03) how costly it would be to put that in compilation. The two halves of the oracle cost very different amounts:
+
+- **Checking a candidate** is proving: the goals after the relaxed call in the caller, and the clone's own goals, under a budget like #685's probes (rlimit 20,000 a query cost about 3.7% of the goals' own solver time on the sample corpus). The proof cache keeps the result, so only the first build and a change to either function pay.
+- **Suggesting a candidate** with a model takes seconds per call site, more than the proof by orders of magnitude, and is not deterministic.
+
+Dean decided (2026-12-03): the cost model and the suggester get their own ADR, and the tool that generates hints is separate from the compiler, written in Pia.
+
+## Decision
+
+### 1. Two programs, two roles
+
+- **`pia-relax`** is the suggester. It is a program written in Pia, in `tools/pia-relax`, built with `pia_binary` like any Pia program. It reads what piac says about each call site, asks a backend for candidates, has piac check each one, and writes the accepted ones as hints. It runs outside the edit loop: on demand, nightly, or before a release.
+- **piac** is the oracle. It never runs a model and never runs `pia-relax`. It reads hints, proves each one as an ADR 0107 candidate, and uses it only if its goals prove. A hint that no longer proves is dropped with a warning, and the call goes back to the compiler's own candidates and finally to the callee itself.
+
+Because soundness never rests on the suggester, `pia-relax` is the safest place in the toolchain for Pia to host itself: a bug in it can cost an optimisation, never a proof. It can use unproved goals, externs and model output freely.
+
+### 2. What piac gives the tool: relaxation sites
+
+`piac --emit=relax-sites` writes one record per call that ADR 0107 could relax (pure callee, outside a recursive group, proved premises only), as JSON lines:
+
+- the caller and callee, with source locations and their contracts as Pia text;
+- the caller's context at the call (its proved facts there, as Pia text, where the verifier has them);
+- the demand, as Pia text where it can be written as a contract, and otherwise the goals after the call that depend on the result;
+- the candidates piac tried, and for each one whether it proved, and if not, the failed goal;
+- the callee's body as Pia text, and the cost of its goals and of the caller's goals after the call.
+
+Calls ADR 0107 rules out (I/O, externs, atomics, module state, unproved premises) are never listed, so a suggester is never asked to relax them.
+
+### 3. What the tool gives piac: hints are Pia source
+
+A hint is a Pia function in a hint file next to the module: the clone, with its contract `D` and its body, marked with the call it relaxes:
+
+```text
+\ score.relax.pia, written by pia-relax, checked by piac
+@relaxes(score, dot)
+let dot'score (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
+  requires len xs = len ys && len xs <= 4096 && ...
+  ensures abs (to_real result - dot_r xs ys (len xs)) <= 0.0005
+= ...
+```
+
+Hints are Pia source, not a new format, so they are read, reviewed and diffed like code, and a person can write one by hand. piac reads them with `--relax-hints=<dir>` (and `pia_library(relax_hints = ...)` in Bazel), and tries them before its own candidates, under the same budget and the same cache. Each hint is an ordinary clone in ADR 0107's sense: the caller must prove with `D` at that call (the subsumption goal), and the clone must prove `D` with the callee's rank and measure.
+
+A hint may call only functions whose contracts are proved: no `extern`, no `assume`, no `@trusted` code, and no `trusting` import, whatever the build's `--optimise-from` says. Otherwise a model could bring in an `extern` with a convenient contract, and the oracle would check the hint against a premise nobody proved. A hint that breaks this rule is an error, not a dropped hint, because it can only come from a suggester that is wrong about the rules.
+
+### 4. Inside the tool
+
+`pia-relax` is a loop over sites, written in Pia:
+
+1. Read the sites file (`Pia.Text.Json`).
+2. For each site, write a request for the backend: the site, the rules of section 3, and the failed goals of earlier attempts.
+3. Run the backend: an external command that reads the request on its standard input and writes candidate Pia functions on its standard output. The backend is a short adapter script per model or service, kept in `tools/pia-relax/backends/`, so `pia-relax` itself needs no HTTP, TLS or vendor API. A backend that is a search, not a model, fits the same protocol.
+4. Write each candidate to a scratch hint file and run piac on it, `--verify-only` the caller and the clone, with the proof cache.
+5. Keep a candidate that proves, then measure it: build with and without it and compare ADR 0099's counters for the caller (instructions retired on its benchmark, or the codegen bench's counters where it has one). Keep it only if a counter improves. A hint that proves but does not help is dropped.
+6. Feed failed goals and counters back to the backend for the next round, up to a round limit per site.
+
+Running a command and talking to it through pipes needs `posix_spawn`, `pipe`, `waitpid` and `close` in `Pia.Sys.Posix`, with contracts (ADR 0057's overlay). They are the first step, and are useful beyond this tool.
+
+### 5. Where hints live and when they run
+
+- Hints are checked in next to their module, as `<module>.relax.pia`, so a build is deterministic and a release is reproducible from the repository alone. The model's nondeterminism ends at the hint file.
+- `pia-relax` runs in a nightly job that opens a PR with new and dropped hints, each with its counter change, like the ratchet PR (ADR 0099). A person reviews and merges it. It can also be run by hand on one module.
+- An ordinary build never pays for suggestion. It pays for checking each hint once, and nothing after that while the caller, the callee and the hint are unchanged.
+
+### 6. Cost
+
+| Part | When | Cost |
+| --- | --- | --- |
+| Suggestion | `pia-relax`, nightly or by hand | Seconds per call site per round for a model; bounded by a round limit and a site limit per run |
+| Checking a hint | piac, first build after a change | The caller's goals after the call plus the clone's goals, under the probe budget; at worst about one more proof of the caller and one of the callee per hint |
+| Checking a cached hint | piac, every other build | A cache lookup per goal |
+| Measuring a hint | `pia-relax` only | One build and benchmark run with and one without |
+
+`--verify-stats` reports hints tried, kept and dropped, and their solver cost, beside the probes. The proof benchmark counts them, so a hint that makes proving slower is visible in the gate like any other change.
+
+## Consequences
+
+- Model-written optimisations reach Pia programs with no effect on what is proved, and every one of them is a reviewed, checked-in Pia function.
+- The compiler stays free of network access, model APIs and nondeterminism. A build with hints is as reproducible as one without.
+- `pia-relax` is a real Pia program that does I/O, JSON, processes and orchestration, which the language has not had yet, and its bugs cannot cost soundness.
+- Hints can go stale. A change to the caller, the callee or a contract can make a hint fail, which only costs its speed-up, and the nightly job proposes a new one.
+- `Pia.Sys.Posix` grows process control, with contracts, which other tools will use.
+
+## Steps
+
+1. **Process control in `Pia.Sys.Posix`**: `posix_spawn`, `pipe`, `waitpid`, `close`, with contracts and tests on both targets.
+2. **`piac --emit=relax-sites`** and **`--relax-hints`**, with `@relaxes` and the hint rules of section 3. Needs ADR 0107 steps 1 and 2. Tests: a hand-written hint is used; a stale hint is dropped with a warning; a hint calling an `extern` is an error.
+3. **`pia-relax`** in Pia, with one backend adapter and a search backend for tests that needs no model.
+4. **The nightly job** that runs it and opens a PR with the hints and their counter changes.
+
+Each step updates `docs/relaxation.md`, the `piac-build` skill (the flags), and, for step 3, `docs/library.md` if it adds library modules.
+
+## Open questions
+
+1. **The marker's spelling**: `@relaxes(caller, callee)` on the clone, as proposed, or a hint file whose name and layout say which call each function relaxes.
+2. **Measuring**: whether a hint must improve a counter to be kept (proposed), or whether proving is enough and measurement only orders hints.
