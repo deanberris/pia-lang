@@ -25,6 +25,7 @@ exports_files([
     "BtreeSplit.pia",
     "BtreeWalk.pia",
     "HashMap.pia",
+    "Heap.pia",
     "Map.pia",
     "Pool.pia",
     "Slab.pia",
@@ -94,6 +95,22 @@ pia_library(
         ":alloc",
         ":blocks",
         ":pool",
+    ],
+)
+
+# The heap over mapped pages (ADR 0100, amended): four tiers of slabs by
+# size class, 8 B to 128 MiB. tests/std/heap_alloc.pia checks its goals and
+# tests/std:mem_heap_run_test takes and gives blocks of each tier.
+pia_library(
+    name = "heap",
+    src = "Heap.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":alloc",
+        ":blocks",
+        ":pool",
+        ":slab",
+        "//lib/Pia/Sys:pages",
     ],
 )
 

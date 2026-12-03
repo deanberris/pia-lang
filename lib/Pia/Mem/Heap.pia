@@ -1,0 +1,273 @@
+(* Pia.Mem.Heap: the process heap over mapped pages (ADR 0100, amended,
+   section 8a): blocks of any size up to 128 MiB, by size class, freed one
+   by one, with the memory of large freed blocks given back to the system.
+
+   - Four tiers, each a slab (Pia.Mem.Slab) of spans of 64 units over its
+     own mapped bytes: units of 8 bytes (blocks of 8 B to 512 B), 512 B
+     (to 32 KiB), 32 KiB (to 2 MiB) and 2 MiB (to 128 MiB). A slab's
+     classes are powers of two of units, so a block is at most twice what
+     was asked for, and its free masks are TCMalloc's free lists.
+   - The slabs keep their block numbers; the heap's number for a block
+     puts the tier in the top two bits, `(t << 30) | j`, so one
+     `Pia.Mem.Blocks` heap says which blocks of all four are live, and
+     `agree` ties it to the slabs'.
+   - `take h n` hands out a lease of at least n bytes; `give` takes it
+     back. A freed block of whole 16 KiB pages is released to the system
+     first (Pia.Sys.Pages.release), so a large map that shrinks gives its
+     memory back while the address space stays reserved.
+   - `make` maps each tier's memory and the slabs' books, committed as they
+     are touched, so a heap costs nothing until it is used.
+
+   Bytes become typed memory with `cast` (ADR 0100, section 8). Nothing
+   here is `unsafe`, and nothing calls malloc. *)
+module Pia.Mem.Heap : Heaps
+
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Blocks.Protocol
+import Pia.Mem.Pool.Pools
+import Pia.Mem.Slab.Slabs
+import Pia.Sys.Pages.Pages
+
+interface Heaps = sig
+  (** Four tiers of slabs over mapped bytes, and the blocks of all four that are live. *)
+  let heap = let (r : region) => type { s0 : Pia.Mem.Slab.slab u8 r; s1 : Pia.Mem.Slab.slab u8 r; s2 : Pia.Mem.Slab.slab u8 r; s3 : Pia.Mem.Slab.slab u8 r; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
+  (** The live blocks of tier t's slab. *)
+  let spec tier : (r : region) -> (h : heap r) -> (t : u32) -> Pia.Mem.Blocks.Blocks.heap
+  (** Block x is live in its tier's slab. *)
+  let spec held : (r : region) -> (h : heap r) -> (x : u32) -> bool
+  (** The heap's live blocks are the tiers'. *)
+  let spec agree : (r : region) -> (h : heap r) -> bool
+  (** Tier slab p is well formed, with room for its spans of 64 units of u bytes. *)
+  let spec fits : (r : region) -> (p : Pia.Mem.Slab.slab u8 r) -> (u : usize) -> bool
+  (** Well formed: four slabs, each with room for its units, and agreeing. *)
+  let spec ok : (r : region) -> (h : heap r) -> bool
+  (** A lease of at least n bytes, or OutOfMemory with nothing changed. *)
+  let take : (r : region) -> (h : inout mutable heap r) -> (n : usize) -> result (Pia.Mem.Pool.lease u8 r) Pia.Mem.Alloc.oom
+    requires ok h
+    ensures ok h && h.id = old h.id
+    ensures (match result with | Ok b -> b.owner = h.id && len b.slot >= n | Err _ -> true)
+    ensures (match result with
+             | Ok b -> Pia.Mem.Blocks.Blocks.live (old h.heap) b.i = false && h.heap = Pia.Mem.Blocks.Blocks.take (old h.heap) b.i
+             | Err _ -> h.heap = old h.heap)
+  (** Takes a block back. *)
+  let give : (r : region) -> (h : inout mutable heap r) -> (b : moved mutable Pia.Mem.Pool.lease u8 r) -> unit
+    requires ok h && b.owner = h.id && Pia.Mem.Blocks.Blocks.live h.heap b.i
+    ensures ok h && h.id = old h.id
+    ensures h.heap = Pia.Mem.Blocks.Blocks.give (old h.heap) b.i
+  (** A heap over mapped bytes, with n0 to n3 spans in its tiers: at most
+      n0 * 512 B of blocks to 512 B, n1 * 32 KiB to 32 KiB, n2 * 2 MiB to
+      2 MiB and n3 * 128 MiB to 128 MiB. *)
+  let make : (r : region) -> (s : borrowed inout mutable Pia.Sys.Pages.space r) -> (id : int) -> (n0 : int{1..2097152}) -> (n1 : int{1..2097152}) -> (n2 : int{1..2097152}) -> (n3 : int{1..2097152}) -> result (heap r) Pia.Mem.Alloc.oom
+    ensures (match result with | Ok h -> ok h && h.id = id && h.heap = Pia.Mem.Blocks.Blocks.none | Err _ -> true)
+end
+
+let heap = let (r : region) => type { s0 : Pia.Mem.Slab.slab u8 r; s1 : Pia.Mem.Slab.slab u8 r; s2 : Pia.Mem.Slab.slab u8 r; s3 : Pia.Mem.Slab.slab u8 r; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
+
+let spec tier (r : region) (h : heap r) (t : u32) : Pia.Mem.Blocks.Blocks.heap =
+  if t = 0 then h.s0.heap else if t = 1 then h.s1.heap else if t = 2 then h.s2.heap else h.s3.heap
+
+let spec held (r : region) (h : heap r) (x : u32) : bool =
+  Pia.Mem.Blocks.Blocks.live (tier h (x >> 30)) (x & 1073741823)
+
+let spec agree (r : region) (h : heap r) : bool @opaque =
+  forall (x : u32). Pia.Mem.Blocks.Blocks.live h.heap x = held h x
+
+(* Tier t's slab is well formed, its blocks are numbered below 2^30, and
+   its bytes hold its spans of 64 units of u bytes. *)
+let spec fits (r : region) (p : Pia.Mem.Slab.slab u8 r) (u : usize) : bool =
+  Pia.Mem.Slab.ok p
+  && (if p.n > 2097152 then false
+      else if u = 8 then p.n * 512 <= len p.mem
+      else if u = 512 then p.n * 32768 <= len p.mem
+      else if u = 32768 then p.n * 2097152 <= len p.mem
+      else if u = 2097152 then p.n * 134217728 <= len p.mem
+      else false)
+
+let spec ok (r : region) (h : heap r) : bool =
+  fits h.s0 8 && fits h.s1 512 && fits h.s2 32768 && fits h.s3 2097152
+  && h.s0.id = h.id * 4 && h.s1.id = h.id * 4 + 1 && h.s2.id = h.id * 4 + 2 && h.s3.id = h.id * 4 + 3
+  && agree h
+
+(* One tier took block j, numbered x in the heap: they still agree. *)
+let lemma took_at (r : region) (h : heap r) (g : heap r) (x : u32) : unit
+  requires agree g && h.heap = Pia.Mem.Blocks.Blocks.take g.heap x
+  requires (if (x >> 30) = 0 then h.s0.heap = Pia.Mem.Blocks.Blocks.take g.s0.heap (x & 1073741823) else h.s0.heap = g.s0.heap)
+  requires (if (x >> 30) = 1 then h.s1.heap = Pia.Mem.Blocks.Blocks.take g.s1.heap (x & 1073741823) else h.s1.heap = g.s1.heap)
+  requires (if (x >> 30) = 2 then h.s2.heap = Pia.Mem.Blocks.Blocks.take g.s2.heap (x & 1073741823) else h.s2.heap = g.s2.heap)
+  requires (if (x >> 30) = 3 then h.s3.heap = Pia.Mem.Blocks.Blocks.take g.s3.heap (x & 1073741823) else h.s3.heap = g.s3.heap)
+  ensures agree h
+  with agree
+= ()
+
+(* One tier gave block j back, numbered x in the heap: they still agree. *)
+let lemma gave_at (r : region) (h : heap r) (g : heap r) (x : u32) : unit
+  requires agree g && h.heap = Pia.Mem.Blocks.Blocks.give g.heap x
+  requires (if (x >> 30) = 0 then h.s0.heap = Pia.Mem.Blocks.Blocks.give g.s0.heap (x & 1073741823) else h.s0.heap = g.s0.heap)
+  requires (if (x >> 30) = 1 then h.s1.heap = Pia.Mem.Blocks.Blocks.give g.s1.heap (x & 1073741823) else h.s1.heap = g.s1.heap)
+  requires (if (x >> 30) = 2 then h.s2.heap = Pia.Mem.Blocks.Blocks.give g.s2.heap (x & 1073741823) else h.s2.heap = g.s2.heap)
+  requires (if (x >> 30) = 3 then h.s3.heap = Pia.Mem.Blocks.Blocks.give g.s3.heap (x & 1073741823) else h.s3.heap = g.s3.heap)
+  ensures agree h
+  with agree
+= ()
+
+(* No block is live anywhere. *)
+let lemma fresh (r : region) (h : heap r) : unit
+  requires h.heap = Pia.Mem.Blocks.Blocks.none
+  requires h.s0.heap = Pia.Mem.Blocks.Blocks.none && h.s1.heap = Pia.Mem.Blocks.Blocks.none
+  requires h.s2.heap = Pia.Mem.Blocks.Blocks.none && h.s3.heap = Pia.Mem.Blocks.Blocks.none
+  ensures agree h
+  with agree
+= ()
+
+(* No tier's live blocks changed: they still agree. *)
+let lemma kept (r : region) (h : heap r) (g : heap r) : unit
+  requires agree g && h.heap = g.heap
+  requires h.s0.heap = g.s0.heap && h.s1.heap = g.s1.heap && h.s2.heap = g.s2.heap && h.s3.heap = g.s3.heap
+  ensures agree h
+  with agree
+= ()
+
+(* What agreement says of one block. *)
+let lemma agreeing (r : region) (h : heap r) (x : u32) : unit
+  requires agree h
+  ensures Pia.Mem.Blocks.Blocks.live h.heap x = held h x
+  with agree
+= ()
+
+(* A block of k units of u bytes from tier t's slab p: Slab.take, with
+   each slot u bytes wide, numbered (t << 30) | j for the slab's block j,
+   and owned by o. *)
+let take_in (r : region) (p : inout mutable Pia.Mem.Slab.slab u8 r) (t : u32) (u : usize) (k : int{1..64}) (o : int) : result (Pia.Mem.Pool.lease u8 r) Pia.Mem.Alloc.oom
+  requires t < 4 && (u = 8 || u = 512 || u = 32768 || u = 2097152)
+  requires fits p u
+  ensures fits p u && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem)
+  ensures (match result with | Ok b -> (b.i >> 30) = t && b.owner = o && len b.slot >= k * u | Err _ -> true)
+  ensures (match result with
+           | Ok b -> Pia.Mem.Blocks.Blocks.live (old p.heap) (b.i & 1073741823) = false && p.heap = Pia.Mem.Blocks.Blocks.take (old p.heap) (b.i & 1073741823)
+           | Err _ -> p.heap = old p.heap)
+= let c = Pia.Mem.Slab.class_of k in
+  Pia.Mem.Slab.grow p c;
+  if p.tops.[c] = 0 then (Pia.Mem.Slab.kept p (old p); Err Pia.Mem.Alloc.OutOfMemory)
+  else
+    (let i = Pia.Mem.Slab.pick p c in
+     Pia.Mem.Slab.took p (old p) i;
+     Pia.Mem.Slab.within p i;
+     let z = Pia.Mem.Slab.bsize i in
+     let at = Pia.Mem.Slab.offset i z in
+     assert (at + z <= p.n * 64 && z >= k);
+     scaled at (at + z) u;
+     scaled (at + z) (p.n * 64) u;
+     Ok { slot = p.mem.[at * u .. (at + z) * u]; i = ((t << 30) | i); owner = o })
+
+(* a units of u bytes are no more than b of them. *)
+let lemma scaled (a : usize) (b : usize) (u : usize) : unit
+  requires u = 8 || u = 512 || u = 32768 || u = 2097152
+  requires a <= b && b <= 134217728
+  ensures a * u <= b * u
+= ()
+
+(* The fewest units of u bytes that hold n bytes, at least one. *)
+let units (n : usize) (u : usize) : int{1..64}
+  requires u = 8 || u = 512 || u = 32768 || u = 2097152
+  requires n <= u * 64
+  ensures result * u >= n
+= let k = (n + (u - 1)) / u in
+  if k = 0 then 1 else k
+
+let take (r : region) (h : inout mutable heap r) (n : usize) : result (Pia.Mem.Pool.lease u8 r) Pia.Mem.Alloc.oom
+= if n > 134217728 then Err Pia.Mem.Alloc.OutOfMemory
+  else
+    (if n <= 512 then
+       (match take_in h.s0 0 8 (units n 8) h.id with
+        | Err e -> (kept h (old h); Err e)
+        | Ok b ->
+          agreeing (old h) b.i;
+          h.heap <- Pia.Mem.Blocks.Blocks.take h.heap b.i;
+          took_at h (old h) b.i;
+          Ok b)
+     else if n <= 32768 then
+       (match take_in h.s1 1 512 (units n 512) h.id with
+        | Err e -> (kept h (old h); Err e)
+        | Ok b ->
+          agreeing (old h) b.i;
+          h.heap <- Pia.Mem.Blocks.Blocks.take h.heap b.i;
+          took_at h (old h) b.i;
+          Ok b)
+     else if n <= 2097152 then
+       (match take_in h.s2 2 32768 (units n 32768) h.id with
+        | Err e -> (kept h (old h); Err e)
+        | Ok b ->
+          agreeing (old h) b.i;
+          h.heap <- Pia.Mem.Blocks.Blocks.take h.heap b.i;
+          took_at h (old h) b.i;
+          Ok b)
+     else
+       (match take_in h.s3 3 2097152 (units n 2097152) h.id with
+        | Err e -> (kept h (old h); Err e)
+        | Ok b ->
+          agreeing (old h) b.i;
+          h.heap <- Pia.Mem.Blocks.Blocks.take h.heap b.i;
+          took_at h (old h) b.i;
+          Ok b))
+
+let give (r : region) (h : inout mutable heap r) (b : moved mutable Pia.Mem.Pool.lease u8 r) : unit
+= let x = b.i in
+  agreeing h x;
+  let t = x >> 30 in
+  (if len b.slot % 16384 = 0 then Pia.Sys.Pages.release b.slot else ());
+  (if t = 0 then
+     (Pia.Mem.Slab.give_masked h.s0 b 1073741823;
+      h.heap <- Pia.Mem.Blocks.Blocks.give h.heap x;
+      gave_at h (old h) x)
+   else if t = 1 then
+     (Pia.Mem.Slab.give_masked h.s1 b 1073741823;
+      h.heap <- Pia.Mem.Blocks.Blocks.give h.heap x;
+      gave_at h (old h) x)
+   else if t = 2 then
+     (Pia.Mem.Slab.give_masked h.s2 b 1073741823;
+      h.heap <- Pia.Mem.Blocks.Blocks.give h.heap x;
+      gave_at h (old h) x)
+   else
+     (Pia.Mem.Slab.give_masked h.s3 b 1073741823;
+      h.heap <- Pia.Mem.Blocks.Blocks.give h.heap x;
+      gave_at h (old h) x))
+
+(* n mapped u64s, or OutOfMemory. *)
+let words (r : region) (s : borrowed inout mutable Pia.Sys.Pages.space r) (n : usize) : result (borrowed(r) out mutable [u64]) Pia.Mem.Alloc.oom
+  requires n <= 1073741824
+  ensures (match result with | Ok w -> len w = n | Err _ -> true)
+= let b = Pia.Sys.Pages.map s (n * 8)? in
+  let w : [u64] = cast b in
+  if len w = n then Ok w else Err Pia.Mem.Alloc.OutOfMemory
+
+(* n mapped u32s, or OutOfMemory. *)
+let quads (r : region) (s : borrowed inout mutable Pia.Sys.Pages.space r) (n : usize) : result (borrowed(r) out mutable [u32]) Pia.Mem.Alloc.oom
+  requires n <= 1073741824
+  ensures (match result with | Ok w -> len w = n | Err _ -> true)
+= let b = Pia.Sys.Pages.map s (n * 4)? in
+  let w : [u32] = cast b in
+  if len w = n then Ok w else Err Pia.Mem.Alloc.OutOfMemory
+
+(* A slab of n spans of 64 units of u bytes over mapped memory. *)
+let slab_of (r : region) (s : borrowed inout mutable Pia.Sys.Pages.space r) (id : int) (n : int{1..2097152}) (u : usize) : result (Pia.Mem.Slab.slab u8 r) Pia.Mem.Alloc.oom
+  requires u = 8 || u = 512 || u = 32768 || u = 2097152
+  ensures (match result with | Ok p -> fits p u && p.n = n && p.id = id && p.heap = Pia.Mem.Blocks.Blocks.none | Err _ -> true)
+= let mem = Pia.Sys.Pages.map s (n * 64 * u)? in
+  let bits = words s n? in
+  let cls = Pia.Sys.Pages.map s n? in
+  let pos = quads s n? in
+  let lst = quads s (n * 8)? in
+  let tops = quads s 7? in
+  let cnt = quads s 7? in
+  let p : mutable Pia.Mem.Slab.slab u8 = { mem = mem; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = n; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = id } in
+  Pia.Mem.Slab.reset p;
+  Ok p
+
+let make (r : region) (s : borrowed inout mutable Pia.Sys.Pages.space r) (id : int) (n0 : int{1..2097152}) (n1 : int{1..2097152}) (n2 : int{1..2097152}) (n3 : int{1..2097152}) : result (heap r) Pia.Mem.Alloc.oom
+= let s0 = slab_of s (id * 4) n0 8? in
+  let s1 = slab_of s (id * 4 + 1) n1 512? in
+  let s2 = slab_of s (id * 4 + 2) n2 32768? in
+  let s3 = slab_of s (id * 4 + 3) n3 2097152? in
+  let h : heap = { s0 = s0; s1 = s1; s2 = s2; s3 = s3; heap = Pia.Mem.Blocks.Blocks.none; id = id } in
+  fresh h;
+  Ok h

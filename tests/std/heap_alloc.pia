@@ -1,0 +1,24 @@
+(* Pia.Mem.Heap (ADR 0100, amended): the heap over mapped pages, four
+   tiers of slabs by size class, proved over the interfaces of the slab
+   and of Pia.Sys.Pages.
+// RUN: FileCheck %s < %S/../../lib/Pia/Mem/heap.goals
+// RUN: mkdir -p %t && piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Blocks.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Pool.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Slab.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Sys/Gen/arm64_macos.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Sys/Pages.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Mem/Heap.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Mem.Heap.Heaps.piai
+*)
+
+(* Every goal is proved.
+// CHECK-NOT: failed
+// CHECK: 328 proved, 0 failed, 0 skipped
+*)
+
+(* The interface keeps take's and give's contracts.
+// IFACE: let take : (r : region) -> (h : inout mutable heap r) -> (n : usize) -> result (Pia.Mem.Pool.lease u8 r) Pia.Mem.Alloc.oom
+// IFACE: ensures (match result with | Ok b -> b.owner = h.id && len b.slot >= n | Err _ -> true)
+// IFACE: let give : (r : region) -> (h : inout mutable heap r) -> (b : moved mutable Pia.Mem.Pool.lease u8 r) -> unit
+*)

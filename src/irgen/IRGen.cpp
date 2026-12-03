@@ -4640,8 +4640,8 @@ class Gen {
         .getResult();
   }
 
-  // Some value of `t`: its lowest integer, false, an empty slice, or a
-  // record of those.
+  // Some value of `t`: its lowest integer, false, an empty slice, an
+  // arbitrary spec-only value, or a record of those.
   Value defaultValue(Location l, Type t) {
     if (auto it = mlir::dyn_cast<IntType>(t)) {
       llvm::APInt v = it.contains(llvm::APInt(kWidth, 0))
@@ -4659,6 +4659,11 @@ class Gen {
           l, z, b_.getIntegerAttr(b_.getIntegerType(kWidth), zero));
       return create<ExactConvertOp>(l, t, c);
     }
+    // A theory's sort or a real, such as an allocator's spec-only heap: a
+    // value the verifier knows nothing of, since nothing reads it, and
+    // codegen erases it.
+    if (mlir::isa<SortType, RealType>(t))
+      return create<ArbitraryOp>(l, t).getResult();
     if (auto st = mlir::dyn_cast<SliceType>(t))
       return create<EmptyOp>(l, st).getResult();
     if (auto ft = mlir::dyn_cast<mlir::FunctionType>(t))
@@ -10333,6 +10338,11 @@ class Gen {
     Node *ret = item->add(syntax::makeNode(NodeKind::RetAnnot, at));
     if (const Node *l = sema::findLender(*cur); l && l->flags == "region")
       ret->flags = "regions:" + l->text;
+    // A result whose type mentions a region, as `result (lease u8 r) oom`
+    // does, borrows from it as the function's own result does.
+    else if (found.item && found.item->kids.size() > 1 &&
+             found.item->kids[1]->kind == NodeKind::RetAnnot)
+      ret->flags = found.item->kids[1]->flags;
     Node *annot = ret->add(syntax::makeNode(NodeKind::Annot, at));
     annot->add(syntax::makeNode(NodeKind::Modifiers, at));
     annot->add(syntax::clone(*cur));

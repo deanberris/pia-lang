@@ -161,6 +161,11 @@ interface Slabs = sig
     requires ok p && b.owner = p.id && Pia.Mem.Blocks.Blocks.live p.heap b.i
     ensures ok p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem)
     ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) b.i
+  (** Gives back the lease of block b.i & m, for an allocator that numbers its blocks with tags in the bits m clears, as Pia.Mem.Heap does its tiers. *)
+  let give_masked : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (b : moved Pia.Mem.Pool.lease t r) -> (m : u32) -> unit
+    requires ok p && Pia.Mem.Blocks.Blocks.live p.heap (b.i & m)
+    ensures ok p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem)
+    ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) (b.i & m)
   let lemma empty : (t : type) -> (r : region) -> (p : slab t r) -> unit
     requires shape p && p.used = 0
     ensures core p
@@ -497,13 +502,14 @@ let lemma split (i : u32) : unit
   with span, blk, cl
 = ()
 
-let give (t : type) (r : region) (p : inout mutable slab t r) (b : moved Pia.Mem.Pool.lease t r) : unit
-  requires ok p && b.owner = p.id && Pia.Mem.Blocks.Blocks.live p.heap b.i
+let give_masked (t : type) (r : region) (p : inout mutable slab t r) (b : moved Pia.Mem.Pool.lease t r) (m : u32) : unit
+  requires ok p && Pia.Mem.Blocks.Blocks.live p.heap (b.i & m)
   ensures ok p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem)
-  ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) b.i
+  ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) (b.i & m)
   with taken
 = match b with
-  | { slot; i } ->
+  | { slot; i = k } ->
+    let i = k & m in
     agreeing p i;
     let s = i >> 9 in
     let j = (i >> 3) & 63 in
@@ -517,6 +523,13 @@ let give (t : type) (r : region) (p : inout mutable slab t r) (b : moved Pia.Mem
     (with listed, placed_in, masks in assert (core p));
     assert (forall (x : u32). taken p x = (x <> i && taken (old p) x));
     gave p (old p) i
+
+let give (t : type) (r : region) (p : inout mutable slab t r) (b : moved Pia.Mem.Pool.lease t r) : unit
+  requires ok p && b.owner = p.id && Pia.Mem.Blocks.Blocks.live p.heap b.i
+  ensures ok p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem)
+  ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) b.i
+= assert ((b.i & 4294967295) = b.i);
+  give_masked p b 4294967295
 
 let lemma empty (t : type) (r : region) (p : slab t r) : unit
   requires shape p && p.used = 0

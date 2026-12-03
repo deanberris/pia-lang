@@ -75,6 +75,7 @@ filegroup(
         "//lib/Pia/Mem:btree_walk",
         "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:hash_map",
+        "//lib/Pia/Mem:heap",
         "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:pool",
         "//lib/Pia/Mem:slab",
@@ -194,6 +195,7 @@ lit_tests(
         "//lib/Pia/Mem:BtreeWalk.pia",
         "//lib/Pia/Mem:BtreeRange.pia",
         "//lib/Pia/Mem:HashMap.pia",
+        "//lib/Pia/Mem:Heap.pia",
         "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Pool.pia",
         "//lib/Pia/Mem:Slab.pia",
@@ -1161,6 +1163,29 @@ sh_test(
     srcs = ["map_run_test.sh"],
     args = ["$(rootpath :pages_run)"],
     data = [":pages_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "mem_heap_run",
+    src = "Inputs/mem_heap_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:heap",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Sys:pages",
+        "//lib/Pia/Sys:posix",
+    ],
+)
+
+sh_test(
+    name = "mem_heap_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :mem_heap_run)"],
+    data = [":mem_heap_run"],
     target_compatible_with = PIA_TARGETS,
 )
 
