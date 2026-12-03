@@ -1,6 +1,6 @@
 # Signed provenance: deciding whether to trust the compiler that built a module
 
-Status: design, proposed in [ADR 0111](adr/0111-signed-provenance-for-modules.md). Nothing on this page is built yet.
+Status: design, accepted in [ADR 0111](adr/0111-signed-provenance-for-modules.md). Nothing on this page is built yet.
 
 A Pia module ships its interfaces and a certificate that says its goals were proved ([abi.md](abi.md), [ADR 0024](adr/0024-published-proof-certificates.md)), who proved them and with which engines ([ADR 0073](adr/0073-prover-identity-abi-version-and-advisories.md)), and, once [ADR 0079](adr/0079-pia-module-format.md) lands, the hashes of its Pia IR and proof table. All of that is a claim made by whatever wrote the bytes. A certificate makes honest-but-buggy builds safe to combine. It does nothing against a tampered compiler, a tampered build machine, or someone who edits a `.piai` and its certificate together, because anyone can write a `prover piac 0.2.0` line.
 

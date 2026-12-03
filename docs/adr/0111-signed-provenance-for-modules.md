@@ -2,7 +2,7 @@
 
 Date: 2026-12-03
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-03)
 
 ## Context
 
