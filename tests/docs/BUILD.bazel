@@ -130,6 +130,7 @@ py_test(
         "//lib/Pia/Mem:BtreeMap.pia",
         "//lib/Pia/Mem:BtreeSplit.pia",
         "//lib/Pia/Mem:BtreeWalk.pia",
+        "//lib/Pia/Mem:BtreeRange.pia",
         "//lib/Pia/Mem:HashMap.pia",
         "//lib/Pia/Mem:Map.pia",
         "//tools/piac",
