@@ -49,19 +49,27 @@ piac computes statements and never holds a private key. `pia-cert sign` or a Baz
 
 ### 4. Keys
 
-An offline **Pia root** key (Ed25519 on two hardware tokens held by Dean) certifies one **release key per minor series**, with an expiry, held by CI in a protected environment that only the tagged release workflow can use. The root's public key is compiled into piac, pia-cert and the runtime. **Producers** and **rebuilders** use their own keys (a key file, PKCS#11 or the macOS keychain). Nothing is fetched over the network.
+An offline **Pia root** key (Ed25519 on two hardware tokens held by Dean) certifies one **release key per minor series**, bounded to that series, held by CI in a protected environment that only the tagged release workflow can use. The root's public key is compiled into piac, pia-cert and the runtime. **Producers** and **rebuilders** use their own keys (a key file, PKCS#11 or the macOS keychain). Nothing is fetched over the network.
+
+**Libraries that release on their own.** Dean may later split the libraries into repositories that release independently (2026-12-03). The design does not assume one monorepo release:
+
+- The root also certifies **library keys**: one per library repository, held by that repository's release workflow, each **scoped to a module prefix** (`Pia.Http.*`) and listing which module names it may sign. A key certified for `Pia.Http.*` cannot vouch for `Pia.Mem.*`, and the default policy trusts root-certified library keys within their scope, so users configure nothing per library. Third-party organisations use their own producer keys, trusted by policy.
+- **Version skew is expected.** A library's module statement names the piac that built it and carries that piac's release statement and the release key's certificate in its envelope, so any piac can check it, older or newer, without a shared release. The importer accepts it when the ABI and Pia IR versions match its own (ADR 0073, ADR 0079), the building piac's release is signed and not revoked, and its policy's `[compiler]` rules hold. A mismatched ABI or IR version is refused with the version that built it, so the fix (rebuild with a compatible piac, or upgrade) is named.
+- Each library repository keeps its own `security/releases/` log of what it signed; revocations of library keys are signed by the root and published in this repository's `security/revocations/`.
+
+How to split the libraries is not designed here.
 
 ### 5. Verification policy, strongest by default
 
 piac, `pia-cert check`, the link step and (later) the launch check read a **trust policy**, `pia-trust.toml`: which signers may vouch for which module prefixes, whether the compiler must be a released, reproduced piac, and how many rebuilder signatures each module needs. Envelopes and hashes are checked before any covered bytes are parsed.
 
-By default ([ADR 0004](0004-strongest-guarantee-by-default.md)): modules built in the same build need no signature; the standard library is covered by the release statement; any other prebuilt module that is unsigned, signed by an unknown key, or built by a piac no trusted release names is **refused**. `--trust-unsigned=<Module>` admits one by name and makes it a trusted item in `--trust-report`, as `--accept-advisory` does.
+By default ([ADR 0004](0004-strongest-guarantee-by-default.md)): modules built in the same build need no signature; modules shipped with piac are covered by its release statement, and libraries released on their own by their root-certified library keys; any other prebuilt module that is unsigned, signed by an unknown key, or built by a piac no trusted release names is **refused**. `--trust-unsigned=<Module>` admits one by name and makes it a trusted item in `--trust-report`, as `--accept-advisory` does.
 
 ### 6. Revocation
 
 - Compilers: ADR 0073 advisories, extended with `measurement = [...]` to revoke a specific binary.
 - Keys: `pia-revoke` statements in `security/revocations/`, signed by the certifying key (the root, for release keys) or the key itself, compiled into the tools and extendable with `--advisories=<dir>`. A revoked key's signatures all stop counting, since without a trusted timestamp a backdated signature cannot be told apart. A module or release that another key also signed still passes on that signature.
-- Release keys expire with their series.
+- Release keys are bounded to their series: a 0.2 key's signature on a 0.3 release statement is refused. Library keys are bounded to their module prefix.
 
 ### 7. Reproducible builds, and diverse builds of piac
 

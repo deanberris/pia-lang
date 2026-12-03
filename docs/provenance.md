@@ -148,7 +148,8 @@ signature    = Ed25519(private key, signed bytes)
 | Key | Holder | Signs | Custody |
 | --- | --- | --- | --- |
 | **Pia root** | Dean | Release keys, and revocations of release keys | Offline. Ed25519 on two hardware tokens (YubiKey or similar), one kept away from the other. Used a few times a year. Its public key is compiled into piac, pia-cert and the runtime, and published on the site |
-| **Pia release key** | CI, in a protected GitHub environment that only the release workflow on a `v*` tag can use | Release statements | One per minor series (0.2.x), certified by the root with an expiry, so a leak is bounded to one series and the root revokes it |
+| **Pia release key** | CI, in a protected GitHub environment that only the release workflow on a `v*` tag can use | Release statements | One per minor series (0.2.x), certified by the root for that series only, so a leak is bounded to one series and the root revokes it |
+| **Library key** | The release workflow of a library repository, when libraries release on their own | Module statements for that library's releases | Certified by the root for one module prefix (`Pia.Http.*`), so it cannot vouch for any other library |
 | **Producer key** | Whoever publishes a library: a developer's hardware token or a company's CI | Module statements for what they publish | Theirs. Pia only names the formats: an Ed25519 key file, a PKCS#11 URI, or the macOS keychain |
 | **Rebuilder key** | An independent party that rebuilds and compares | Module and release statements they reproduced | Theirs |
 | **Cache MAC key** | An organisation's builders | HMACs over its proof and build cache entries | Theirs, never shipped |
@@ -192,7 +193,7 @@ A module **passes** when:
 **Defaults.** Following [ADR 0004](adr/0004-strongest-guarantee-by-default.md), the strongest guarantee is the default, and every relaxation is explicit and narrow:
 
 - Modules built in the same build (the same Bazel invocation, or the same `piac` run) need no signature. They were built by the compiler that is checking them.
-- The standard library that ships with piac is covered by the release statement.
+- Modules that ship with piac are covered by its release statement. Libraries released from their own repositories are covered by their root-certified library keys, within their module prefix.
 - Any other prebuilt module that is unsigned, signed by an unknown key, or built by a piac no trusted release names, is refused. `--trust-unsigned=<Module>` lets one through by name, and that becomes a trusted item in `--trust-report`, exactly as `--accept-advisory` does in ADR 0073.
 
 ## Revocation
@@ -200,7 +201,16 @@ A module **passes** when:
 - **A compiler** that was faulty is revoked by an advisory, as today (ADR 0073). An advisory can also name a measurement: `measurement = ["<sha256>"]`, for a binary that was tampered with or mis-built, without revoking the version.
 - **A key** is revoked by a statement `pia-revoke 1`, naming the key id and the reason, signed by the key that certified it (the root for release keys) or by the key itself for producers. Revocations are checked in under `security/revocations/`, compiled into the tools like advisories, and added at run time with `--advisories=<dir>`. Nothing is fetched over the network, so checks stay offline and reproducible.
 - **When a key is revoked, every signature it made stops counting.** Without a trusted timestamp, a thief can sign with a stolen key and claim any date, so "signed before the leak" cannot be told apart from "signed after it, backdated". A module that was also signed by a rebuilder, or a release listed in this repository's history before the revocation, still passes on those other signatures. That is the practical remedy, and the reason multiple signatures are part of the format.
-- **Release keys expire** with their minor series. A release statement signed after the series' certificate expired is refused.
+- **Release keys are bounded to their series.** A 0.2 key's signature on a 0.3 release statement is refused. Library keys are bounded to their module prefix in the same way.
+
+## Libraries released on their own, and version skew
+
+The libraries may later move to their own repositories and release independently. Nothing here assumes one release for the compiler and every library:
+
+- Each library repository gets a **library key** certified by the root for its module prefix, so the default policy trusts it within that prefix and nowhere else.
+- A module's envelope carries the release statement of the piac that built it and the release key's certificate, so it is self-contained: a newer piac checks a library built by an older one, and an older piac checks one built by a newer one, with no shared release list.
+- A library built by one piac and imported by another is accepted when their Pia ABI and IR versions match (ADR 0073, ADR 0079), the building piac's release is signed and not revoked, and the policy's `[compiler]` rules hold. Otherwise the refusal names the version that built it.
+- Each library repository logs its own signed releases; the root revokes library keys.
 
 ## Reproducible builds
 
