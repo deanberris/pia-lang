@@ -131,15 +131,16 @@ end
 
 Its laws are the table of section 5, with `heap m` and `id m` for `p.heap` and `p.id`, and `take` also ensures `len l.slot >= n`. `pool`, `slab` and `heap` are its instances. A generic container is proved once against the concept (ADR 0043), so it frees through any of them, and a test can still run it over a pool of a fixed size.
 
-### 8. `heap t r`: a slab that grows by mapping pages, with large blocks mapped alone
+### 8. `heap t r`: a slab over one reserved range of pages, which grows in place
 
-`Pia.Mem.Heap` serves blocks of any length of one element type, the way TCMalloc serves bytes:
+`Pia.Mem.Heap` serves blocks of any length of one element type, the way TCMalloc serves bytes from a page heap:
 
-- **Small blocks, 1 to 64 slots, come from size classes.** These are the slab's classes and masks. The spans live in chunks of 64 spans, and each chunk is one mapping. When a class has no free block and no chunk has an unused span, the heap maps another chunk. The per-span metadata grows the way a `vec` does, by mapping a larger buffer and unmapping the old one.
-- **An empty span goes back to the page heap.** When `give` frees a span's last block, the span leaves its class's list and joins a list of empty spans, which any class can take. Section 4's "memory never moves between classes" becomes "a span keeps its class while it holds a block". A chunk whose spans are all empty is unmapped.
-- **Large blocks are mapped alone.** A block of more than 64 slots is its own mapping, rounded up to whole pages, and `give` unmaps it. This is what a `vec`'s growth and a B+ tree's node pools need. The old array really goes back to the system, not into a list that only the next array of the same size can use.
-- **Block numbers.** A small block keeps the slab's packing (span, place, class). A large block sets the top bit, and the rest indexes a table of its mappings. Both kinds refine `Blocks` through the same opaque `agree`, as section 5 does.
-- **The trusted part is one place.** `mmap` and `munmap` come from `Pia.Sys`, and turning a mapping into a slice is one `unsafe view`. The heap trusts one fact about them: a successful mapping is `n` bytes that overlap no live mapping. That fact is stated as an axiom next to the two calls, and every other step is proved. A failed mapping is `Err OutOfMemory`, as for any allocator.
+- **One reservation, one slice.** At construction a heap maps one large anonymous range: the caller gives its size, or takes a default of a few GiB of address space. That range is the heap's `mem`. The system commits a page when it is first touched, so the reservation costs address space, not memory. The heap carves spans of 64 slots from the front as it grows, and a block never moves, so every block is a range of the one slice. That keeps the slab's arithmetic, and the `apart` lemma, for every block.
+- **Small blocks, 1 to 64 slots, come from size classes.** These are the slab's classes and masks.
+- **Large blocks are runs of spans.** A block of more than 64 slots is a run of whole spans, found in a list of free runs, or carved from the front.
+- **Empty spans go back to the page heap.** When `give` frees a span's last block, or a whole run, the spans join the free runs, merged with their neighbours. Any class or large block can take them. The heap tells the system, with `madvise`, that their pages may be dropped. Section 4's "memory never moves between classes" becomes "a span keeps its class while it holds a block".
+- **Two ways to use it.** It is an instance of `Freeing` (section 7), handing out leases, which `vec`, `box` and the B+ tree use. It also hands out block numbers with spec `base` and `size` over its `mem`, for containers that lay out many small blocks in one buffer and index them directly, such as the sparse hash groups of ADR 0092. Both keep `Blocks` as the model of what is live.
+- **The trusted part is one place.** `mmap` and `madvise` come from `Pia.Sys`, and turning the reservation into a slice is one `unsafe view`. A failed reservation is `Err OutOfMemory`, as is a heap whose range is used up.
 
 ### 9. The default
 
@@ -148,6 +149,6 @@ The library's containers that make their own storage take the heap when the call
 ### Steps for this amendment
 
 5. **The `Freeing` concept** (section 7), with `pool` and `slab` proved as instances.
-6. **`Pia.Mem.Heap`** (section 8), with tests for growth, the return of an empty span, a large block unmapped, and an importer.
-7. **Containers on the heap**: `vec` and `box` (step 3), then the B+ tree. Its node pools grow through `take` and `give`, and erase reuses dead nodes through a free stack in the pools. Then the hash maps.
+6. **`Pia.Mem.Heap`** (section 8), with tests for growth, the return of an empty span, a large block's run reused, and an importer.
+7. **Containers on the heap**: `vec` and `box` (step 3), then the B+ tree. Its node pools grow through `take` and `give`, and erase reuses dead nodes through a free stack in the pools., and the sparse hash map through block numbers. Then the other hash maps.
 8. **The B+ tree benchmark (#666) rerun**: Pia on the default heap, from capacity 1, against `std::map` and Rust's `BTreeMap`, with build times (ADR 0032).
