@@ -2,7 +2,7 @@
 
 Date: 2026-12-03
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-03)
 
 Release: 0.3.x (Dean, 2026-12-03), with ADR 0107, so that its logs exist when the 0.5.x model of [ADR 0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) is trained; the `http` backend uses 0.2.0's HTTP/2 and TLS. Not a gate of the 0.3.0 tag ([ADR 0082](0082-release-0-3-0-gates.md), amendment of 2026-12-03).
 
@@ -92,8 +92,20 @@ The `local` row is the one that makes the loop Pia all the way down: a model run
 ### 6. Where hints live and when they run
 
 - Hints are checked in next to their module, as `<module>.relax.pia`, so a build is deterministic and a release is reproducible from the repository alone. The model's nondeterminism ends at the hint file.
-- `pia-relax` runs in a nightly job that opens a PR with new and dropped hints, each with its counter change, like the ratchet PR (ADR 0099). A person reviews and merges it. It can also be run by hand on one module.
+- Searching for hints happens offline, as a campaign, the way fuzzing does (Dean, 2026-12-03). The next section says how.
 - An ordinary build never pays for suggestion. It pays for checking each hint once, and nothing after that while the caller, the callee and the hint are unchanged.
+
+### 6a. Searching offline, like fuzzing (Dean, 2026-12-03)
+
+Finding hints is open-ended search with an exact judge, which is what fuzzing is: a fuzzer tries inputs and the sanitizer says which ones crash; `pia-relax` tries candidates and piac says which ones prove, and the counters say which ones help. So it runs the way ADR 0099 runs fuzzing, offline and off the critical path, and never inside a build or a PR's checks.
+
+- **A campaign, not a pass.** `pia relax run --campaign <dir> --for <duration>` searches until its time or its budget runs out, and can be stopped and resumed at any point. It runs wherever there is spare capacity: CI's nightly schedule, a developer's machine overnight, a machine with a GPU for the `local` backend, or a cloud box. Nothing about the result depends on where it ran, because every kept hint is proved and measured again by piac before it lands.
+- **A corpus kept between runs.** The campaign directory holds, per site, every candidate tried, its verdict, its failed goals and its counter change, as a fuzzer keeps its corpus. A run starts from where the last one stopped, seeded by the checked-in hints, the compiler's own candidates (ADR 0107, section 5) and earlier near misses. The corpus is not checked in; CI keeps it as a cache between nightly runs, as it does the fuzz corpus. The same records are the dataset of ADR 0109.
+- **Sites chosen by expected gain**, as a fuzzer chooses by coverage: first sites on paths the benchmarks spend time in (ADR 0099's counters, or a profile the user gives), then sites whose caller, callee or contract changed since the last run, then near misses where one goal failed, then the rest. A site that keeps failing is tried less often, and again when its code changes.
+- **Findings, as a fuzzer reports crashes.** A campaign produces three kinds: a hint that proves and improves a counter, which is minimised (the smallest clone that keeps the gain) and written as a hint file; a relaxation that would prove only as a visible one the caller has not opted into, reported as a `relax_candidate` suggestion and never applied (ADR 0107, section 8); and a callee whose exact contract no caller needs, reported as `exact_contract`.
+- **Results land by review.** The nightly CI campaign opens one PR with new and dropped hints, each with its counter change, like the ratchet PR (ADR 0099), and a person merges it. A campaign on a developer's machine writes the same hint files into their tree, to commit like any change. A PR never runs a search: it only checks the hints it carries, with the proof cache.
+- **Stale hints go back to the campaign.** When a change makes a hint fail, piac drops it with a warning, the build carries on without it, and the next campaign puts that site at the front of its queue.
+- **Stats, as a fuzzer prints them.** Each run reports sites tried, candidates per verdict (proved, failed, timed out, refused by the rules of section 3), hints kept and dropped, counter changes, and the backend's cost in time and tokens, so a campaign's yield can be compared across backends and over time.
 
 ### 7. The same steps as a command and through `pia mcp` (Dean, 2026-12-03)
 
@@ -108,7 +120,7 @@ Dean asked (2026-12-03) for this to be a command that is also available through 
 | `measure <site> <file>` | builds with and without the hint and compares ADR 0099's counters | the counters' change |
 | `keep <site> <file>` | adds a proved hint to `<module>.relax.pia` | the hint file's diff |
 | `drop <site>` | removes a site's hint | the hint file's diff |
-| `run <module>` | the loop of section 4, with a backend of section 5 | the hints kept and dropped |
+| `run <module> [--campaign <dir> --for <duration>]` | the loop of section 4, with a backend of section 5; with a campaign, the offline search of section 6a | the hints kept and dropped |
 
 The `pia` tool exposes them two ways, both running the same `pia-relax`:
 
@@ -121,7 +133,7 @@ The `pia` tool exposes them two ways, both running the same `pia-relax`:
 
 | Part | When | Cost |
 | --- | --- | --- |
-| Suggestion | `pia-relax`, nightly or by hand | Seconds per call site per round for a model; bounded by a round limit and a site limit per run |
+| Suggestion | `pia-relax` campaigns, offline: nightly in CI or on any machine with spare time | Seconds per call site per round for a model; bounded by a round limit and a site limit per run |
 | Checking a hint | piac, first build after a change | The caller's goals after the call plus the clone's goals, under the probe budget; at worst about one more proof of the caller and one of the callee per hint |
 | Checking a cached hint | piac, every other build | A cache lookup per goal |
 | Measuring a hint | `pia-relax` only | One build and benchmark run with and one without |
@@ -133,7 +145,7 @@ The `pia` tool exposes them two ways, both running the same `pia-relax`:
 - Model-written optimisations reach Pia programs with no effect on what is proved, and every one of them is a reviewed, checked-in Pia function.
 - The compiler stays free of network access, model APIs and nondeterminism. A build with hints is as reproducible as one without.
 - `pia-relax` is a real Pia program that does I/O, JSON, processes and orchestration, which the language has not had yet, and its bugs cannot cost soundness.
-- Hints can go stale. A change to the caller, the callee or a contract can make a hint fail, which only costs its speed-up, and the nightly job proposes a new one.
+- Hints can go stale. A change to the caller, the callee or a contract can make a hint fail, which only costs its speed-up, and the next campaign puts that site first.
 - The suggester can be swapped without touching the compiler or the proofs: a command today, a remote model with 0.2.0, a model run by Pia itself later.
 - `Pia.Sys.Posix` grows process control, with contracts, which other tools will use.
 
@@ -143,7 +155,7 @@ The `pia` tool exposes them two ways, both running the same `pia-relax`:
 2. **`piac --emit=relax-sites`** and **`--relax-hints`**, with `@relaxes` and the hint rules of section 3. Needs ADR 0107 steps 1 and 2. Tests: a hand-written hint is used; a stale hint is dropped with a warning; a hint calling an `extern` is an error.
 3. **`pia-relax`** in Pia, with the subcommands of section 7, the `Suggest` concept, the `command` backend, and a search backend for tests that needs no model.
 4. **`pia relax` and `:relax` in `pia mcp`** (section 7), with the `pia-mcp` skill's section and `tests/repl/mcp_test.py` cases: a candidate that proves is kept, one that fails returns its goals as an error, and `keep` refuses an unchecked hint.
-5. **The nightly job** that runs it and opens a PR with the hints and their counter changes.
+5. **Campaigns** (section 6a): `pia relax run --campaign`, the corpus, site priority, minimisation, stats, and the nightly CI campaign that opens a PR with the hints and their counter changes, with its corpus cached like the fuzz corpus.
 6. **The `http` backend**, with 0.2.0's HTTP/2 client and TLS.
 7. **The `local` backend** on `Pia.Llm`, once a code model that runs locally is chosen, with the library changes it needs.
 

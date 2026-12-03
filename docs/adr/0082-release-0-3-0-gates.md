@@ -40,7 +40,7 @@ An OS in Pia that boots, sets up memory and page tables, drives a network device
 
 ### Amendment (2026-12-03): relaxation
 
-Dean chose (2026-12-03) to put relaxing a callee to its caller's contract ([ADR 0107](0107-relaxing-a-callee-to-its-callers-contract.md), Accepted) and the hint tool `pia-relax` ([ADR 0108](0108-relaxation-hints-from-a-tool-written-in-pia.md), Proposed) in 0.3.x, beside the SQL DSL. A query is a boundary of meaning: its contract says which rows it returns, not in which order or how its operators compute them, which is the room relaxation uses inside the operators it calls. `pia-relax`'s logs from 0.3.x onwards are the bootstrap data of the 0.5.x model ([ADR 0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md)). Neither gates the 0.3.0 tag.
+Dean chose (2026-12-03) to put relaxing a callee to its caller's contract ([ADR 0107](0107-relaxing-a-callee-to-its-callers-contract.md), Accepted) and the hint tool `pia-relax` ([ADR 0108](0108-relaxation-hints-from-a-tool-written-in-pia.md), Accepted) in 0.3.x, beside the SQL DSL. A query is a boundary of meaning: its contract says which rows it returns, not in which order or how its operators compute them, which is the room relaxation uses inside the operators it calls. `pia-relax`'s logs from 0.3.x onwards are the bootstrap data of the 0.5.x model ([ADR 0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md)). Neither gates the 0.3.0 tag.
 
 ## Consequences
 
