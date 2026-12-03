@@ -130,6 +130,7 @@ type_atom: IDENT (DOT IDENT)*                         -> type_name
          | LBRACE field_decls RBRACE                 -> record_type
          | LBRACE IDENT COLON type BAR stmt RBRACE   -> refinement_type
          | LPAREN type RPAREN
+         | LPAREN tuple_elem (COMMA tuple_elem)+ RPAREN -> tuple_type
          | LPAREN RPAREN                             -> unit_type
          | SPLICE_IDENT                              -> splice
          | SPLICE_OPEN expr RPAREN                   -> splice
@@ -158,6 +159,10 @@ attr_arg: stmt
         | named_attr_arg
 named_attr_arg.2: IDENT EQ stmt
 
+// A tuple type's element; a name only in a result type, `(q : u32, r : u32)`
+// (ADR 0112).
+tuple_elem: (IDENT COLON)? type
+
 // ---------------------------------------------------------------- expressions
 
 ?expr: seq
@@ -167,6 +172,7 @@ named_attr_arg.2: IDENT EQ stmt
     | stmt SEMI     -> sequence
     | stmt
     | let_in
+    | let_pat
     | match_e
     | lambda
     | reveal_in
@@ -178,6 +184,8 @@ reveal_clause: WITH reveal_names
 reveal_in: WITH reveal_names IN seq
 
 let_in: LET REC? SPEC? binder param* ret_annot? contract* EQ handled IN seq
+// `let q, r = divmod a b in ...` takes a value apart (ADR 0112).
+let_pat: LET top_pattern EQ handled IN seq
 
 // `body handle | p -> e ...` (ADR 0028) ends a function body, a `let`
 // value, a parenthesised expression or a loop body.
@@ -199,7 +207,7 @@ lparam: LPAREN pattern (COLON annot)? RPAREN
 
 match_e: MATCH seq WITH arms
 arms: BAR? arm (BAR arm)*
-arm: pattern arm_contract* ARROW seq
+arm: top_pattern arm_contract* ARROW seq
 arm_contract: REQUIRES stmt -> requires
             | ENSURES stmt  -> ensures
 
@@ -272,6 +280,8 @@ qbinder: IDENT (COLON type)?                       -> qbinder_typed
 
 ?postfix: postfix DOT IDENT                      -> field
         | postfix DOT SPLICE_IDENT               -> field
+        | postfix DOT INT                        -> tuple_field
+        | postfix DOT FLOAT                      -> tuple_field
         | postfix DOT_LBRACKET seq RBRACKET      -> index
         | postfix TARGS_OPEN targs TARGS_CLOSE   -> instantiate
         | atom
@@ -286,6 +296,7 @@ qbinder: IDENT (COLON type)?                       -> qbinder_typed
      | QIDENT                                  -> quoted_ident
      | HOLE                                    -> hole
      | LPAREN handled RPAREN
+     | LPAREN handled (COMMA handled)+ RPAREN  -> tuple
      | LPAREN RPAREN                           -> unit
      | LPAREN operator RPAREN                  -> operator_value
      | LBRACKET (elem (SEMI elem)* SEMI?)? RBRACKET        -> list_lit
@@ -321,10 +332,15 @@ quoted_items: (let_item | meta_operator) (SEP? (let_item | meta_operator))*
              | SPLICE_IDENT                  -> psplice
              | LPAREN pattern COLON type RPAREN -> ptyped
              | LPAREN pattern RPAREN
+             | LPAREN tpat (COMMA tpat)+ RPAREN -> ptuple
              | LPAREN RPAREN                 -> punit
              | LBRACE pfields RBRACE         -> precord
              | LBRACKET pattern RBRACKET     -> pslice
              | LBRACKET pattern SEMI pattern RBRACKET -> parray
+tpat: pattern (COLON type)?
+// A tuple pattern needs no parentheses at the top of an arm or a `let`.
+?top_pattern: pattern
+            | pattern (COMMA pattern)+ -> ptuple
 pfields: pfield (SEMI pfield)* SEMI?
 pfield: IDENT (EQ pattern)?
 

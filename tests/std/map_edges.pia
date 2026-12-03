@@ -22,11 +22,11 @@ let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : resul
   let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
   let m : mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) = Pia.Mem.Map.with_capacity<u16, u8> km vm 1? in
   let a = Pia.Mem.Map.insert m 20 2? in
-  assert a && Pia.Mem.Map.size m = 1;
+  assert a.found = false && Pia.Mem.Map.size m = 1;
   let b = Pia.Mem.Map.insert m 10 1? in
-  assert b && Pia.Mem.Map.size m = 2;
+  assert b.found = false && Pia.Mem.Map.size m = 2;
   let c = Pia.Mem.Map.insert m 30 3? in
-  assert c && Pia.Mem.Map.size m = 3;
+  assert c.found = false && Pia.Mem.Map.size m = 3;
   assert Pia.Mem.Map.contains m 10 && Pia.Mem.Map.contains m 20 && Pia.Mem.Map.contains m 30;
   Ok ()
 
@@ -37,9 +37,9 @@ let again (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : resul
   let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
   let m : mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) = Pia.Mem.Map.with_capacity<u16, u8> km vm 2? in
   let a = Pia.Mem.Map.insert m 7 70? in
-  assert a && Pia.Mem.Map.size m = 1;
+  assert a.found = false && Pia.Mem.Map.size m = 1;
   let b = Pia.Mem.Map.insert m 7 71? in
-  assert b = false && Pia.Mem.Map.size m = 1;
+  assert b.found && Pia.Mem.Map.size m = 1;
   let c = Pia.Mem.Map.erase m 8 in
   assert c = false && Pia.Mem.Map.size m = 1;
   let d = Pia.Mem.Map.erase m 7 in
@@ -52,9 +52,9 @@ let full (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : result
   let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
   let m : mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) = Pia.Mem.Map.with_capacity<u16, u8> km vm 1? in
   let a = Pia.Mem.Map.insert m 1 1? in
-  assert a;
+  assert a.found = false;
   (match Pia.Mem.Map.insert m 2 2 with
-   | Ok b -> assert b && Pia.Mem.Map.contains m 1 && Pia.Mem.Map.contains m 2
+   | Ok e -> assert e.found = false && Pia.Mem.Map.contains m 1 && Pia.Mem.Map.contains m 2
    | Err _ -> assert Pia.Mem.Map.size m = 1 && Pia.Mem.Map.contains m 1 && Pia.Mem.Map.contains m 2 = false);
   Ok ()
 
