@@ -11632,8 +11632,9 @@ class Gen {
     // step 1). Otherwise only its instances are proved, and the report
     // says why.
     std::set<std::string> kept;
+    std::vector<std::string> concrete;
     if (generated && diags_.count() == errors)
-      keepGenericProof(generic, key, bound, pending, kept);
+      keepGenericProof(generic, key, bound, pending, kept, concrete);
     else if (generated || opaqueStandIn_)
       notParametric(generic, "its signature applies a type-level "
                              "metaprogram to a type parameter");
@@ -11646,6 +11647,10 @@ class Gen {
                ? std::next(it)
                : sigs_.erase(it);
     pendingInstances_.resize(pending);
+    // The instances at concrete types that the kept proof calls are made
+    // as ordinary instances, outside the check (#815).
+    for (const std::string &k : concrete)
+      pendingInstances_.push_back(k);
     met_ = std::move(savedMet);
     promised_.clear();
       promisedArgs_.clear();
@@ -11751,7 +11756,8 @@ class Gen {
   // survive.
   void keepGenericProof(const sema::FuncSig &generic, const std::string &key,
                         const std::map<std::string, Type> &bound,
-                        size_t pending, std::set<std::string> &kept) {
+                        size_t pending, std::set<std::string> &kept,
+                        std::vector<std::string> &concrete) {
 
     for (const syntax::NodePtr &p : generic.item->kids[0]->kids)
       if (const Node *pred = wherePredicate(*p)) {
@@ -11784,6 +11790,12 @@ class Gen {
         }
     }
     std::vector<std::string> made = {key};
+    // An instance the body made at concrete types, `first<u32>` for a call
+    // `first ys` with `ys : [u32]`, is not part of the proof: it is the
+    // instance every caller at those types needs, under the same name. Made
+    // here as a stand-in, it would shadow that instance and never be code
+    // (#815). It is made later as an ordinary instance instead.
+    std::vector<std::string> atConcrete;
     // The instances the body made at the stand-ins are part of its proof;
     // the laws and contracts queued for the stand-ins are not proved, they
     // are what the proof assumes.
@@ -11799,6 +11811,10 @@ class Gen {
         continue;
       if (module_.lookupSymbol<mlir::func::FuncOp>(k))
         continue;
+      if (isConcreteInstance(it->second)) {
+        atConcrete.push_back(k);
+        continue;
+      }
       size_t errors = diags_.count();
       genFunction(k);
       made.push_back(k);
@@ -11942,6 +11958,44 @@ class Gen {
       }
       kept.insert(m);
     }
+    for (const std::string &k : atConcrete) {
+      kept.insert(k);
+      concrete.push_back(k);
+    }
+  }
+
+  // Whether no type argument or parameter type of the instance `sig` is,
+  // or is built from, a stand-in. A type whose parts are not looked into counts
+  // as not concrete, which keeps the instance in the proof.
+  bool isConcreteInstance(const sema::FuncSig &sig) {
+    if (sig.typeArgs.empty())
+      return false;
+    std::function<bool(Type)> concrete = [&](Type t) -> bool {
+      if (!t)
+        return false;
+      if (standIns_.contains(t) || valueStandIns_.contains(t))
+        return false;
+      if (auto a = mlir::dyn_cast<ArrayType>(t))
+        return concrete(a.getElementType());
+      if (auto sl = mlir::dyn_cast<SliceType>(t))
+        return concrete(sl.getElementType());
+      // A record with no fields may be a stand-in's own, or one a
+      // metaprogram made of it.
+      if (auto r = mlir::dyn_cast<RecordType>(t))
+        return !r.getFieldTypes().empty() &&
+               llvm::all_of(r.getFieldTypes(), concrete);
+      return mlir::isa<IntType, UnboundedIntType, RealType, mlir::IntegerType,
+                       mlir::FloatType>(t);
+    };
+    for (auto &[n, t] : sig.typeArgs)
+      if (!concrete(t))
+        return false;
+    // A function parameter's type in a higher-order specialisation, such
+    // as `find_from#p#type`, stands for the caller's argument (ADR 0044).
+    for (const sema::Param &p : sig.params)
+      if (p.type && !concrete(p.type))
+        return false;
+    return true;
   }
 
   // Gives up the generic proof of `generic`: erases what it made but its
