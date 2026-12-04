@@ -127,3 +127,4 @@ Check each of these, and say in the ADR how it holds:
 | [0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) | Fine-tune an open coding model to port C, C++ and Rust to Pia, checked by piac and by differential tests | Accepted |
 | [0111](0111-signed-provenance-for-modules.md) | Modules carry signed provenance: who vouches for them, which measured compiler built them, and who rebuilt them | Accepted |
 | [0112](0112-core-tuples-and-multiple-results.md) | Core tuples and destructuring: several results as a tuple, and one pattern language that copies, consumes or refers (`let e, inserted = insert m k v ?`) | Accepted |
+| [0113](0113-count-the-clauses-z3-makes.md) | Proof cost also counts the clauses Z3 makes, so goals that bit-blast slowly are seen | Accepted |
