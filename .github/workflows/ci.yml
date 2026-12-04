@@ -781,11 +781,13 @@ jobs:
           # on it until the nightly ratchet.
           since=$(git log -1 --format=%H -- tools/bench/baseline.json \
             bench/codegen/baseline.json bench/compiler/baseline.json)
+          # Only their perf-accept lines are kept: the whole descriptions
+          # are too long for one environment variable.
           if [ -n "$since" ]; then
             merged=$(for c in $(git log --first-parent --format=%H "$since..HEAD"); do
               gh api "repos/$REPO/commits/$c/pulls" --jq '.[] | select(.merged_at != null) | .body // ""' 2>/dev/null || true
               echo
-            done)
+            done | grep -E '^[[:space:]]*perf-accept:' || true)
             PR_BODY="$PR_BODY
           $merged"
             export PR_BODY
