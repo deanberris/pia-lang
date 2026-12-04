@@ -1,0 +1,71 @@
+(* `piac -g` writes the facts codegen decided on into debug info (ADR 0098,
+   section 6; #658). A fact about a whole function is a `pia.fact`
+   annotation of its subprogram, a parameter's one of its variable, and an
+   op's a record of `.debug_pia_facts`; dropped facts are there too, with
+   why. `drain`'s termination goals are accepted unproved, so its `ends`
+   fact is dropped; `inc` keeps its `nowrap`; `scale`'s views are proved
+   apart at its one call. Without -g there is none of it. The RUN lines
+   are at the end, so the code's line numbers stay put.
+*)
+
+module DebugFacts : Kernels
+
+interface Kernels @abi(c) = sig
+  let drain : (a : u32) -> u32
+  let inc : (x : i32) -> i32
+    requires x < 100
+  let halves : (xs : inout mutable [i32]) -> unit
+    requires len xs = 8
+end
+
+let drain (a : u32) : u32 =
+  let x : mutable u32 = a in
+  while x > 0 do x <- x - 1 done;
+  x
+
+let inc (x : i32) : i32 = x + 1
+
+let scale (src : [i32]) (dst : inout mutable [i32]) : unit
+  requires len src = len dst
+= for i in 0 .. len dst
+    invariant len dst = len src
+  do dst.[i] <- src.[i] +| src.[i] done
+
+let halves (xs : inout mutable [i32]) : unit
+= scale xs.[0 .. 4] xs.[4 .. 8]
+
+(*
+// RUN: piac --emit=llvm --no-lint -g -O0 --allow-unproved=drain %s 2>/dev/null | FileCheck %s
+// RUN: piac --emit=llvm --no-lint -O0 --allow-unproved=drain %s 2>/dev/null | FileCheck %s --check-prefix=PLAIN
+// RUN: piac --emit=obj --no-lint -g -O0 --allow-unproved=drain -o %t.o %s 2>/dev/null
+// RUN: pia-cert facts %t.o | FileCheck %s --check-prefix=CERT
+
+// The section is module assembly, so it is not loaded with the program;
+// on Mach-O it is in a segment of Pia's own.
+// CHECK: module asm
+// CHECK-NEXT: "\09.pushsection {{(\.debug_pia_facts,\\22\\22,@progbits|__PIA,__facts)}}"
+// CHECK-NEXT: "\09.ascii \22pia-facts 1\\n\22"
+// CHECK: "\09.ascii \22__pia$DebugFacts$drain\\t{{.*}}facts.pia:23:25\\top\\tnowrap; proved; kept; goals drain/0\\n\22"
+// CHECK: "\09.ascii \22__pia$DebugFacts$inc\\t{{.*}}facts.pia:26:29\\top\\tnowrap; proved; kept; goals inc/0\\n\22"
+// CHECK: "\09.popsection"
+// CHECK: !{!"pia.fact", !"ends; unproved; dropped: it rests on a goal that was not proved; goals drain/{{[0-9]+}} drain/{{[0-9]+}}"}
+// CHECK: distinct !DISubprogram(name: "drain", linkageName: "__pia$DebugFacts$drain", {{.*}}annotations:
+// CHECK: !{!"pia.fact", !"ends; proved; kept; goals inc/0"}
+// CHECK: distinct !DISubprogram(name: "inc", linkageName: "__pia$DebugFacts$inc", {{.*}}annotations:
+// CHECK: [[APART:![0-9]+]] = !{!"pia.fact", !"apart; proved; kept; goals halves/{{[0-9]+}}"}
+// CHECK: [[NOTES:![0-9]+]] = !{[[APART]]}
+// CHECK-DAG: !DILocalVariable(name: "dst", arg: 6, scope: {{.*}}annotations: [[NOTES]])
+// CHECK-DAG: !DILocalVariable(name: "src", arg: 1, scope: {{.*}}annotations: [[NOTES]])
+
+// PLAIN-NOT: pia.fact
+// PLAIN-NOT: pia-facts
+// PLAIN-NOT: annotations:
+
+// pia-cert reads both back, sorted by place, an op's with its address.
+// CERT: facts.pia:21 __pia$DebugFacts$drain function at 0x{{[0-9a-f]+}}: ends; unproved; dropped: it rests on a goal that was not proved
+// CERT: facts.pia:23:25 __pia$DebugFacts$drain op at 0x{{[0-9a-f]+}}: nowrap; proved; kept; goals drain/0
+// CERT: facts.pia:26 __pia$DebugFacts$inc function at 0x{{[0-9a-f]+}}: ends; proved; kept; goals inc/0
+// CERT: facts.pia:26:29 __pia$DebugFacts$inc op at 0x{{[0-9a-f]+}}: nowrap; proved; kept; goals inc/0
+// CERT: facts.pia:28 scale param src at 0x{{[0-9a-f]+}}: apart; proved; kept
+// CERT: facts.pia:28 scale param dst at 0x{{[0-9a-f]+}}: apart; proved; kept
+*)
