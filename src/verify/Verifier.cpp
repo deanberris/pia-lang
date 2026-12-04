@@ -6198,12 +6198,22 @@ unsigned productBits(Type lhs, Type rhs) {
   return bits;
 }
 
-unsigned encodingWidth(mlir::ModuleOp module, mlir::func::FuncOp fn) {
+// `symbols`, when given, indexes the module's functions; verifyModule
+// makes it once for all of them.
+unsigned encodingWidth(mlir::ModuleOp module, mlir::func::FuncOp fn,
+                       mlir::SymbolTable *symbols = nullptr) {
   unsigned need = 0;
   // The walk below meets every call of every function `fn` reaches, and a
   // module's lookupSymbol scans all its operations: in a file of a few
-  // hundred functions that made this a seventh of verifying it (#878).
-  mlir::SymbolTable symbols(module);
+  // hundred functions, called for each of them, that made this a seventh
+  // of verifying it (#878).
+  auto calleeOf = [&](mlir::func::CallOp call) {
+    mlir::StringAttr name = call.getCalleeAttr().getAttr();
+    if (symbols)
+      if (auto f = symbols->lookup<mlir::func::FuncOp>(name))
+        return f;
+    return module.lookupSymbol<mlir::func::FuncOp>(name);
+  };
   llvm::SmallPtrSet<Operation *, 8> seen;
   llvm::SmallVector<mlir::func::FuncOp> work{fn};
   while (!work.empty()) {
@@ -6225,8 +6235,7 @@ unsigned encodingWidth(mlir::ModuleOp module, mlir::func::FuncOp fn) {
         need = std::max(need, bits + shift);
       }
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
-        if (auto callee = symbols.lookup<mlir::func::FuncOp>(
-                call.getCalleeAttr().getAttr()))
+        if (auto callee = calleeOf(call))
           work.push_back(callee);
     });
   }
@@ -8378,6 +8387,9 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   // The encoding has no records: each record value becomes its fields.
   (void)transforms::scalarizeRecords(module);
   markRecursiveGroups(module);
+  // Every function's encoding width looks up the functions it reaches;
+  // the verifier adds and erases none, so one index serves them all.
+  mlir::SymbolTable symbols(module);
   // Goals are listed on this thread, function by function; their queries
   // are encoded and solved on --jobs threads (encodeJobs, solveAll).
   std::vector<Outcome> outcomes;
@@ -8754,7 +8766,7 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         outcomes.push_back(std::move(out));
         continue;
       }
-    unsigned width = encodingWidth(module, fn);
+    unsigned width = encodingWidth(module, fn, &symbols);
     std::vector<Goal> goals;
     buildQuery(module, fn, width, -1, goals);
     if (options.narrowTrust) {
@@ -8804,7 +8816,7 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
             w != witnessOf.end()) {
           mlir::func::FuncOp wf = w->second;
           auto &wgoals = witnessGoals[wf.getOperation()];
-          unsigned wwidth = encodingWidth(module, wf);
+          unsigned wwidth = encodingWidth(module, wf, &symbols);
           if (wgoals.empty())
             buildQuery(module, wf, wwidth, -1, wgoals);
           for (size_t k = 0; k < wgoals.size(); ++k)
