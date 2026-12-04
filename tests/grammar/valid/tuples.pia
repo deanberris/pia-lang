@@ -20,3 +20,11 @@ let checked (p : result (u32, bool) u8) : u32 =
   match p with
   | Ok (n, _) -> n
   | Err _ -> 0
+
+let modes (p : inout mutable (u32, u32)) (s : spot) : u32 =
+  let moved a, borrowed b = p in
+  let { borrowed at; found = inout f; _ } = s in
+  let borrowed inout c, _ = p in
+  let inout d = p in
+  match p with
+  | (moved x, _) -> x

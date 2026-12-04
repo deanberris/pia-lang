@@ -483,7 +483,29 @@ let tens (a : u32) : result u32 oom
   Ok q
 ```
 
-A tuple is the anonymous record whose elements are its fields, so it proves as a record does, and two tuples with the same element types have the same type wherever they are written. Taking an element by reference (`borrowed x`, `inout x`) or moving one out (`moved x`), and patterns in parameters and `for`, are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
+A tuple is the anonymous record whose elements are its fields, so it proves as a record does, and two tuples with the same element types have the same type wherever they are written.
+
+Patterns take records apart the same way, by field name: `{ at; found = f }` binds `at` and `f`. A record pattern names every field, or ends with `; _` to leave the rest, so a field added later finds every pattern that meant to see them all. A binder may carry a mode, as a parameter does. A plain name copies its element, or takes it out of the value when it cannot be copied, and `moved x` always takes it out; the value's other elements can still be read, but not the value whole. `borrowed x` refers to the element in place, a loan of the value until `x`'s last use. `inout x` refers to it writably, and its writes go back into the value after its last use, on every path out, a `?` too:
+
+```ocaml
+let tok = type { id : u32 } @linear
+let spend (t : moved tok) : u32 = match t with | { id } -> id
+
+let person = type { name : u32; age : u8; height : u16 }
+
+let first (p : moved (tok, u32)) : u32
+= let moved t, _ = p in
+  let id = spend t in
+  if id > p.1 then id else p.1
+
+let birthday (p : inout mutable person) : unit
+  requires p.age < 200
+  ensures p.age = old (p.age) + 1 && p.name = old (p.name)
+= let { inout age; _ } = p in
+  age <- age + 1
+```
+
+A ref needs a named value to refer to, so `borrowed` on a call's result is an error that says to bind it first. Patterns in parameters and `for` are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
 
 ## Variants and match
 

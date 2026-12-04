@@ -1,0 +1,72 @@
+(* Binder modes in patterns (ADR 0112, section 2): a binder copies its
+   element, or consumes it when it cannot be copied (`moved` says so
+   always); `borrowed` refers to it in place, as a loan of the source; and
+   `inout` refers to it writably, writing back into the source after its
+   last use. A record pattern names every field or ends with `; _`.
+// RUN: piac --verify %s | FileCheck %s
+*)
+
+let tok = type { id : u32 } @linear
+let spend (t : moved tok) : u32 = match t with | { id } -> id
+
+let person = type { name : u32; age : u8; height : u16 }
+
+(* `moved` takes one element out; the others can still be read. *)
+let first (p : moved (tok, u32)) : u32
+= let moved t, _ = p in
+  let id = spend t in
+  if id > p.1 then id else p.1
+
+(* Each @linear element consumed by a pattern consumes the source. *)
+let both (p : moved (tok, tok)) : unit
+= let a, b = p in
+  let x = spend a in
+  let y = spend b in
+  ()
+
+(* `borrowed` refers in place; the copy it reads borrows nothing. *)
+let older (p : person) : u8
+  ensures result = p.age
+= let { borrowed age; _ } = p in
+  age
+
+(* `inout` writes back into the source after its last use, so the
+   source can be read again after that. *)
+let birthday (p : inout mutable person) : unit
+  requires p.age < 200
+  ensures p.age = old (p.age) + 1 && p.name = old (p.name)
+= let { inout age; _ } = p in
+  age <- age + 1
+
+let bump (q : int{0..999}) : u32
+  ensures result = q + 2
+= let t : mutable (u32, bool) = (q, true) in
+  let inout x, _ = t in
+  x <- x + 2;
+  t.0
+
+(* An `inout` binder writes back at every exit, a `?` too. *)
+let empty = type | Empty
+
+let step (v : u32) : result u32 empty
+  ensures (match result with | Ok w -> w = v | Err _ -> v = 0)
+= if v = 0 then Err Empty else Ok v
+
+let tick (p : inout mutable (u32, u32)) : result unit empty
+  requires p.0 < 1000
+  ensures p.0 = old (p.0) + 1
+= let inout n, _ = p in
+  n <- n + 1;
+  let w = step n ? in
+  n <- w;
+  Ok ()
+
+(* A `borrowed` binder on an element of a borrowed parameter. *)
+let name_of (p : borrowed person) : u32
+  ensures result = p.name
+= let { borrowed name; age = _; height = _ } = p in
+  name
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

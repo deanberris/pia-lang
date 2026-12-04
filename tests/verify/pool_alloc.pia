@@ -71,7 +71,7 @@ let give_slot (p : borrowed inout mutable pool) (b : moved block) : unit
   ensures ok p && p.cap = old p.cap && p.id = old p.id
   ensures p.heap = Alloc.give (old p.heap) b.i
 = match b with
-  | { i } ->
+  | { i; _ } ->
     let t = p.top in
     let k = p.pos.[i] in
     let u = p.free.[t] in

@@ -1,0 +1,71 @@
+(* Binder modes in patterns, wrong (ADR 0112, section 2): a moved part
+   cannot be used again, a borrowed parameter's parts cannot be moved out,
+   a ref binder cannot be consumed, needs a named source, and `inout`
+   needs one that can be written, and a record pattern names every field
+   or ends with `; _`.
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+
+let tok = type { id : u32 } @linear
+let spend (t : moved tok) : u32 = match t with | { id } -> id
+let point = type { x : u8; y : u8 }
+
+let again (p : moved (tok, u32)) : u32
+= let moved a, _ = p in
+  let b, _ = p in
+  spend a + spend b
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:14: error: 'p.0' was moved out by a pattern at 14:7, so it can no longer be used here
+*)
+
+let whole (p : moved (tok, u32)) : u32
+= let moved a, _ = p in
+  let q = p in
+  spend a
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:11: error: 'p.0' was moved out by a pattern at 21:7, so 'p' can no longer be used whole; its other parts can still be read
+*)
+
+let borrowed_param (p : (tok, u32)) : u32
+= let a, n = p in
+  spend a
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:7: error: 'p' is borrowed by this function, so 'a' cannot take tok out of it; bind it 'borrowed', or take 'p' as 'moved'
+*)
+
+let consume_ref (p : moved (tok, u32)) : u32
+= let borrowed a, n = p in
+  spend a
+(* CHECK: destructuring_errors.pia:[[@LINE-1]]:9: error: 'a' is bound 'borrowed', a ref to an element its lender still owns, so it cannot be moved to 't' of 'spend'; bind the element by value or 'moved' to own it
+*)
+
+let not_written (q : (u32, u32)) : u32
+= let inout a, _ = q in
+  a <- 1;
+  a
+(* CHECK: destructuring_errors.pia:[[@LINE-3]]:7: error: 'a' is bound 'inout', so its writes go back into 'q', which cannot be written; make it 'mutable', or take it 'inout'
+*)
+
+let temporary (q : u32) : u32
+= let borrowed a, _ = (q, q) in
+  a
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:7: error: 'a' is bound 'borrowed', a ref to the matched value in place, but that value is a temporary, which ends at 'in'; bind it with 'let' first, or bind 'a' by value
+*)
+
+let read_while_written (q : u32) : u32
+= let t : mutable (u32, u32) = (q, q) in
+  let inout a, _ = t in
+  let b = t.1 in
+  a <- b;
+  a
+(* CHECK: destructuring_errors.pia:[[@LINE-3]]:11: error: 't' is lent to 'a' as 'inout' until the last use of 'a', where its writes go back into 't', so it cannot be read here; read 'a' instead, or read 't' after that
+*)
+
+let some_fields (p : point) : u8
+= let { x } = p in
+  x
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:7: error: this pattern does not name the field 'y' of point; name it, or end the pattern with '; _' to leave the other fields
+*)
+
+let drops_linear (p : moved (tok, u32)) : u32
+= let _, n = p in
+  n
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:7: error: '_' drops element 0, which is @linear; bind it and consume it
+*)

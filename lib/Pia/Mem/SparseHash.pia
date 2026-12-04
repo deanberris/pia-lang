@@ -2300,7 +2300,7 @@ let lodge (k : type where Pia.Core.Hash.Hash k) (t : type) (r : region) (ks : bo
     (ids_apart (len ks) bs ids;
      let nb = Pia.Mem.Slab.take sp (c + 1)? in
      match nb with
-     | { slot; i } ->
+     | { slot; i; _ } ->
        let nid = i in
        let hp0 : Pia.Mem.Blocks.Blocks.heap = old sp.heap in
        took_owned bs ids hp0 nid;
