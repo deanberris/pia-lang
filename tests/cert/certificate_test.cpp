@@ -125,6 +125,7 @@ TEST(Certificate, OptimiserPolicyRoundTrips) {
        3,
        1,
        "dst",
+       {"sum<i32, 8>/2", "main/0"},
        {"the contract of the extern 'memcpy'", "the lowering of 'mm'"}});
   c.trustedFacts.push_back({"ends", "f", 1, 1, "", {}, {}});
   std::string error;
