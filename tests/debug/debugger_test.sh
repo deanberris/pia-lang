@@ -30,7 +30,8 @@ if [ "$(uname)" != Darwin ]; then
   }
 fi
 cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" \
-  "$here/simd.pia" "$here/simd_main.c" "$here/box.pia" "$here/box_main.c" .
+  "$here/simd.pia" "$here/simd_main.c" "$here/box.pia" "$here/box_main.c" \
+  "$here/shapes.pia" .
 "$piac" --emit=obj -g -O0 --no-lint -o lines.o lines.pia
 cc -g -O0 -o lines lines_main.c lines.o
 "$piac" --emit=obj -g -O0 --no-lint -o types.o types.pia
@@ -157,4 +158,54 @@ grep -Eq "$desc" box.txt ||
   { echo "FAIL: box.pia: b's descriptor is not rect's"; exit 1; }
 grep -Eq 'w = 2.*h = 5|h = 5' box.txt ||
   { echo "FAIL: box.pia: b's rect is not 2 by 5"; exit 1; }
+# shapes.pia is docs/debugging.md's program, a whole program whose `main`
+# is Pia, and these are its sessions' commands: a source listing, breakpoints on a function and a line, a
+# variant and a buffer of records, the loop's locals, a watchpoint's old
+# and new values, and the caller's frame.
+"$piac" --emit=obj -g -O0 -o shapes.o shapes.pia
+cc -o shapes shapes.o
+if [ "$(uname)" = Darwin ]; then
+  dsymutil shapes
+  lldb --batch -o 'source list -f shapes.pia -l 9 -c 9' \
+    -o 'breakpoint set -n reach' -o 'breakpoint set -f shapes.pia -l 15' \
+    -o run -o 'frame variable s' -o 'expression -- s.Dot.x' -o continue \
+    -o 'frame variable' -o 'expression -- ps.x[2]' \
+    -o 'watchpoint set variable t' -o 'breakpoint delete 2' -o continue \
+    -o continue -o 'thread backtrace' -o up -o 'frame variable' \
+    -o 'watchpoint delete' -o kill ./shapes > shapes.txt 2>&1 || true
+  expect='^ *15 .*t <- t \+ ps\.\[i\]\.x$
+stop reason = breakpoint 1\.1
+^ *tag = Dot$
+\$0 = 7$
+^ *len = 3$
+\) i = 0$
+\$1 = 5$
+^old value: 1$
+^new value: 4$
+frame #1: .*__pia_main at shapes\.pia:22
+\) d = 15$'
+else
+  gdb -nx -batch -ex 'list shapes.pia:9,17' -ex 'break reach' \
+    -ex 'break shapes.pia:15' -ex run -ex 'print s' -ex 'print s.Dot.x' \
+    -ex continue -ex 'info args' -ex 'info locals' -ex 'print ps.x[2]' \
+    -ex 'watch t' -ex 'delete 2' -ex continue -ex continue -ex backtrace \
+    -ex up -ex 'info locals' -ex kill ./shapes > shapes.txt 2>&1 || true
+  expect='^15	    t <- t \+ ps\.\[i\]\.x$
+^Breakpoint 1, reach \(s=\.\.\.\) at shapes\.pia:6$
+= \{tag = Dot, Dot = \{x = 7, y = 8\}\}$
+^ps = \{x = 0x[0-9a-f]+, y = 0x[0-9a-f]+.*, len = 3\}$
+^i = 0$
+= 5$
+^Old value = 1$
+^New value = 4$
+^#1  .* in __pia_main \(\) at shapes\.pia:22$
+^d = 15$'
+fi
+cat shapes.txt
+while IFS= read -r line; do
+  grep -Eq -- "$line" shapes.txt || { echo "FAIL: shapes.pia: no line matching '$line'"; exit 1; }
+done <<EOF
+$expect
+EOF
+
 echo "PASS"
