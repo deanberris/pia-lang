@@ -1,0 +1,7 @@
+(* Calls both overloads of Repro.Own.get, one at the module's own type
+   (#447): exits 0 when the program links and each gives what it promises. *)
+import Repro.Own.Own
+
+let main () : i32 =
+  let b : Repro.Own.box = { v = 7 } in
+  if Repro.Own.get b = 7 && Repro.Own.get 5 = 5 then 0 else 1

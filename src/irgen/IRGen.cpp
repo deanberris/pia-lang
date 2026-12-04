@@ -807,6 +807,25 @@ class Gen {
     return b;
   }
 
+  // Whether `name` is a function a binding may not reuse: in code from
+  // another module, one of that module's (#870), since the importer's own
+  // names are not in scope where the code was written.
+  bool ownFunction(const std::string &name) {
+    if (adlModule_.empty() || name.find('.') != std::string::npos)
+      return overloads_.count(name);
+    return overloads_.count(adlModule_ + "." + name);
+  }
+
+  // Whether some concept requires a function named `name`.
+  bool isRequirementName(const std::string &name) {
+    for (const auto &[cname, c] : concepts_)
+      if (c && c->kids.size() > 3)
+        for (const syntax::NodePtr &r : c->kids[3]->kids)
+          if (r->kind != NodeKind::SigInclude && r->text == name)
+            return true;
+    return false;
+  }
+
   // Pia has no shadowing (ADR 0022): a binding written in the source may not
   // reuse the name of a local in scope, a function, a type or a core
   // builtin. Names a quote binds carry a `#` and are always fresh.
@@ -814,7 +833,8 @@ class Gen {
     if (name.find('#') != std::string::npos) return true;
     std::string what;
     if (lookup(name)) what = "a local of the same name";
-    else if (overloads_.count(name)) what = "the function '" + name + "'";
+    else if (ownFunction(name))
+      what = "the function '" + name + "'";
     else if (consts_.count(name)) what = "the constant '" + name + "'";
     else if (embeds_.count(name))
       what = "the embedded blob '" + name + "'";
@@ -1063,6 +1083,15 @@ class Gen {
         tl && tl->vector)
       meta.push_back(b_.getNamedAttr("vector", b_.getStringAttr(tl->field)));
     debugPiece(v, name.str(), b_.getDictionaryAttr(meta), t);
+  }
+
+  // A loop index used only to index buffers is the induction variable
+  // itself once `from_index` folds away, which drops the name debugName
+  // put on it; the induction variable carries the name too. Codegen
+  // describes it only where its type is the index's lowered width.
+  void debugIndex(mlir::BlockArgument iv, Value named) {
+    if (options_.debugNames && named.getDefiningOp())
+      iv.setLoc(named.getDefiningOp()->getLoc());
   }
 
   // Each variant `t` holds, by name, with its constructors in tag order.
@@ -9011,6 +9040,10 @@ class Gen {
   // that module's by their own names too.
   std::map<std::string, std::vector<sema::FuncSig>>::iterator findHof(
       const std::string &name) {
+    // A name that module defines is its own, never the importer's (#870).
+    if (!adlModule_.empty() && name.find('.') == std::string::npos)
+      if (auto own = hofs_.find(adlModule_ + "." + name); own != hofs_.end())
+        return own;
     auto h = hofs_.find(name);
     if (h == hofs_.end() && !adlModule_.empty() &&
         name.find('.') == std::string::npos)
@@ -9052,11 +9085,25 @@ class Gen {
       return false;
     };
     size_t adapters = out.size();
+    // In code from another module, a name that module defines means its
+    // own functions, as it did where it was written and proved: a
+    // function of the importer's with the same name is no candidate
+    // (#870), or it could capture the call. A name some concept requires
+    // is the exception, since a type meets the concept through a function
+    // of the importer's, such as `before` at u16 (tests/modules/generics).
+    const std::vector<std::string> *own = nullptr;
+    if (!adlModule_.empty() && name.find('.') == std::string::npos &&
+        !isRequirementName(name))
+      if (auto m = overloads_.find(adlModule_ + "." + name);
+          m != overloads_.end())
+        own = &m->second;
     auto it = overloads_.find(name);
     if (it != overloads_.end())
       for (const std::string &symbol : it->second)
-        if (auto s = sigs_.find(symbol); s != sigs_.end())
-          if (!adapters || !replaced(s->second)) out.push_back(&s->second);
+        if (!own || llvm::is_contained(*own, symbol))
+          if (auto s = sigs_.find(symbol); s != sigs_.end())
+            if (!adapters || !replaced(s->second))
+              out.push_back(&s->second);
     // In a generic body, the requirements its constraints promise.
     if (auto r = promisedFns_.find(name); r != promisedFns_.end())
       for (sema::FuncSig *sig : r->second) out.push_back(sig);
@@ -15822,7 +15869,17 @@ class Gen {
   std::optional<std::pair<TV, TV>> genRange(const Node &range) {
     const Node &lo = *range.kids[0], &hi = *range.kids[1];
     Type expected = isLiteral(lo) && isLiteral(hi) ? types_.usize() : Type();
-    auto ops = genOperands(lo, hi, expected);
+    std::optional<std::pair<TV, TV>> ops;
+    // An integer literal beside a bound of range type joins it rather than
+    // taking its type, so `0 .. n` with `n : int{1..31}` ranges over
+    // int{0..31} (#491).
+    if (std::optional<llvm::APInt> v = unsuffixedInt(lo); v && !isLiteral(hi))
+      ops = genLiteralBound(lo, *v, hi, true);
+    else if (std::optional<llvm::APInt> w = unsuffixedInt(hi);
+             w && !isLiteral(lo))
+      ops = genLiteralBound(hi, *w, lo, false);
+    else
+      ops = genOperands(lo, hi, expected);
     if (!ops) return std::nullopt;
     auto at = mlir::dyn_cast<IntType>(ops->first.type);
     auto ct = mlir::dyn_cast<IntType>(ops->second.type);
@@ -15837,6 +15894,43 @@ class Gen {
     R c = coerce(ops->second, j, hi);
     if (!a || !c) return std::nullopt;
     return std::make_pair(*a, *c);
+  }
+
+  // The value of `n` if it is an integer literal with no suffix, such as
+  // `0` or `-1`.
+  static std::optional<llvm::APInt> unsuffixedInt(const Node &n) {
+    bool neg = n.kind == NodeKind::Neg && n.kids.size() == 1;
+    const Node &k = neg ? *n.kids[0] : n;
+    if (k.kind != NodeKind::IntLit)
+      return std::nullopt;
+    std::optional<sema::IntLiteral> lit = sema::parseIntLiteral(k.text);
+    if (!lit || !lit->suffix.empty())
+      return std::nullopt;
+    llvm::APInt v = widen(lit->value);
+    return neg ? -v : v;
+  }
+
+  // A range's bounds where `lit`, of value `v`, is a literal and `other`
+  // is not: other is lowered first, and the literal takes other's type
+  // widened to hold v, so neither bound has to fit the other's range.
+  // `litFirst` says which side the literal is on.
+  std::optional<std::pair<TV, TV>> genLiteralBound(const Node &lit,
+                                                   const llvm::APInt &v,
+                                                   const Node &other,
+                                                   bool litFirst) {
+    R o = genExpr(other, Type());
+    if (!o)
+      return std::nullopt;
+    o = throughRef(other, *o);
+    if (!o)
+      return std::nullopt;
+    Type want = o->type;
+    if (auto ot = mlir::dyn_cast<IntType>(o->type))
+      want = join(ot, IntType::get(&ctx_, v, v));
+    R l = genExpr(lit, want);
+    if (!l)
+      return std::nullopt;
+    return litFirst ? std::make_pair(*l, *o) : std::make_pair(*o, *l);
   }
 
   bool genLoopAnnots(const Node &annots) {
@@ -16128,6 +16222,7 @@ class Gen {
       }
       bind(pattern.text, i, t, false);
       debugName(i, pattern.text, t);
+      debugIndex(mlir::cast<mlir::BlockArgument>(forOp.getInductionVar()), i);
       bool ok = genLoopAnnots(annots);
       if (ok)
         countIteration(l);
@@ -16599,6 +16694,7 @@ class Gen {
       }
       bind(pattern.text, i, t, false);
       debugName(i, pattern.text, t);
+      debugIndex(mlir::cast<mlir::BlockArgument>(forOp.getInductionVar()), i);
       sc.iv = i;
       // The iteration starts with its own cells as they were before the
       // loop: no other iteration writes them (ADR 0060).
