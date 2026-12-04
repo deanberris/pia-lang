@@ -1,0 +1,15 @@
+--- a/src/ast/rewriter/arith_rewriter.cpp	2026-12-04 16:21:32.587443010 +0000
++++ b/src/ast/rewriter/arith_rewriter.cpp	2026-12-04 16:21:32.631873300 +0000
+@@ -1743,7 +1743,11 @@
+             auto _seq1520_1 = m_util.mk_mod(y, m_util.mk_int(v2 / v1));
+             result = m_util.mk_mul(_seq1520_0, _seq1520_1);
+         }
+-        return BR_REWRITE1;
++        // pia-lang: rewrite the new inner mod too, so that mod (mod x n) n
++        // folds to mod x n. With BR_REWRITE1 it stayed, and the int-blaster
++        // (smt.bv.solver=2) wrapped one more mod around a multiplied index
++        // on every round of bv2int axioms, until it crashed.
++        return BR_REWRITE2;
+     }
+ 
+     // mod x -y = mod x y

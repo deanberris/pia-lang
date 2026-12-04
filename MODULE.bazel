@@ -69,7 +69,7 @@ archive_override(
     module_name = "z3",
     integrity = "sha256-WQAsyGrrhFeYpssgD48J5SBbIM1/qwMWvvsuNV45bIM=",
     patch_strip = 1,
-    patches = ["//third_party/z3:qfbv_memory_independent.patch"],
+    patches = ["//third_party/z3:qfbv_memory_independent.patch", "//third_party/z3:mod_mul_rewrite.patch"],
     strip_prefix = "z3-z3-5.4.1",
     urls = ["https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-source.tar.gz"],
 )
