@@ -34,7 +34,7 @@ let added_one (r : region) (m : inout mutable Pia.Mem.BtreeMap.btree_map u32 u64
   | Err _ -> 0
 
 (* 0 when key k is there with value k + 1, or gone when k is 15. *)
-let kept_value (r : region) (m : Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) (k : int{0..999}) : int{0..1}
+let kept (r : region) (m : Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) (k : int{0..999}) : int{0..1}
   requires Pia.Mem.BtreeMap.valid m
 = let key : u32 = k in
   match Pia.Mem.BtreeMap.get m key with
@@ -59,7 +59,7 @@ let erased (r : region) (m : inout mutable Pia.Mem.BtreeMap.btree_map u32 u64 (P
   let lost : mutable u32 = 0 in
   for i in 0 .. 100
     invariant Pia.Mem.BtreeMap.valid m && lost <= i
-  do lost <- lost + kept_value m (i * 6 + 3)
+  do lost <- lost + kept m (i * 6 + 3)
   done;
   if bad <> 0 then bad
   else if lost <> 0 then 32
