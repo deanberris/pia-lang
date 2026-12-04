@@ -456,6 +456,15 @@ class Gen {
         notes.push_back(b_.getStringAttr(n.where + "\t" + n.generic + "\t" + n.why));
       (*module)->setAttr("pia.not_parametric", b_.getArrayAttr(notes));
     }
+    // With -g, each box over a concept and the types the module packs in
+    // it, by descriptor, so the debugger is shown what a box holds
+    // (src/codegen/DebugInfo.cpp).
+    if (!debugBoxes_.empty()) {
+      llvm::SmallVector<mlir::NamedAttribute> boxes;
+      for (auto &[box, held] : debugBoxes_)
+        boxes.push_back(b_.getNamedAttr(box, b_.getArrayAttr(held)));
+      (*module)->setAttr("pia.debug_boxes", b_.getDictionaryAttr(boxes));
+    }
     declareDatatypes();
     if (mlir::failed(mlir::verify(*module))) return nullptr;
     return module;
@@ -14820,6 +14829,17 @@ class Gen {
                              b_.getStringAttr(box.descriptor),
                              b_.getArrayAttr(thunks), drop, lease, args)
                .getOperation();
+      // The object is the last parameter, after a lease's block.
+      if (options_.debugNames && !results.empty() && !sig.params.empty() &&
+          sig.params.back().type) {
+        auto &held = debugBoxes_[sema::typeName(results.front())];
+        mlir::Attribute entry = b_.getDictionaryAttr(
+            {b_.getNamedAttr("descriptor", b_.getStringAttr(box.descriptor)),
+             b_.getNamedAttr("type",
+                             mlir::TypeAttr::get(sig.params.back().type))});
+        if (!llvm::is_contained(held, entry))
+          held.push_back(entry);
+      }
     } else if (box.kind == BoxOp::Give) {
       if (results.size() != 1)
         return fail(body, "a box's give returns one block");
@@ -19180,6 +19200,9 @@ class Gen {
   syntax::Diagnostics &diags_;
   sema::TypeResolver types_;
   mlir::ModuleOp module_;
+  // With -g: each box over a concept, by its type's name, and what the
+  // module packs in it: {descriptor, type} (`pia.debug_boxes`).
+  std::map<std::string, llvm::SmallVector<mlir::Attribute>> debugBoxes_;
   std::map<std::string, sema::FuncSig> sigs_;
   std::map<std::string, Constant> consts_;
   std::map<std::string, EmbedEntry> embeds_;

@@ -4,8 +4,8 @@
 # file, shows the loop's locals on its second iteration, and steps into the
 # Pia function that line calls, whose parameters it shows. types.pia stops
 # in `f` and prints its record, distinct, slice, variant and array
-# parameters, and simd.pia its `simd f32 4` local's lanes. gdb on
-# Linux, lldb on macOS. CI runs it after the tests, on
+# parameters, simd.pia its `simd f32 4` local's lanes, and box.pia a
+# `box Shape`'s type and object. gdb on Linux, lldb on macOS. CI runs it after the tests, on
 # the piac they built.
 #
 #   tests/debug/debugger_test.sh <piac>
@@ -17,7 +17,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" \
-  "$here/simd.pia" "$here/simd_main.c" .
+  "$here/simd.pia" "$here/simd_main.c" "$here/box.pia" "$here/box_main.c" .
 "$piac" --emit=obj -g -O0 --no-lint -o lines.o lines.pia
 cc -g -O0 -o lines lines_main.c lines.o
 "$piac" --emit=obj -g -O0 --no-lint -o types.o types.pia
@@ -110,4 +110,28 @@ grep -Eq 'lanes = [{(]1, 2, 3, 4[})]|\[0\] = 1' simd.txt ||
 grep -Eq 'lanes = [{(]1, 2, 9, 4[})]|\[2\] = 9' simd.txt ||
   { echo "FAIL: simd.pia: w's lanes are not 1, 2, 9, 4"; exit 1; }
 grep -Eq '= 9$' simd.txt || { echo "FAIL: simd.pia: w.lanes[2] is not 9"; exit 1; }
+
+# A box over a concept: its descriptor's symbol says what it holds, and its
+# object is read through the union of the types the module boxes. The
+# second stop in `peek` is the rect's box.
+"$piac" --emit=obj -g -O0 --no-lint -o box.o box.pia
+cc -g -O0 -o box box_main.c box.o
+if [ "$(uname)" = Darwin ]; then
+  dsymutil box
+  lldb --batch -o "breakpoint set --name peek" -o run -o continue \
+    -o 'frame variable b' -o 'expression -- b.object.rect' -o kill \
+    ./box > box.txt 2>&1 || true
+else
+  gdb -nx -batch -ex 'break peek' -ex run -ex continue -ex 'print b' \
+    -ex 'print b.object.rect' -ex kill ./box > box.txt 2>&1 || true
+fi
+cat box.txt
+# gdb prints the symbol a pointer points at; lldb, for a `void *`, only
+# the address.
+desc='descriptor = 0x[0-9a-f]+ .*pia\$t\$rect\$Shape'
+[ "$(uname)" = Darwin ] && desc='descriptor = 0x[0-9a-f]+'
+grep -Eq "$desc" box.txt ||
+  { echo "FAIL: box.pia: b's descriptor is not rect's"; exit 1; }
+grep -Eq 'w = 2.*h = 5|h = 5' box.txt ||
+  { echo "FAIL: box.pia: b's rect is not 2 by 5"; exit 1; }
 echo "PASS"

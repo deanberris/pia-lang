@@ -136,8 +136,9 @@ struct Layout {
 
 class Types {
 public:
-  Types(mlir::MLIRContext *ctx, mlir::DictionaryAttr cases, uint64_t ptrBits)
-      : ctx_(ctx), cases_(cases), ptrBits_(ptrBits) {}
+  Types(mlir::MLIRContext *ctx, mlir::DictionaryAttr cases, uint64_t ptrBits,
+        mlir::DictionaryAttr boxes = {})
+      : ctx_(ctx), cases_(cases), boxes_(boxes), ptrBits_(ptrBits) {}
 
   Layout get(mlir::Type t) {
     if (auto i = mlir::dyn_cast<pia::IntType>(t)) {
@@ -275,7 +276,65 @@ private:
     l.size = llvm::alignTo(l.size, l.align);
     l.type = composite(llvm::dwarf::DW_TAG_structure_type, name, {}, l.size,
                        members);
+    if (auto held =
+            boxes_ ? boxes_.getAs<mlir::ArrayAttr>(name) : mlir::ArrayAttr())
+      if (DITypeAttr t = box(name, l.size, held))
+        l.type = t;
     return l;
+  }
+
+  // A box over a concept is one cache line of words (ADR 0046, the
+  // cache-line amendment), which code reads word by word: to the debugger,
+  // its descriptor's address, which gdb and lldb print with the
+  // descriptor's symbol, `<pia$t$square$Shape>`, so it says what the box
+  // holds; the lease's two words; and the inline storage as a union of
+  // each type the module boxes there, laid out in C's layout as the box
+  // packs it. A type too large for the storage is held out of line, and
+  // the storage is then the address of its block.
+  DITypeAttr box(llvm::StringRef name, uint64_t bits, mlir::ArrayAttr held) {
+    constexpr uint64_t kObjectWord = 3; // kBoxObjectWord in Codegen.cpp
+    uint64_t at = kObjectWord * ptrBits_;
+    if (bits <= at)
+      return {};
+    DITypeAttr word =
+        derived(llvm::dwarf::DW_TAG_pointer_type, "", {}, ptrBits_, 0);
+    auto member = [&](llvm::StringRef field, DITypeAttr type, uint64_t size,
+                      uint64_t offset) {
+      return mlir::cast<mlir::LLVM::DINodeAttr>(
+          derived(llvm::dwarf::DW_TAG_member, field, type, size, offset));
+    };
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> objects;
+    bool outline = false;
+    for (mlir::Attribute a : held) {
+      auto d = mlir::dyn_cast<mlir::DictionaryAttr>(a);
+      auto type = d ? d.getAs<mlir::TypeAttr>("type") : mlir::TypeAttr();
+      if (!type)
+        continue;
+      Layout o = get(type.getValue());
+      if (!o.type || o.array)
+        continue;
+      if (o.size <= bits - at)
+        objects.push_back(
+            member(sema::typeName(type.getValue()), o.type, o.size, 0));
+      else
+        outline = true;
+    }
+    // An object out of line is in a block after its control block, whose
+    // address the storage holds.
+    if (outline)
+      objects.push_back(member("block", word, ptrBits_, 0));
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> members{
+        member("descriptor", word, ptrBits_, 0),
+        member("lease", word, ptrBits_, ptrBits_),
+        member("lease_table", word, ptrBits_, 2 * ptrBits_)};
+    if (!objects.empty())
+      members.push_back(
+          member("object",
+                 composite(llvm::dwarf::DW_TAG_union_type,
+                           (name + ".object").str(), {}, bits - at, objects),
+                 bits - at, at));
+    return composite(llvm::dwarf::DW_TAG_structure_type, name, {}, bits,
+                     members);
   }
 
   // A variant's tag, as an enumeration of its constructors.
@@ -338,7 +397,7 @@ private:
   }
 
   mlir::MLIRContext *ctx_;
-  mlir::DictionaryAttr cases_;
+  mlir::DictionaryAttr cases_, boxes_;
   uint64_t ptrBits_;
 };
 
@@ -403,6 +462,10 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
   };
   std::vector<Var> vars;
   std::map<std::pair<std::string, const void *>, size_t> byKey;
+  auto module = f->getParentOfType<mlir::ModuleOp>();
+  auto boxes =
+      module ? module->getAttrOfType<mlir::DictionaryAttr>("pia.debug_boxes")
+             : mlir::DictionaryAttr();
   constexpr size_t none = ~size_t(0);
   // The variable a local names, or `none` for one whose type the debugger
   // is not told of yet.
@@ -411,8 +474,8 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
         std::make_pair(local.root.str(), local.type.getAsOpaquePointer());
     auto [it, fresh] = byKey.emplace(key, vars.size());
     if (fresh) {
-      Types types(ctx, local.meta.getAs<mlir::DictionaryAttr>("cases"),
-                  ptrBits);
+      Types types(ctx, local.meta.getAs<mlir::DictionaryAttr>("cases"), ptrBits,
+                  boxes);
       auto lanes = local.meta.getAs<mlir::StringAttr>("vector");
       auto r = mlir::dyn_cast<pia::RecordType>(local.type);
       Layout layout = lanes && r ? types.vector(r, lanes.getValue())
