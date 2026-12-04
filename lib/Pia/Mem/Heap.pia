@@ -307,7 +307,7 @@ let slab_of (r : region) (s : borrowed inout mutable Pia.Sys.Pages.space r) (id 
   let lst = quads s (n * 8)? in
   let tops = quads s 7? in
   let cnt = quads s 7? in
-  let p : mutable Pia.Mem.Slab.slab u8 = { mem = mem; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = n; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = id } in
+  let p : mutable Pia.Mem.Slab.slab u8 = { mem = mem; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = n; used = 0; idle = 0; heap = Pia.Mem.Blocks.Blocks.none; id = id } in
   Pia.Mem.Slab.reset p;
   Ok p
 

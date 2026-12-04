@@ -89,6 +89,11 @@ def module_file(name, config):
     """The source file of an imported module: Pia.Float.Exp.Exp is the
     interface Exp of lib/Pia/Float/Exp.pia."""
     path = name.split(".")[:-1]
+    # A module generated per target, such as Pia.Sys.Posix, whose source
+    # the pia_library rule selects by platform.
+    per_target = config.get("target_modules", {}).get(".".join(path))
+    if per_target:
+        return per_target["linux" if LINUX else "macos"]
     if path and path[0] in config.get("modules", {}):
         return config["modules"][path[0]]
     candidate = os.path.join("lib", *path) + ".pia"

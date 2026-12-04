@@ -17,9 +17,14 @@
      ((i >> 3) & 63) and its class (i & 7). It covers base i .. base i +
      size i of mem, and `apart` proves two taken blocks' slots disjoint.
 
+   - A span whose blocks are all free again is retired: it leaves its
+     class's list for the idle spans, lst.[k * 8 + 7] for k < idle, and
+     the next class that needs a span takes an idle one before a new one.
+     So arrays that double, moving up the classes, reuse the spans their
+     old blocks held.
    Memory comes from the caller, from any region. Nothing here calls
-   malloc. Spans never change class, and the slab does not grow: a slab
-   over mapped pages that does is ADR 0100's step 4. *)
+   malloc, and the slab does not grow: a slab over mapped pages that
+   does is ADR 0100's step 4. *)
 module Pia.Mem.Slab : Slabs
 
 import Pia.Mem.Alloc.Allocators
@@ -27,7 +32,7 @@ import Pia.Mem.Pool.Pools
 import Pia.Mem.Blocks.Protocol
 
 interface Slabs = sig
-  let slab = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; bits : borrowed(r) mutable [u64]; cls : borrowed(r) mutable [u8]; pos : borrowed(r) mutable [u32]; lst : borrowed(r) mutable [u32]; tops : borrowed(r) mutable [u32]; cnt : borrowed(r) mutable [u32]; n : usize; used : usize; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
+  let slab = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; bits : borrowed(r) mutable [u64]; cls : borrowed(r) mutable [u8]; pos : borrowed(r) mutable [u32]; lst : borrowed(r) mutable [u32]; tops : borrowed(r) mutable [u32]; cnt : borrowed(r) mutable [u32]; n : usize; used : usize; idle : usize; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
   let spec full : (c : u8) -> u64
   let spec shape : (t : type) -> (r : region) -> (p : slab t r) -> bool
   let spec listed : (t : type) -> (r : region) -> (p : slab t r) -> bool
@@ -82,23 +87,23 @@ interface Slabs = sig
     requires s < 8388608 && j < 64 && c < 8 && i = ((s << 9) | (j << 3) | c)
     ensures span i = s && blk i = j && cl i = c
   let lemma span_ok : (t : type) -> (r : region) -> (p : slab t r) -> (s : usize) -> unit
-    requires core p && s < p.used
-    ensures p.cls.[s] < 7 && (p.bits.[s] & ~(full p.cls.[s])) = 0
+    requires core p && s < p.used && p.cls.[s] < 7
+    ensures (p.bits.[s] & ~(full p.cls.[s])) = 0
   let lemma at_top : (t : type) -> (r : region) -> (p : slab t r) -> (c : u8) -> unit
     requires core p && c < 7 && p.tops.[c] > 0
     ensures p.lst.[(p.tops.[c] - 1) * 8 + c] < p.used && p.cls.[p.lst.[(p.tops.[c] - 1) * 8 + c]] = c
             && p.bits.[p.lst.[(p.tops.[c] - 1) * 8 + c]] <> 0
             && p.pos.[p.lst.[(p.tops.[c] - 1) * 8 + c]] = (p.tops.[c] - 1) * 8 + c
   let refill : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (s : usize) -> (nb : u64) -> unit
-    requires core p && s < p.used && nb <> 0 && (nb & ~(full p.cls.[s])) = 0
-    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used && p.bits.[s] = nb
+    requires core p && s < p.used && p.cls.[s] < 7 && nb <> 0 && (nb & ~(full p.cls.[s])) = 0
+    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used && p.idle = old p.idle && p.bits.[s] = nb
     ensures listed p
     ensures placed_in p
     ensures masks p
     ensures forall (y in 0 .. p.used). p.cls.[y] = old p.cls.[y] && (y = s || p.bits.[y] = old p.bits.[y])
   let assign : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> unit
     requires core p && p.used < p.n
-    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used + 1
+    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used + 1 && p.idle = old p.idle
     ensures listed p
     ensures placed_in p
     ensures masks p
@@ -107,12 +112,28 @@ interface Slabs = sig
   let clear : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> (s : usize) -> unit
     requires core p && p.tops.[c] > 0 && s = p.lst.[(p.tops.[c] - 1) * 8 + c]
     requires s < p.used && p.cls.[s] = c && p.bits.[s] <> 0 && p.pos.[s] = (p.tops.[c] - 1) * 8 + c
-    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used
+    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used && p.idle = old p.idle
     ensures listed p
     ensures placed_in p
     ensures masks p
     ensures p.bits.[s] = old (p.bits.[s] & (p.bits.[s] - 1))
     ensures forall (y in 0 .. p.used). p.cls.[y] = old p.cls.[y] && (y = s || p.bits.[y] = old p.bits.[y])
+  let retire : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (s : usize) -> unit
+    requires core p && s < p.used && p.cls.[s] < 7 && p.bits.[s] = full p.cls.[s] && p.idle < p.n
+    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used
+    ensures listed p
+    ensures placed_in p
+    ensures masks p
+    ensures p.cls.[s] = 7
+    ensures forall (y in 0 .. p.used). y = s || (p.cls.[y] = old p.cls.[y] && p.bits.[y] = old p.bits.[y])
+  let revive : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> usize
+    requires core p && p.idle > 0 && p.cnt.[c] < p.used
+    ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used
+    ensures listed p
+    ensures placed_in p
+    ensures masks p
+    ensures result < p.used && old p.cls.[result] = 7 && p.cls.[result] = c && p.bits.[result] = 0
+    ensures forall (y in 0 .. p.used). y = result || (p.cls.[y] = old p.cls.[y] && p.bits.[y] = old p.bits.[y])
   let grow : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> (c : int{0..6}) -> unit
     requires core p
     ensures core p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap
@@ -167,7 +188,7 @@ interface Slabs = sig
     ensures ok p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem)
     ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) (b.i & m)
   let lemma empty : (t : type) -> (r : region) -> (p : slab t r) -> unit
-    requires shape p && p.used = 0
+    requires shape p && p.used = 0 && p.idle = 0
     ensures core p
   let reset : (t : type) -> (r : region) -> (p : inout mutable slab t r) -> unit
     requires p.n <= 8388608 && len p.bits = p.n && len p.cls = p.n && len p.pos = p.n && len p.tops = 7 && len p.cnt = 7
@@ -185,7 +206,7 @@ let slab = let (t : type) (r : region) => type {
   mem : borrowed(r) mutable [t]; bits : borrowed(r) mutable [u64]; cls : borrowed(r) mutable [u8];
   pos : borrowed(r) mutable [u32]; lst : borrowed(r) mutable [u32];
   tops : borrowed(r) mutable [u32]; cnt : borrowed(r) mutable [u32];
-  n : usize; used : usize; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
+  n : usize; used : usize; idle : usize; heap : Pia.Mem.Blocks.Blocks.heap; id : int }
 
 (* The mask of the 64 >> c blocks of a span of class c. *)
 let spec full (c : u8) : u64 = if c < 7 then 18446744073709551615 >> (64 - (64 >> c)) else 0
@@ -196,26 +217,29 @@ let spec shape (t : type) (r : region) (p : slab t r) : bool =
   && (if p.n <= 8388608 then p.n * 64 <= len p.mem && len p.lst = p.n * 8 else false)
   && len p.bits = p.n && len p.cls = p.n && len p.pos = p.n && len p.tops = 7 && len p.cnt = 7
   && (forall (c in 0 .. 7). p.tops.[c] <= p.cnt.[c] && p.cnt.[c] <= p.used)
+  && p.idle <= p.n
 
 (* The lists and the spans agree, in three opaque pieces revealed only
    where the lists change. Every listed span is in use, at its place. *)
 let spec listed (t : type) (r : region) (p : slab t r) : bool @opaque =
   shape p
-  && (forall (q in 0 .. len p.lst). ((q & 7) < 7 && (q >> 3) < p.cnt.[q & 7]) ==>
+  && (forall (q in 0 .. len p.lst). (if (q & 7) < 7 then (q >> 3) < p.cnt.[q & 7] else (q >> 3) < p.idle) ==>
         (p.lst.[q] < p.used && p.pos.[p.lst.[q]] = q))
 
 (* Every span in use is listed in its class's list. *)
 let spec placed_in (t : type) (r : region) (p : slab t r) : bool @opaque =
   shape p
-  && (forall (s in 0 .. p.used). p.cls.[s] < 7 && (p.pos.[s] & 7) = p.cls.[s]
-        && (p.pos.[s] >> 3) < p.cnt.[p.cls.[s]] && p.pos.[s] < len p.lst && p.lst.[p.pos.[s]] = s)
+  && (forall (s in 0 .. p.used). p.cls.[s] < 8 && (p.pos.[s] & 7) = p.cls.[s]
+        && (if p.cls.[s] < 7 then (p.pos.[s] >> 3) < p.cnt.[p.cls.[s]] else (p.pos.[s] >> 3) < p.idle)
+        && p.pos.[s] < len p.lst && p.lst.[p.pos.[s]] = s)
 
 (* A span's free mask is within its class, and nonzero exactly in the
    free part of the list. *)
 let spec masks (t : type) (r : region) (p : slab t r) : bool @opaque =
   shape p
-  && (forall (s in 0 .. p.used). p.cls.[s] < 7 && (p.bits.[s] & ~(full p.cls.[s])) = 0
-        && ((p.pos.[s] >> 3) < p.tops.[p.cls.[s]]) = (p.bits.[s] <> 0))
+  && (forall (s in 0 .. p.used). p.cls.[s] < 8
+        && (p.cls.[s] < 7 ==> ((p.bits.[s] & ~(full p.cls.[s])) = 0
+                               && ((p.pos.[s] >> 3) < p.tops.[p.cls.[s]]) = (p.bits.[s] <> 0))))
 
 let spec core (t : type) (r : region) (p : slab t r) : bool = shape p && listed p && placed_in p && masks p
 
@@ -314,8 +338,8 @@ let lemma unpack (i : u32) (s : u32) (j : u32) (c : u32) : unit
 = ()
 
 let lemma span_ok (t : type) (r : region) (p : slab t r) (s : usize) : unit
-  requires core p && s < p.used
-  ensures p.cls.[s] < 7 && (p.bits.[s] & ~(full p.cls.[s])) = 0
+  requires core p && s < p.used && p.cls.[s] < 7
+  ensures (p.bits.[s] & ~(full p.cls.[s])) = 0
   with listed, placed_in, masks
 = ()
 
@@ -330,8 +354,8 @@ let lemma at_top (t : type) (r : region) (p : slab t r) (c : u8) : unit
 (* Span s gets the free mask nb; if it was full it moves to the top of
    its class's free part. *)
 let refill (t : type) (r : region) (p : inout mutable slab t r) (s : usize) (nb : u64) : unit
-  requires core p && s < p.used && nb <> 0 && (nb & ~(full p.cls.[s])) = 0
-  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used && p.bits.[s] = nb
+  requires core p && s < p.used && p.cls.[s] < 7 && nb <> 0 && (nb & ~(full p.cls.[s])) = 0
+  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used && p.idle = old p.idle && p.bits.[s] = nb
   ensures listed p
   ensures placed_in p
   ensures masks p
@@ -356,7 +380,7 @@ let refill (t : type) (r : region) (p : inout mutable slab t r) (s : usize) (nb 
 (* A fresh span for class c, with no free block yet. *)
 let assign (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) : unit
   requires core p && p.used < p.n
-  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used + 1
+  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used + 1 && p.idle = old p.idle
   ensures listed p
   ensures placed_in p
   ensures masks p
@@ -377,7 +401,7 @@ let assign (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) 
 let clear (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) (s : usize) : unit
   requires core p && p.tops.[c] > 0 && s = p.lst.[(p.tops.[c] - 1) * 8 + c]
   requires s < p.used && p.cls.[s] = c && p.bits.[s] <> 0 && p.pos.[s] = (p.tops.[c] - 1) * 8 + c
-  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used
+  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used && p.idle = old p.idle
   ensures listed p
   ensures placed_in p
   ensures masks p
@@ -390,13 +414,79 @@ let clear (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) (
   p.bits.[s] <- nb;
   p.tops.[c] <- (if nb = 0 then tc - 1 else tc)
 
+(* Span s, whose blocks are all free, leaves class c's list for the idle
+   spans, so any class can have it again: without this, a heap whose
+   arrays move up the classes as they double runs out of spans. Two swaps
+   take it out of the list: with the last span with a free block, then
+   with the last span. *)
+let retire (t : type) (r : region) (p : inout mutable slab t r) (s : usize) : unit
+  requires core p && s < p.used && p.cls.[s] < 7 && p.bits.[s] = full p.cls.[s] && p.idle < p.n
+  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used
+  ensures listed p
+  ensures placed_in p
+  ensures masks p
+  ensures p.cls.[s] = 7
+  ensures forall (y in 0 .. p.used). y = s || (p.cls.[y] = old p.cls.[y] && p.bits.[y] = old p.bits.[y])
+  with listed, placed_in, masks
+= let c = p.cls.[s] in
+  full_bits c;
+  let k = p.pos.[s] in
+  let t0 = p.tops.[c] in
+  let f = (t0 - 1) * 8 + c in
+  let a = p.lst.[f] in
+  p.lst.[k] <- a;
+  p.pos.[a] <- k;
+  p.lst.[f] <- s;
+  p.pos.[s] <- f;
+  p.tops.[c] <- t0 - 1;
+  let n0 = p.cnt.[c] in
+  let l = (n0 - 1) * 8 + c in
+  let b = p.lst.[l] in
+  p.lst.[f] <- b;
+  p.pos.[b] <- f;
+  p.lst.[l] <- s;
+  p.pos.[s] <- l;
+  p.cnt.[c] <- n0 - 1;
+  let d = p.idle in
+  let q = d * 8 + 7 in
+  p.lst.[q] <- s;
+  p.pos.[s] <- q;
+  p.cls.[s] <- 7;
+  p.idle <- d + 1
+
+(* The last idle span joins class c's list, with no free block yet. *)
+let revive (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) : usize
+  requires core p && p.idle > 0 && p.cnt.[c] < p.used
+  ensures shape p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap && p.used = old p.used
+  ensures listed p
+  ensures placed_in p
+  ensures masks p
+  ensures result < p.used && old p.cls.[result] = 7 && p.cls.[result] = c && p.bits.[result] = 0
+  ensures forall (y in 0 .. p.used). y = result || (p.cls.[y] = old p.cls.[y] && p.bits.[y] = old p.bits.[y])
+  with listed, placed_in, masks
+= let d = p.idle - 1 in
+  let s = p.lst.[d * 8 + 7] in
+  let nc = p.cnt.[c] in
+  let q = nc * 8 + c in
+  p.idle <- d;
+  p.cls.[s] <- c;
+  p.bits.[s] <- 0;
+  p.lst.[q] <- s;
+  p.pos.[s] <- q;
+  p.cnt.[c] <- nc + 1;
+  s
+
 (* Assign a fresh span to class c if it has no span with a free block. *)
 let grow (t : type) (r : region) (p : inout mutable slab t r) (c : int{0..6}) : unit
   requires core p
   ensures core p && p.n = old p.n && p.id = old p.id && len p.mem = old (len p.mem) && p.heap = old p.heap
   ensures forall (x : u32). taken p x = taken (old p) x
   with taken
-= if p.tops.[c] = 0 && p.used < p.n then
+= if p.tops.[c] = 0 && p.idle > 0 && p.cnt.[c] < p.used then
+    (let s = revive p c in
+     full_bits c;
+     refill p s (mask c))
+  else if p.tops.[c] = 0 && p.used < p.n then
     (let s = p.used in
      assign p c;
      full_bits c;
@@ -519,6 +609,10 @@ let give_masked (t : type) (r : region) (p : inout mutable slab t r) (b : moved 
     let nb = (p.bits.[s] | (1u64 << j)) in
     set_bit p.cls.[s] p.bits.[s] j;
     refill p s nb;
+    let c : int{0..6} = p.cls.[s] in
+    full_bits p.cls.[s];
+    (if nb = mask c && p.idle < p.n then retire p s else ());
+    (with listed, placed_in, masks in assert (core p));
     p.heap <- Pia.Mem.Blocks.Blocks.give p.heap i;
     (with listed, placed_in, masks in assert (core p));
     assert (forall (x : u32). taken p x = (x <> i && taken (old p) x));
@@ -532,7 +626,7 @@ let give (t : type) (r : region) (p : inout mutable slab t r) (b : moved Pia.Mem
   give_masked p b 4294967295
 
 let lemma empty (t : type) (r : region) (p : slab t r) : unit
-  requires shape p && p.used = 0
+  requires shape p && p.used = 0 && p.idle = 0
   ensures core p
   with listed, placed_in, masks
 = ()
@@ -550,6 +644,7 @@ let reset (t : type) (r : region) (p : inout mutable slab t r) : unit
     invariant forall (d in 0 .. c). p.tops.[d] = 0 && p.cnt.[d] = 0
   do p.tops.[c] <- 0; p.cnt.[c] <- 0 done;
   p.used <- 0;
+  p.idle <- 0;
   empty p;
   p.heap <- Pia.Mem.Blocks.Blocks.none;
   (with listed, placed_in, masks in assert (core p));
@@ -567,7 +662,7 @@ let fill1 (xs : inout mutable [u8]) (v : u8) : unit
    again from the freed space. *)
 let checks (m : borrowed mutable [u8]) (bits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (pos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) : result u8 Pia.Mem.Alloc.oom
   requires len m = 256 && len bits = 4 && len cls = 4 && len pos = 4 && len lst = 32 && len tops = 7 && len cnt = 7
-= let p : mutable slab u8 = { mem = m; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = 4; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
+= let p : mutable slab u8 = { mem = m; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = 4; used = 0; idle = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
   reset p;
   let a : mutable Pia.Mem.Pool.lease u8 = take p 3? in
   fill1 a.slot 5;

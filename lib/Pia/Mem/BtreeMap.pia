@@ -1732,8 +1732,14 @@ let widen (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : ty
   ensures forall (z : k). holds m z = holds (old m) z
   with valid, shaped, holds, holds_value
 = if len m.zp.deg.slot > 134217728 || len m.zp.cnt.slot > 134217728 then Err Pia.Mem.Alloc.OutOfMemory else (
-  let ni = 2 * len m.zp.deg.slot in
-  let nl = 2 * len m.zp.cnt.slot in
+  (* Only the pool that is short doubles: the internal nodes are about a
+     seventh of the leaves, so doubling both together would keep the
+     internal pool at its first ratio to the leaves, eight times, and run
+     out of address space early. *)
+  let fl = Pia.Mem.BtreeInsert.pick m.up.lstk.slot m.st.slot.[4] m.st.slot.[3] in
+  let inner = len m.zp.cnt.slot > 0 && Pia.Mem.BtreeInsert.has_room m.zp.deg.slot m.zp.ht.slot m.zp.cnt.slot m.st.slot.[0] (m.st.slot.[1] = 1) m.st.slot.[2] 0 in
+  let ni = if inner then len m.zp.deg.slot else 2 * len m.zp.deg.slot in
+  let nl = if fl < len m.zp.cnt.slot then len m.zp.cnt.slot else 2 * len m.zp.cnt.slot in
   match m with
   | { kalloc = a0; valloc = b0; ualloc = u0; zalloc = z0; balloc = c0; kp = kp; vals = vals; up = up; zp = zp; bp = bp; st = st; len = n } ->
     let a : mutable ka = a0 in
@@ -2098,8 +2104,14 @@ let widen (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pi
   ensures forall (z : k). holds m z = holds (old m) z
   with valid, shaped, holds, holds_value
 = if len m.zp.deg.slot > 134217728 || len m.zp.cnt.slot > 134217728 then Err Pia.Mem.Alloc.OutOfMemory else (
-  let ni = 2 * len m.zp.deg.slot in
-  let nl = 2 * len m.zp.cnt.slot in
+  (* Only the pool that is short doubles: the internal nodes are about a
+     seventh of the leaves, so doubling both together would keep the
+     internal pool at its first ratio to the leaves, eight times, and run
+     out of address space early. *)
+  let fl = Pia.Mem.BtreeInsert.pick m.up.lstk.slot m.st.slot.[4] m.st.slot.[3] in
+  let inner = len m.zp.cnt.slot > 0 && Pia.Mem.BtreeInsert.has_room m.zp.deg.slot m.zp.ht.slot m.zp.cnt.slot m.st.slot.[0] (m.st.slot.[1] = 1) m.st.slot.[2] 0 in
+  let ni = if inner then len m.zp.deg.slot else 2 * len m.zp.deg.slot in
+  let nl = if fl < len m.zp.cnt.slot then len m.zp.cnt.slot else 2 * len m.zp.cnt.slot in
   match m with
   | { kalloc = a0; ualloc = u0; zalloc = z0; balloc = c0; kp = kp; vals = vals; up = up; zp = zp; bp = bp; st = st; len = n } ->
     let a : mutable ka = a0 in

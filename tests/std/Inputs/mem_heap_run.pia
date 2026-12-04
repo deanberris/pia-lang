@@ -1,7 +1,9 @@
 (* Runs Pia.Mem.Heap, linked by pia_binary: a heap over mapped pages
    takes a block from each tier, writes its first and last bytes and
    reads them back, gives it back, and takes the same size again, which
-   reuses the freed block. Then, as a typed heap of u64, it runs code
+   reuses the freed block. A span whose blocks are all free again serves
+   any size class, so blocks of three more sizes fit in a tier of one
+   span. Then, as a typed heap of u64, it runs code
    generic over any allocator that frees (Pia.Mem.Pool.Freeing). 0 when every step holds, otherwise the number
    of the step that did not. *)
 import Pia.Mem.Alloc.Allocators
@@ -70,6 +72,11 @@ let run (r : region) (s : borrowed inout mutable G.space r) : i32
     let d : i32 = step h 100000 in
     let e : i32 = step h 3000000 in
     let f : i32 = step h 3000000 in
+    (* Each tier has one span, so each of these sizes, a class of its
+       own, takes the span the last one gave back. *)
+    let i : i32 = step h 8 in
+    let j : i32 = step h 200 in
+    let k : i32 = step h 512 in
     let g : i32 = typed h in
     if a <> 0 then 20 + a
     else if b <> 0 then 30 + b
@@ -77,6 +84,9 @@ let run (r : region) (s : borrowed inout mutable G.space r) : i32
     else if d <> 0 then 50 + d
     else if e <> 0 then 60 + e
     else if f <> 0 then 70 + f
+    else if i <> 0 then 90 + i
+    else if j <> 0 then 100 + j
+    else if k <> 0 then 110 + k
     else if g <> 0 then 80 + g
     else 0
 
