@@ -1,0 +1,85 @@
+(* Every carrier is inhabited (ADR 0102, section 1; #741). SMT sorts are
+   never empty, so a model whose sort is a type with no values would meet
+   any axioms, contradictory ones too, and everything that uses the theory
+   would be proved. The model check proves that each sort's type has a
+   value: the solver finds one, or the model names one with `@witness(e)`.
+   A builtin scalar, a literal range or a buffer has a value by
+   construction, and is asked nothing.
+// RUN: not piac --verify --trust-report %s | FileCheck %s
+*)
+
+(* No value meets this invariant. *)
+let none = type { v : u8 } where v > 200 && v < 100
+
+let theory Bad = sig
+  let sort s
+  let spec f : (x : s) -> u8
+  let axiom zero (x : s) ensures f x = 0
+  let axiom one (x : s) ensures f x = 1
+end
+
+(* Meets both axioms, since there is nothing to meet them of: the
+   carrier fails, so the model does. *)
+let model empty : Bad = struct
+  let sort s = none
+  let spec f (x : none) : u8 = x.v
+end
+
+(* Before #741 this proved, and `three` returned 3. *)
+let three (n : u8) : u8
+  ensures result = 9
+= assert (forall (x : Bad.s). Bad.f x = 0);
+  3
+
+(* A record whose invariant some value meets: the solver finds it. *)
+let mid = type { v : u8 } where v > 100 && v < 200
+
+let theory Small = sig
+  let sort s
+  let spec f : (x : s) -> u8
+  let axiom big (x : s) ensures f x > 100
+end
+
+let model mids : Small = struct
+  let sort s = mid
+  let spec f (x : mid) : u8 = x.v
+end
+
+(* The same, with the value named. *)
+let model named : Small = struct
+  let sort s = mid @witness({ v = 150 })
+  let spec f (x : mid) : u8 = x.v
+end
+
+(* A witness that is not a value of the type fails the model. *)
+let model wrong : Small = struct
+  let sort s = mid @witness({ v = 7 })
+  let spec f (x : mid) : u8 = x.v
+end
+
+(* A builtin carrier has a value by construction: no goal for it. *)
+let theory Count = sig
+  let sort c
+  let spec n : (x : c) -> int
+  let axiom nonneg (x : c) ensures n x >= 0
+end
+
+let model naturals : Count = struct
+  let sort c = u8
+  let spec n (x : u8) : int = x
+end
+
+let main () : i32 = if three 1 = 9 then 0 else 1
+
+(* Expected report, in order. A witness's goal is at the invariant it
+   must meet.
+// CHECK: 0 trusted items
+// CHECK: model_carriers.pia:24:3: failed: the model 'empty' gives the sort 'Bad.s' a type with a value [no value meets the type's refinements and invariant]
+// CHECK-NEXT: hint: a model whose sort has no values meets any axioms
+// CHECK: model_carriers.pia:44:3: proved: the model 'mids' gives the sort 'Small.s' a type with a value [smt]
+// CHECK: model_carriers.pia:35:41: proved: the model 'named' gives the sort 'Small.s' a type with a value
+// CHECK: model_carriers.pia:35:41: failed: the model 'wrong' gives the sort 'Small.s' a type with a value
+// CHECK-NEXT: hint: the value '@witness' names is not one of the sort's type
+// CHECK-NOT: the model 'naturals' gives
+// CHECK: 15 proved, 2 failed, 0 skipped
+*)

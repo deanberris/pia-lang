@@ -35,6 +35,8 @@ Write the body with no contracts, run it (`piac --verify`, or a REPL cell), and 
 | `the loop terminates` / `the recursion terminates` (skipped) | | add `decreases` |
 | `case k: some result can meet the ensures of 'f'`, with `hint: specification failure` | a case that `Pia.Test.Gen`'s `cases f` wrote (ADR 0056) | the contract is wrong, not the code: no value of the result type satisfies it at the counterexample's inputs (`ensures result = a + b` on a `u8` result at 255, 255). Correct the `ensures`, widen the result type, or add a `requires` that rules the inputs out |
 | `case k: 'f' meets its ensures` | | the call breaks `f`'s contract at the counterexample's inputs: fix `f` |
+| `the model 'm' gives the sort 'T.s' a type with a value` | `[no value meets the type's refinements and invariant]` | the sort's type is empty, so the model would meet any axioms: fix the type's `where` (ADR 0102) |
+| | the solver gave up | name a value: `let sort s = t @witness(e)` |
 
 A `requires` that only restates the failure (`requires x < 255` for `x + 1`) is right when the caller really owns that fact. If no caller can meet it, it has only moved the bug. Check callers by proving them too.
 

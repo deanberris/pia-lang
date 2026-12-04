@@ -7803,6 +7803,65 @@ void checkVacuity(mlir::ModuleOp module, const std::vector<Proof> &proofs,
   opOf = std::move(ops);
 }
 
+// A model's carrier (ADR 0102, section 1): the lemma `m.carrier.s (x : t)`
+// with `pia.carrier` holds when some x meets t's refinements and
+// invariant, which is its goal's hypotheses without the negated goal (as
+// --check-vacuity asks them) being satisfiable. SMT sorts are never empty,
+// so without this a model over a type with no values meets any axioms
+// (#741). `unsat` and `unknown` both fail the model.
+void checkCarrier(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
+                  size_t goal, const Options &options, Stats &st,
+                  Outcome &out) {
+  std::vector<Goal> unused;
+  Query q = buildQuery(module, fn, width, static_cast<int>(goal), unused,
+                       /*allAxioms=*/false, /*vacuity=*/true);
+  out.status = Status::Failed;
+  if (q.smtlib.empty() || !q.reached) {
+    out.method = "piac could not encode the type's facts";
+    out.hint = "name a value of the type with '@witness(e)' after it";
+    return;
+  }
+  z3::context ctx;
+  z3::params p(ctx);
+  p.set("timeout", options.timeoutMs);
+  if (options.rlimit)
+    p.set("rlimit", options.rlimit);
+  z3::solver solver(ctx);
+  solver.set(p);
+  z3::check_result r = z3::unknown;
+  std::string reason;
+  try {
+    solver.from_string(scriptOf(q.smtlib).c_str());
+    unsigned long long before = rlimitCount(solver);
+    auto started = std::chrono::steady_clock::now();
+    r = solver.check();
+    out.ms = msSince(started);
+    out.cost = rlimitCount(solver) - before;
+    if (r == z3::unknown)
+      reason = solver.reason_unknown();
+  } catch (const z3::exception &e) {
+    reason = e.msg();
+  }
+  ++st.solved;
+  st.cost += out.cost;
+  if (r == z3::sat) {
+    out.status = Status::Proved;
+    out.method = "smt";
+    return;
+  }
+  if (r == z3::unsat) {
+    out.method = "no value meets the type's refinements and invariant";
+    out.hint = "a model whose sort has no values meets any axioms, "
+               "contradictory ones too, so everything that uses the theory "
+               "would be proved: give the sort a type that has values";
+    return;
+  }
+  out.method = "the solver found no value of the type" +
+               (reason.empty() ? std::string() : " (" + reason + ")");
+  out.hint = "name a value of the type with '@witness(e)' after it, as in "
+             "'let sort s = t @witness(e)'";
+}
+
 // Whether `f` always returns: no `while` without a measure, and no call
 // to itself without one, and the same of what it calls, to a small depth.
 // What a generic proof assumes of a concept's function holds of a concrete
@@ -8358,7 +8417,10 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         continue;
       }
       ++st.goals;
-      if (g.skipped) {
+      if (fn->hasAttr("pia.carrier") && g.kind == ObligationKind::ensures &&
+          !g.skipped) {
+        checkCarrier(module, fn, width, i, options, st, out);
+      } else if (g.skipped) {
         ++st.skipped;
         out.status = Status::Skipped;
         out.method = g.reason;

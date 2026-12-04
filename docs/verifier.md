@@ -515,6 +515,15 @@ A model must define every sort and every abstract function of its theory, and no
 
 **The model check.** Each axiom of the theory, with the model's types and functions in place of the theory's, becomes a lemma `m.a`, which is proved like any lemma and reported as `the model 'shapes' meets the axiom 'Lip.seq_lip'`. If every one is proved, the theory is consistent: whatever its axioms prove is true in the model. A model that breaks an axiom fails verification, with a counterexample in the model's values.
 
+**Every carrier has a value** ([ADR 0102](adr/0102-theories-and-models-are-checked-not-trusted.md), section 1). SMT sorts are never empty, so a model whose sort is a type with no values, such as a record whose invariant cannot hold, would meet any axioms, contradictory ones too, and every goal that used them would be proved. So the model check also proves, for each sort, that its type has a value: the solver looks for one that meets the type's refinements and invariant, reported as `the model 'shapes' gives the sort 'Lip.layer' a type with a value`. A builtin scalar such as `u8` or `int`, a range with literal bounds and a buffer have a value by construction and are asked nothing. When no value exists, the model fails:
+
+```
+bad.pia:11:3: failed: the model 'empty' gives the sort 'Bad.s' a type with a value [no value meets the type's refinements and invariant]
+  hint: a model whose sort has no values meets any axioms, contradictory ones too, so everything that uses the theory would be proved: give the sort a type that has values
+```
+
+When the solver cannot find a value in time, name one after the sort's type with `@witness(e)`, as in `let sort layer = summary @witness({ in_w = 1; out_w = 1; lip = 0.0 })`. The witness is then proved to be a value of the type instead, which is a postcondition like any other. See `tests/verify/model_carriers.pia`.
+
 **Field refinements.** A record field may carry a refinement, `lip : real where lip >= 0.0`, in which the field's name stands for the field. It is an implicit `requires` on every parameter of that record type, and of records that contain it, and an implicit `ensures` on every result. So a function that builds the record proves the refinement, and one that takes it may assume it. Models need this: `lip_nonneg` holds in `shapes` because every `summary` has `lip >= 0.0`.
 
 **Record invariants.** A record may carry an invariant over all of its fields, `type { lo : u32; hi : u32 } where lo <= hi`, in which each field's name stands for that field ([ADR 0074](adr/0074-library-types-tensors.md), step 1). It works like a field refinement, and comes after the fields' own refinements, so it can rely on them: a `grid` whose `rows` and `cols` are each bounded can state `where len cells = rows * cols` without an overflow goal. It is assumed of every parameter of the type and proved of every result and of every `out` or `inout` parameter the function hands back, so a function that writes a field must keep it. Field refinements are proved of handed-back parameters in the same way. See `tests/verify/record_invariants.pia`.
