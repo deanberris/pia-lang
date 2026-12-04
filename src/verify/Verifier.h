@@ -60,6 +60,12 @@ struct Outcome {
   // proof may rest on (ADR 0098): `assume file:line:col` and
   // `contract <callee>`. Theory axioms are in `axioms`.
   std::vector<std::string> premises;
+  // Whether `premises` were narrowed to the goal's unsat core (#758). Then
+  // they also hold `axiom <name>` for each theory axiom the core names,
+  // and `goal <id>` for each goal of the function whose proof it used (an
+  // earlier goal, or a loop invariant's), and `axioms` is not read for
+  // trust.
+  bool narrowed = false;
   // The goal's id in its function (`pia.goal` on its op), or -1 for a
   // goal about the whole function.
   int64_t goal = -1;
@@ -124,6 +130,14 @@ struct Options {
   // Probe each match arm and error handler for whether it can run, and mark
   // those that cannot for codegen to drop (#685). Set when compiling.
   bool probeArms = false;
+  // Narrow the trusted class (ADR 0098, #758): each trusted goal a fact
+  // rests on by itself (a `nowrap`, a precondition at a call, a loop
+  // invariant), and each trusted goal their proofs used, is solved again
+  // with its premises tracked, the function's earlier goals, loop
+  // invariants and callees' contracts among them, so that it is trusted
+  // only if its unsat core names a trusted item or a trusted goal.
+  // Set when compiling, and for --trust-report.
+  bool narrowTrust = false;
   // Solve each proof over theory axioms again, tracked, to report which
   // axioms it used (ADR 0036): for --verify-stats, --trust-report,
   // --check-vacuity and the proof cache, which keeps each core. That
@@ -173,6 +187,10 @@ struct Stats {
   // showed cannot run, and Z3's resource count.
   unsigned probes = 0, deadArms = 0;
   unsigned long long probeCost = 0;
+  // Narrowing the trusted class (#758): the goals solved again, tracked,
+  // those whose core was found, and Z3's resource count.
+  unsigned trustCores = 0, trustNarrowed = 0;
+  unsigned long long trustCoreCost = 0;
   unsigned sliced = 0;       // queries slicing made smaller
   unsigned unsliced = 0;     // sliced queries solved again in full
   unsigned intBlasted = 0;   // goals int-blasting proved (ADR 0066)
@@ -228,8 +246,10 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
 // not proved to refine its body), or of any function one of whose goals
 // is itself trusted, to a fixpoint; an instance discharged by a generic's
 // proof is trusted if that proof is. Every premise a goal's query was
-// given counts, not only its unsat core: the function's earlier goals are
-// assumed untracked and can stand in for any of them.
+// given counts, unless the goal was narrowed to its unsat core
+// (`Options::narrowTrust`, #758): then only the premises in the core
+// count, and an earlier goal or loop invariant of the function in it
+// counts if that goal is trusted.
 void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
                    const std::set<std::string> &trustedFunctions = {});
 

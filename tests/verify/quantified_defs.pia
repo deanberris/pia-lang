@@ -1,0 +1,79 @@
+(* A call inside a quantifier means what its definition or contract says,
+   however many variables the quantifier binds (#718). The verifier asserts
+   the definitions it instantiates under a quantifier's bound variables as
+   a fact of their own; `forall (i in ..) (j in ..)` is two quantifiers,
+   one inside the other, and the inner one hands its definitions to the
+   outer, so an assumed `forall` over `same c1.[at i j m n] ...` carries a
+   predicate from c0 to c1 just as `to_bits c1.[...] = to_bits c0.[...]`
+   written out does. Before, the solver could pick a `same` that broke its
+   definition at every `j`, and the lemmas below failed at m = 1, n = 1.
+// RUN: piac --verify --no-lint %s | FileCheck %s
+*)
+
+let spec fits (m : usize) (n : usize) : bool @opaque = m <= 4096 && n <= 4096
+let spec size (m : usize) (n : usize) : usize @opaque
+  requires fits m n
+  with fits
+= m * n
+let spec at (i : usize) (j : usize) (m : usize) (n : usize) : usize @opaque
+  requires fits m n && i < m && j < n
+  ensures result < size m n
+  with fits, size
+= i * n + j
+
+let spec fine (v : f32) (i : usize) (j : usize) : bool @opaque = finite v && to_real v <= real i + real j
+
+(* A transparent spec function. *)
+let spec same (x : f32) (y : f32) : bool = to_bits x = to_bits y
+let spec same_u32 (x : u32) (y : u32) : bool = x = y
+
+(* A function known by its contract. *)
+let identical (x : f32) (y : f32) : bool
+  ensures result <==> to_bits x = to_bits y
+= to_bits x = to_bits y
+
+(* The two `to_bits` written out: this always proved. *)
+let lemma inline_bits (c0 : [f32]) (c1 : [f32]) (m : usize) (n : usize) : unit
+  requires fits m n && len c0 = size m n && len c1 = size m n
+  requires forall (i in 0 .. m) (j in 0 .. n). to_bits c1.[at i j m n] = to_bits c0.[at i j m n]
+  requires forall (i in 0 .. m) (j in 0 .. n). fine c0.[at i j m n] i j
+  ensures forall (i in 0 .. m) (j in 0 .. n). fine c1.[at i j m n] i j
+= ()
+(* CHECK: quantified_defs.pia:[[@LINE-2]]:3: proved: the postcondition holds
+*)
+
+(* The same statement through the spec function. *)
+let lemma by_spec (c0 : [f32]) (c1 : [f32]) (m : usize) (n : usize) : unit
+  requires fits m n && len c0 = size m n && len c1 = size m n
+  requires forall (i in 0 .. m) (j in 0 .. n). same c1.[at i j m n] c0.[at i j m n]
+  requires forall (i in 0 .. m) (j in 0 .. n). fine c0.[at i j m n] i j
+  ensures forall (i in 0 .. m) (j in 0 .. n). fine c1.[at i j m n] i j
+= ()
+(* CHECK: quantified_defs.pia:[[@LINE-2]]:3: proved: the postcondition holds
+*)
+
+(* The same statement through the contracted function. *)
+let lemma by_contract (c0 : [f32]) (c1 : [f32]) (m : usize) (n : usize) : unit
+  requires fits m n && len c0 = size m n && len c1 = size m n
+  requires forall (i in 0 .. m) (j in 0 .. n). identical c1.[at i j m n] c0.[at i j m n]
+  requires forall (i in 0 .. m) (j in 0 .. n). fine c0.[at i j m n] i j
+  ensures forall (i in 0 .. m) (j in 0 .. n). fine c1.[at i j m n] i j
+= ()
+(* CHECK: quantified_defs.pia:[[@LINE-2]]:3: proved: the postcondition holds
+*)
+
+(* Three bound variables: the innermost quantifier's definitions reach the
+   solver through both enclosing ones. *)
+let lemma three_deep (a : [u32]) (b : [u32]) (n : usize) : unit
+  requires n <= 16 && len a = n * n * n && len b = n * n * n
+  requires forall (i in 0 .. n) (j in 0 .. n) (k in 0 .. n). same_u32 b.[(i * n + j) * n + k] a.[(i * n + j) * n + k]
+  requires forall (i in 0 .. n) (j in 0 .. n) (k in 0 .. n). a.[(i * n + j) * n + k] < 7
+  ensures forall (i in 0 .. n) (j in 0 .. n) (k in 0 .. n). b.[(i * n + j) * n + k] < 7
+= ()
+(* CHECK: quantified_defs.pia:[[@LINE-2]]:3: proved: the postcondition holds
+*)
+
+(*
+// CHECK-NOT: failed:
+// CHECK: 16 proved, 0 failed, 0 skipped
+*)

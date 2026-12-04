@@ -1,0 +1,45 @@
+(* A goal is trusted only if its proof used a trusted item (ADR 0098, #758).
+   `both` calls the extern `small`, so every later goal's query is given
+   `small`'s contract. The `+` on `a` needs it and stays trusted, so it
+   loses its `nsw`. The `+` on `y` needs only the branch it is in, and the
+   unsat core of its tracked solve says so, so it keeps its `nsw` without
+   `--optimise-from=trusted`. In `walk`, the `+` in the loop rests on the
+   loop's invariant, whose own goals never needed `small` either, so it
+   keeps its `nsw` too.
+// RUN: piac -O0 --emit=llvm --no-lint %s | FileCheck %s
+// RUN: piac --verify --no-lint --trust-report %s | FileCheck %s --check-prefix=REPORT
+*)
+
+module Narrow : Kernels
+
+interface Kernels @abi(c) = sig
+  let both : (x : i32) -> (y : i32) -> i32
+  let walk : (x : i32) -> (n : int{0..100}) -> i32
+end
+
+let small (x : i32) : i32
+  ensures result < 1000
+= extern "small_c"
+
+let both (x : i32) (y : i32) : i32 =
+  let a = small x + 1 in
+  if y < 100 then y + 1 else a
+
+let walk (x : i32) (n : int{0..100}) : i32 =
+  let lim = small x in
+  let i : mutable i32 = 0 in
+  while i < n
+    invariant 0 <= i && i <= n
+    decreases n - i
+  do i <- i + 1 done;
+  if lim < i then lim else i
+
+(* CHECK-LABEL: define {{.*}} @"__pia$Narrow$both"(
+   CHECK: add i32
+   CHECK: add nsw i32
+   CHECK-LABEL: define {{.*}} @"__pia$Narrow$walk"(
+   CHECK: add nsw i32 %{{.*}}, 1
+
+   REPORT: trusted fact: 'nowrap' in 'both' rests on the contract of the extern 'small'
+   REPORT-NOT: trusted fact: 'nowrap'
+*)
