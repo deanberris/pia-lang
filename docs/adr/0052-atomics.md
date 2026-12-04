@@ -183,6 +183,7 @@ Building step 1 changed four details, none of which changes the design:
 
 - **The axioms are model values.** A target model holds values, not axioms, so `store_releases` and `load_acquires` are `Target` spec constants, true in `x86_64_linux` and false in `arm64_macos`, with no axiom; like every model value, only a `@target(x86_64_linux)` item sees that they hold. In the battery, the x86-TSO lemma of each relaxed test (such as `mp_rlx`) is the `publish_relaxed` that proves on x86_64.
 - **The tags reach LLVM by order.** The `pia.tso` tag is an attribute on each LLVM-dialect atomic op, and translation emits atomic instructions in the same order, so `piac` pairs them and sets `!pia.tso` after translation, before the optimiser runs.
+- **Every optimiser is checked (2026-12-04).** A program linked as one unit with `piac --link` (#490) is optimised again across modules, so the unit is checked after that pipeline too; the tags travel in the bitcode. ThinLTO bitcode for a C or C++ link is optimised by that linker, where `piac` cannot check it, so `piac --emit=bc` refuses an item that relies on TSO and points at `piac --link`.
 
 ## Answers (Dean, 2026-11-23)
 
