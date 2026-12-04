@@ -3,8 +3,10 @@
 # and linked with lines_main.c, stops at a breakpoint on a line of the Pia
 # file, shows the loop's locals on its second iteration, and steps into the
 # Pia function that line calls, whose parameters it shows. types.pia stops
-# in `f` and prints its record, distinct, slice, variant and array
-# parameters. gdb on Linux, lldb on macOS. CI runs it after the tests, on
+# in `g` and prints its buffers of records, then in `f` and prints its
+# record, distinct, slice, variant and array parameters; simd.pia prints
+# its `simd f32 4` local's lanes, and box.pia a `box Shape`'s type and
+# object. gdb on Linux, lldb on macOS. CI runs it after the tests, on
 # the piac they built.
 #
 #   tests/debug/debugger_test.sh <piac>
@@ -15,7 +17,21 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" .
+# gdb on Ubuntu asks debuginfod for the system libraries' debug info, a
+# download that once hung this script on CI past its 5 minutes; Pia's own
+# debug info is all it needs. Each run is bounded too, so a hang fails
+# here, with what the debugger printed, rather than at the step's limit.
+DEBUGINFOD_URLS=
+export DEBUGINFOD_URLS
+if [ "$(uname)" != Darwin ]; then
+  gdb_path=$(command -v gdb)
+  gdb() {
+    timeout 60 "$gdb_path" -iex 'set debuginfod enabled off' "$@"
+  }
+fi
+cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" \
+  "$here/simd.pia" "$here/simd_main.c" "$here/box.pia" "$here/box_main.c" \
+  "$here/shapes.pia" .
 "$piac" --emit=obj -g -O0 --no-lint -o lines.o lines.pia
 cc -g -O0 -o lines lines_main.c lines.o
 "$piac" --emit=obj -g -O0 --no-lint -o types.o types.pia
@@ -52,24 +68,33 @@ grep -Eq "$locals" out.txt || { echo "FAIL: the loop's 'i' is not 1 on its secon
 grep -Eq "$stepped" out.txt || { echo "FAIL: step did not reach bump (t=0, i=1) at lines.pia:$bump"; exit 1; }
 
 # `f`'s parameters, field by field, and a slice's elements through its
-# pointer. A debugger for C prints an 8-bit integer as a character too.
+# pointer; then `g`'s buffers of records, a field's element by index. A
+# debugger for C prints an 8-bit integer as a character too.
 if [ "$(uname)" = Darwin ]; then
   dsymutil types
-  lldb --batch -o "breakpoint set --name f" -o run -o 'frame variable' \
+  lldb --batch -o "breakpoint set --name f" -o "breakpoint set --name g" \
+    -o run -o 'frame variable ps' -o 'expression -- ps.x[1]' \
+    -o 'expression -- (int)qs.y[1]' -o continue -o 'frame variable' \
     -o 'expression -- s.ptr[1]' -o 'expression -- a[3]' -o kill \
     ./types > types.txt 2>&1 || true
-  expect='\(point\) p = \(x = 5, y = .*\)$
+  expect='^ *len = 2$
+\$0 = 3$
+\$1 = -4$
+\(point\) p = \(x = 5, y = .*\)$
 \(metres\) m = 42$
-^ *len = 2$
 ^ *tag = Dot$
 ^ *Dot = \(x = 9, y = .*\)$
-\$0 = 20$
-\$1 = .*4.*$'
+\$2 = 20$
+\$3 = .*4.*$'
 else
-  gdb -nx -batch -ex 'break f' -ex run -ex 'info args' \
+  gdb -nx -batch -ex 'break f' -ex 'break g' -ex run -ex 'print ps' \
+    -ex 'print ps.x[1]' -ex 'print/d qs.y[1]' -ex continue -ex 'info args' \
     -ex 'print s.ptr[1]' -ex 'print/d a[3]' -ex kill \
     ./types > types.txt 2>&1 || true
-  expect='^p = \{x = 5, y = -1 .*\}$
+  expect='= \{x = 0x[0-9a-f]+, y = 0x[0-9a-f]+.*, len = 2\}$
+= 3$
+= -4$
+^p = \{x = 5, y = -1 .*\}$
 ^m = 42$
 ^s = \{ptr = 0x[0-9a-f]+, len = 2\}$
 ^o = \{tag = Dot, Dot = \{x = 9, y = 3 .*\}\}$
@@ -82,4 +107,105 @@ while IFS= read -r line; do
 done <<EOF
 $expect
 EOF
+
+# A `simd f32 4` local, through its buffer: the debugger prints its lanes,
+# and one lane by index.
+mkdir -p iface
+"$piac" --emit=interface -o iface "$here/../../lib/Pia/Simd.pia"
+"$piac" --emit=obj -O0 --no-lint --iface-path=iface -o simd_lib.o \
+  "$here/../../lib/Pia/Simd.pia"
+"$piac" --emit=obj -g -O0 --no-lint --iface-path=iface -o simd.o simd.pia
+cc -g -O0 -o simd simd_main.c simd.o simd_lib.o
+# The stop is in `pick`, and the locals are `lanes`'s, a frame up, once
+# both hold their lanes.
+if [ "$(uname)" = Darwin ]; then
+  dsymutil simd
+  lldb --batch -o "breakpoint set --name pick" -o run -o up \
+    -o 'frame variable v w' -o 'expression -- w.lanes[2]' -o kill \
+    ./simd > simd.txt 2>&1 || true
+else
+  gdb -nx -batch -ex 'break pick' -ex run -ex up -ex 'print v' \
+    -ex 'print w' -ex 'print w.lanes[2]' -ex kill ./simd > simd.txt 2>&1 || true
+fi
+cat simd.txt
+grep -Eq 'lanes = [{(]1, 2, 3, 4[})]|\[0\] = 1' simd.txt ||
+  { echo "FAIL: simd.pia: v's lanes are not 1, 2, 3, 4"; exit 1; }
+grep -Eq 'lanes = [{(]1, 2, 9, 4[})]|\[2\] = 9' simd.txt ||
+  { echo "FAIL: simd.pia: w's lanes are not 1, 2, 9, 4"; exit 1; }
+grep -Eq '= 9$' simd.txt || { echo "FAIL: simd.pia: w.lanes[2] is not 9"; exit 1; }
+
+# A box over a concept: its descriptor's symbol says what it holds, and its
+# object is read through the union of the types the module boxes. The
+# second stop in `peek` is the rect's box. lldb shows an 8-bit integer as
+# a character, as it does C's, so the rect is printed in decimal.
+"$piac" --emit=obj -g -O0 --no-lint -o box.o box.pia
+cc -g -O0 -o box box_main.c box.o
+if [ "$(uname)" = Darwin ]; then
+  dsymutil box
+  lldb --batch -o "breakpoint set --name peek" -o run -o continue \
+    -o 'frame variable b' -o 'frame variable --format d b.object.rect' -o kill \
+    ./box > box.txt 2>&1 || true
+else
+  gdb -nx -batch -ex 'break peek' -ex run -ex continue -ex 'print b' \
+    -ex 'print b.object.rect' -ex kill ./box > box.txt 2>&1 || true
+fi
+cat box.txt
+# gdb prints the symbol a pointer points at; lldb, for a `void *`, only
+# the address.
+desc='descriptor = 0x[0-9a-f]+ .*pia\$t\$rect\$Shape'
+[ "$(uname)" = Darwin ] && desc='descriptor = 0x[0-9a-f]+'
+grep -Eq "$desc" box.txt ||
+  { echo "FAIL: box.pia: b's descriptor is not rect's"; exit 1; }
+grep -Eq 'w = 2.*h = 5|h = 5' box.txt ||
+  { echo "FAIL: box.pia: b's rect is not 2 by 5"; exit 1; }
+# shapes.pia is docs/debugging.md's program, a whole program whose `main`
+# is Pia, and these are its sessions' commands: a source listing, breakpoints on a function and a line, a
+# variant and a buffer of records, the loop's locals, a watchpoint's old
+# and new values, and the caller's frame.
+"$piac" --emit=obj -g -O0 -o shapes.o shapes.pia
+cc -o shapes shapes.o
+if [ "$(uname)" = Darwin ]; then
+  dsymutil shapes
+  lldb --batch -o 'source list -f shapes.pia -l 9 -c 9' \
+    -o 'breakpoint set -n reach' -o 'breakpoint set -f shapes.pia -l 15' \
+    -o run -o 'frame variable s' -o 'expression -- s.Dot.x' -o continue \
+    -o 'frame variable' -o 'expression -- ps.x[2]' \
+    -o 'watchpoint set variable t' -o 'breakpoint delete 2' -o continue \
+    -o continue -o 'thread backtrace' -o up -o 'frame variable' \
+    -o 'watchpoint delete' -o kill ./shapes > shapes.txt 2>&1 || true
+  expect='^ *15 .*t <- t \+ ps\.\[i\]\.x$
+stop reason = breakpoint 1\.1
+^ *tag = Dot$
+\$0 = 7$
+^ *len = 3$
+\) i = 0$
+\$1 = 5$
+^old value: 1$
+^new value: 4$
+frame #1: .*__pia_main at shapes\.pia:22
+\) d = 15$'
+else
+  gdb -nx -batch -ex 'list shapes.pia:9,17' -ex 'break reach' \
+    -ex 'break shapes.pia:15' -ex run -ex 'print s' -ex 'print s.Dot.x' \
+    -ex continue -ex 'info args' -ex 'info locals' -ex 'print ps.x[2]' \
+    -ex 'watch t' -ex 'delete 2' -ex continue -ex continue -ex backtrace \
+    -ex up -ex 'info locals' -ex kill ./shapes > shapes.txt 2>&1 || true
+  expect='^15	    t <- t \+ ps\.\[i\]\.x$
+^Breakpoint 1, reach \(s=\.\.\.\) at shapes\.pia:6$
+= \{tag = Dot, Dot = \{x = 7, y = 8\}\}$
+^ps = \{x = 0x[0-9a-f]+, y = 0x[0-9a-f]+.*, len = 3\}$
+^i = 0$
+= 5$
+^Old value = 1$
+^New value = 4$
+^#1  .* in __pia_main \(\) at shapes\.pia:22$
+^d = 15$'
+fi
+cat shapes.txt
+while IFS= read -r line; do
+  grep -Eq -- "$line" shapes.txt || { echo "FAIL: shapes.pia: no line matching '$line'"; exit 1; }
+done <<EOF
+$expect
+EOF
+
 echo "PASS"

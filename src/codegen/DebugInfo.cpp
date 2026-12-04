@@ -2,6 +2,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -135,8 +136,9 @@ struct Layout {
 
 class Types {
 public:
-  Types(mlir::MLIRContext *ctx, mlir::DictionaryAttr cases, uint64_t ptrBits)
-      : ctx_(ctx), cases_(cases), ptrBits_(ptrBits) {}
+  Types(mlir::MLIRContext *ctx, mlir::DictionaryAttr cases, uint64_t ptrBits,
+        mlir::DictionaryAttr boxes = {})
+      : ctx_(ctx), cases_(cases), boxes_(boxes), ptrBits_(ptrBits) {}
 
   Layout get(mlir::Type t) {
     if (auto i = mlir::dyn_cast<pia::IntType>(t)) {
@@ -156,6 +158,43 @@ public:
     if (auto a = mlir::dyn_cast<pia::ArrayType>(t))
       return buffer(t, a.getElementType(), a.getLength());
     return {};
+  }
+
+  // A record whose `@lower` is a vector, such as `simd f32 4`. A local
+  // one lives in a buffer of its lanes, which each lowered op loads whole
+  // and stores back (ArrayResults.cpp makes it from the call that computes
+  // it), so it is described as an array is: its storage, behind the
+  // buffer's data pointer. To the debugger it is a struct of its `lanes`
+  // field, an array marked as a vector as clang describes a vector type,
+  // so gdb prints `{lanes = {1, 2, 3, 4}}` and `print v.lanes[2]` reads
+  // one lane.
+  Layout vector(pia::RecordType r, llvm::StringRef field) {
+    std::optional<unsigned> i = r.fieldIndex(field);
+    auto a = i ? mlir::dyn_cast<pia::ArrayType>(r.getFieldTypes()[*i])
+               : pia::ArrayType();
+    Layout e = a ? get(a.getElementType()) : Layout();
+    if (!e.scalar())
+      return {};
+    uint64_t k = a.getLength(), bits = e.size * k;
+    auto count = mlir::IntegerAttr::get(mlir::IntegerType::get(ctx_, 64), k);
+    DITypeAttr lanes = mlir::LLVM::DICompositeTypeAttr::get(
+        ctx_, llvm::dwarf::DW_TAG_array_type, /*name=*/{}, /*file=*/{},
+        /*line=*/0, /*scope=*/{}, e.type, mlir::LLVM::DIFlags::Vector, bits,
+        /*align=*/0, /*dataLocation=*/{}, /*rank=*/{}, /*allocated=*/{},
+        /*associated=*/{}, /*identifier=*/{}, /*discriminator=*/{},
+        {mlir::LLVM::DISubrangeAttr::get(ctx_, count, {}, {}, {})});
+    Layout l;
+    l.array = composite(
+        llvm::dwarf::DW_TAG_structure_type, sema::typeName(r), {}, bits,
+        {mlir::cast<mlir::LLVM::DINodeAttr>(
+            derived(llvm::dwarf::DW_TAG_member, field, lanes, bits, 0))});
+    l.size = l.align = ptrBits_;
+    l.type =
+        derived(llvm::dwarf::DW_TAG_pointer_type, "", l.array, ptrBits_, 0);
+    Piece p;
+    p.element = e.pieces[0].llvm;
+    l.pieces.push_back(std::move(p));
+    return l;
   }
 
 private:
@@ -237,7 +276,65 @@ private:
     l.size = llvm::alignTo(l.size, l.align);
     l.type = composite(llvm::dwarf::DW_TAG_structure_type, name, {}, l.size,
                        members);
+    if (auto held =
+            boxes_ ? boxes_.getAs<mlir::ArrayAttr>(name) : mlir::ArrayAttr())
+      if (DITypeAttr t = box(name, l.size, held))
+        l.type = t;
     return l;
+  }
+
+  // A box over a concept is one cache line of words (ADR 0046, the
+  // cache-line amendment), which code reads word by word: to the debugger,
+  // its descriptor's address, which gdb and lldb print with the
+  // descriptor's symbol, `<pia$t$square$Shape>`, so it says what the box
+  // holds; the lease's two words; and the inline storage as a union of
+  // each type the module boxes there, laid out in C's layout as the box
+  // packs it. A type too large for the storage is held out of line, and
+  // the storage is then the address of its block.
+  DITypeAttr box(llvm::StringRef name, uint64_t bits, mlir::ArrayAttr held) {
+    constexpr uint64_t kObjectWord = 3; // kBoxObjectWord in Codegen.cpp
+    uint64_t at = kObjectWord * ptrBits_;
+    if (bits <= at)
+      return {};
+    DITypeAttr word =
+        derived(llvm::dwarf::DW_TAG_pointer_type, "", {}, ptrBits_, 0);
+    auto member = [&](llvm::StringRef field, DITypeAttr type, uint64_t size,
+                      uint64_t offset) {
+      return mlir::cast<mlir::LLVM::DINodeAttr>(
+          derived(llvm::dwarf::DW_TAG_member, field, type, size, offset));
+    };
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> objects;
+    bool outline = false;
+    for (mlir::Attribute a : held) {
+      auto d = mlir::dyn_cast<mlir::DictionaryAttr>(a);
+      auto type = d ? d.getAs<mlir::TypeAttr>("type") : mlir::TypeAttr();
+      if (!type)
+        continue;
+      Layout o = get(type.getValue());
+      if (!o.type || o.array)
+        continue;
+      if (o.size <= bits - at)
+        objects.push_back(
+            member(sema::typeName(type.getValue()), o.type, o.size, 0));
+      else
+        outline = true;
+    }
+    // An object out of line is in a block after its control block, whose
+    // address the storage holds.
+    if (outline)
+      objects.push_back(member("block", word, ptrBits_, 0));
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> members{
+        member("descriptor", word, ptrBits_, 0),
+        member("lease", word, ptrBits_, ptrBits_),
+        member("lease_table", word, ptrBits_, 2 * ptrBits_)};
+    if (!objects.empty())
+      members.push_back(
+          member("object",
+                 composite(llvm::dwarf::DW_TAG_union_type,
+                           (name + ".object").str(), {}, bits - at, objects),
+                 bits - at, at));
+    return composite(llvm::dwarf::DW_TAG_structure_type, name, {}, bits,
+                     members);
   }
 
   // A variant's tag, as an enumeration of its constructors.
@@ -255,8 +352,8 @@ private:
 
   Layout buffer(mlir::Type t, mlir::Type element,
                 std::optional<uint64_t> length) {
-    // A buffer of records holds one buffer per field (ScalarizeRecords),
-    // which no one C type describes; only a buffer of scalars has one.
+    if (auto r = mlir::dyn_cast<pia::RecordType>(element))
+      return records(t, r, length);
     Layout e = get(element);
     if (!e.scalar())
       return {};
@@ -291,6 +388,53 @@ private:
     return l;
   }
 
+  // A buffer of records is one buffer per field (ScalarizeRecords), as
+  // a struct of arrays is in C: to the debugger, a struct with each
+  // field's data pointer, named for the field, and a slice's one length
+  // after them, so `print ps.x[1]` reads field `x` of element 1. Only
+  // records of scalar fields, so far.
+  Layout records(mlir::Type t, pia::RecordType r,
+                 std::optional<uint64_t> length) {
+    if (cases_ && cases_.get(sema::typeName(r)))
+      return {};
+    Layout l;
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> members;
+    auto fields = r.getFieldNames();
+    for (auto [i, field] : llvm::enumerate(fields)) {
+      if (r.isSpecField(i))
+        continue;
+      Layout f = get(r.getFieldTypes()[i]);
+      if (!f.scalar() || field.getValue().starts_with("raw#"))
+        return {};
+      DITypeAttr ptr =
+          derived(llvm::dwarf::DW_TAG_pointer_type, "", f.type, ptrBits_, 0);
+      members.push_back(mlir::cast<mlir::LLVM::DINodeAttr>(
+          derived(llvm::dwarf::DW_TAG_member, field.getValue(), ptr, ptrBits_,
+                  l.size)));
+      Piece p;
+      p.path = field.getValue().str();
+      p.offset = l.size;
+      p.element = f.pieces[0].llvm;
+      l.pieces.push_back(std::move(p));
+      l.size += ptrBits_;
+    }
+    if (l.pieces.empty())
+      return {};
+    // The fields' buffers share one length, stored once, after them.
+    if (!length) {
+      l.pieces.back().slice = true;
+      members.push_back(mlir::cast<mlir::LLVM::DINodeAttr>(
+          derived(llvm::dwarf::DW_TAG_member, "len",
+                  basic("usize", ptrBits_, llvm::dwarf::DW_ATE_unsigned),
+                  ptrBits_, l.size)));
+      l.size += ptrBits_;
+    }
+    l.align = ptrBits_;
+    l.type = composite(llvm::dwarf::DW_TAG_structure_type, sema::typeName(t),
+                       {}, l.size, members);
+    return l;
+  }
+
   static void prefix(llvm::SmallVectorImpl<Piece> &pieces,
                      llvm::StringRef field, uint64_t offset) {
     for (Piece &p : pieces) {
@@ -300,7 +444,7 @@ private:
   }
 
   mlir::MLIRContext *ctx_;
-  mlir::DictionaryAttr cases_;
+  mlir::DictionaryAttr cases_, boxes_;
   uint64_t ptrBits_;
 };
 
@@ -365,6 +509,10 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
   };
   std::vector<Var> vars;
   std::map<std::pair<std::string, const void *>, size_t> byKey;
+  auto module = f->getParentOfType<mlir::ModuleOp>();
+  auto boxes =
+      module ? module->getAttrOfType<mlir::DictionaryAttr>("pia.debug_boxes")
+             : mlir::DictionaryAttr();
   constexpr size_t none = ~size_t(0);
   // The variable a local names, or `none` for one whose type the debugger
   // is not told of yet.
@@ -373,9 +521,13 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
         std::make_pair(local.root.str(), local.type.getAsOpaquePointer());
     auto [it, fresh] = byKey.emplace(key, vars.size());
     if (fresh) {
-      Types types(ctx, local.meta.getAs<mlir::DictionaryAttr>("cases"),
-                  ptrBits);
-      vars.push_back({local.root.str(), types.get(local.type), 0, 0, file, {}});
+      Types types(ctx, local.meta.getAs<mlir::DictionaryAttr>("cases"), ptrBits,
+                  boxes);
+      auto lanes = local.meta.getAs<mlir::StringAttr>("vector");
+      auto r = mlir::dyn_cast<pia::RecordType>(local.type);
+      Layout layout = lanes && r ? types.vector(r, lanes.getValue())
+                                 : types.get(local.type);
+      vars.push_back({local.root.str(), std::move(layout), 0, 0, file, {}});
     }
     return vars[it->second].layout.type ? it->second : none;
   };
@@ -585,6 +737,147 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
   }
 }
 
+// The first line of `.debug_pia_facts`, naming its format's version. Each
+// object's section starts with it, so a linked binary's has it once for
+// each object that had facts.
+constexpr llvm::StringLiteral kFactsVersion = "pia-facts 1";
+
+// The function each fact is about, by the LLVM symbol of its body. A fact
+// names the function as resolveFacts saw it; lowering then renames a public
+// function's body `__pia$M$f` or `__pia_f` and gives the name to its C
+// entry point, which only calls the body.
+std::map<std::string, std::string>
+bodies(llvm::ArrayRef<llvm::StringRef> symbols) {
+  std::map<std::string, std::string> out;
+  for (llvm::StringRef symbol : symbols)
+    if (llvm::StringRef name = piaName(symbol); name != symbol)
+      out[name.str()] = symbol.str();
+  for (llvm::StringRef symbol : symbols)
+    out.try_emplace(symbol.str(), symbol.str());
+  return out;
+}
+
+// Each parameter's facts as `pia.fact` annotations of its variable, found
+// by its source name among the function's variables, which Pia does not
+// let shadow it. A DILocalVariable is uniqued, so it is replaced, in every
+// debug record that names it and in the subprogram's retained nodes.
+// Returns the facts placed.
+std::set<const Fact *>
+annotateParameters(llvm::Module &m, llvm::ArrayRef<Fact> facts,
+                   const std::map<std::string, std::string> &body) {
+  llvm::LLVMContext &ctx = m.getContext();
+  std::map<std::pair<llvm::Function *, std::string>, std::vector<const Fact *>>
+      byParameter;
+  for (const Fact &f : facts) {
+    if (!f.arg || f.whole)
+      continue;
+    auto it = body.find(f.function);
+    llvm::Function *fn = it == body.end() ? nullptr : m.getFunction(it->second);
+    if (fn && fn->getSubprogram())
+      byParameter[{fn, f.name}].push_back(&f);
+  }
+  std::set<const Fact *> placed;
+  for (auto &[key, list] : byParameter) {
+    llvm::Function *fn = key.first;
+    const std::string &name = key.second;
+    llvm::DISubprogram *sub = fn->getSubprogram();
+    llvm::SmallVector<llvm::Metadata *> notes;
+    for (const Fact *f : list)
+      notes.push_back(
+          llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "pia.fact"),
+                                  llvm::MDString::get(ctx, describe(*f))}));
+    llvm::DenseMap<llvm::DILocalVariable *, llvm::DILocalVariable *> renamed;
+    auto replace = [&](llvm::DILocalVariable *v) -> llvm::DILocalVariable * {
+      if (!v || v->getArg() == 0 || v->getName() != name ||
+          v->getScope() != sub)
+        return nullptr;
+      llvm::DILocalVariable *&to = renamed[v];
+      if (!to)
+        to = llvm::DILocalVariable::get(
+            ctx, v->getScope(), v->getName(), v->getFile(), v->getLine(),
+            v->getType(), v->getArg(), v->getFlags(), v->getAlignInBits(),
+            llvm::MDTuple::get(ctx, notes));
+      return to;
+    };
+    for (llvm::Instruction &i : llvm::instructions(*fn)) {
+      for (llvm::DbgVariableRecord &r :
+           llvm::filterDbgVars(i.getDbgRecordRange()))
+        if (llvm::DILocalVariable *to = replace(r.getVariable()))
+          r.setVariable(to);
+      if (auto *d = llvm::dyn_cast<llvm::DbgVariableIntrinsic>(&i))
+        if (llvm::DILocalVariable *to = replace(d->getVariable()))
+          llvm::cast<llvm::CallInst>(d)->setArgOperand(
+              1, llvm::MetadataAsValue::get(ctx, to));
+    }
+    if (renamed.empty())
+      continue;
+    if (auto retained = sub->getRetainedNodes(); retained.get()) {
+      llvm::SmallVector<llvm::Metadata *> nodes;
+      for (llvm::MDNode *n : retained) {
+        auto *v = llvm::dyn_cast<llvm::DILocalVariable>(n);
+        auto it = v ? renamed.find(v) : renamed.end();
+        nodes.push_back(it == renamed.end() ? n : it->second);
+      }
+      sub->replaceRetainedNodes(llvm::MDTuple::get(ctx, nodes));
+    }
+    placed.insert(list.begin(), list.end());
+  }
+  return placed;
+}
+
+// The facts no DIE holds, which is every op's, and any whose function or
+// parameter has none, in a section of their own: text, a version line,
+// then a record per fact (docs/abi.md, "Facts in debug info"). Its name
+// starts with `.debug_`, so `strip -g` removes it with the rest. Mach-O's
+// linker leaves the `__DWARF` segment out of a binary, and dsymutil copies
+// only the sections it knows into a `.dSYM`, so there it goes in a segment
+// of Pia's own (ADR 0098, section 6). It is data, read by `pia-cert facts`
+// and never by code.
+void addFactSection(llvm::Module &m, const llvm::Triple &triple,
+                    llvm::ArrayRef<Fact> facts,
+                    const std::map<std::string, std::string> &body,
+                    const std::set<const Fact *> &parameters) {
+  std::string text;
+  for (const Fact &f : facts) {
+    auto it = body.find(f.function);
+    llvm::Function *fn = it == body.end() ? nullptr : m.getFunction(it->second);
+    std::string about = "op";
+    if (f.whole) {
+      if (fn && fn->getSubprogram())
+        continue;
+      about = "function";
+    } else if (f.arg) {
+      if (parameters.count(&f))
+        continue;
+      about = "param " + f.name;
+    }
+    text += (fn ? fn->getName().str() : f.function) + "\t" + f.file + ":" +
+            std::to_string(f.line) + ":" + std::to_string(f.col) + "\t" +
+            about + "\t" + describe(f) + "\n";
+  }
+  if (text.empty())
+    return;
+  // A global with a named section is allocated, loaded with the program,
+  // so the section is assembly, which marks it as debug info is marked:
+  // not loaded, and kept by the linker.
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << (triple.isOSBinFormatMachO()
+             ? "\t.pushsection __PIA,__facts\n"
+             : "\t.pushsection .debug_pia_facts,\"\",@progbits\n");
+  std::string all = std::string(kFactsVersion) + "\n" + text;
+  llvm::StringRef rest = all;
+  while (!rest.empty()) {
+    auto [line, next] = rest.split('\n');
+    os << "\t.ascii \"";
+    os.write_escaped(line, /*UseHexEscapes=*/false);
+    os << "\\n\"\n";
+    rest = next;
+  }
+  os << "\t.popsection\n";
+  m.appendModuleInlineAsm(out);
+}
+
 // The compile unit's producer. gdb trusts the line table's
 // `prologue_end` to skip a function's prologue only for a producer that
 // starts "clang " (`producer_is_llvm`), and otherwise reads the machine
@@ -593,6 +886,73 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
 constexpr llvm::StringLiteral kProducer = "clang LLVM (piac)";
 
 } // namespace
+
+std::vector<Fact> readFacts(mlir::ModuleOp module) {
+  std::vector<Fact> out;
+  auto list = module->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts");
+  if (!list)
+    return out;
+  auto strings = [](mlir::ArrayAttr a) {
+    std::vector<std::string> v;
+    if (a)
+      for (mlir::Attribute e : a)
+        if (auto s = mlir::dyn_cast<mlir::StringAttr>(e))
+          v.push_back(s.str());
+    return v;
+  };
+  for (mlir::Attribute a : list) {
+    auto d = mlir::dyn_cast<mlir::DictionaryAttr>(a);
+    if (!d)
+      continue;
+    auto text = [&](llvm::StringRef key) {
+      auto s = d.getAs<mlir::StringAttr>(key);
+      return s ? s.str() : std::string();
+    };
+    Fact f;
+    f.kind = text("kind");
+    f.cls = text("class");
+    f.function = text("function");
+    f.name = text("name");
+    f.whole = text("about") == "function";
+    if (auto kept = d.getAs<mlir::BoolAttr>("kept"))
+      f.kept = kept.getValue();
+    if (auto arg = d.getAs<mlir::IntegerAttr>("arg"))
+      f.arg = unsigned(arg.getInt());
+    if (auto loc = d.getAs<mlir::LocationAttr>("loc"))
+      if (mlir::FileLineColLoc at = fileLoc(loc)) {
+        f.file = at.getFilename().str();
+        f.line = at.getLine();
+        f.col = at.getColumn();
+      }
+    f.goals = strings(d.getAs<mlir::ArrayAttr>("goals"));
+    f.trusted = strings(d.getAs<mlir::ArrayAttr>("trusted"));
+    out.push_back(std::move(f));
+  }
+  return out;
+}
+
+std::string describe(const Fact &f) {
+  std::string s = f.kind + "; " + f.cls + "; ";
+  if (f.kept)
+    s += f.cls == "trusted" ? "kept, by --optimise-from=trusted" : "kept";
+  else if (f.cls == "trusted")
+    s += "dropped: it rests on a trusted item, without "
+         "--optimise-from=trusted";
+  else
+    s += "dropped: it rests on a goal that was not proved";
+  s += "; goals";
+  for (const std::string &g : f.goals)
+    s += " " + g;
+  if (f.goals.empty())
+    s += " none";
+  for (size_t i = 0; i < f.trusted.size(); ++i)
+    s += (i ? ", " : "; trusted: ") + f.trusted[i];
+  // One record per line in `.debug_pia_facts`, its fields split by tabs.
+  for (char &c : s)
+    if (c == '\t' || c == '\n')
+      c = ' ';
+  return s;
+}
 
 void addDebugScopes(mlir::ModuleOp module, bool optimised) {
   mlir::MLIRContext *ctx = module.getContext();
@@ -606,6 +966,19 @@ void addDebugScopes(mlir::ModuleOp module, bool optimised) {
       llvm::dwarf::DW_LANG_C11, file, mlir::StringAttr::get(ctx, kProducer),
       optimised, mlir::LLVM::DIEmissionKind::Full);
   module->setLoc(mlir::FusedLoc::get(ctx, {module.getLoc()}, unit));
+
+  // Facts about a whole function, as `pia.fact` annotations of its
+  // subprogram, which debuggers that do not know them skip.
+  std::vector<llvm::StringRef> symbols;
+  for (auto f : module.getOps<mlir::LLVM::LLVMFuncOp>())
+    symbols.push_back(f.getSymName());
+  std::map<std::string, std::string> body = bodies(symbols);
+  std::map<std::string, llvm::SmallVector<mlir::LLVM::DINodeAttr>> notes;
+  for (const Fact &fact : readFacts(module))
+    if (auto it = body.find(fact.function); fact.whole && it != body.end())
+      notes[it->second].push_back(mlir::LLVM::DIAnnotationAttr::get(
+          ctx, mlir::StringAttr::get(ctx, "pia.fact"),
+          mlir::StringAttr::get(ctx, describe(fact))));
 
   auto noType =
       mlir::LLVM::DISubroutineTypeAttr::get(ctx, llvm::dwarf::DW_CC_normal, {});
@@ -632,7 +1005,7 @@ void addDebugScopes(mlir::ModuleOp module, bool optimised) {
         name == symbol ? mlir::StringAttr()
                        : mlir::StringAttr::get(ctx, symbol),
         where, line, line, flags, noType, /*retainedNodes=*/{},
-        /*annotations=*/{});
+        notes[symbol.str()]);
     f->setLoc(mlir::FusedLoc::get(ctx, {f.getLoc()}, sub));
     addVariables(f, sub, file, optimised);
   }
@@ -646,7 +1019,8 @@ void addDebugScopes(mlir::ModuleOp module, bool optimised) {
   (void)pm.run(module);
 }
 
-void finishDebugInfo(llvm::Module &module, const llvm::Triple &triple) {
+void finishDebugInfo(llvm::Module &module, const llvm::Triple &triple,
+                     llvm::ArrayRef<Fact> facts) {
   if (module.debug_compile_units().empty())
     return;
   // Apple's tools (dsymutil, lldb) and clang on Darwin default to DWARF 4;
@@ -662,6 +1036,15 @@ void finishDebugInfo(llvm::Module &module, const llvm::Triple &triple) {
       if (llvm::isa<llvm::CallBase>(i) && !i.getDebugLoc())
         i.setDebugLoc(llvm::DILocation::get(module.getContext(), 0, 0, sub));
   }
+  if (facts.empty())
+    return;
+  std::vector<llvm::StringRef> symbols;
+  for (llvm::Function &f : module)
+    if (!f.isDeclaration())
+      symbols.push_back(f.getName());
+  std::map<std::string, std::string> body = bodies(symbols);
+  std::set<const Fact *> parameters = annotateParameters(module, facts, body);
+  addFactSection(module, triple, facts, body, parameters);
 }
 
 } // namespace pia::codegen

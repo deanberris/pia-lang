@@ -3,22 +3,27 @@ load("//tools:copts.bzl", "PIA_MLIR_COPTS")
 
 # Proof certificates in Pia objects: the format, reading them from object
 # files, the link check (docs/abi.md, ADR 0039 step 6), and the advisories
-# that revoke proofs from faulty piac or solver versions (ADR 0073).
+# that revoke proofs from faulty piac or solver versions (ADR 0073). Also
+# the facts a -g build wrote into debug info (ADR 0098, section 6).
 cc_library(
     name = "cert",
     srcs = [
         "Advisory.cpp",
         "Certificate.cpp",
+        "Facts.cpp",
         ":advisories_inc",
     ],
     hdrs = [
         "Advisory.h",
         "Certificate.h",
+        "Facts.h",
     ],
     copts = PIA_MLIR_COPTS,
     strip_include_prefix = "/src",
     visibility = ["//visibility:public"],
     deps = [
+        "@llvm-project//llvm:BinaryFormat",
+        "@llvm-project//llvm:DebugInfoDWARF",
         "@llvm-project//llvm:Object",
         "@llvm-project//llvm:Support",
     ],

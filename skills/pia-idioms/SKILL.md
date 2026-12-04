@@ -23,7 +23,7 @@ Lints are opinions, never errors. They print to stderr as `file:line:col: warnin
 | `nonlinear_contract` | `requires w * h <= n`, or `/ n` in a contract | range-typed factors, a helper with `@overflow(saturate)` and a linear contract, or a lemma | rarely: every goal in the function pays for it |
 | `deep_fuel` | `@fuel(n)` above 4 | a lemma proved by induction with `decreases` | n is 5 or 6 and the spec is tiny |
 | `assume` | `assume p` | `requires p` if callers can promise it, `assert p` or a lemma if it follows | a `@trusted` file stating a platform fact |
-| `costly_goal` | a goal costing 10% or more of the solver limit | split it (below) | never; raise `--costly-goal` only to silence a known one in CI |
+| `costly_goal` | a goal costing 10% or more of the solver limit, or for which Z3 made 20,000,000 clauses or more (a division or remainder it bit-blasts under a quantifier, which the cost does not count) | split it (below); for clauses, state the fact without the division, such as a shift and a mask by a power of two | never; raise `--costly-goal` or `--costly-clauses` only to silence a known one in CI |
 | `needless_rec` | `let rec` on a type that is not recursive | `let` | never |
 | `box_dispatch` | `area b` on a `box Shape` nothing says the type of | `requires is<square> b`, `if is<square> b then area b else ...`, or a generic `(t : type where Shape t)` when the types are known when compiling | the code must be polymorphic at run time (a UI toolkit): `@allow(box_dispatch)` |
 | `repeated_contract` | a definition repeats its interface's contract exactly (parameter names aside) | delete the definition's `requires`/`ensures`/`costs`/`reads`; it takes the interface's (ADR 0077) | never; a stronger contract is not flagged |

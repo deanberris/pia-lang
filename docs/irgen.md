@@ -82,7 +82,7 @@ An arm may carry contracts between its pattern and `->` ([ADR 0035](adr/0035-sub
 ## Control flow
 
 - `if c then a else b` lowers to `scf.if` with the joined result type. An `if` without `else` must have type unit.
-- `&&`, `||` and `==>` in code short-circuit, so they lower to `scf.if`. This keeps `i < len xs && xs.[i] <> x` from loading out of bounds.
+- `&&`, `||` and `==>` in code short-circuit, so they lower to `scf.if`. This keeps `i < len xs && xs.[i] <> x` from loading out of bounds. What the right operand writes, an assigned local or a variable passed to an `inout` parameter, is a result of the `scf.if`, as it is of an `if` with an assignment in one branch.
 - `for i in lo..hi step s do ... done` lowers to `scf.for` over `index`. The bounds are joined to one type, and `i` is bound with `pia.from_index` at that type. The range is half-open. Two literal bounds are `usize`.
 - `while c do ... done` lowers to `scf.while`. The condition is computed in the `before` region.
 - `a; b` evaluates `a` for its effects. `a` may not be a `result`: a result is never dropped unexamined, and neither is a loop body's value.
@@ -174,6 +174,7 @@ An atomic cell, `atomic t`, is a place, not a value ([ADR 0052](adr/0052-atomics
 - **Orders** are the names `relaxed`, `acquire`, `release`, `acq_rel` and `seq_cst`, read from the order position only. So an order is always a compile-time constant, and the names stay free for functions such as `release`. Each op takes the orders in ADR 0052's table, and a failure order of `atomic_cas` is `relaxed`, `acquire` or `seq_cst` and no stronger than the success order. Anything else is an error that lists the orders the op takes.
 - **Values** stored or combined are converted to the cell's type, so storing into a refined cell is a range goal. On a refined cell `atomic_and`, `atomic_or` and `atomic_xor` are errors, since their results cannot be proved to stay in range.
 - **Overflow.** `atomic_add` and `atomic_sub` take only a mode written on the expression itself, `@wrap (atomic_add o c v)`, and are an error without one, even inside an `@overflow(...)` function. A plain cell takes `wrap`, `trap` or `saturate`. A refined cell takes only `proof`, and IRGen adds `pia.add` (or `sub`) of the old value and `v` in proof mode, whose goal is that the result stays in the range. Nothing reads its result, and codegen drops it.
+- **`@ordered (atomic_load relaxed c)`** sets `ordered` on the load: it is ordered before every later access of its thread, which `Pia.Memory`'s no-thin-air rule counts, and codegen lowers it with a dependency on arm64. The parser writes it `#ordered e`. It applies to an atomic load only, and on an acquire or seq_cst load it changes nothing.
 - **Ownership.** A cell is not copyable. Naming it in an op, or passing it to a borrowed parameter, borrows it; any other use as a value moves it, so it cannot be used afterwards. A cell local cannot be `mutable`. The ops are not allowed in contracts or ghost code.
 - **Not yet:** a cell in a record field, a buffer of cells, a function returning a cell, and a lambda capturing one. Each is an error that says so.
 

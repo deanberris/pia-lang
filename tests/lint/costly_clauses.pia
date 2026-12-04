@@ -1,0 +1,27 @@
+let words (xs : [u32]) (n : usize) : bool
+  requires n <= len xs
+  ensures result ==> (forall (j in 0 .. n). xs.[j] % 4 = 0)
+= let ok : mutable bool = true in
+  for i in 0 .. n
+    invariant ok ==> (forall (j in 0 .. i). xs.[j] % 4 = 0)
+  do
+    if xs.[i] % 4 <> 0 then ok <- false
+  done;
+  ok
+
+(* The costly_goal lint by Z3's clause count (ADR 0113): a goal for which Z3
+   made at least --costly-clauses clauses, which count the circuits it
+   bit-blasts for a division or remainder during the search, where its
+   resource count does not. With the resource count's check off and a clause
+   limit of 1, every goal for which the solver made a clause is costly.
+   --verify-stats sums the clauses, and --solver-cost prints each goal's.
+// RUN: piac --verify --no-presburger --costly-goal=0 --costly-clauses=1 --verify-stats %s 2>&1 >/dev/null | FileCheck %s
+// RUN: piac --verify --no-presburger --solver-cost %s | FileCheck --check-prefix=COST %s
+// The proof cache keeps each goal's clauses with its cost, so a warm run
+// reports the same numbers as the cold one.
+// RUN: mkdir -p %t && piac --verify --no-presburger --solver-cost --proof-cache=%t/cache %s > %t/cold
+// RUN: piac --verify --no-presburger --solver-cost --proof-cache=%t/cache %s | diff %t/cold -
+// CHECK: verify-stats: goals={{.*}} clauses={{[1-9][0-9]*}}
+// CHECK: costly_clauses.pia:3:3: warning: proving that the postcondition holds in 'words' made {{[0-9]+}} clauses, though it cost only {{[0-9]+}}; Z3 bit-blasts each division or remainder it meets during the search, which its resource count does not count, and a division under a quantifier is the usual cause: state the fact without the division, such as a shift and a mask by a power of two, or prove it once as a 'let lemma'. Re-run it alone with --verify-only={{.*}}costly_clauses.pia:3:3 [costly_goal]
+// COST: costly_clauses.pia:3:3: proved: the postcondition holds [smt] (cost {{[0-9]+}}) (clauses {{[1-9][0-9]*}})
+*)

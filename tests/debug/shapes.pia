@@ -1,0 +1,22 @@
+let point = type { x : int{0..999}; y : int{0..999} }
+let shape = type | Dot of point | Empty
+
+let reach (s : shape) : u32 =
+  match s with
+  | Dot p -> p.x + p.y
+  | Empty -> 0
+
+let sum_x (ps : [point]) : int{0..999000}
+  requires len ps <= 1000 =
+  let t : mutable int{0..999000} = 0 in
+  for i in 0 .. len ps
+    invariant t <= i * 999
+  do
+    t <- t + ps.[i].x
+  done;
+  t
+
+let main () : i32 =
+  let pts : [point; 3] = [{ x = 1; y = 2 }; { x = 3; y = 4 }; { x = 5; y = 6 }] in
+  let d = reach (Dot { x = 7; y = 8 }) in
+  if d + sum_x pts.[0 .. 3] = 24 then 0 else 1

@@ -19,8 +19,8 @@
 # proves the corpus in three macOS shards, to check that arm64 costs the
 # same; pull requests do not, since macOS runners are slower and scarcer.
 #
-# Runs on main (and manual runs) package and upload stripped `pia` and `piac`
-# binaries (`pia-macos-arm64` and `pia-linux-x86_64`, kept 14 days). When both
+# Runs on main (and manual runs) package and upload stripped `pia`, `piac` and
+# `pia-lsp` binaries (`pia-macos-arm64` and `pia-linux-x86_64`, kept 14 days). When both
 # platforms pass on `main`, `publish-latest` also updates the moving `latest`
 # GitHub prerelease (`pia-linux-x86_64.tar.gz`, `pia-macos-arm64.tar.gz`, and
 # `SHA256SUMS.txt`) so sessions and users can fetch them with
@@ -252,17 +252,17 @@ jobs:
           stage="${{ runner.temp }}/pia-macos-arm64"
           rm -rf "$stage"
           mkdir -p "$stage"
-          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac "$stage/"
-          chmod 755 "$stage/pia" "$stage/piac"
-          strip -x "$stage/pia" "$stage/piac"
-          codesign --force --sign - "$stage/pia" "$stage/piac"
+          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac bazel-bin/tools/pia-lsp/pia-lsp "$stage/"
+          chmod 755 "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          strip -x "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          codesign --force --sign - "$stage/pia" "$stage/piac" "$stage/pia-lsp"
           printf 'let f (x : i32) : i32\n  ensures result = x\n= x\n' > "${{ runner.temp }}/smoke.pia"
           "$stage/piac" --version
           "$stage/piac" --version | grep -q '^piac [0-9]'
           "$stage/piac" --verify "${{ runner.temp }}/smoke.pia"
           printf 'let sum (a : u8) (b : u8) : u16 = a + b\nsum 1 2\n' | "$stage/pia" repl
-          COPYFILE_DISABLE=1 tar -czf "${{ runner.temp }}/pia-macos-arm64.tar.gz" -C "$stage" pia piac
-          ls -lh "$stage/pia" "$stage/piac" "${{ runner.temp }}/pia-macos-arm64.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "${{ runner.temp }}/pia-macos-arm64.tar.gz" -C "$stage" pia piac pia-lsp
+          ls -lh "$stage/pia" "$stage/piac" "$stage/pia-lsp" "${{ runner.temp }}/pia-macos-arm64.tar.gz"
 
       - name: Upload binaries
         if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -440,7 +440,13 @@ jobs:
         if: steps.test.outcome == 'success'
         timeout-minutes: 5
         run: |
-          command -v gdb > /dev/null || sudo apt-get install -y -qq gdb > /dev/null
+          # Bounded, with a line before each part, since a run once sat
+          # silent here for the step's whole 5 minutes.
+          if ! command -v gdb > /dev/null; then
+            echo "installing gdb"
+            sudo timeout 120 apt-get install -y -qq -o DPkg::Lock::Timeout=60 gdb > /dev/null
+          fi
+          echo "running tests/debug/debugger_test.sh"
           tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
 
       # The library and examples stay migrated (ADR 0073, section 5): a
@@ -489,16 +495,16 @@ jobs:
           stage="${{ runner.temp }}/pia-linux-x86_64"
           rm -rf "$stage"
           mkdir -p "$stage"
-          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac "$stage/"
-          chmod 755 "$stage/pia" "$stage/piac"
-          strip "$stage/pia" "$stage/piac"
+          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac bazel-bin/tools/pia-lsp/pia-lsp "$stage/"
+          chmod 755 "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          strip "$stage/pia" "$stage/piac" "$stage/pia-lsp"
           printf 'let f (x : i32) : i32\n  ensures result = x\n= x\n' > "${{ runner.temp }}/smoke.pia"
           "$stage/piac" --version
           "$stage/piac" --version | grep -q '^piac [0-9]'
           "$stage/piac" --verify "${{ runner.temp }}/smoke.pia"
           printf 'let sum (a : u8) (b : u8) : u16 = a + b\nsum 1 2\n' | "$stage/pia" repl
-          tar -czf "${{ runner.temp }}/pia-linux-x86_64.tar.gz" -C "$stage" pia piac
-          ls -lh "$stage/pia" "$stage/piac" "${{ runner.temp }}/pia-linux-x86_64.tar.gz"
+          tar -czf "${{ runner.temp }}/pia-linux-x86_64.tar.gz" -C "$stage" pia piac pia-lsp
+          ls -lh "$stage/pia" "$stage/piac" "$stage/pia-lsp" "${{ runner.temp }}/pia-linux-x86_64.tar.gz"
 
       - name: Upload binaries
         if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -705,9 +711,13 @@ jobs:
       # The shards report and leave the decision here (ADR 0099): every
       # shard's records against the baselines and tools/bench/gates.toml,
       # with the PR description's perf-accept lines. tools/ci/checks.py
-      # prints its `gate:` lines; gate.json is kept as an artifact.
+      # prints its `gate:` lines; gate.json is kept as an artifact. The whole
+      # history is fetched, to find the PRs merged since the baselines last
+      # changed.
       - uses: actions/checkout@v4
         if: needs.changes.outputs.bench == 'true' || needs.linux.result == 'success'
+        with:
+          fetch-depth: 0
 
       - name: Download the shards
         if: needs.changes.outputs.bench == 'true'
@@ -743,8 +753,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
+          # A re-run keeps the event it started from, so a perf-accept line
+          # added to the description afterwards would never be seen: read
+          # the description as it is now.
+          if [ "$EVENT" = pull_request ] && [ -n "$PR_NUMBER" ]; then
+            body=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.body // ""' 2>/dev/null) && PR_BODY="$body"
+            export PR_BODY
+          fi
           # On main, a merged PR's perf-accept lines still hold for its own
           # commit, so main is not red for a regression that was accepted.
           if [ "$EVENT" = push ] && [ -z "$PR_BODY" ]; then
@@ -760,6 +778,24 @@ jobs:
               --jq '.commits[].commit.message | split("\n")[0]' \
               | sed -n 's/.*(#\([0-9]*\))$/\1/p')
             PR_BODY=$(for n in $prs; do gh api "repos/$REPO/pulls/$n" --jq '.body // ""'; done)
+            export PR_BODY
+          fi
+          # A regression a merged PR accepted holds until the ratchet moves
+          # the baselines to it, so the descriptions of the PRs merged since
+          # the baselines last changed count too, as the ratchet reads them
+          # (#873). Without them, every PR after an accepted regression fails
+          # on it until the nightly ratchet.
+          since=$(git log -1 --format=%H -- tools/bench/baseline.json \
+            bench/codegen/baseline.json bench/compiler/baseline.json)
+          # Only their perf-accept lines are kept: the whole descriptions
+          # are too long for one environment variable.
+          if [ -n "$since" ]; then
+            merged=$(for c in $(git log --first-parent --format=%H "$since..HEAD"); do
+              gh api "repos/$REPO/commits/$c/pulls" --jq '.[] | select(.merged_at != null) | .body // ""' 2>/dev/null || true
+              echo
+            done | grep -E '^[[:space:]]*perf-accept:' || true)
+            PR_BODY="$PR_BODY
+          $merged"
             export PR_BODY
           fi
           set --
@@ -999,7 +1035,7 @@ jobs:
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           title="Latest build (${short_sha})"
           notes=$(cat <<EOF
-          Prebuilt \`pia\` and \`piac\` binaries from \`main\` commit ${GITHUB_SHA}.
+          Prebuilt \`pia\`, \`piac\` and \`pia-lsp\` binaries from \`main\` commit ${GITHUB_SHA}.
 
           - Workflow run: ${run_url}
           - Assets: \`pia-linux-x86_64.tar.gz\`, \`pia-macos-arm64.tar.gz\`, \`SHA256SUMS.txt\`

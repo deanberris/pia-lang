@@ -75,14 +75,46 @@ std::string *mslSink = nullptr;
 // error Gpu_unavailable.
 bool targetHasMetal = true;
 
+// Takes the `@fp` licence (ADR 0012) off `op`, if it has one.
+void unlicense(Operation *op) {
+  if (auto fm = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+      fm && fm.getValue() != arith::FastMathFlags::none)
+    op->setAttr("fastmath", arith::FastMathFlagsAttr::get(
+                                op->getContext(), arith::FastMathFlags::none));
+}
+
+// Takes out the fences codegen put after each licensed product that
+// escapes into a store, an `if` or anything but arithmetic (#887), which
+// SPIR-V has no op for, and marks the product `pia.escapes` instead, so
+// that `forbidContraction` keeps every add of its kernel from fusing.
+void takeFences(scf::ForOp f) {
+  llvm::SmallVector<mlir::LLVM::ArithmeticFenceOp> fences;
+  f.getBody()->walk(
+      [&](mlir::LLVM::ArithmeticFenceOp fence) { fences.push_back(fence); });
+  for (mlir::LLVM::ArithmeticFenceOp fence : fences) {
+    Value in = fence.getIn();
+    if (Operation *def = in.getDefiningOp())
+      def->setAttr("pia.escapes", mlir::UnitAttr::get(def->getContext()));
+    fence.getResult().replaceAllUsesWith(in);
+    fence.erase();
+  }
+}
+
 // Inlines every call in the spread's body: the GPU has no call stack. A
 // callee must have a body of one block; recursion is cut off by depth.
+// The verifier bounds a licensed operation from its operands as values,
+// so a call's result and a parameter are floats already rounded (#627):
+// an operation that reads one is made strict, so that `forbidContraction`
+// keeps the Metal compiler from fusing it with a product from the other
+// side of the call.
 mlir::LogicalResult inlineCalls(scf::ForOp f, mlir::ModuleOp module) {
   for (int depth = 0; depth < 32; ++depth) {
     llvm::SmallVector<mlir::func::CallOp> calls;
     f.getBody()->walk([&](mlir::func::CallOp c) { calls.push_back(c); });
-    if (calls.empty())
+    if (calls.empty()) {
+      takeFences(f);
       return mlir::success();
+    }
     for (mlir::func::CallOp call : calls) {
       auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
       if (!callee || callee.isExternal())
@@ -98,8 +130,21 @@ mlir::LogicalResult inlineCalls(scf::ForOp f, mlir::ModuleOp module) {
       mlir::IRMapping map;
       for (auto [arg, v] : llvm::zip(body.getArguments(), call.getOperands()))
         map.map(arg, v);
-      for (Operation &op : body.without_terminator())
-        b.clone(op, map);
+      for (Operation &op : body.without_terminator()) {
+        Operation *copy = b.clone(op, map);
+        // Nested regions read parameters too, so the walk covers them.
+        op.walk([&](Operation *inner) {
+          for (Value v : inner->getOperands())
+            if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v);
+                arg && arg.getOwner() == &body) {
+              unlicense(inner == &op ? copy : map.lookup(inner));
+              break;
+            }
+        });
+      }
+      for (Value r : call.getResults())
+        for (Operation *user : r.getUsers())
+          unlicense(user);
       auto ret = mlir::cast<mlir::func::ReturnOp>(body.getTerminator());
       for (auto [r, v] : llvm::zip(call.getResults(), ret.getOperands()))
         r.replaceAllUsesWith(map.lookupOrDefault(v));
@@ -371,10 +416,20 @@ private:
   // compiler may not optimise, so a product reaches it already rounded.
   // The multiply itself is left alone: SPIRV-Cross would write a decorated
   // one as `fma(l, r, 0)`, which turns a product of -0 into +0.
+  //
+  // A kernel with a licensed product that escapes into a store or an `if`
+  // (`takeFences`) keeps all of its adds from fusing, since the Metal
+  // compiler may forward the product to an add the proof took as reading
+  // a rounded float (#887).
   static void forbidContraction(mlir::gpu::GPUFuncOp kernel) {
     llvm::SmallVector<Operation *> strict;
-    auto licensed = [](arith::FastMathFlags flags) {
-      return arith::bitEnumContainsAll(flags, arith::FastMathFlags::contract);
+    bool escapes = false;
+    kernel.walk([&](arith::MulFOp mul) {
+      escapes = escapes || mul->hasAttr("pia.escapes");
+    });
+    auto licensed = [&](arith::FastMathFlags flags) {
+      return !escapes &&
+             arith::bitEnumContainsAll(flags, arith::FastMathFlags::contract);
     };
     kernel.walk([&](Operation *op) {
       bool fuses = true;
