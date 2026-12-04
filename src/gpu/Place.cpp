@@ -74,6 +74,7 @@ std::string *mslSink = nullptr;
 // placed spread is checked and lowered as far as MSL, and then is the
 // error Gpu_unavailable.
 bool targetHasMetal = true;
+bool kernelDebugInfo = false;
 
 // Inlines every call in the spread's body: the GPU has no call stack. A
 // callee must have a body of one block; recursion is cut off by depth.
@@ -270,6 +271,34 @@ Type heldType(Type t) {
   if (t.isInteger(1))
     return b.getI8Type();
   return t;
+}
+
+// SPIRV-Cross writes a `#line` for every SPIR-V op, most of which make
+// no MSL statement: keep the last before each statement. With `absolute`,
+// a relative path is made absolute, since Metal compiles the kernel in a
+// temporary directory and Xcode must find the `.pia` file.
+std::string tidyLines(llvm::StringRef msl, bool absolute) {
+  std::string out;
+  llvm::StringRef pending;
+  while (!msl.empty()) {
+    auto [line, rest] = msl.split('\n');
+    msl = rest;
+    if (line.starts_with("#line ")) {
+      pending = line;
+      continue;
+    }
+    if (!pending.empty()) {
+      auto [number, quoted] = pending.drop_front(6).split(' ');
+      llvm::SmallString<256> path(quoted.trim('"'));
+      if (absolute && !path.empty() && llvm::sys::path::is_relative(path))
+        (void)llvm::sys::fs::make_absolute(path);
+      out += ("#line " + number + " \"" + path + "\"\n").str();
+      pending = {};
+    }
+    out += line;
+    out += '\n';
+  }
+  return out;
 }
 
 // The SPIR-V environment Metal supports through SPIRV-Cross: 8-, 16- and
@@ -470,14 +499,16 @@ private:
       return f.emitError("the spread could not be lowered to SPIR-V for the "
                          "GPU");
     llvm::SmallVector<uint32_t> binary;
-    if (mlir::failed(serializeSpirv(*tmp, binary)))
+    if (mlir::failed(serializeSpirv(*tmp, binary, kernelDebugInfo)))
       return mlir::failure();
     std::string msl, error;
     if (!spirvToMsl(std::vector<uint32_t>(binary.begin(), binary.end()), msl,
-                    error))
+                    error, kernelDebugInfo))
       return f.emitError("SPIRV-Cross could not translate the kernel to "
                          "Metal: ")
              << error;
+    if (kernelDebugInfo)
+      msl = tidyLines(msl, /*absolute=*/!mslSink);
     // `piac --emit=msl` stops here, so the kernel can be read, and tested
     // on a host without Metal. The byte stands in for the library.
     if (mslSink) {
@@ -487,7 +518,7 @@ private:
     }
     if (!targetHasMetal)
       return mlir::success();
-    if (!compileMetal(msl, metallib, error))
+    if (!compileMetal(msl, metallib, error, kernelDebugInfo))
       return f.emitError("the kernel did not compile for Metal: ") << error;
     return mlir::success();
   }
@@ -897,8 +928,10 @@ void collectMsl(std::string *sink) { mslSink = sink; }
 
 void setTargetHasMetal(bool has) { targetHasMetal = has; }
 
+void setKernelDebugInfo(bool on) { kernelDebugInfo = on; }
+
 bool compileMetal(const std::string &msl, std::vector<uint8_t> &metallib,
-                  std::string &error) {
+                  std::string &error, bool debugInfo) {
   llvm::SmallString<128> dir;
   if (llvm::sys::fs::createUniqueDirectory("pia-gpu", dir)) {
     error = "cannot make a temporary directory";
@@ -920,9 +953,14 @@ bool compileMetal(const std::string &msl, std::vector<uint8_t> &metallib,
     } else {
       out << msl;
       out.close();
-      ok = xcrun({"-sdk", "macosx", "metal", "-fno-fast-math", "-c", metal,
-                  "-o", air},
-                 err, error) &&
+      // A line table and the kernel's source in the library, which
+      // Xcode's shader debugger reads; `#line`s name the `.pia` file.
+      llvm::SmallVector<llvm::StringRef> args{"-sdk", "macosx", "metal",
+                                              "-fno-fast-math"};
+      if (debugInfo)
+        args.append({"-gline-tables-only", "-frecord-sources"});
+      args.append({"-c", metal, "-o", air});
+      ok = xcrun(args, err, error) &&
            xcrun({"-sdk", "macosx", "metallib", air, "-o", lib}, err, error);
     }
   }
