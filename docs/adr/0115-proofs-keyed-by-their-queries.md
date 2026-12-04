@@ -34,7 +34,12 @@ The cost is measurable. Over 898 green runs from 2026-11-20 to 2026-12-04, the L
 
 5. **Certificates name both tools.** A module's certificate (ADR 0024, ADR 0073) records the piac that encoded its goals and the `pia-solve` and Z3 that decided them. An advisory that revokes either is enforced by `PiaCompile`, which takes the advisories file as an input and refuses verdicts from a revoked solver, as piac refuses a revoked solver's proof cache today.
 
-6. **Everything else keeps the one-process path.** `piac --emit=obj`, `--verify`, the REPL and the language server still encode and solve in one process, with the same proof cache. The split is how the Bazel rules call piac, not a new way to use it; `--emit=goals` and `--proofs=` are documented in `piac-build` and `getting-started.md` for anyone writing their own build rules.
+6. **Lean proofs get the same split, and stay outside `pia-solve`.** Lean never runs in piac or in `pia-solve` (ADR 0061). A `by lean` goal is decided by a receipt: the SHA-256 of the Lean text of the statement and every definition it uses, the toolchain with the Mathlib commit (`leanprover/lean4:v4.36.0+mathlib@<commit>`, pinned in `MODULE.bazel`), and the axioms `#print axioms` reported. Today `PiaLeanProof` runs `piac --emit=lean` and then Lean in one action, so it has the same flaw as `PiaCompile`: a compiler change re-checks every Lean proof, locally (the action is `no-remote-exec`) and with Mathlib unpacked. It splits the same way:
+   - `PiaLeanStatements` (piac, `--emit=lean`): source and interfaces in, the generated statements file out.
+   - `PiaLeanProof` (Lean only): the statements file, the hand-written proofs, the Lean toolchain and Mathlib's `.olean` files in, the receipt out. Its key is the statement text, the proofs and the Lean and Mathlib pinned in `MODULE.bazel`, not piac, so a compiler change that generates the same Lean text is a cache hit.
+   - In the manifest, `PiaEncode` lists each `by lean` goal with the statement hash it expects, and `PiaCompile` checks the receipt against it, as piac does today. A Lean or Mathlib upgrade changes `PiaLeanProof`'s inputs, so every receipt is rebuilt; the receipt names the toolchain, the certificate records it, and an advisory against a Lean or Mathlib version revokes its receipts as it revokes a solver.
+
+7. **Everything else keeps the one-process path.** `piac --emit=obj`, `--verify`, the REPL and the language server still encode and solve in one process, with the same proof cache. The split is how the Bazel rules call piac, not a new way to use it; `--emit=goals` and `--proofs=` are documented in `piac-build` and `getting-started.md` for anyone writing their own build rules.
 
 ## How this holds against the ADR checklist
 
@@ -45,6 +50,7 @@ The cost is measurable. Over 898 green runs from 2026-11-20 to 2026-12-04, the L
 
 ## Consequences
 
+- The Lean round trip stops re-running on compiler changes, which today unpacks Mathlib on the runner for every module with a Mathlib proof.
 - The number of Pia actions in a build triples, from about 91 library modules plus tests to three times that. Each is cheap to schedule on BuildBuddy against the 14,000 actions a build already has.
 - `PiaCompile` re-runs the front end that `PiaEncode` ran. The front end is about 2% of a clean build (stories 12 s of 636 s, streams 19 s of 909 s), so this is accepted rather than adding a fourth artifact for the IR.
 - Goal files are large; a module's queries are megabytes. They go to the remote cache like any output, and `--remote_download_toplevel` keeps them off the runner.
