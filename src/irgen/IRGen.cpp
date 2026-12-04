@@ -15813,7 +15813,17 @@ class Gen {
   std::optional<std::pair<TV, TV>> genRange(const Node &range) {
     const Node &lo = *range.kids[0], &hi = *range.kids[1];
     Type expected = isLiteral(lo) && isLiteral(hi) ? types_.usize() : Type();
-    auto ops = genOperands(lo, hi, expected);
+    std::optional<std::pair<TV, TV>> ops;
+    // An integer literal beside a bound of range type joins it rather than
+    // taking its type, so `0 .. n` with `n : int{1..31}` ranges over
+    // int{0..31} (#491).
+    if (std::optional<llvm::APInt> v = unsuffixedInt(lo); v && !isLiteral(hi))
+      ops = genLiteralBound(lo, *v, hi, true);
+    else if (std::optional<llvm::APInt> w = unsuffixedInt(hi);
+             w && !isLiteral(lo))
+      ops = genLiteralBound(hi, *w, lo, false);
+    else
+      ops = genOperands(lo, hi, expected);
     if (!ops) return std::nullopt;
     auto at = mlir::dyn_cast<IntType>(ops->first.type);
     auto ct = mlir::dyn_cast<IntType>(ops->second.type);
@@ -15828,6 +15838,43 @@ class Gen {
     R c = coerce(ops->second, j, hi);
     if (!a || !c) return std::nullopt;
     return std::make_pair(*a, *c);
+  }
+
+  // The value of `n` if it is an integer literal with no suffix, such as
+  // `0` or `-1`.
+  static std::optional<llvm::APInt> unsuffixedInt(const Node &n) {
+    bool neg = n.kind == NodeKind::Neg && n.kids.size() == 1;
+    const Node &k = neg ? *n.kids[0] : n;
+    if (k.kind != NodeKind::IntLit)
+      return std::nullopt;
+    std::optional<sema::IntLiteral> lit = sema::parseIntLiteral(k.text);
+    if (!lit || !lit->suffix.empty())
+      return std::nullopt;
+    llvm::APInt v = widen(lit->value);
+    return neg ? -v : v;
+  }
+
+  // A range's bounds where `lit`, of value `v`, is a literal and `other`
+  // is not: other is lowered first, and the literal takes other's type
+  // widened to hold v, so neither bound has to fit the other's range.
+  // `litFirst` says which side the literal is on.
+  std::optional<std::pair<TV, TV>> genLiteralBound(const Node &lit,
+                                                   const llvm::APInt &v,
+                                                   const Node &other,
+                                                   bool litFirst) {
+    R o = genExpr(other, Type());
+    if (!o)
+      return std::nullopt;
+    o = throughRef(other, *o);
+    if (!o)
+      return std::nullopt;
+    Type want = o->type;
+    if (auto ot = mlir::dyn_cast<IntType>(o->type))
+      want = join(ot, IntType::get(&ctx_, v, v));
+    R l = genExpr(lit, want);
+    if (!l)
+      return std::nullopt;
+    return litFirst ? std::make_pair(*l, *o) : std::make_pair(*o, *l);
   }
 
   bool genLoopAnnots(const Node &annots) {
