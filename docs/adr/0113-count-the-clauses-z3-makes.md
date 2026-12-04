@@ -26,9 +26,9 @@ Their times are alike, and their resource counts differ almost six times, in the
 
 ## Decision
 
-1. **piac records a second counter per goal, the clauses Z3 made** (`mk clause` from the solver's statistics, beside `rlimit count` in `rlimitCount`). `--solver-cost` prints it, `--verify-stats` sums it as `clauses=`, and the proof cache stores it with the cost, so a cached goal reports the same numbers.
+1. **piac records a second counter per goal, the clauses Z3 made** (`mk clause` from the solver's statistics, plus `sat mk clause 2ary`, `3ary` and `nary` for the goals Z3 sends to its SAT solver, beside `rlimit count` in `rlimitCount`). `--solver-cost` prints it, `--verify-stats` sums it as `clauses=`, and the proof cache stores it with the cost, so a cached goal reports the same numbers.
 2. **The proof benchmark records it per file** (`proof/<file>/clauses`), and the quality gate gates it like cost: +10% per file, +2% in total, accepted with a `perf-accept:` line, and ratcheted by the nightly ratchet PR. Both counters gate; neither replaces the other, since a goal can be costly in either.
-3. **`costly_goal` fires on either counter.** Its clause threshold is set from the corpus so that it flags roughly the same share of goals as the resource threshold does today, and the warning names the counter that tripped it, with the hint that a division or remainder under a quantifier is the usual cause.
+3. **`costly_goal` fires on either counter.** Its clause threshold is set from the corpus so that it flags roughly the same share of goals as the resource threshold does today (measured on the corpus: 20,000,000 clauses flags 3 of about 4,900 goals, the resource threshold 4), and the warning names the counter that tripped it, with the hint that a division or remainder under a quantifier is the usual cause.
 4. **Determinism is checked as cost is.** The benchmark already fails when one thread and many give different reports; it compares clause counts the same way. If the clause count proves not to be deterministic across platforms or Z3 versions, it is reported and not gated, and this ADR is revisited.
 
 ## Consequences
