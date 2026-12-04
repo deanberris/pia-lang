@@ -1,0 +1,58 @@
+# 115. Bazel caches each module's proofs by their queries, not by the piac that encoded them
+
+Date: 2026-12-04
+
+Status: Proposed
+
+Amends [ADR 0032](0032-parallel-sliced-cached-proving.md) (parallel, sliced, cached proving) and [ADR 0017](0017-bazel-build.md) (the Bazel build). Issue #868.
+
+## Context
+
+Every `pia_library` module is proved and compiled by one Bazel action, `PiaCompile` (`tools/piac/pia.bzl`). Its inputs are the module's source, the `.piai` interfaces of the modules it imports, any embeds and Lean receipts, and the `piac` binary. Bazel keys the action by the digests of all of them, so the build is already content-addressed at the module level:
+
+- **Edits to a library get early cutoff.** Importers read only `.piai` files, which hold signatures and contracts. Moving every line of `lib/Pia/Time.pia` down by one leaves both of its interfaces byte-identical (checked with the prebuilt piac on 2026-12-04), so an edit inside a module re-proves that module and nothing that imports it.
+- **Edits to the compiler get no cutoff at all.** `piac` is an input of every `PiaCompile` action, so any change to any of its sources re-proves every module, even a change that cannot alter a single query. Of the 50 commits on main from 2026-11-27 to 2026-12-04, 26 changed `src/`, `tools/piac/` or `MODULE.bazel`. Each of them re-encoded and re-solved every goal of all 91 `pia_library` targets, and of every test that proves Pia, on BuildBuddy.
+
+piac already has the finer key. Its proof cache (`--proof-cache`, ADR 0032) stores each proved goal under the SHA-256 of a domain prefix, the Z3 version, the rlimit and the whole query, together with its strategy (`goalHash` and `keyed` in `src/verify/Verifier.cpp`), and records `proved <cost>`, the deterministic resource count, and the axioms the proof used. Bazel builds cannot use it, because a cache outside the action graph is not hermetic: Bazel could not tell which outputs depended on it, and a pull request could write to it.
+
+The cost is measurable. Over 898 green runs from 2026-11-20 to 2026-12-04, the Linux job's `Build` step on BuildBuddy took a median of 7.0 minutes (p90 10.9), and it took the same whether no other CI build or six others were running at the time, so it is bound by work and its critical path, not by remote capacity. [build-times.md](../build-times.md) splits clean builds on the M3: the stories demo spends 390 s solving and 168 s encoding of 636 s, the streams demo 396 s solving and 474 s encoding of 909 s, and the front end is 12 s and 19 s. So solving is 45% to 60% of a clean build. A compiler change that leaves every query alone pays for all of it and gets nothing for it.
+
+## Decision
+
+1. **`PiaCompile` splits into three actions per module.**
+   - `PiaEncode` (piac, `--emit=goals`): source, imported interfaces and embeds in; out comes a directory of goal files, one per goal Z3 or the Presburger stage must decide, each named by its content hash, and a manifest. A goal file holds exactly what a solve reads: the query, its fallback and abstracted forms, the model witness copy where there is one, the strategy and the rlimit. The manifest holds what only a report needs: each goal's source location, kind and the symbol map that turns a model back into source names, and each goal piac decided itself (by intervals, or by a Lean receipt) with how it was decided.
+   - `PiaSolve` (`pia-solve`, a new tool): the goal directory in, one verdict per goal hash out, `proved <cost> <clauses>` with the axioms used, or `failed` with the raw model, or `unknown` with the reason. Its only other input is its own binary, which links Z3, MLIR's Presburger library and the solving half of the verifier, and none of the front end, IR generation or encoding. So its key is the queries and the solver, not piac.
+   - `PiaCompile` (piac, `--emit=obj --proofs=<verdicts> --goals=<manifest>`): source, interfaces, the manifest and the verdicts in; object, bitcode and goal report out. It refuses to emit code unless every goal in the manifest has a `proved` verdict, an interval proof, a valid Lean receipt or an `--allow-unproved` that covers it, exactly as today, and it renders counterexamples from the manifest's symbol maps.
+
+   A compiler change that leaves a module's queries byte-identical then reruns `PiaEncode` and `PiaCompile` but is a remote cache hit on `PiaSolve`, which is where the time is.
+
+2. **The solve tool's identity is its binary.** Anything that can change a verdict (Z3, the Presburger library, the strategy ladder, slicing, the witness-first rule, the rlimit accounting) lives in the code `pia-solve` links, so changing it changes the binary's digest and re-solves everything, as it should. The solving half moves out of `Verifier.cpp` into its own library with no dependency on the front end, and a Bazel visibility rule keeps it that way.
+
+3. **Only deterministic verdicts are cached.** `proved`, `failed` and `unknown` because the rlimit ran out are functions of the goal file and the binary, so Bazel may cache them, and a cached counterexample is the same one a fresh run would print. A goal stopped by the wall-clock safety net (`--solver-timeout`) is not deterministic: `pia-solve` then exits with an error, so the action is not cached, and the build fails as it does today.
+
+4. **Encoding must be reproducible, and CI checks it.** Goal files must be byte-identical for the same inputs at any `--jobs` and on every run, which ADR 0032's encoder already promises for queries. A CI test encodes a fixed set of modules twice, at `--jobs=1` and `--jobs=4`, and fails on any difference, since a nondeterministic byte would turn every compiler change back into a full re-solve without anyone noticing.
+
+5. **Certificates name both tools.** A module's certificate (ADR 0024, ADR 0073) records the piac that encoded its goals and the `pia-solve` and Z3 that decided them. An advisory that revokes either is enforced by `PiaCompile`, which takes the advisories file as an input and refuses verdicts from a revoked solver, as piac refuses a revoked solver's proof cache today.
+
+6. **Everything else keeps the one-process path.** `piac --emit=obj`, `--verify`, the REPL and the language server still encode and solve in one process, with the same proof cache. The split is how the Bazel rules call piac, not a new way to use it; `--emit=goals` and `--proofs=` are documented in `piac-build` and `getting-started.md` for anyone writing their own build rules.
+
+## How this holds against the ADR checklist
+
+- **Strongest guarantee by default.** Nothing is relaxed. Every goal is still decided by Z3 or the Presburger stage under the same rlimit, or by intervals or a Lean receipt as today. A verdict is reused only when the goal file, which contains the whole query and the rlimit, and the solver binary are byte-identical, which is a stronger key than today's proof cache, whose key leaves out the strategy ladder's code. The build trusts Bazel's cache to return what an action produced, as it already does for every object file.
+- **Deferred steps.** (a) Per-function granularity: a source edit still re-solves its whole module, because Bazel must declare an action's outputs before it runs and cannot make one action per function it has not yet seen. Without it, a source edit costs what it costs today. (b) Caching encoding: a compiler change still re-encodes every module, 25% to 50% of a clean build. Without it, compiler changes save the solve share, not all of it; skipping the encoding of unchanged functions (ADR 0032's next step) is the follow-up. (c) The proof benchmark reading verdicts instead of re-solving (#867). Without it, the benchmark costs what it costs today. None of these leaves a guarantee weaker than its name; each only leaves time on the table.
+- **No workarounds in public APIs.** No language or library API changes. The two new piac flags are build plumbing and are documented as such.
+- **Benchmarks.** Measured before and after on the same two commits: a compiler change that touches no encoding (#854, an IRGen lookup change) and one that does (#845, the clause counter). Reported: the Linux `Build` step's time, the number of `PiaSolve` actions that hit the remote cache, and the build times of [build-times.md](../build-times.md), clean and cached.
+
+## Consequences
+
+- The number of Pia actions in a build triples, from about 91 library modules plus tests to three times that. Each is cheap to schedule on BuildBuddy against the 14,000 actions a build already has.
+- `PiaCompile` re-runs the front end that `PiaEncode` ran. The front end is about 2% of a clean build (stories 12 s of 636 s, streams 19 s of 909 s), so this is accepted rather than adding a fourth artifact for the IR.
+- Goal files are large; a module's queries are megabytes. They go to the remote cache like any output, and `--remote_download_toplevel` keeps them off the runner.
+- The verifier's solving half gains a boundary it did not have, which makes it the natural place for later work such as other solvers (ADR 0084) and remote proof services.
+- No source piac accepts is rejected or changes meaning, so no migration rule is needed.
+
+## Alternatives considered
+
+- **A remote goal cache inside piac**, read by every build and written by trusted CI only, keyed by `goalHash`. It gives per-goal granularity at once, but Bazel would not know about it, so actions would differ in what they did without differing in their key, and a mistake in who may write would let one pull request vouch for another's proofs. Kept as a possible later step for the REPL and local builds, not for the build of record.
+- **Key `PiaCompile` by a "prover version" instead of the piac binary.** Cheap, but it makes a person decide which compiler changes can alter a proof, and one wrong decision ships an unproved module.
+- **One `PiaSolve` action per goal.** About 4,900 goals in the corpus alone. Bazel cannot declare them before encoding runs, and the per-action overhead on remote execution would cost more than the solves it saves for the many goals that take milliseconds.
