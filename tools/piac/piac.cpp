@@ -684,6 +684,11 @@ void printStats(const pia::verify::Stats &st) {
   if (st.probes)
     std::cerr << "verify-stats-probes: probes=" << st.probes
               << " dead=" << st.deadArms << " cost=" << st.probeCost << "\n";
+  // Narrowing the trusted class to unsat cores (#758), likewise.
+  if (st.trustCores)
+    std::cerr << "verify-stats-trust: solved=" << st.trustCores
+              << " narrowed=" << st.trustNarrowed
+              << " cost=" << st.trustCoreCost << "\n";
   for (const auto &[axiom, triggers] : st.triggers) {
     std::cerr << "verify-stats-axiom: " << axiom << " triggers=";
     for (size_t i = 0; i < triggers.size(); ++i)
@@ -2237,6 +2242,9 @@ int main(int argc, char **argv) {
       // A build that optimises drops the match arms and error handlers a
       // proof shows cannot run (#685), so it asks which those are.
       options.probeArms = codegen && cg.optLevel > 0;
+      // A goal that never used the trusted item its function's queries
+      // were given keeps its facts (#758): asked only where facts are read.
+      options.narrowTrust = codegen || trustReport;
       options.leanProofs =
           checkLean(lean, receipts, pia::irgen::isTrustedFile(*tree));
       // Which axioms each proof used is only reported by these, and kept

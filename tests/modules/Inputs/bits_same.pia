@@ -1,0 +1,10 @@
+module Bits.Same : Same
+
+interface Same = sig
+  let identical : (a : f32) -> (b : f32) -> bool
+    ensures result <==> to_bits a = to_bits b
+end
+
+let identical (a : f32) (b : f32) : bool
+  ensures result <==> to_bits a = to_bits b
+= to_bits a = to_bits b
