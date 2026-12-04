@@ -41,7 +41,6 @@ exports_files([
     "debugger_test.sh",
     "lines_main.c",
     "shapes.pia",
-    "shapes_main.c",
     "types.pia",
     "types_main.c",
 ])

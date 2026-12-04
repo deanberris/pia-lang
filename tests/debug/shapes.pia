@@ -1,10 +1,5 @@
-module Shapes : Run
-
-interface Run @abi(c) = sig
-  let point = type { x : int{0..999}; y : int{0..999} }
-  let shape = type | Dot of point | Empty
-  let run : (k : int{0..10}) -> u32
-end
+let point = type { x : int{0..999}; y : int{0..999} }
+let shape = type | Dot of point | Empty
 
 let reach (s : shape) : u32 =
   match s with
@@ -21,7 +16,7 @@ let sum_x (ps : [point]) : int{0..999000}
   done;
   t
 
-let run (k : int{0..10}) : u32 =
+let main () : i32 =
   let pts : [point; 3] = [{ x = 1; y = 2 }; { x = 3; y = 4 }; { x = 5; y = 6 }] in
   let d = reach (Dot { x = 7; y = 8 }) in
-  d + sum_x pts.[0 .. 3] + k
+  if d + sum_x pts.[0 .. 3] = 24 then 0 else 1

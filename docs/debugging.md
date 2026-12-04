@@ -6,18 +6,13 @@ This page debugs one small program in gdb and then in lldb. The sessions are rea
 
 ## The program
 
-`shapes.pia` exports `run`. It calls `reach` on a variant and `sum_x` on a slice of records, and `sum_x` adds up the slice's `x` fields in a loop:
+`shapes.pia` is a whole program: its `main` is Pia, so there is no C in it. `main` calls `reach` on a variant and `sum_x` on a slice of records, and `sum_x` adds up the slice's `x` fields in a loop. The program exits with 0 when the sum is what it should be:
 
 <!-- example: shapes.pia -->
 <!-- source: tests/debug/shapes.pia -->
 ```ocaml
-module Shapes : Run
-
-interface Run @abi(c) = sig
-  let point = type { x : int{0..999}; y : int{0..999} }
-  let shape = type | Dot of point | Empty
-  let run : (k : int{0..10}) -> u32
-end
+let point = type { x : int{0..999}; y : int{0..999} }
+let shape = type | Dot of point | Empty
 
 let reach (s : shape) : u32 =
   match s with
@@ -34,26 +29,10 @@ let sum_x (ps : [point]) : int{0..999000}
   done;
   t
 
-let run (k : int{0..10}) : u32 =
+let main () : i32 =
   let pts : [point; 3] = [{ x = 1; y = 2 }; { x = 3; y = 4 }; { x = 5; y = 6 }] in
   let d = reach (Dot { x = 7; y = 8 }) in
-  d + sum_x pts.[0 .. 3] + k
-```
-
-`shapes_main.c` calls it:
-
-```c
-// Calls shapes.pia's `run`, the program docs/debugging.md debugs.
-#include <stdint.h>
-#include <stdio.h>
-
-// int{0..10} is a u8 in C (abi.md).
-uint32_t run(uint8_t k);
-
-int main(void) {
-  printf("%u\n", run(2));
-  return 0;
-}
+  if d + sum_x pts.[0 .. 3] = 24 then 0 else 1
 ```
 
 ## Building with debug info
@@ -64,11 +43,13 @@ Compile with `-g`, and with `-O0` so every line and local stays as written:
 $ piac --emit=obj -g -O0 -o shapes.o shapes.pia
 ```
 
-Then link it as you would a C object:
+Then link it. A Pia `main` is the program's entry point, so the object is the whole program, and `cc` only links it with the C runtime that starts it:
 
 ```sh
-cc -g -o shapes shapes_main.c shapes.o
+cc -o shapes shapes.o
 ```
+
+In Bazel, `pia_binary(name = "shapes", src = "shapes.pia")` does both.
 
 On macOS, run `dsymutil shapes` to collect the debug info into `shapes.dSYM`, which lldb finds beside the binary. In Bazel, `bazel build -c dbg` passes `-g -O0` to `pia_library`, `pia_link` and `pia_object`, as it does `-g` for C and C++. `-g` never changes the code: at `-O3` the instructions are the same with and without it.
 
@@ -81,16 +62,16 @@ Start it with `gdb ./shapes`.
 `list` shows the Pia source by line, so you can pick where to stop:
 
 ```text
-(gdb) list shapes.pia:14,22
-14	let sum_x (ps : [point]) : int{0..999000}
-15	  requires len ps <= 1000 =
-16	  let t : mutable int{0..999000} = 0 in
-17	  for i in 0 .. len ps
-18	    invariant t <= i * 999
-19	  do
-20	    t <- t + ps.[i].x
-21	  done;
-22	  t
+(gdb) list shapes.pia:9,17
+9	let sum_x (ps : [point]) : int{0..999000}
+10	  requires len ps <= 1000 =
+11	  let t : mutable int{0..999000} = 0 in
+12	  for i in 0 .. len ps
+13	    invariant t <= i * 999
+14	  do
+15	    t <- t + ps.[i].x
+16	  done;
+17	  t
 ```
 
 ### Breakpoints
@@ -99,17 +80,17 @@ A breakpoint goes on a function by its Pia name, or on a line of the `.pia` file
 
 ```text
 (gdb) break reach
-Breakpoint 1 at 0x118e: file shapes.pia, line 11.
-(gdb) break shapes.pia:20
-Breakpoint 2 at 0x1253: file shapes.pia, line 20.
+Breakpoint 1 at 0x114e: file shapes.pia, line 6.
+(gdb) break shapes.pia:15
+Breakpoint 2 at 0x1213: file shapes.pia, line 15.
 (gdb) info breakpoints
 Num     Type           Disp Enb Address            What
-1       breakpoint     keep y   0x000000000000118e in reach at shapes.pia:11
-2       breakpoint     keep y   0x0000000000001253 in sum_x at shapes.pia:20
+1       breakpoint     keep y   0x000000000000114e in reach at shapes.pia:6
+2       breakpoint     keep y   0x0000000000001213 in sum_x at shapes.pia:15
 (gdb) run
 
-Breakpoint 1, reach (s=...) at shapes.pia:11
-11	  | Dot p -> p.x + p.y
+Breakpoint 1, reach (s=...) at shapes.pia:6
+6	  | Dot p -> p.x + p.y
 ```
 
 ### Printing values
@@ -128,10 +109,10 @@ type = struct shape {
 }
 (gdb) continue
 
-Breakpoint 2, sum_x (ps=...) at shapes.pia:20
-20	    t <- t + ps.[i].x
+Breakpoint 2, sum_x (ps=...) at shapes.pia:15
+15	    t <- t + ps.[i].x
 (gdb) info args
-ps = {x = 0x7fffffffb2ee, y = 0x7fffffffb2f4, len = 3}
+ps = {x = 0x7fffffffb310, y = 0x7fffffffb316, len = 3}
 (gdb) info locals
 i = 0
 t = 0
@@ -161,36 +142,32 @@ Hardware watchpoint 3: t
 
 Old value = 0
 New value = 1
-sum_x (ps=...) at shapes.pia:17
-17	  for i in 0 .. len ps
+sum_x (ps=...) at shapes.pia:12
+12	  for i in 0 .. len ps
 (gdb) continue
 
 Hardware watchpoint 3: t
 
 Old value = 1
 New value = 4
-sum_x (ps=...) at shapes.pia:17
-17	  for i in 0 .. len ps
+sum_x (ps=...) at shapes.pia:12
+12	  for i in 0 .. len ps
 ```
 
 ### The stack
 
-`backtrace` shows the Pia frames. `__pia$Shapes$run` is the body of the module's `run`, and the frame below it is the C entry point `run` that `main` calls. `up` moves to the caller, whose locals are then in scope:
+`backtrace` shows the Pia frames down to `main`, which is Pia too: `__pia_main` is `main`'s body, and `main` below it is the entry point that turns its result into the exit status. `up` moves to the caller, whose locals are then in scope:
 
 ```text
 (gdb) backtrace
-#0  sum_x (ps=...) at shapes.pia:17
-#1  0x00005555555553ba in __pia$Shapes$run (k=2 '\002') at shapes.pia:27
-#2  0x00005555555553ec in run () at shapes.pia:24
-#3  0x000055555555514b in main () at shapes_main.c:9
+#0  sum_x (ps=...) at shapes.pia:12
+#1  0x0000555555555363 in __pia_main () at shapes.pia:22
+#2  0x0000555555555386 in main () at shapes.pia:19
 (gdb) up
-#1  0x00005555555553ba in __pia$Shapes$run (k=2 '\002') at shapes.pia:27
-27	  d + sum_x pts.[0 .. 3] + k
+#1  0x0000555555555363 in __pia_main () at shapes.pia:22
+22	  if d + sum_x pts.[0 .. 3] = 24 then 0 else 1
 (gdb) info locals
 d = 15
-(gdb) delete
-(gdb) continue
-26
 ```
 
 `step`, `next` and `finish` work as they do in C. `step` goes into a Pia function a line calls, and `finish` returns from it.
@@ -202,47 +179,47 @@ Start it with `lldb ./shapes`. The commands are lldb's, and the values are the s
 ### Source listing
 
 ```text
-(lldb) source list -f shapes.pia -l 14 -c 9
-   14  	let sum_x (ps : [point]) : int{0..999000}
-   15  	  requires len ps <= 1000 =
-   16  	  let t : mutable int{0..999000} = 0 in
-   17  	  for i in 0 .. len ps
-   18  	    invariant t <= i * 999
-   19  	  do
-   20  	    t <- t + ps.[i].x
-   21  	  done;
-   22  	  t
-   23
+(lldb) source list -f shapes.pia -l 9 -c 9
+   9   	let sum_x (ps : [point]) : int{0..999000}
+   10  	  requires len ps <= 1000 =
+   11  	  let t : mutable int{0..999000} = 0 in
+   12  	  for i in 0 .. len ps
+   13  	    invariant t <= i * 999
+   14  	  do
+   15  	    t <- t + ps.[i].x
+   16  	  done;
+   17  	  t
+   18
 ```
 
 ### Breakpoints
 
 ```text
 (lldb) breakpoint set -n reach
-Breakpoint 1: where = shapes`reach + 30 at shapes.pia:11:5, address = 0x000000000000118e
-(lldb) breakpoint set -f shapes.pia -l 20
-Breakpoint 2: where = shapes`sum_x + 147 at shapes.pia:20:14, address = 0x0000000000001253
+Breakpoint 1: where = shapes`reach + 30 at shapes.pia:6:5, address = 0x000000000000114e
+(lldb) breakpoint set -f shapes.pia -l 15
+Breakpoint 2: where = shapes`sum_x + 147 at shapes.pia:15:14, address = 0x0000000000001213
 (lldb) breakpoint list
 Current breakpoints:
 1: name = 'reach', locations = 1
-  1.1: where = shapes`reach + 30 at shapes.pia:11:5, address = shapes[0x000000000000118e], unresolved, hit count = 0
+  1.1: where = shapes`reach + 30 at shapes.pia:6:5, address = shapes[0x000000000000114e], unresolved, hit count = 0
 
-2: file = 'shapes.pia', line = 20, exact_match = 0, locations = 1
-  2.1: where = shapes`sum_x + 147 at shapes.pia:20:14, address = shapes[0x0000000000001253], unresolved, hit count = 0
+2: file = 'shapes.pia', line = 15, exact_match = 0, locations = 1
+  2.1: where = shapes`sum_x + 147 at shapes.pia:15:14, address = shapes[0x0000000000001213], unresolved, hit count = 0
 
 (lldb) run
-Process 3592 launched: '/home/me/shapes/shapes' (x86_64)
-Process 3592 stopped
+Process 322 launched: '/home/me/shapes/shapes' (x86_64)
+Process 322 stopped
 * thread #1, name = 'shapes', stop reason = breakpoint 1.1
-    frame #0: 0x000055555555518e shapes`reach(s=shape @ 0x00007fffffffb282) at shapes.pia:11:5
-   8
-   9   	let reach (s : shape) : u32 =
-   10  	  match s with
--> 11  	  | Dot p -> p.x + p.y
+    frame #0: 0x000055555555514e shapes`reach(s=shape @ 0x00007fffffffb2b2) at shapes.pia:6:5
+   3
+   4   	let reach (s : shape) : u32 =
+   5   	  match s with
+-> 6   	  | Dot p -> p.x + p.y
     	    ^
-   12  	  | Empty -> 0
-   13
-   14  	let sum_x (ps : [point]) : int{0..999000}
+   7   	  | Empty -> 0
+   8
+   9   	let sum_x (ps : [point]) : int{0..999000}
 ```
 
 ### Printing values
@@ -258,22 +235,22 @@ Process 3592 stopped
 (lldb) expression -- s.Dot.x
 (unsigned short) $0 = 7
 (lldb) continue
-Process 3592 resuming
-Process 3592 stopped
+Process 322 resuming
+Process 322 stopped
 * thread #1, name = 'shapes', stop reason = breakpoint 2.1
-    frame #0: 0x0000555555555253 shapes`sum_x(ps=[point] @ 0x00007fffffffb260) at shapes.pia:20:14
-   17  	  for i in 0 .. len ps
-   18  	    invariant t <= i * 999
-   19  	  do
--> 20  	    t <- t + ps.[i].x
+    frame #0: 0x0000555555555213 shapes`sum_x(ps=[point] @ 0x00007fffffffb290) at shapes.pia:15:14
+   12  	  for i in 0 .. len ps
+   13  	    invariant t <= i * 999
+   14  	  do
+-> 15  	    t <- t + ps.[i].x
     	             ^
-   21  	  done;
-   22  	  t
-   23
+   16  	  done;
+   17  	  t
+   18
 (lldb) frame variable
 ([point]) ps = {
-  x = 0x00007fffffffb30e
-  y = 0x00007fffffffb314
+  x = 0x00007fffffffb330
+  y = 0x00007fffffffb336
   len = 3
 }
 (unsigned long) i = 0
@@ -288,8 +265,8 @@ lldb reports the value when you set the watchpoint, then the old and new values 
 
 ```text
 (lldb) watchpoint set variable t
-Watchpoint created: Watchpoint 1: addr = 0x7fffffffb27c size = 4 state = enabled type = m
-    declare @ '/home/me/shapes/shapes.pia:16'
+Watchpoint created: Watchpoint 1: addr = 0x7fffffffb2ac size = 4 state = enabled type = m
+    declare @ '/home/me/shapes/shapes.pia:11'
     watchpoint spec = 't'
 Watchpoint 1 hit:
 
@@ -301,35 +278,35 @@ new value: 0
 Watchpoint 1 hit:
 old value: 0
 new value: 1
-Process 3592 resuming
-Process 3592 stopped
+Process 322 resuming
+Process 322 stopped
 * thread #1, name = 'shapes', stop reason = watchpoint 1
-    frame #0: 0x0000555555555263 shapes`sum_x(ps=[point] @ 0x00007fffffffb260) at shapes.pia:17:3
-   14  	let sum_x (ps : [point]) : int{0..999000}
-   15  	  requires len ps <= 1000 =
-   16  	  let t : mutable int{0..999000} = 0 in
--> 17  	  for i in 0 .. len ps
+    frame #0: 0x0000555555555223 shapes`sum_x(ps=[point] @ 0x00007fffffffb290) at shapes.pia:12:3
+   9   	let sum_x (ps : [point]) : int{0..999000}
+   10  	  requires len ps <= 1000 =
+   11  	  let t : mutable int{0..999000} = 0 in
+-> 12  	  for i in 0 .. len ps
     	  ^
-   18  	    invariant t <= i * 999
-   19  	  do
-   20  	    t <- t + ps.[i].x
+   13  	    invariant t <= i * 999
+   14  	  do
+   15  	    t <- t + ps.[i].x
 (lldb) continue
 
 Watchpoint 1 hit:
 old value: 1
 new value: 4
-Process 3592 resuming
-Process 3592 stopped
+Process 322 resuming
+Process 322 stopped
 * thread #1, name = 'shapes', stop reason = watchpoint 1
-    frame #0: 0x0000555555555263 shapes`sum_x(ps=[point] @ 0x00007fffffffb260) at shapes.pia:17:3
-   14  	let sum_x (ps : [point]) : int{0..999000}
-   15  	  requires len ps <= 1000 =
-   16  	  let t : mutable int{0..999000} = 0 in
--> 17  	  for i in 0 .. len ps
+    frame #0: 0x0000555555555223 shapes`sum_x(ps=[point] @ 0x00007fffffffb290) at shapes.pia:12:3
+   9   	let sum_x (ps : [point]) : int{0..999000}
+   10  	  requires len ps <= 1000 =
+   11  	  let t : mutable int{0..999000} = 0 in
+-> 12  	  for i in 0 .. len ps
     	  ^
-   18  	    invariant t <= i * 999
-   19  	  do
-   20  	    t <- t + ps.[i].x
+   13  	    invariant t <= i * 999
+   14  	  do
+   15  	    t <- t + ps.[i].x
 ```
 
 ### The stack
@@ -339,22 +316,18 @@ The frames in libc below `main` are left out here:
 ```text
 (lldb) thread backtrace
 * thread #1, name = 'shapes', stop reason = watchpoint 1
-  * frame #0: 0x0000555555555263 shapes`sum_x(ps=[point] @ 0x00007fffffffb260) at shapes.pia:17:3
-    frame #1: 0x00005555555553ba shapes`__pia$Shapes$run(k='\x02') at shapes.pia:27:7
-    frame #2: 0x00005555555553ec shapes`run at shapes.pia:24:1
-    frame #3: 0x000055555555514b shapes`main at shapes_main.c:9:3
+  * frame #0: 0x0000555555555223 shapes`sum_x(ps=[point] @ 0x00007fffffffb290) at shapes.pia:12:3
+    frame #1: 0x0000555555555363 shapes`__pia_main at shapes.pia:22:10
+    frame #2: 0x0000555555555386 shapes`main at shapes.pia:19:1
 (lldb) up
-frame #1: 0x00005555555553ba shapes`__pia$Shapes$run(k='\x02') at shapes.pia:27:7
-   24  	let run (k : int{0..10}) : u32 =
-   25  	  let pts : [point; 3] = [{ x = 1; y = 2 }; { x = 3; y = 4 }; { x = 5; y = 6 }] in
-   26  	  let d = reach (Dot { x = 7; y = 8 }) in
--> 27  	  d + sum_x pts.[0 .. 3] + k
-    	      ^
+frame #1: 0x0000555555555363 shapes`__pia_main at shapes.pia:22:10
+   19  	let main () : i32 =
+   20  	  let pts : [point; 3] = [{ x = 1; y = 2 }; { x = 3; y = 4 }; { x = 5; y = 6 }] in
+   21  	  let d = reach (Dot { x = 7; y = 8 }) in
+-> 22  	  if d + sum_x pts.[0 .. 3] = 24 then 0 else 1
+    	         ^
 (lldb) frame variable
-(unsigned char) k = '\x02'
 (unsigned int) d = 15
-(lldb) watchpoint delete
-All watchpoints removed. (1 watchpoints)
 ```
 
 `thread step-in`, `thread step-over` and `thread step-out` (`s`, `n` and `finish`) step as they do in C.
@@ -385,21 +358,19 @@ The optimiser is given facts the prover proved, such as "this addition does not 
 
 ```text
 $ pia-cert facts shapes.o
-shapes.pia:9 reach function at 0x0: ends; proved; kept; goals reach/0
-shapes.pia:9:12 reach param s.tag: range; proved; kept; goals none
-shapes.pia:9:12 reach param s.Dot.x: range; proved; kept; goals none
-shapes.pia:9:12 reach param s.Dot.y: range; proved; kept; goals none
-shapes.pia:11:18 reach op at 0x32: nowrap; proved; kept; goals reach/0
-shapes.pia:14 sum_x function at 0x50: ends; proved; kept; goals sum_x/0 sum_x/1 sum_x/2
-shapes.pia:14 sum_x function at 0x50: load_range; proved; kept; goals sum_x/0 sum_x/1 sum_x/2
-shapes.pia:14 sum_x function at 0x50: range; proved; kept; goals sum_x/0 sum_x/1 sum_x/2
-shapes.pia:15:19 sum_x op: assume; proved; kept; goals run/4
-shapes.pia:18:22 sum_x op: nowrap; proved; kept; goals none
-shapes.pia:20:12 sum_x op at 0xed: nowrap; proved; kept; goals sum_x/2
-shapes.pia:24 __pia$Shapes$run param k at 0x110: range; proved; kept; goals none
-shapes.pia:24 __pia$Shapes$run function at 0x110: ends; proved; kept; goals run/0 run/1 run/2 run/3 run/4 run/5 run/6
-shapes.pia:27:5 __pia$Shapes$run op at 0x254: nowrap; proved; kept; goals run/5
-shapes.pia:27:26 __pia$Shapes$run op at 0x259: nowrap; proved; kept; goals run/6
+shapes.pia:4 reach function at 0x0: ends; proved; kept; goals reach/0
+shapes.pia:4:12 reach param s.tag: range; proved; kept; goals none
+shapes.pia:4:12 reach param s.Dot.x: range; proved; kept; goals none
+shapes.pia:4:12 reach param s.Dot.y: range; proved; kept; goals none
+shapes.pia:6:18 reach op at 0x32: nowrap; proved; kept; goals reach/0
+shapes.pia:9 sum_x function at 0x50: ends; proved; kept; goals sum_x/0 sum_x/1 sum_x/2
+shapes.pia:9 sum_x function at 0x50: load_range; proved; kept; goals sum_x/0 sum_x/1 sum_x/2
+shapes.pia:9 sum_x function at 0x50: range; proved; kept; goals sum_x/0 sum_x/1 sum_x/2
+shapes.pia:10:19 sum_x op: assume; proved; kept; goals main/4
+shapes.pia:13:22 sum_x op: nowrap; proved; kept; goals none
+shapes.pia:15:12 sum_x op at 0xed: nowrap; proved; kept; goals sum_x/2
+shapes.pia:19 __pia_main function at 0x110: ends; proved; kept; goals main/0 main/1 main/2 main/3 main/4 main/5
+shapes.pia:22:8 __pia_main op at 0x239: nowrap; proved; kept; goals main/5
 ```
 
 On macOS, pass the binary and its `.dSYM`'s DWARF file: `pia-cert facts shapes shapes.dSYM/Contents/Resources/DWARF/shapes`. The format is in [abi.md](abi.md#facts-in-debug-info).
