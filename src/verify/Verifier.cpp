@@ -5798,10 +5798,20 @@ class Encoder {
         p = boolConst(true);
       }
       // Spec definitions instantiated at the bound variables hold for every
-      // value of them, so they join the range as hypotheses.
+      // value of them, so they join the range as hypotheses. A nested
+      // quantifier's definitions, which are themselves a `forall`, do not:
+      // as a hypothesis the solver would have to prove that `forall` before
+      // it could use the body. They reach the solver through this
+      // quantifier's definitions alone, below.
       hadDefs = hadDefs || pendingDefs_.size() > mark;
-      for (size_t k = mark; k < pendingDefs_.size(); ++k)
-        range = andOf(range, pendingDefs_[k]);
+      for (size_t k = mark; k < pendingDefs_.size(); ++k) {
+        Value def = pendingDefs_[k];
+        if (!nestedDefs_.erase(def)) {
+          range = andOf(range, def);
+          continue;
+        }
+        def.getDefiningOp()->erase();
+      }
       pendingDefs_.resize(mark);
       --quantifierDepth_;
       return isForall ? implies(range, p) : andOf(range, p);
@@ -5822,8 +5832,12 @@ class Encoder {
     // their own: as hypotheses alone, an assumed `forall` whose body calls
     // an imported `same` would say nothing until the solver proved its
     // contract at each element, which it cannot (Pia.Core.Algo.Modify's
-    // replace at u8).
-    if (quantifierDepth_ == 0 && hadDefs) {
+    // replace at u8). A quantifier nested in another, as `forall (i in ..)
+    // (j in ..)` is, hands its definitions to the enclosing one, which
+    // asserts them under all the bound variables (#718); otherwise the
+    // solver could pick a `same` that breaks its definition at every `j`
+    // and make the assumed `forall` say nothing.
+    if (hadDefs) {
       bool again = false;
       auto defsOnly = [&](OpBuilder &ob, Location, mlir::ValueRange vars) -> Value {
         OpBuilder::InsertionGuard guard(b_);
@@ -5841,15 +5855,22 @@ class Encoder {
         size_t mark = pendingDefs_.size();
         if (!demand(yield.getPredicate(), d)) again = true;
         Value defs = boolConst(true);
-        for (size_t k = mark; k < pendingDefs_.size(); ++k)
+        for (size_t k = mark; k < pendingDefs_.size(); ++k) {
+          nestedDefs_.erase(pendingDefs_[k]);
           defs = andOf(defs, pendingDefs_[k]);
+        }
         pendingDefs_.resize(mark);
         --quantifierDepth_;
         return implies(range, defs);
       };
       auto facts = create<mlir::smt::ForallOp>(mlir::TypeRange(sorts), defsOnly);
-      if (again) facts->erase();
-      else define(facts.getResult());
+      if (again) {
+        facts->erase();
+      } else {
+        if (quantifierDepth_ > 0)
+          nestedDefs_.insert(facts.getResult());
+        define(facts.getResult());
+      }
     }
     return q->getResult(0);
   }
@@ -5929,8 +5950,10 @@ class Encoder {
         // hypotheses they would weaken the axiom for terms whose range the
         // query never states, such as `out_w (residual a)`.
         Value facts = boolConst(true);
-        for (size_t i = mark; i < pendingDefs_.size(); ++i)
+        for (size_t i = mark; i < pendingDefs_.size(); ++i) {
+          nestedDefs_.erase(pendingDefs_[i]);
           facts = andOf(facts, pendingDefs_[i]);
+        }
         pendingDefs_.resize(mark);
         --quantifierDepth_;
         return implies(range, andOf(facts, p));
@@ -5950,6 +5973,8 @@ class Encoder {
           if (!v) failed = true;
           else patternTerms.push_back(v);
         }
+        for (size_t i = mark; i < pendingDefs_.size(); ++i)
+          nestedDefs_.erase(pendingDefs_[i]);
         pendingDefs_.resize(mark);  // facts made while building the terms
         --quantifierDepth_;
         return mlir::ValueRange(patternTerms);
@@ -6055,6 +6080,9 @@ class Encoder {
   llvm::DenseMap<Operation *, bool> pureFunction_;
   llvm::SmallVector<Operation *> specStack_, ensuresStack_;
   std::vector<Value> pendingDefs_;
+  // The definitions of quantifiers nested in another (see `quantifier`):
+  // facts for the enclosing quantifier's definitions, never hypotheses.
+  llvm::DenseSet<Value> nestedDefs_;
   unsigned unknowns_ = 0;  // values demand() could not encode
   bool done_ = false;
   // Theories (ADR 0036): the theory functions the query applies, the
