@@ -456,6 +456,15 @@ class Gen {
         notes.push_back(b_.getStringAttr(n.where + "\t" + n.generic + "\t" + n.why));
       (*module)->setAttr("pia.not_parametric", b_.getArrayAttr(notes));
     }
+    // With -g, each box over a concept and the types the module packs in
+    // it, by descriptor, so the debugger is shown what a box holds
+    // (src/codegen/DebugInfo.cpp).
+    if (!debugBoxes_.empty()) {
+      llvm::SmallVector<mlir::NamedAttribute> boxes;
+      for (auto &[box, held] : debugBoxes_)
+        boxes.push_back(b_.getNamedAttr(box, b_.getArrayAttr(held)));
+      (*module)->setAttr("pia.debug_boxes", b_.getDictionaryAttr(boxes));
+    }
     declareDatatypes();
     if (mlir::failed(mlir::verify(*module))) return nullptr;
     return module;
@@ -789,6 +798,25 @@ class Gen {
     return b;
   }
 
+  // Whether `name` is a function a binding may not reuse: in code from
+  // another module, one of that module's (#870), since the importer's own
+  // names are not in scope where the code was written.
+  bool ownFunction(const std::string &name) {
+    if (adlModule_.empty() || name.find('.') != std::string::npos)
+      return overloads_.count(name);
+    return overloads_.count(adlModule_ + "." + name);
+  }
+
+  // Whether some concept requires a function named `name`.
+  bool isRequirementName(const std::string &name) {
+    for (const auto &[cname, c] : concepts_)
+      if (c && c->kids.size() > 3)
+        for (const syntax::NodePtr &r : c->kids[3]->kids)
+          if (r->kind != NodeKind::SigInclude && r->text == name)
+            return true;
+    return false;
+  }
+
   // Pia has no shadowing (ADR 0022): a binding written in the source may not
   // reuse the name of a local in scope, a function, a type or a core
   // builtin. Names a quote binds carry a `#` and are always fresh.
@@ -796,7 +824,8 @@ class Gen {
     if (name.find('#') != std::string::npos) return true;
     std::string what;
     if (lookup(name)) what = "a local of the same name";
-    else if (overloads_.count(name)) what = "the function '" + name + "'";
+    else if (ownFunction(name))
+      what = "the function '" + name + "'";
     else if (consts_.count(name)) what = "the constant '" + name + "'";
     else if (embeds_.count(name))
       what = "the embedded blob '" + name + "'";
@@ -1039,7 +1068,21 @@ class Gen {
     debugCases(t, cases);
     if (!cases.empty())
       meta.push_back(b_.getNamedAttr("cases", b_.getDictionaryAttr(cases)));
+    // A record whose `@lower` is a `vector<...>`, such as `simd f32 4`, is
+    // one vector value once lowered, not its fields (ADR 0087).
+    if (const sema::TypeResolver::TypeLowering *tl = typeLowering(t);
+        tl && tl->vector)
+      meta.push_back(b_.getNamedAttr("vector", b_.getStringAttr(tl->field)));
     debugPiece(v, name.str(), b_.getDictionaryAttr(meta), t);
+  }
+
+  // A loop index used only to index buffers is the induction variable
+  // itself once `from_index` folds away, which drops the name debugName
+  // put on it; the induction variable carries the name too. Codegen
+  // describes it only where its type is the index's lowered width.
+  void debugIndex(mlir::BlockArgument iv, Value named) {
+    if (options_.debugNames && named.getDefiningOp())
+      iv.setLoc(named.getDefiningOp()->getLoc());
   }
 
   // Each variant `t` holds, by name, with its constructors in tag order.
@@ -6227,18 +6270,14 @@ class Gen {
   R genGuarded(const Node &link, const std::string &op, TV a, const Node &rhs,
                bool whenFalse, Operand &operand, bool rhsWhen = true) {
     Location l = loc(link);
-    std::set<std::string> assigned;
-    collectAssigned(rhs, assigned);
-    if (!assigned.empty())
-      return fail(rhs, "an assignment on the right of '" + op +
-                           "' is not supported");
     auto rhsBlock = std::make_unique<Block>();
     auto constBlock = std::make_unique<Block>();
-    // What a function with a cost clause spends in the right operand
-    // comes out of the `scf.if` with its value (ADR 0062).
-    std::vector<BindingPtr> spent;
-    for (const Counter &k : costs_)
-      spent.push_back(k.spent);
+    // The right operand runs on one path only, so what it writes comes out
+    // of the `scf.if` with its value, as from an `if` branch: the locals it
+    // assigns, the variables it passes to an `inout` parameter (#865), and
+    // what a function with a cost clause spends (ADR 0062). On the other
+    // path they keep their values from before.
+    std::vector<BindingPtr> spent = carried({&rhs});
     llvm::SmallVector<Value> before = values(spent);
     {
       OpBuilder::InsertionGuard guard(b_);
@@ -9005,6 +9044,10 @@ class Gen {
   // that module's by their own names too.
   std::map<std::string, std::vector<sema::FuncSig>>::iterator findHof(
       const std::string &name) {
+    // A name that module defines is its own, never the importer's (#870).
+    if (!adlModule_.empty() && name.find('.') == std::string::npos)
+      if (auto own = hofs_.find(adlModule_ + "." + name); own != hofs_.end())
+        return own;
     auto h = hofs_.find(name);
     if (h == hofs_.end() && !adlModule_.empty() &&
         name.find('.') == std::string::npos)
@@ -9046,11 +9089,25 @@ class Gen {
       return false;
     };
     size_t adapters = out.size();
+    // In code from another module, a name that module defines means its
+    // own functions, as it did where it was written and proved: a
+    // function of the importer's with the same name is no candidate
+    // (#870), or it could capture the call. A name some concept requires
+    // is the exception, since a type meets the concept through a function
+    // of the importer's, such as `before` at u16 (tests/modules/generics).
+    const std::vector<std::string> *own = nullptr;
+    if (!adlModule_.empty() && name.find('.') == std::string::npos &&
+        !isRequirementName(name))
+      if (auto m = overloads_.find(adlModule_ + "." + name);
+          m != overloads_.end())
+        own = &m->second;
     auto it = overloads_.find(name);
     if (it != overloads_.end())
       for (const std::string &symbol : it->second)
-        if (auto s = sigs_.find(symbol); s != sigs_.end())
-          if (!adapters || !replaced(s->second)) out.push_back(&s->second);
+        if (!own || llvm::is_contained(*own, symbol))
+          if (auto s = sigs_.find(symbol); s != sigs_.end())
+            if (!adapters || !replaced(s->second))
+              out.push_back(&s->second);
     // In a generic body, the requirements its constraints promise.
     if (auto r = promisedFns_.find(name); r != promisedFns_.end())
       for (sema::FuncSig *sig : r->second) out.push_back(sig);
@@ -11635,8 +11692,9 @@ class Gen {
     // step 1). Otherwise only its instances are proved, and the report
     // says why.
     std::set<std::string> kept;
+    std::vector<std::string> concrete;
     if (generated && diags_.count() == errors)
-      keepGenericProof(generic, key, bound, pending, kept);
+      keepGenericProof(generic, key, bound, pending, kept, concrete);
     else if (generated || opaqueStandIn_)
       notParametric(generic, "its signature applies a type-level "
                              "metaprogram to a type parameter");
@@ -11649,6 +11707,10 @@ class Gen {
                ? std::next(it)
                : sigs_.erase(it);
     pendingInstances_.resize(pending);
+    // The instances at concrete types that the kept proof calls are made
+    // as ordinary instances, outside the check (#815).
+    for (const std::string &k : concrete)
+      pendingInstances_.push_back(k);
     met_ = std::move(savedMet);
     promised_.clear();
       promisedArgs_.clear();
@@ -11754,7 +11816,8 @@ class Gen {
   // survive.
   void keepGenericProof(const sema::FuncSig &generic, const std::string &key,
                         const std::map<std::string, Type> &bound,
-                        size_t pending, std::set<std::string> &kept) {
+                        size_t pending, std::set<std::string> &kept,
+                        std::vector<std::string> &concrete) {
 
     for (const syntax::NodePtr &p : generic.item->kids[0]->kids)
       if (const Node *pred = wherePredicate(*p)) {
@@ -11787,6 +11850,12 @@ class Gen {
         }
     }
     std::vector<std::string> made = {key};
+    // An instance the body made at concrete types, `first<u32>` for a call
+    // `first ys` with `ys : [u32]`, is not part of the proof: it is the
+    // instance every caller at those types needs, under the same name. Made
+    // here as a stand-in, it would shadow that instance and never be code
+    // (#815). It is made later as an ordinary instance instead.
+    std::vector<std::string> atConcrete;
     // The instances the body made at the stand-ins are part of its proof;
     // the laws and contracts queued for the stand-ins are not proved, they
     // are what the proof assumes.
@@ -11802,6 +11871,10 @@ class Gen {
         continue;
       if (module_.lookupSymbol<mlir::func::FuncOp>(k))
         continue;
+      if (isConcreteInstance(it->second)) {
+        atConcrete.push_back(k);
+        continue;
+      }
       size_t errors = diags_.count();
       genFunction(k);
       made.push_back(k);
@@ -11945,6 +12018,44 @@ class Gen {
       }
       kept.insert(m);
     }
+    for (const std::string &k : atConcrete) {
+      kept.insert(k);
+      concrete.push_back(k);
+    }
+  }
+
+  // Whether no type argument or parameter type of the instance `sig` is,
+  // or is built from, a stand-in. A type whose parts are not looked into counts
+  // as not concrete, which keeps the instance in the proof.
+  bool isConcreteInstance(const sema::FuncSig &sig) {
+    if (sig.typeArgs.empty())
+      return false;
+    std::function<bool(Type)> concrete = [&](Type t) -> bool {
+      if (!t)
+        return false;
+      if (standIns_.contains(t) || valueStandIns_.contains(t))
+        return false;
+      if (auto a = mlir::dyn_cast<ArrayType>(t))
+        return concrete(a.getElementType());
+      if (auto sl = mlir::dyn_cast<SliceType>(t))
+        return concrete(sl.getElementType());
+      // A record with no fields may be a stand-in's own, or one a
+      // metaprogram made of it.
+      if (auto r = mlir::dyn_cast<RecordType>(t))
+        return !r.getFieldTypes().empty() &&
+               llvm::all_of(r.getFieldTypes(), concrete);
+      return mlir::isa<IntType, UnboundedIntType, RealType, mlir::IntegerType,
+                       mlir::FloatType>(t);
+    };
+    for (auto &[n, t] : sig.typeArgs)
+      if (!concrete(t))
+        return false;
+    // A function parameter's type in a higher-order specialisation, such
+    // as `find_from#p#type`, stands for the caller's argument (ADR 0044).
+    for (const sema::Param &p : sig.params)
+      if (p.type && !concrete(p.type))
+        return false;
+    return true;
   }
 
   // Gives up the generic proof of `generic`: erases what it made but its
@@ -14874,6 +14985,17 @@ class Gen {
                              b_.getStringAttr(box.descriptor),
                              b_.getArrayAttr(thunks), drop, lease, args)
                .getOperation();
+      // The object is the last parameter, after a lease's block.
+      if (options_.debugNames && !results.empty() && !sig.params.empty() &&
+          sig.params.back().type) {
+        auto &held = debugBoxes_[sema::typeName(results.front())];
+        mlir::Attribute entry = b_.getDictionaryAttr(
+            {b_.getNamedAttr("descriptor", b_.getStringAttr(box.descriptor)),
+             b_.getNamedAttr("type",
+                             mlir::TypeAttr::get(sig.params.back().type))});
+        if (!llvm::is_contained(held, entry))
+          held.push_back(entry);
+      }
     } else if (box.kind == BoxOp::Give) {
       if (results.size() != 1)
         return fail(body, "a box's give returns one block");
@@ -15805,7 +15927,17 @@ class Gen {
   std::optional<std::pair<TV, TV>> genRange(const Node &range) {
     const Node &lo = *range.kids[0], &hi = *range.kids[1];
     Type expected = isLiteral(lo) && isLiteral(hi) ? types_.usize() : Type();
-    auto ops = genOperands(lo, hi, expected);
+    std::optional<std::pair<TV, TV>> ops;
+    // An integer literal beside a bound of range type joins it rather than
+    // taking its type, so `0 .. n` with `n : int{1..31}` ranges over
+    // int{0..31} (#491).
+    if (std::optional<llvm::APInt> v = unsuffixedInt(lo); v && !isLiteral(hi))
+      ops = genLiteralBound(lo, *v, hi, true);
+    else if (std::optional<llvm::APInt> w = unsuffixedInt(hi);
+             w && !isLiteral(lo))
+      ops = genLiteralBound(hi, *w, lo, false);
+    else
+      ops = genOperands(lo, hi, expected);
     if (!ops) return std::nullopt;
     auto at = mlir::dyn_cast<IntType>(ops->first.type);
     auto ct = mlir::dyn_cast<IntType>(ops->second.type);
@@ -15820,6 +15952,43 @@ class Gen {
     R c = coerce(ops->second, j, hi);
     if (!a || !c) return std::nullopt;
     return std::make_pair(*a, *c);
+  }
+
+  // The value of `n` if it is an integer literal with no suffix, such as
+  // `0` or `-1`.
+  static std::optional<llvm::APInt> unsuffixedInt(const Node &n) {
+    bool neg = n.kind == NodeKind::Neg && n.kids.size() == 1;
+    const Node &k = neg ? *n.kids[0] : n;
+    if (k.kind != NodeKind::IntLit)
+      return std::nullopt;
+    std::optional<sema::IntLiteral> lit = sema::parseIntLiteral(k.text);
+    if (!lit || !lit->suffix.empty())
+      return std::nullopt;
+    llvm::APInt v = widen(lit->value);
+    return neg ? -v : v;
+  }
+
+  // A range's bounds where `lit`, of value `v`, is a literal and `other`
+  // is not: other is lowered first, and the literal takes other's type
+  // widened to hold v, so neither bound has to fit the other's range.
+  // `litFirst` says which side the literal is on.
+  std::optional<std::pair<TV, TV>> genLiteralBound(const Node &lit,
+                                                   const llvm::APInt &v,
+                                                   const Node &other,
+                                                   bool litFirst) {
+    R o = genExpr(other, Type());
+    if (!o)
+      return std::nullopt;
+    o = throughRef(other, *o);
+    if (!o)
+      return std::nullopt;
+    Type want = o->type;
+    if (auto ot = mlir::dyn_cast<IntType>(o->type))
+      want = join(ot, IntType::get(&ctx_, v, v));
+    R l = genExpr(lit, want);
+    if (!l)
+      return std::nullopt;
+    return litFirst ? std::make_pair(*l, *o) : std::make_pair(*o, *l);
   }
 
   bool genLoopAnnots(const Node &annots) {
@@ -16108,6 +16277,7 @@ class Gen {
       }
       bind(pattern.text, i, t, false);
       debugName(i, pattern.text, t);
+      debugIndex(mlir::cast<mlir::BlockArgument>(forOp.getInductionVar()), i);
       bool ok = genLoopAnnots(annots);
       if (ok)
         countIteration(l);
@@ -16579,6 +16749,7 @@ class Gen {
       }
       bind(pattern.text, i, t, false);
       debugName(i, pattern.text, t);
+      debugIndex(mlir::cast<mlir::BlockArgument>(forOp.getInductionVar()), i);
       sc.iv = i;
       // The iteration starts with its own cells as they were before the
       // loop: no other iteration writes them (ADR 0060).
@@ -19234,6 +19405,9 @@ class Gen {
   syntax::Diagnostics &diags_;
   sema::TypeResolver types_;
   mlir::ModuleOp module_;
+  // With -g: each box over a concept, by its type's name, and what the
+  // module packs in it: {descriptor, type} (`pia.debug_boxes`).
+  std::map<std::string, llvm::SmallVector<mlir::Attribute>> debugBoxes_;
   std::map<std::string, sema::FuncSig> sigs_;
   std::map<std::string, Constant> consts_;
   std::map<std::string, EmbedEntry> embeds_;

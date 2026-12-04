@@ -17,8 +17,16 @@
 //                                  let <module> through although <id>
 //                                  revokes it; it becomes a trusted item
 //       --require-released         refuse objects from an unstamped piac
+//       --require-proved-facts     refuse objects whose code was optimised
+//                                  from facts resting on trusted items
+//                                  (piac --optimise-from=trusted)
 //   pia-cert advisories [--advisories=<dir>]
 //                                  list the advisories this check applies
+//   pia-cert facts <file>...       list the facts a `piac -g` build wrote
+//                                  into the files' debug info (ADR 0098),
+//                                  kept and dropped, each at its source
+//                                  place with its first address; on macOS,
+//                                  pass the binary and its .dSYM's DWARF
 //
 // Exit status: 0 when the check passes, 1 when it fails, 2 on bad usage
 // or an object or advisory that cannot be read.
@@ -33,6 +41,7 @@
 
 #include "cert/Advisory.h"
 #include "cert/Certificate.h"
+#include "cert/Facts.h"
 
 namespace {
 
@@ -43,8 +52,10 @@ int usage() {
   std::cerr << "usage: pia-cert dump <object>\n"
                "       pia-cert check [--stamp=<file>] [--advisories=<dir>]\n"
                "                      [--accept-advisory=<id>:<module>]\n"
-               "                      [--require-released] <object>...\n"
-               "       pia-cert advisories [--advisories=<dir>]\n";
+               "                      [--require-released]\n"
+               "                      [--require-proved-facts] <object>...\n"
+               "       pia-cert advisories [--advisories=<dir>]\n"
+               "       pia-cert facts <file>...\n";
   return 2;
 }
 
@@ -79,6 +90,25 @@ void dump(const Certificate &c) {
     for (const std::string &a : f.axioms)
       std::cout << " " << a;
     std::cout << (f.axioms.empty() ? " none)\n" : ")\n");
+  }
+  // Formats 1 to 3 do not say what the optimiser believed (ADR 0098).
+  if (!c.optimiseFrom.empty())
+    std::cout << "optimise-from " << c.optimiseFrom << "\n";
+  for (const pia::cert::TrustedFact &f : c.trustedFacts) {
+    std::cout << "trusted fact " << f.kind << " at " << f.line << ":"
+              << f.column;
+    if (!f.subject.empty())
+      std::cout << " of '" << f.subject << "'";
+    std::cout << " in '" << f.function << "'";
+    for (size_t i = 0; i < f.goals.size(); ++i)
+      std::cout << (i                     ? ", "
+                    : f.goals.size() == 1 ? " (goal "
+                                          : " (goals ")
+                << f.goals[i];
+    std::cout << (f.goals.empty() ? "" : ")") << " rests on ";
+    for (size_t i = 0; i < f.items.size(); ++i)
+      std::cout << (i ? "; " : "") << f.items[i];
+    std::cout << (f.items.empty() ? "nothing named\n" : "\n");
   }
 }
 
@@ -117,10 +147,12 @@ int main(int argc, char **argv) {
   if (argc < 2)
     return usage();
   std::string command = argv[1];
-  if (command != "dump" && command != "check" && command != "advisories")
+  if (command != "dump" && command != "check" && command != "advisories" &&
+      command != "facts")
     return usage();
   std::string stamp;
   bool requireReleased = false;
+  bool requireProvedFacts = false;
   std::vector<std::string> paths;
   std::vector<Advisory> advisories = pia::cert::builtinAdvisories();
   // Each accepted (advisory, module) pair, and whether it was used.
@@ -131,7 +163,8 @@ int main(int argc, char **argv) {
       paths.push_back(arg);
       continue;
     }
-    if (arg.rfind("--advisories=", 0) == 0 && command != "dump") {
+    if (arg.rfind("--advisories=", 0) == 0 && command != "dump" &&
+        command != "facts") {
       std::string error;
       if (!pia::cert::readAdvisories(arg.substr(13), advisories, error)) {
         std::cerr << "pia-cert: " << error << "\n";
@@ -153,6 +186,8 @@ int main(int argc, char **argv) {
           {{what.substr(0, colon), what.substr(colon + 1)}, false});
     } else if (arg == "--require-released" && command == "check") {
       requireReleased = true;
+    } else if (arg == "--require-proved-facts" && command == "check") {
+      requireProvedFacts = true;
     } else {
       return usage();
     }
@@ -165,6 +200,19 @@ int main(int argc, char **argv) {
   }
   if (paths.empty() || (command == "dump" && paths.size() != 1))
     return usage();
+  if (command == "facts") {
+    std::vector<pia::cert::DebugFact> facts;
+    for (const std::string &path : paths) {
+      std::string error;
+      if (!pia::cert::readFacts(path, facts, error)) {
+        std::cerr << "pia-cert: " << path << ": " << error << "\n";
+        return 2;
+      }
+    }
+    for (const pia::cert::DebugFact &f : facts)
+      std::cout << pia::cert::format(f) << "\n";
+    return 0;
+  }
   // An acceptance must name a known advisory, so a typo does not let a
   // module through silently later, when an advisory with that id appears.
   for (const auto &entry : accepted) {
@@ -208,6 +256,21 @@ int main(int argc, char **argv) {
       problems.push_back("'" + path + "' was built by an unstamped piac (" +
                          (cert.prover.empty() ? "unknown" : cert.prover) +
                          "), and --require-released refuses those");
+    // Code optimised from a trusted fact is only as sound as the trusted
+    // items under it, so the check says so, and can refuse it (ADR 0098,
+    // section 5).
+    if (!cert.trustedFacts.empty()) {
+      size_t n = cert.trustedFacts.size();
+      if (requireProvedFacts)
+        problems.push_back("'" + path + "' was optimised from " +
+                           std::to_string(n) +
+                           (n == 1 ? " fact that rests" : " facts that rest") +
+                           " on a trusted item (--optimise-from=trusted), and "
+                           "--require-proved-facts refuses those");
+      else
+        trusted.push_back("trusted facts " + name + " (" + std::to_string(n) +
+                          ", by --optimise-from=trusted)");
+    }
     for (const Advisory &a : advisories) {
       std::optional<std::string> why = pia::cert::matches(cert, a);
       if (!why)

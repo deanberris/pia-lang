@@ -23,9 +23,12 @@ if [ "$1" = --one ]; then
     exit 1
   fi
   # An instruction is a tab and a mnemonic; a directive starts with a dot.
+  # -g adds temporary labels for line entries, so an instruction that names
+  # one, such as the branch of an `@ordered` load, names it by its number
+  # among them: compare it with that number taken out.
   tab=$(printf '\t')
-  grep "^$tab[a-z]" "$b.s" > "$b.code"
-  grep "^$tab[a-z]" "$b.g.s" > "$b.g.code"
+  grep "^$tab[a-z]" "$b.s" | sed 's/Ltmp[0-9][0-9]*/Ltmp/g' > "$b.code"
+  grep "^$tab[a-z]" "$b.g.s" | sed 's/Ltmp[0-9][0-9]*/Ltmp/g' > "$b.g.code"
   if ! cmp -s "$b.code" "$b.g.code"; then
     echo "FAIL: -g changes the code of $f"
     diff "$b.code" "$b.g.code" | head -20

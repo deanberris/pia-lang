@@ -7,10 +7,17 @@ load("//tests/lit:lit.bzl", "lit_tests")
 lit_tests(
     name = "debug_tests",
     srcs = [
+        "box.pia",
+        "facts.pia",
         "lines.pia",
+        "simd.pia",
         "types.pia",
     ],
-    tools = ["//tools/piac"],
+    data = ["//lib/Pia:Simd.pia"],
+    tools = [
+        "//tools/pia-cert",
+        "//tools/piac",
+    ],
 )
 
 # -g changes no code (step 4): every codegen test file that compiles on its
@@ -27,8 +34,13 @@ sh_test(
 )
 
 exports_files([
+    "box.pia",
+    "box_main.c",
+    "simd.pia",
+    "simd_main.c",
     "debugger_test.sh",
     "lines_main.c",
+    "shapes.pia",
     "types.pia",
     "types_main.c",
 ])

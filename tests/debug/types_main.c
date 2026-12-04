@@ -1,4 +1,4 @@
-// Calls types.pia's `run` for debugger_test.sh, which stops in `f`.
+// Calls types.pia's `run` for debugger_test.sh, which stops in `g` and `f`.
 #include <stdint.h>
 #include <stdio.h>
 

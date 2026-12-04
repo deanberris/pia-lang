@@ -95,6 +95,8 @@
 //   piac --costly-goal=N ...        warn about a goal whose Z3 resource
 //                                   count is N or more (default 10% of the
 //                                   rlimit); 0 turns the warning off
+//   piac --costly-clauses=N ...     likewise for a goal for which Z3 made
+//                                   N clauses or more (ADR 0113); 0 off
 //   piac --target=<triple> --cpu=<name> -O<n>   code generation options
 //   piac -g ...                     DWARF debug info: a line for each
 //                                   instruction (#658, docs/codegen.md)
@@ -204,7 +206,8 @@ int usage() {
          "[--verify-stats] [--stats=<file>] [--trust-report [--why]] "
          "[--check-vacuity]\n"
          "             [--explain-overloads=<file:line>]\n"
-         "             [--no-lint[=<name>]]... [--costly-goal=<n>]\n"
+         "             [--no-lint[=<name>]]... [--costly-goal=<n>] "
+         "[--costly-clauses=<n>]\n"
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
          "[--lean-receipt=<file>]...\n"
          "             [--report=<file>] <file.pia>\n"
@@ -467,6 +470,10 @@ bool report(const std::vector<pia::verify::Outcome> &outcomes, std::ostream &os,
         os << o.where << ": proved: " << o.claim << " ["
            << (o.generic ? "generic" : o.method) << "]";
         if (showCost && o.cost) os << " (cost " << o.cost << ")";
+        // The clauses Z3 made (ADR 0113), which count the circuits it
+        // bit-blasts during the search, where the resource count does not.
+        if (showCost && o.clauses)
+          os << " (clauses " << o.clauses << ")";
         // Wall-clock time depends on the machine and the load; cost does
         // not. Both are wanted when a proof is slow but cheap.
         if (showMs && o.ms > 0)
@@ -559,13 +566,38 @@ std::vector<const pia::verify::Outcome *> unaccepted(
   return out;
 }
 
+// The default --costly-clauses (ADR 0113). See its measurement in
+// docs/adr/0113-count-the-clauses-z3-makes.md.
+constexpr unsigned long long kCostlyClauses = 20000000;
+
 // The costly_goal lint (ADR 0037): a goal the solver found hard. It reads
 // the cost each goal took, so it runs after verification, not on syntax.
+// A goal is costly by either of Z3's counts (ADR 0113): its resource count,
+// or the clauses it made, which also count the circuits it bit-blasts
+// during the search. A threshold of 0 turns that count's check off.
 void warnCostly(const std::vector<pia::verify::Outcome> &outcomes,
-                unsigned long long threshold, unsigned rlimit) {
-  if (threshold == 0) return;
+                unsigned long long threshold, unsigned rlimit,
+                unsigned long long clauseThreshold) {
   for (const pia::verify::Outcome &o : outcomes) {
-    if (o.status != pia::verify::Status::Proved || o.cost < threshold) continue;
+    if (o.status != pia::verify::Status::Proved)
+      continue;
+    bool byCost = threshold && o.cost >= threshold;
+    bool byClauses = clauseThreshold && o.clauses >= clauseThreshold;
+    if (!byCost && !byClauses)
+      continue;
+    if (!byCost) {
+      std::cerr << o.where << ": warning: proving that " << o.claim << " in '"
+                << o.function << "' made " << o.clauses
+                << " clauses, though it cost only " << o.cost
+                << "; Z3 bit-blasts each division or remainder it meets "
+                   "during the search, which its resource count does not "
+                   "count, and a division under a quantifier is the usual "
+                   "cause: state the fact without the division, such as a "
+                   "shift and a mask by a power of two, or prove it once as "
+                   "a 'let lemma'. Re-run it alone with --verify-only="
+                << o.where << " [costly_goal]\n";
+      continue;
+    }
     std::string advice;
     if (o.claim.find("postcondition") != std::string::npos ||
         o.claim.find("invariant") != std::string::npos ||
@@ -672,7 +704,7 @@ void printStats(const pia::verify::Stats &st) {
             << " contract_cost=" << st.contractCost
             << " generic=" << st.genericGoals << " instances=" << st.instances
             << " intblast=" << st.intBlasted << " presburger=" << st.presburger
-            << "\n";
+            << " clauses=" << st.clauses << "\n";
   // Theories (ADR 0036): each axiom's triggers. Their own prefix keeps the
   // line above the only `verify-stats:` line.
   // --check-vacuity's extra queries, on a line of their own.
@@ -1101,6 +1133,45 @@ void recordVerify(const pia::verify::Stats &st) {
   stats::count("solve_ms", static_cast<uint64_t>(st.solveMs));
 }
 
+// The facts `resolveFacts` kept although their goals rest on a trusted
+// item, which only --optimise-from=trusted keeps, as the certificate lists
+// them (ADR 0098, section 5).
+std::vector<pia::cert::TrustedFact> trustedFactsUsed(mlir::ModuleOp module) {
+  std::vector<pia::cert::TrustedFact> out;
+  auto list = module->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts");
+  if (!list)
+    return out;
+  for (auto e : list.getAsRange<mlir::DictionaryAttr>()) {
+    auto cls = e.getAs<mlir::StringAttr>("class");
+    auto kept = e.getAs<mlir::BoolAttr>("kept");
+    if (!cls || cls.getValue() != "trusted" || !kept || !kept.getValue())
+      continue;
+    pia::cert::TrustedFact f;
+    f.kind = e.getAs<mlir::StringAttr>("kind").getValue().str();
+    f.function = e.getAs<mlir::StringAttr>("function").getValue().str();
+    // The line and column only: the path the source was given by is not
+    // part of what the module is, so two builds of it agree.
+    mlir::cast<mlir::Location>(e.get("loc"))->walk([&](mlir::Location l) {
+      auto at = mlir::dyn_cast<mlir::FileLineColLoc>(l);
+      if (!at)
+        return mlir::WalkResult::advance();
+      f.line = at.getLine();
+      f.column = at.getColumn();
+      return mlir::WalkResult::interrupt();
+    });
+    if (auto name = e.getAs<mlir::StringAttr>("name"))
+      f.subject = name.getValue().str();
+    if (auto goals = e.getAs<mlir::ArrayAttr>("goals"))
+      for (auto g : goals.getAsRange<mlir::StringAttr>())
+        f.goals.push_back(g.getValue().str());
+    if (auto items = e.getAs<mlir::ArrayAttr>("trusted"))
+      for (auto i : items.getAsRange<mlir::StringAttr>())
+        f.items.push_back(i.getValue().str());
+    out.push_back(std::move(f));
+  }
+  return out;
+}
+
 int generateCode(mlir::ModuleOp module, const std::string &mode,
                  const std::string &output, pia::codegen::Options options,
                  const pia::verify::Options &verifyOptions, bool lower,
@@ -1112,6 +1183,7 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   if (!checkExportMarks(module))
     return 1;
   pia::codegen::resolveFacts(module, options.trustedFacts);
+  std::vector<pia::cert::TrustedFact> usedTrusted = trustedFactsUsed(module);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -1175,6 +1247,10 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
       cert->trusted.push_back({"native_decide", lemma, p.statement, compiler});
     }
     cert->engines = proofEngines(outcomes, stats, anyLean);
+    // What the optimiser was allowed to believe beyond the proofs (ADR
+    // 0098, section 5), so whoever links the object can see it.
+    cert->optimiseFrom = options.trustedFacts ? "trusted" : "proved";
+    cert->trustedFacts = std::move(usedTrusted);
     options.certificate = pia::cert::encode(*cert);
   }
 
@@ -1607,6 +1683,7 @@ int main(int argc, char **argv) {
   unsigned explainLine = 0;
   LintSwitch lints;
   long long costlyGoal = -1;  // -1: 10% of the rlimit
+  long long costlyClauses = -1; // -1: kCostlyClauses (ADR 0113)
 #ifndef PIA_NO_MLIR
   pia::codegen::Options cg;
   bool namedMachine = false; // --target or --cpu
@@ -1756,8 +1833,13 @@ int main(int argc, char **argv) {
       unsigned long long n = std::strtoull(arg.c_str() + 14, &end, 10);
       if (arg.size() == 14 || *end != '\0') return usage();
       costlyGoal = static_cast<long long>(n);
-    }
-    else if (arg == "--solver-cost")
+    } else if (arg.rfind("--costly-clauses=", 0) == 0) {
+      char *end = nullptr;
+      unsigned long long n = std::strtoull(arg.c_str() + 17, &end, 10);
+      if (arg.size() == 17 || *end != '\0')
+        return usage();
+      costlyClauses = static_cast<long long>(n);
+    } else if (arg == "--solver-cost")
       verify = solverCost = true;
     else if (arg == "--goal-times")
       verify = goalTimes = true;
@@ -1900,6 +1982,7 @@ int main(int argc, char **argv) {
   (void)trustWhy;
   (void)explainLine;
   (void)costlyGoal;
+  (void)costlyClauses;
   if (mode == "--emit=mlir" || mode == "--verify" || codegen || emitLean) {
     std::cerr << "piac: built without MLIR (-DPIA_NO_MLIR)\n";
     return 2;
@@ -2383,9 +2466,13 @@ int main(int argc, char **argv) {
           return 2;
         if (lints.on("costly_goal"))
           warnCostly(outcomes,
-                     costlyGoal >= 0 ? static_cast<unsigned long long>(costlyGoal)
-                                     : solverRlimit / 10ull,
-                     solverRlimit);
+                     costlyGoal >= 0
+                         ? static_cast<unsigned long long>(costlyGoal)
+                         : solverRlimit / 10ull,
+                     solverRlimit,
+                     costlyClauses >= 0
+                         ? static_cast<unsigned long long>(costlyClauses)
+                         : kCostlyClauses);
         if (mode == "--emit=mlir") module->print(llvm::outs());
         // A skipped goal is not proved, so it fails verification too unless
         // --allow-unproved accepts it, as it does for codegen.

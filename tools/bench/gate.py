@@ -207,7 +207,7 @@ def main():
     for r in failures:
         print("gate: FAIL " + line(r))
     for rel in nondeterministic:
-        print("gate: FAIL %s: the report or the cost differs between one thread and many" % rel)
+        print("gate: FAIL %s: the report, the cost or the clauses differ between one thread and many" % rel)
     for r in accepted:
         print("gate: ACCEPTED " + line(r))
     for t in total_rows:
