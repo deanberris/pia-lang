@@ -1,0 +1,39 @@
+(* A generic over Pia.Core.Order's Ord, in an importer, is proved once
+   over its type parameter whatever that parameter is called (#714).
+   The concept spells its own parameter `t`; a generic that calls its
+   parameter `k` was proved only per instance, with "unknown type 't'".
+   A generic that calls an imported generic does not prove its body again.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+
+(* The larger of a and b, by Ord. *)
+let larger (k : type where Pia.Core.Order.Ord k) (a : k) (b : k) : k
+  ensures result = a || result = b
+  ensures less result a = false && less result b = false
+= if less a b then b else a
+
+let use (x : u8) (y : u8) : u8 = larger x y
+
+(* A generic that calls an imported generic takes the callee's body at
+   its own stand-ins as the callee's module proved it, over sorts: it is
+   not proved again here. Its instance at bool, which has no overload of
+   max of its own, is an instance of both proofs. *)
+let largest (k : type where Pia.Core.Order.Ord k) (a : k) (b : k) (c : k) : k
+  ensures result = Pia.Core.Order.max (Pia.Core.Order.max a b) c
+= Pia.Core.Order.max (Pia.Core.Order.max a b) c
+
+let use_bool (x : bool) (y : bool) : bool = largest x y x
+
+(*
+// CHECK-NOT: not proved generically: 'larger'
+// CHECK-NOT: order_generic.pia:9:1: proved: the postcondition holds
+// CHECK: order_generic.pia:14:3: proved: the postcondition holds [generic]
+// CHECK: order_generic.pia:24:3: proved: the postcondition holds [generic]
+// CHECK-NOT: order_generic.pia:9:1: proved: the postcondition holds
+// CHECK: 'larger<u8>' is an instance of the generic proof of 'larger' [generic]
+// CHECK: 'largest<bool>' is an instance of the generic proof of 'largest' [generic]
+// CHECK: 'Pia.Core.Order.max<bool>' is an instance of the generic proof of 'Pia.Core.Order.max' [generic]
+// CHECK: 14 proved, 0 failed, 0 skipped
+*)

@@ -1,0 +1,32 @@
+(* Pia.Llm.Llama (ADR 0067, M4): every goal of the Llama 2 transformer is
+   proved with nothing accepted unproved, and its interface exports config
+   parsing, weight loading, KV-cache initialization, forward pass, and
+   autoregressive generation.
+// RUN: mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Llm/Llama.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Llm.Llama.Llama.piai
+// RUN: FileCheck %s < %S/../../lib/Pia/Llm/llama.goals
+*)
+
+(*
+// CHECK-NOT: warning
+// CHECK-NOT: failed
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+*)
+
+(*
+// IFACE:      {{^}}module Pia.Llm.Llama{{$}}
+// IFACE-NEXT: {{^}}interface Llama = sig{{$}}
+// IFACE:      {{^}}  let config = type
+// IFACE:      {{^}}  let parsed_model = type
+// IFACE:      {{^}}  let llama_error = type
+// IFACE:      {{^}}  let spec valid_config :
+// IFACE:      {{^}}  let spec bounded_vec :
+// IFACE:      {{^}}  let parse_config :
+// IFACE:      {{^}}  let load_tensor :
+// IFACE:      {{^}}  let load_weights :
+// IFACE:      {{^}}  let zero_cache :
+// IFACE:      {{^}}  let forward :
+// IFACE:      {{^}}  let generate :
+// IFACE:      {{^}}end{{$}}
+*)

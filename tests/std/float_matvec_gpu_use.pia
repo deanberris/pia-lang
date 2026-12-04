@@ -1,0 +1,32 @@
+(* Pia.Float.MatvecGpu (ADR 0068, step 6) through its interface: an
+   importer that places nothing itself still gets `gpu_error`, handles the
+   run's failure, and on Ok has the row bound, which it weakens to its own
+   tolerance. The module's goals are proved when its library is built.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Float/Error.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Float/MatvecGpu.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Float.MatvecGpu.MatvecGpu.piai
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+// RUN: piac --verify --iface-path=%t %S/../../lib/Pia/Float/MatvecGpu.pia | FileCheck --check-prefix=LIB %s
+*)
+import Pia.Float.Error.Error
+import Pia.Float.MatvecGpu.MatvecGpu
+
+(* IFACE: module Pia.Float.MatvecGpu
+// IFACE: let matvec : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> (bw : real) -> (bx : real) -> result unit gpu_error
+// LIB-NOT: failed
+// LIB: {{[0-9]+}} proved, 0 failed, 0 skipped
+*)
+
+(* Whether the product ran: y is meaningful only then. *)
+let project (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) : bool
+  requires len x <= 65536 && len y * len x = len w
+  requires forall (i in 0..len w). finite w.[i] && Pia.Float.Error.near (to_real w.[i]) 0.0 1.0
+  requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 8.0
+  ensures result ==> forall (r in 0..len y). Pia.Float.MatvecGpu.row_ok w x y.[r] r (1.01 * Pia.Float.Error.flush * (1.0 + 8.0 + 6.0))
+= match Pia.Float.MatvecGpu.matvec y w x 1.0 8.0 with
+  | Ok -> true
+  | Err _ -> false
+
+(* CHECK-NOT: failed
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+*)

@@ -1,0 +1,82 @@
+(* Amortised cost bounds (ADR 0062, step 4). A bound that uses `old`
+   reads the parameters at the return, as an ensures does, and `old` at
+   entry, so it can charge a potential: `costs iterations <= 2 + phi (old
+   s.len) (old s.cap) - phi s.len s.cap` says a push costs 2 plus what it
+   takes out of `phi`. A caller adds the bound after the call, with the
+   call's new values, so a run of pushes telescopes: its invariant keeps
+   `spent iterations + phi` within 3 per push, and the total is linear
+   whatever the copies cost one by one. A bound without `old` is still
+   read at entry.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+
+(* A growable stack's length and capacity: a push into a full one copies
+   every element into a buffer of twice the capacity plus one. *)
+let stack = type { len : usize; cap : usize }
+
+(* The potential: how far past half full, `2 len - cap`, or 0. *)
+let spec phi (n : usize) (c : usize) : usize
+  ensures result <= n
+  ensures n = 0 ==> result = 0
+= if n <= c then (if c - n <= n then n - (c - n) else 0) else 0
+
+let push (s : inout mutable stack) : unit
+  requires s.len <= s.cap && s.cap <= 1000000
+  ensures s.len = old s.len + 1
+  ensures s.cap = (if old s.len = old s.cap then 2 * old s.cap + 1 else old s.cap)
+  costs iterations <= 2 + phi (old s.len) (old s.cap) - phi s.len s.cap
+= if s.len = s.cap then
+    (for i in 0 .. s.len invariant spent iterations <= i do () done;
+     s.cap <- 2 * s.cap + 1);
+  s.len <- s.len + 1
+
+(* `n` pushes onto an empty stack cost at most `2n` iterations in all. *)
+let pushes (n : int{0..1000}) : unit
+  costs iterations <= 3 * n
+= let s : mutable stack = { len = 0; cap = 0 } in
+  for i in 0 .. n
+    invariant s.len = i && s.len <= s.cap && s.cap <= 2 * i + 1
+    invariant spent iterations + phi s.len s.cap <= 3 * i
+  do push s done
+
+(* Wrong: without the potential, a push costs up to its length. *)
+let push_flat (s : inout mutable stack) : unit
+  requires s.len <= s.cap && s.cap <= 1000000
+  costs iterations <= 2
+= if s.len = s.cap then
+    (for i in 0 .. s.len invariant spent iterations <= i do () done;
+     s.cap <- 2 * s.cap + 1);
+  s.len <- s.len + 1
+
+(* A borrowed meter: each call's bound is what it took out of `left`.
+   At the call, the bound's `old` is the argument before the call, so two
+   calls take what the two calls took, at most `fuel`. *)
+let meter = type { left : u64 } where left <= 4294967295
+
+let eat (row : [u16]) (d : borrowed inout mutable meter) : unit
+  ensures d.left <= old d.left
+  costs iterations <= old d.left - d.left
+  costs calls <= 0
+= let c : mutable usize = 0 in
+  while d.left > 0 && c < 3
+    invariant d.left <= old d.left
+    invariant spent iterations + d.left <= old d.left && spent calls = 0
+    decreases d.left
+  do d.left <- d.left - 1; c <- c + 1 done
+
+let twice (fuel : u32) : unit
+  costs iterations <= fuel
+  costs calls <= 2
+= let d : mutable meter = { left = fuel } in
+  let row : mutable [u16; 16] = zeros in
+  eat row d;
+  eat row d
+
+(*
+// CHECK-DAG: cost_amortised.pia:27:3: proved: the cost on iterations is within its bound
+// CHECK-DAG: cost_amortised.pia:35:3: proved: the cost on iterations is within its bound
+// CHECK-DAG: cost_amortised.pia:45:3: failed: the cost on iterations is within its bound
+// CHECK-DAG: cost_amortised.pia:58:3: proved: the cost on iterations is within its bound
+// CHECK-DAG: cost_amortised.pia:68:3: proved: the cost on iterations is within its bound
+// CHECK: 43 proved, 1 failed, 0 skipped
+*)

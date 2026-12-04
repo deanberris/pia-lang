@@ -1,0 +1,30 @@
+(* A concept's requirement may write its parameter, as Pia.Mem.Map's
+   Assignable does with `assign (d : inout mutable c) (x : moved v)`. A
+   requirement is an uninterpreted function in a proof over sorts, which
+   cannot write, so a generic that calls one is proved at each instance
+   instead. And a call of a requirement whose name also names a function
+   taking a function, here the second `put`, counts the requirement's
+   parameters from its signature.
+// RUN: piac --verify %s 2>&1 | FileCheck %s
+*)
+
+(*
+// CHECK: 'give' is proved at each instance, since the requirement 'Sink<c>.put' writes its parameter 'd'
+// CHECK: 0 failed, 0 skipped
+*)
+let meta Sink (c : type) : concept = sig
+  let put : (d : inout mutable c) -> (x : u32) -> unit
+end
+
+let put (d : inout mutable u64) (x : u32) : unit
+  ensures d = x
+= d <- x
+
+let put (f : (y : u32) -> unit) (x : u32) : unit = f x
+
+let give (c : type where Sink c) (d : inout mutable c) : unit = put d 7
+
+let use () : u64 =
+  let d : mutable u64 = 0 in
+  give d;
+  d

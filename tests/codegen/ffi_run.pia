@@ -14,6 +14,7 @@ interface Calls @abi(c) = sig
   let va_mix : (a : u32) -> (xs : [u8]) -> u64
   let plus_answer : (x : i32) -> i32
     requires x <= 1000
+  let counted : (x : i32) -> i32
 end
 
 let sum_bytes (xs : [u8]) (n : usize) : u32
@@ -31,7 +32,6 @@ let total (xs : [u8]) : u32 = sum_bytes xs (len xs)
 
 (* A view starts part way in: C gets a pointer to its first element. *)
 let tail_total (xs : [u8]) : u32
-  requires len xs >= 1
 = let t = xs.[1 .. len xs] in sum_bytes t (len t)
 
 let pct (x : i32) : i32 = clamp x
@@ -65,5 +65,17 @@ let answer () : i32
 = extern "answer"
 
 let plus_answer (x : i32) : i32
-  requires x <= 1000
 = x + answer
+
+(* `@deref` (ADR 0057, section 5): C returns a pointer to the result, as
+   `__errno_location` does, and the call reads through it. `bump` adds one
+   to the counter, so the read must come after the call that changed it. *)
+let counter () : i32 @deref
+  ensures true
+= extern "counter_c"
+
+let bump (x : i32) : i32 = unsafe raw x
+
+let counted (x : i32) : i32 =
+  let y = bump x in
+  counter

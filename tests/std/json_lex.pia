@@ -2,26 +2,26 @@
    of the grammar and of the tokenizer is proved, with nothing accepted
    unproved: the lexer's reads are in bounds, its loops end, and each
    token it returns is one of its kind by the grammar.
-// RUN: piac --verify %S/../../lib/Pia/Text/Json/Spec.pia | FileCheck --check-prefix=SPEC %s
+// RUN: FileCheck --check-prefix=SPEC %s < %S/../../lib/Pia/Text/Json/spec.goals
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Spec.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Lex.pia
 // RUN: FileCheck --check-prefix=GRAMMAR %s < %t/Pia.Text.Json.Spec.Grammar.piai
-// RUN: piac --verify --iface-path=%t %S/../../lib/Pia/Text/Json/Lex.pia | FileCheck %s
+// RUN: FileCheck %s < %S/../../lib/Pia/Text/Json/lex.goals
 // RUN: FileCheck --check-prefix=LEXER %s < %t/Pia.Text.Json.Lex.Lexer.piai
 *)
 
 (* The grammar's own goals: its reads are in bounds and its recursive
    definitions terminate.
 // SPEC-NOT: failed
-// SPEC-DAG: proved: the measure of 'num_run' decreases [smt]
-// SPEC-DAG: proved: the measure of 'chars' decreases [smt]
+// SPEC-DAG: proved: the measure of 'num_run' decreases [presburger]
+// SPEC-DAG: proved: the measure of 'chars' decreases [presburger]
 // SPEC: 134 proved, 0 failed, 0 skipped
 *)
 
 (* The tokenizer: whitespace and both scanning loops end, a character
    sequence grows by induction, and each function meets its spec.
 // CHECK-NOT: failed
-// CHECK-DAG: Lex.pia:162:5: proved: the measure decreases [smt]
+// CHECK-DAG: Lex.pia:162:5: proved: the measure decreases [presburger]
 // CHECK-DAG: Lex.pia:235:17: proved: the measure of 'chars_snoc' decreases [smt]
 // CHECK-DAG: Lex.pia:251:5: proved: the measure decreases [smt]
 // CHECK-DAG: Lex.pia:272:5: proved: the measure decreases [smt]

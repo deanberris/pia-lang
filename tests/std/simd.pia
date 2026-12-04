@@ -1,0 +1,74 @@
+(* Pia.Simd (ADR 0087, step 2): `simd t k`, a record of `k` lanes that is
+   an MLIR `vector<k x t>` where an op's lowering splices it. The library
+   module has no instances of its own: tests/std/Inputs/simd_ops.pia makes
+   each op's f32 and f64 instances and the wrapping integer ops' i32 and
+   u8 instances, proves their bodies against the ops' contracts, and the trust report lists every lowering. The same file
+   compiles to NEON on arm64 and AVX on x86-64-v3, and
+   tests/std/simd_test.c runs it against the scalar C loop bit for bit,
+   lowered and with --lower=off.
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Simd.pia
+// RUN: piac --verify --trust-report --iface-path=%t %S/Inputs/simd_ops.pia | FileCheck %s
+// RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --iface-path=%t %S/Inputs/simd_ops.pia | FileCheck --check-prefix=NEON %s
+// RUN: piac --emit=asm -O2 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --iface-path=%t %S/Inputs/simd_ops.pia | FileCheck --check-prefix=AVX %s
+// RUN: not piac --verify --target=arm64-apple-macosx14.0.0 --iface-path=%t %s 2>&1 | FileCheck --check-prefix=WIDE %s
+*)
+import Pia.Simd.Vectors as V
+
+(* Eight f32 lanes are 256 bits: a type on x86-64-v3, not on arm64. *)
+let wide (xs : [f32]) : f32
+  requires len xs >= 8
+= let v : V.simd f32 8 = V.load xs 0 in
+  V.sum v
+
+(*
+// CHECK: trusted: the lowering of 'Pia.Simd.splat<f32, 4>' to MLIR (arith.constant, vector.broadcast, vector.store;
+// CHECK: trusted: the lowering of 'Pia.Simd.fma<f32, 4>' to MLIR (arith.constant, math.fma, vector.load, vector.store;
+// CHECK: trusted: the lowering of 'Pia.Simd.wrap_times<i32, 4>' to MLIR (arith.constant, arith.muli, vector.load, vector.store;
+// CHECK: trusted: the lowering of 'Pia.Simd.wrap_plus<u8, 16>' to MLIR (arith.addi, arith.constant, vector.load, vector.store;
+// CHECK: 28 trusted items
+// CHECK: 0 failed, 0 skipped
+
+// NEON-LABEL: {{^}}_simd_splat:
+// NEON: dup.4s
+// NEON-LABEL: {{^}}_simd_arith:
+// NEON-DAG: fadd.4s
+// NEON-DAG: fsub.4s
+// NEON-DAG: fmul.4s
+// NEON-DAG: fdiv.4s
+// NEON-LABEL: {{^}}_simd_fma:
+// NEON: fmla.4s
+// NEON-LABEL: {{^}}_simd_minmax:
+// NEON-DAG: fmin.4s
+// NEON-DAG: fmax.4s
+// NEON-LABEL: {{^}}_simd_wrap32:
+// NEON-DAG: add.4s
+// NEON-DAG: sub.4s
+// NEON-DAG: mul.4s
+// NEON-LABEL: {{^}}_simd_wrap8:
+// NEON-DAG: add.16b
+// NEON-DAG: sub.16b
+// NEON-DAG: mul.16b
+
+// AVX-LABEL: {{^}}simd_splat:
+// AVX: vbroadcastss
+// AVX-LABEL: {{^}}simd_arith:
+// AVX-DAG: vaddps
+// AVX-DAG: vsubps
+// AVX-DAG: vmulps
+// AVX-DAG: vdivps
+// AVX-LABEL: {{^}}simd_fma:
+// AVX: vfmadd{{[0-9]+}}ps
+// AVX-LABEL: {{^}}simd_minmax:
+// AVX-DAG: vminps
+// AVX-DAG: vmaxps
+// AVX-LABEL: {{^}}simd_wrap32:
+// AVX-DAG: vpaddd
+// AVX-DAG: vpsubd
+// AVX-DAG: vpmulld
+// AVX-LABEL: {{^}}simd_wrap8:
+// AVX-DAG: vpaddb
+// AVX-DAG: vpsubb
+
+// WIDE: simd.pia:21:11: error: 'Pia.Simd.simd<f32, 8>' cannot be formed: the constraint 'Pia.Simd.supports t k' is false for k = 8, t = f32
+*)

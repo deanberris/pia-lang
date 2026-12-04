@@ -14,7 +14,7 @@ analysis. The analysis just assumed the input was valid, and the code
 checked that only after it had written.
 
 This page is a literate Pia file,
-[`docs/cases/libwebp.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/libwebp.pia.md).
+[`docs/cases/libwebp.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/libwebp.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -104,7 +104,7 @@ tables.pia:7:25: failed: the index is within bounds
   counterexample: len table = 1, len sizes = 1, complete = false, index = 1, length = 1
 ...
 tables.pia:4:5: failed: the loop invariant holds after each iteration
-  counterexample: len table = 65546, len sizes = 1, complete = false
+  counterexample: len table = 65538, len sizes = 1, complete = false
 2 proved, 4 failed, 0 skipped
 ```
 
@@ -148,8 +148,8 @@ Every goal on this page is proved:
 ```console
 $ piac --verify libwebp.pia.md
 ...
-libwebp.pia.md:135:5: proved: the loop invariant holds after each iteration [smt]
-libwebp.pia.md:130:3: proved: the postcondition holds [smt]
+libwebp.pia.md:135:5: proved: the loop invariant holds after each iteration [presburger]
+libwebp.pia.md:130:3: proved: the postcondition holds [presburger]
 8 proved, 0 failed, 0 skipped
 ```
 
@@ -167,7 +167,7 @@ derivation is a good stress test for the verifier, and growing the
 allocation needs the memory module
 ([ADR 0026](../adr/0026-memory-manager.md)). Pia's own image codecs, which
 will have to get exactly this right, are milestone
-[M13](https://github.com/deanberris/pia-lang/issues/14).
+[M13](https://github.com/pia-language/pia-lang/issues/14).
 
 ## Sources
 

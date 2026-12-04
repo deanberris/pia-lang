@@ -5,8 +5,30 @@ load("//tools/piac:targets.bzl", "PIA_TARGETS", "PIAC_TARGET_FLAGS")
 # Codegen v0 (M6). The lit tests check the lowering and run on any host.
 lit_tests(
     name = "codegen_tests",
-    srcs = glob(["*.pia"], exclude = ["saturate.pia", "bits.pia", "bit_counts.pia", "ffi_run.pia", "slices.pia", "consts.pia", "variants.pia", "record_buffers.pia", "arena.pia", "pages.pia", "spec_state.pia", "box_concept.pia", "slice_buffers_run.pia"]),
-    tools = ["//tools/piac"],
+    srcs = glob(["*.pia"], exclude = ["floats.pia", "saturate.pia", "bits.pia", "bit_counts.pia", "ffi_run.pia", "slices.pia", "consts.pia", "variants.pia", "record_buffers.pia", "arena.pia", "pages.pia", "spec_state.pia", "box_concept.pia", "box_error_payload.pia", "rec_run.pia", "slice_buffers_run.pia", "local_arrays.pia", "spread.pia", "collectives.pia", "thinlto.pia"]),
+    # tiled_matmul_simd.pia makes Pia.Simd's interface from its source.
+    data = ["//lib/Pia:Simd.pia"],
+    # Its 676 goals take most of a minute, and it compiles twice more.
+    sizes = {"tiled_matmul_simd.pia": "large"},
+    tools = [
+        "//tools/pia-cert",
+        "//tools/pia-opt",
+        "//tools/piac",
+    ],
+)
+
+# thinlto.pia, piac's ThinLTO bitcode linked with a C caller's (#490),
+# which needs LLVM's own tools beside piac.
+lit_tests(
+    name = "thinlto_tests",
+    srcs = ["thinlto.pia"],
+    data = ["Inputs/thinlto_caller.ll"],
+    tools = [
+        "//tools/piac",
+        "@llvm-project//llvm:llvm-dis",
+        "@llvm-project//llvm:llvm-lto2",
+        "@llvm-project//llvm:opt",
+    ],
 )
 
 # saturate.pia compiled for the platform being built for and linked with a
@@ -29,6 +51,170 @@ cc_test(
         "saturate_test.c",
         ":saturate_obj",
     ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# floats.pia, f32 and f64 (M11), against C bit for bit. Both sides are
+# strict IEEE 754: no FMA contraction, subnormals kept.
+genrule(
+    name = "floats_obj",
+    srcs = ["floats.pia"],
+    outs = ["floats.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "floats_test",
+    srcs = [
+        "floats_test.c",
+        ":floats_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fp_licence.pia, ADR 0012's licence: the licensed kernels against scalar
+# references within the order-free rounding bound, and the strict one
+# against C bit for bit. Its lit checks (codegen_tests) see the vector code.
+genrule(
+    name = "fp_licence_obj",
+    srcs = ["fp_licence.pia"],
+    outs = ["fp_licence.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fp_licence_run_test",
+    srcs = [
+        "fp_licence_test.c",
+        ":fp_licence_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# tiled_matmul.pia, M11: kernels a metaprogram generates from tile sizes,
+# against naive loops in C, the fast f32 one within the order-free bound
+# and the wrapping i32 one bit for bit.
+genrule(
+    name = "tiled_matmul_obj",
+    srcs = ["tiled_matmul.pia"],
+    outs = ["tiled_matmul.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "tiled_matmul_run_test",
+    srcs = [
+        "tiled_matmul_test.c",
+        ":tiled_matmul_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# tiled_matmul_simd.pia (#616): the same kernel on Pia.Simd's vector
+# registers, against the chain of fmaf calls it must equal bit for bit. The
+# test also prints its time beside the scalar-register tile's. An importer's
+# interface path is a directory beside the object.
+genrule(
+    name = "tiled_matmul_simd_obj",
+    srcs = [
+        "tiled_matmul_simd.pia",
+        "//lib/Pia:Simd.pia",
+    ],
+    outs = ["tiled_matmul_simd.o"],
+    cmd = ("d=$(@D)/tiled_matmul_simd_iface && mkdir -p $$d && " +
+           "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Simd.pia) && " +
+           "$(location //tools/piac) --emit=obj --iface-path=$$d " + PIAC_TARGET_FLAGS +
+           " -o $@ $(location tiled_matmul_simd.pia)"),
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "tiled_matmul_simd_run_test",
+    srcs = [
+        "tiled_matmul_simd_test.c",
+        ":tiled_matmul_obj",
+        ":tiled_matmul_simd_obj",
+        "//lib/Pia:simd",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# vectorise.pia, milestone M10: loops that vectorise with no licence,
+# against C bit for bit. Its lit checks (codegen_tests) see the vector code.
+genrule(
+    name = "vectorise_obj",
+    srcs = ["vectorise.pia"],
+    outs = ["vectorise.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "vectorise_run_test",
+    srcs = [
+        "vectorise_test.c",
+        ":vectorise_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# raise_loops.pia, plain loops raised to linalg.generic and vectorised in
+# MLIR (#676), against C bit for bit at every length up to 70.
+genrule(
+    name = "raise_loops_obj",
+    srcs = ["raise_loops.pia"],
+    outs = ["raise_loops.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "raise_loops_run_test",
+    srcs = [
+        "raise_loops_test.c",
+        ":raise_loops_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# affine_loops.pia, plain loop nests through MLIR's affine path (#675),
+# against C bit for bit.
+genrule(
+    name = "affine_loops_obj",
+    srcs = ["affine_loops.pia"],
+    outs = ["affine_loops.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "affine_loops_run_test",
+    srcs = [
+        "affine_loops_test.c",
+        ":affine_loops_obj",
+    ],
+    copts = ["-ffp-contract=off"],
     target_compatible_with = PIA_TARGETS,
 )
 
@@ -265,6 +451,186 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# fn_refs.pia, mutable function references called through their
+# addresses (ADR 0071), run against the same steps in C.
+genrule(
+    name = "fn_refs_run_obj",
+    srcs = ["fn_refs.pia"],
+    outs = ["fn_refs_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_refs_run_test",
+    srcs = [
+        "fn_refs_test.c",
+        ":fn_refs_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_tables.pia, function references stored in records and a handler
+# table (ADR 0071), run against the same steps in C.
+genrule(
+    name = "fn_tables_run_obj",
+    srcs = ["fn_tables.pia"],
+    outs = ["fn_tables_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_tables_run_test",
+    srcs = [
+        "fn_tables_test.c",
+        ":fn_tables_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_variants.pia, function references in variant payloads (ADR 0071),
+# run against the same steps in C.
+genrule(
+    name = "fn_variants_run_obj",
+    srcs = ["fn_variants.pia"],
+    outs = ["fn_variants_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_variants_run_test",
+    srcs = [
+        "fn_variants_test.c",
+        ":fn_variants_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_arrows.pia, an option of a distinct arrow type (ADR 0071), run
+# against the same steps in C.
+genrule(
+    name = "fn_arrows_run_obj",
+    srcs = ["fn_arrows.pia"],
+    outs = ["fn_arrows_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_arrows_run_test",
+    srcs = [
+        "fn_arrows_test.c",
+        ":fn_arrows_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_options.pia, an option of a bare arrow (ADR 0071), run against the
+# same steps in C.
+genrule(
+    name = "fn_options_run_obj",
+    srcs = ["fn_options.pia"],
+    outs = ["fn_options_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_options_run_test",
+    srcs = [
+        "fn_options_test.c",
+        ":fn_options_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_null.pia, an option of a function reference as one address (ADR
+# 0071), run from C with NULL and Pia's own functions.
+genrule(
+    name = "fn_null_run_obj",
+    srcs = ["fn_null.pia"],
+    outs = ["fn_null_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_null_run_test",
+    srcs = [
+        "fn_null_test.c",
+        ":fn_null_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_c_refs.pia, function references across the C boundary (ADR 0071,
+# step 3), linked with the C functions it calls and run both ways.
+genrule(
+    name = "fn_c_refs_run_obj",
+    srcs = ["fn_c_refs.pia"],
+    outs = ["fn_c_refs_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_c_refs_run_test",
+    srcs = [
+        "fn_c_refs_test.c",
+        ":fn_c_refs_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_c_qsort.pia, C's qsort over a Pia comparator whose fixed array
+# parameters are C pointers (ADR 0071, step 3), run both ways.
+genrule(
+    name = "fn_c_qsort_run_obj",
+    srcs = ["fn_c_qsort.pia"],
+    outs = ["fn_c_qsort_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_c_qsort_run_test",
+    srcs = [
+        "fn_c_qsort_test.c",
+        ":fn_c_qsort_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# fn_borrowed.pia, borrowed references to functions and to lambdas that
+# capture (ADR 0071, section 4), run from C.
+genrule(
+    name = "fn_borrowed_run_obj",
+    srcs = ["fn_borrowed.pia"],
+    outs = ["fn_borrowed_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "fn_borrowed_run_test",
+    srcs = [
+        "fn_borrowed_test.c",
+        ":fn_borrowed_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # box_concept.pia, a box over a concept compiled to a tagged union and
 # called through by a switch on the tag (ADR 0046, step 5).
 genrule(
@@ -281,6 +647,352 @@ cc_test(
     srcs = [
         "box_concept_test.c",
         ":box_concept_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# box_error_payload.pia, an error set whose Cxx case carries a box over a
+# concept, handled by a call through the box (ADR 0046, 2026-11-27 note).
+genrule(
+    name = "box_error_payload_obj",
+    srcs = ["box_error_payload.pia"],
+    outs = ["box_error_payload.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "box_error_payload_test",
+    srcs = [
+        "box_error_payload_test.c",
+        ":box_error_payload_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# box_drop.pia, a box over a concept that drops its object through its
+# descriptor (ADR 0046, the cache-line amendment); box_drop_test.c counts
+# each object's drops.
+genrule(
+    name = "box_drop_obj",
+    srcs = ["box_drop.pia"],
+    outs = ["box_drop.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "box_drop_run_test",
+    srcs = [
+        "box_drop_test.c",
+        ":box_drop_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# array_buffers.pia, buffers of fixed arrays as blocks of rows in C's
+# layout; array_buffers_test.c runs them.
+genrule(
+    name = "array_buffers_obj",
+    srcs = ["array_buffers.pia"],
+    outs = ["array_buffers.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "array_buffers_run_test",
+    srcs = [
+        "array_buffers_test.c",
+        ":array_buffers_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# box_lease.pia, boxes over a concept made through the heap's lease, with
+# objects too large for the line in blocks of their own (ADR 0046, the
+# 2026-11-30 amendment); box_lease_test.c runs them.
+genrule(
+    name = "box_lease_obj",
+    srcs = ["box_lease.pia"],
+    outs = ["box_lease.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "box_lease_run_test",
+    srcs = [
+        "box_lease_test.c",
+        ":box_lease_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# rec_run.pia, a tree of recursive values in cells C lends (ADR 0047,
+# step 3), built with a bump allocator and summed.
+genrule(
+    name = "rec_run_obj",
+    srcs = ["rec_run.pia"],
+    outs = ["rec_run.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "rec_run_test",
+    srcs = [
+        "rec_run_test.c",
+        ":rec_run_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# local_arrays.pia, arrays with storage of their own, run from C.
+genrule(
+    name = "local_arrays_obj",
+    srcs = ["local_arrays.pia"],
+    outs = ["local_arrays.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "local_arrays_test",
+    srcs = [
+        "local_arrays_test.c",
+        ":local_arrays_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# spread.pia (ADR 0060), run on MLIR's async runtime, which it links.
+genrule(
+    name = "spread_obj",
+    srcs = ["spread.pia"],
+    outs = ["spread.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "spread_test",
+    srcs = [
+        "spread_test.c",
+        ":spread_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+    deps = ["@llvm-project//mlir:mlir_async_runtime"],
+)
+
+# collectives.pia (ADR 0086): a spread split into phases at its
+# collectives, each run on MLIR's async runtime.
+genrule(
+    name = "collectives_obj",
+    srcs = ["collectives.pia"],
+    outs = ["collectives.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "collectives_test",
+    srcs = [
+        "collectives_test.c",
+        ":collectives_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+    deps = ["@llvm-project//mlir:mlir_async_runtime"],
+)
+
+# lower_linalg.pia, a matmul lowered to linalg (ADR 0065), run from C: once
+# from its MLIR form, and once from its Pia body (--lower=off).
+genrule(
+    name = "lower_linalg_obj",
+    srcs = ["lower_linalg.pia"],
+    outs = ["lower_linalg.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_linalg_run_test",
+    srcs = [
+        "lower_linalg_test.c",
+        ":lower_linalg_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# lower_linalg_float.pia, float linalg ops vectorised under @fp licences
+# (#673), against C: bit for bit unlicensed and fused, within a bound when
+# reassociated.
+genrule(
+    name = "lower_linalg_float_obj",
+    srcs = ["lower_linalg_float.pia"],
+    outs = ["lower_linalg_float.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_linalg_float_run_test",
+    srcs = [
+        "lower_linalg_float_test.c",
+        ":lower_linalg_float_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# lower_linalg_tails.pia, linalg ops whose extents no vector width
+# divides, split into whole vectors and a remainder (#674), against C.
+genrule(
+    name = "lower_linalg_tails_obj",
+    srcs = ["lower_linalg_tails.pia"],
+    outs = ["lower_linalg_tails.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_linalg_tails_run_test",
+    srcs = [
+        "lower_linalg_tails_test.c",
+        ":lower_linalg_tails_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+genrule(
+    name = "lower_linalg_body_obj",
+    srcs = ["lower_linalg.pia"],
+    outs = ["lower_linalg_body.o"],
+    cmd = "$(location //tools/piac) --emit=obj --lower=off " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_linalg_body_run_test",
+    srcs = [
+        "lower_linalg_test.c",
+        ":lower_linalg_body_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# lower_vector.pia, a type that lowers to an MLIR vector (ADR 0087, step 1),
+# run from C bit for bit: once from its vector lowerings, and once from its
+# Pia bodies (--lower=off).
+genrule(
+    name = "lower_vector_obj",
+    srcs = ["lower_vector.pia"],
+    outs = ["lower_vector.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_vector_run_test",
+    srcs = [
+        "lower_vector_test.c",
+        ":lower_vector_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+genrule(
+    name = "lower_vector_body_obj",
+    srcs = ["lower_vector.pia"],
+    outs = ["lower_vector_body.o"],
+    cmd = "$(location //tools/piac) --emit=obj --lower=off " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_vector_body_run_test",
+    srcs = [
+        "lower_vector_test.c",
+        ":lower_vector_body_obj",
+    ],
+    copts = ["-ffp-contract=off"],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# lower_tensor.pia, a tensor matmul bufferised in place into its moved
+# destination (ADR 0074, step 3b), run from C through `run`: once from its
+# MLIR form, and once from its Pia body (--lower=off).
+genrule(
+    name = "lower_tensor_obj",
+    srcs = ["lower_tensor.pia"],
+    outs = ["lower_tensor.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_tensor_run_test",
+    srcs = [
+        "lower_tensor_test.c",
+        ":lower_tensor_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+genrule(
+    name = "lower_tensor_body_obj",
+    srcs = ["lower_tensor.pia"],
+    outs = ["lower_tensor_body.o"],
+    cmd = "$(location //tools/piac) --emit=obj --lower=off " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_tensor_body_run_test",
+    srcs = [
+        "lower_tensor_test.c",
+        ":lower_tensor_body_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# lower_meta.pia, the same matmul with its MLIR computed by a metaprogram
+# (ADR 0065, step 2), run from the same C harness.
+genrule(
+    name = "lower_meta_obj",
+    srcs = ["lower_meta.pia"],
+    outs = ["lower_meta.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "lower_meta_run_test",
+    srcs = [
+        "lower_linalg_test.c",
+        ":lower_meta_obj",
     ],
     target_compatible_with = PIA_TARGETS,
 )

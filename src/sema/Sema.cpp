@@ -2,17 +2,30 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
+#include <map>
 #include <set>
 
 #include "dialect/PiaDialect.h"
-#include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "syntax/Embeds.h"
+#include "syntax/RecTypes.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace pia::sema {
 
 using syntax::Node;
 using syntax::NodeKind;
+
+// Why a `let rec` type cannot be used yet.
+static std::string recursiveNotYet(const std::string &name) {
+  return "'" + name + "' is a recursive record, which is not supported "
+         "yet: only a recursive variant is (ADR 0047, step 2); make it one "
+         "with a single constructor";
+}
 
 namespace {
 
@@ -53,7 +66,8 @@ std::optional<IntLiteral> parseIntLiteral(std::string_view s) {
   }
   std::string digits;
   for (char c : s)
-    if (c != '_') digits.push_back(c);
+    if (!syntax::isDigitSeparator(c))
+      digits.push_back(c);
   if (digits.empty()) return std::nullopt;
   llvm::APInt v(kWidth, 0);
   llvm::APInt base(kWidth, radix);
@@ -73,10 +87,54 @@ std::optional<IntLiteral> parseIntLiteral(std::string_view s) {
   return lit;
 }
 
+std::string floatText(const llvm::APFloat &value) {
+  if (value.isNaN())
+    return "nan";
+  if (value.isInfinity())
+    return value.isNegative() ? "-inf" : "inf";
+  // APFloat prints enough digits for any value of the format; the fewest
+  // significant digits that read back exactly give the shortest spelling.
+  // Zeros stand in for an exponent up to 10^15, as most languages print.
+  llvm::SmallString<32> text;
+  for (unsigned digits = 1; digits <= 17; ++digits) {
+    text.clear();
+    value.toString(text, digits, /*FormatMaxPadding=*/15);
+    llvm::APFloat back(value.getSemantics());
+    auto status =
+        back.convertFromString(text, llvm::APFloat::rmNearestTiesToEven);
+    if (!status) {
+      llvm::consumeError(status.takeError());
+      continue;
+    }
+    if (back.bitwiseIsEqual(value)) {
+      // APFloat pads zeros only up to the precision it is given: 100 at
+      // one digit is 1E+2, so widen the precision to the integer digits.
+      size_t at = text.find_first_of("eE");
+      int exp10 = 0;
+      if (at != llvm::StringRef::npos &&
+          !llvm::StringRef(text).substr(at + 1).ltrim('+').getAsInteger(
+              10, exp10) &&
+          exp10 >= 0 && exp10 < 16 && unsigned(exp10) + 1 > digits) {
+        text.clear();
+        value.toString(text, exp10 + 1, /*FormatMaxPadding=*/15);
+      }
+      break;
+    }
+  }
+  // As a Pia literal: a decimal point before any exponent, and `e`.
+  std::string out(text.str());
+  size_t e = out.find_first_of("eE");
+  std::string mantissa = out.substr(0, e);
+  std::string exponent = e == std::string::npos ? "" : out.substr(e + 1);
+  if (mantissa.find('.') == std::string::npos)
+    mantissa += ".0";
+  return exponent.empty() ? mantissa : mantissa + "e" + exponent;
+}
+
 bool isBuiltinTypeName(std::string_view name) {
-  static const char *names[] = {"u8",  "u16",  "u32",   "u64",  "i8",
-                                "i16", "i32",  "i64",   "usize", "isize",
-                                "bool", "unit", "int",  "real"};
+  static const char *names[] = {"u8",  "u16",  "u32",   "u64",   "i8",   "i16",
+                                "i32", "i64",  "usize", "isize", "bool", "unit",
+                                "int", "real", "f32",   "f64"};
   for (const char *n : names)
     if (name == n) return true;
   return false;
@@ -95,11 +153,49 @@ mlir::Type specOnlyPart(mlir::Type t) {
   return {};
 }
 
+// `__pia_tuple2<u32, bool>`, the record a tuple is (ADR 0112), spelled as
+// it is written: `(u32, bool)`.
+static std::string spellTuples(llvm::StringRef name) {
+  static constexpr llvm::StringLiteral prefix = "__pia_tuple";
+  std::string out;
+  std::vector<bool> tuple; // per open '<': whether it opened a tuple
+  for (size_t i = 0; i < name.size();) {
+    if (name.substr(i).starts_with(prefix)) {
+      size_t j = i + prefix.size();
+      while (j < name.size() && llvm::isDigit(name[j]))
+        ++j;
+      if (j < name.size() && name[j] == '<') {
+        out += '(';
+        tuple.push_back(true);
+        i = j + 1;
+        continue;
+      }
+    }
+    char c = name[i++];
+    if (c == '<') {
+      tuple.push_back(false);
+    } else if (c == '>' && !tuple.empty()) {
+      bool closesTuple = tuple.back();
+      tuple.pop_back();
+      if (closesTuple) {
+        out += ')';
+        continue;
+      }
+    }
+    out += c;
+  }
+  return out;
+}
+
 std::string typeName(mlir::Type t) {
   if (!t) return "?";
   if (mlir::isa<mlir::NoneType>(t)) return "unit";
   if (t.isInteger(1)) return "bool";
   if (mlir::isa<mlir::IndexType>(t)) return "index";
+  if (t.isF32())
+    return "f32";
+  if (t.isF64())
+    return "f64";
   if (auto it = mlir::dyn_cast<IntType>(t)) {
     llvm::APInt lo = it.getLo().sextOrTrunc(kWidth);
     llvm::APInt hi = it.getHi().sextOrTrunc(kWidth);
@@ -117,12 +213,19 @@ std::string typeName(mlir::Type t) {
            std::to_string(a.getLength()) + "]";
   if (auto s = mlir::dyn_cast<SliceType>(t))
     return "[" + typeName(s.getElementType()) + "]";
-  if (auto r = mlir::dyn_cast<RecordType>(t)) return r.getName().str();
+  if (auto r = mlir::dyn_cast<RecordType>(t)) {
+    if (r.getName().contains("__pia_tuple"))
+      return spellTuples(r.getName());
+    return r.getName().str();
+  }
   if (auto a = mlir::dyn_cast<AtomicType>(t))
     return "atomic " + typeName(a.getElementType());
   if (mlir::isa<UnboundedIntType>(t)) return "int";
   if (mlir::isa<RealType>(t)) return "real";
   if (auto so = mlir::dyn_cast<SortType>(t)) return so.getName().str();
+  if (auto r = mlir::dyn_cast<RecType>(t)) return r.getName().str();
+  if (auto s = spellShape(t))
+    return *s;
   std::string out;
   llvm::raw_string_ostream os(out);
   t.print(os);
@@ -167,6 +270,11 @@ mlir::Type TypeResolver::builtin(std::string_view name) {
   }
   if (name == "bool") return boolType();
   if (name == "unit") return unitType();
+  // IEEE 754 binary32 and binary64, strict by default (ADR 0004, 0012).
+  if (name == "f32")
+    return mlir::Float32Type::get(&ctx_);
+  if (name == "f64")
+    return mlir::Float64Type::get(&ctx_);
   // The spec-only types of ADR 0036: `int` without a range is unbounded.
   if (name == "int") return UnboundedIntType::get(&ctx_);
   if (name == "real") return RealType::get(&ctx_);
@@ -174,6 +282,13 @@ mlir::Type TypeResolver::builtin(std::string_view name) {
 }
 
 mlir::Type TypeResolver::boolType() { return mlir::IntegerType::get(&ctx_, 1); }
+
+mlir::Type TypeResolver::typeParam(const std::string &name) const {
+  for (auto it = typeScopes_.rbegin(); it != typeScopes_.rend(); ++it)
+    if (auto p = it->find(name); p != it->end())
+      return p->second;
+  return {};
+}
 mlir::Type TypeResolver::unitType() { return mlir::NoneType::get(&ctx_); }
 bool TypeResolver::isUnit(mlir::Type t) const {
   return t && mlir::isa<mlir::NoneType>(t);
@@ -192,14 +307,124 @@ std::optional<llvm::APInt> TypeResolver::constantBound(const Node &n) {
   return std::nullopt;
 }
 
-// A buffer's elements are stored struct of arrays, one buffer per field,
-// so an element cannot hold a buffer itself yet.
-static bool holdsBuffer(mlir::Type t) {
-  if (mlir::isa<ArrayType, SliceType>(t)) return true;
-  if (auto r = mlir::dyn_cast<RecordType>(t))
-    for (mlir::Type f : r.getFieldTypes())
-      if (holdsBuffer(f)) return true;
-  return false;
+std::optional<llvm::APInt> TypeResolver::valueArg(const Node &n,
+                                                  mlir::Type want) {
+  std::optional<llvm::APInt> v;
+  if (n.kind == NodeKind::Name || n.kind == NodeKind::TypeName) {
+    // Inside a generic's body, its own value parameter: `vec t n`.
+    if (auto it = values_.find(n.text); it != values_.end())
+      v = it->second.value;
+    // A generic function's value parameter, bound to int{v..v}.
+    for (auto it = typeScopes_.rbegin(); !v && it != typeScopes_.rend(); ++it)
+      if (auto p = it->find(n.text); p != it->end()) {
+        auto single = mlir::dyn_cast<IntType>(p->second);
+        if (single && single.getLo() == single.getHi())
+          v = single.getLo();
+        break;
+      }
+  } else if (n.kind == NodeKind::TypeApp && !n.kids.empty() &&
+             n.kids[0]->kind == NodeKind::TypeName &&
+             isTypeFunction(n.kids[0]->text)) {
+    // A type-level metaprogram's value, `simd f32 (natural f32)`
+    // (ADR 0087).
+    mlir::Type t = resolve(n);
+    if (!t)
+      return std::nullopt;
+    auto single = mlir::dyn_cast<IntType>(t);
+    if (single && single.getLo() == single.getHi())
+      v = single.getLo();
+  } else if (n.kind == NodeKind::IntLit) {
+    auto lit = parseIntLiteral(n.text);
+    if (lit && lit->suffix.empty())
+      v = lit->value;
+  } else if (n.kind == NodeKind::Neg && n.kids.size() == 1 &&
+             n.kids[0]->kind == NodeKind::IntLit) {
+    auto lit = parseIntLiteral(n.kids[0]->text);
+    if (lit && lit->suffix.empty())
+      v = -lit->value;
+  }
+  if (!v) {
+    diags_.error(n.loc, "a value argument must be an integer literal, or a "
+                        "value parameter of the type being defined, for now");
+    return std::nullopt;
+  }
+  auto range = mlir::dyn_cast<IntType>(want);
+  if (!range) {
+    diags_.error(n.loc, "a value parameter must have an integer type for now");
+    return std::nullopt;
+  }
+  if (!range.contains(*v)) {
+    diags_.error(n.loc, llvm::toString(*v, 10, true) + " does not fit in " +
+                            typeName(want));
+    return std::nullopt;
+  }
+  return v->sextOrTrunc(kWidth);
+}
+
+std::optional<std::vector<const Node *>> shapeElements(const Node &n) {
+  std::vector<const Node *> out;
+  switch (n.kind) {
+  case NodeKind::ListLit: // `[4; 4]`
+    for (const syntax::NodePtr &k : n.kids)
+      out.push_back(k.get());
+    return out;
+  case NodeKind::ArrayType: // `[m; k]`, which parses as a type
+    out.push_back(n.kids[0].get());
+    out.push_back(n.kids[1].get());
+    return out;
+  case NodeKind::SliceType: // `[m]`
+    out.push_back(n.kids[0].get());
+    return out;
+  default:
+    return std::nullopt;
+  }
+}
+
+std::optional<std::string> spellShape(mlir::Type t) {
+  auto tuple = mlir::dyn_cast_or_null<mlir::TupleType>(t);
+  if (!tuple)
+    return std::nullopt;
+  std::string out = "[";
+  for (size_t i = 0; i < tuple.size(); ++i) {
+    auto single = mlir::dyn_cast<IntType>(tuple.getType(i));
+    if (!single || single.getLo() != single.getHi())
+      return std::nullopt;
+    out += (i ? "; " : "") +
+           llvm::toString(single.getLo().sextOrTrunc(kWidth), 10, true);
+  }
+  return out + "]";
+}
+
+mlir::Type TypeResolver::shapeArg(const Node &n) {
+  // `s`, a shape the body or the function was given whole.
+  if (n.kind == NodeKind::Name || n.kind == NodeKind::TypeName) {
+    if (auto it = values_.find(n.text);
+        it != values_.end() && it->second.isShape) {
+      llvm::SmallVector<mlir::Type> extents;
+      for (const llvm::APInt &e : it->second.shape)
+        extents.push_back(IntType::get(&ctx_, e, e));
+      return mlir::TupleType::get(&ctx_, extents);
+    }
+    for (auto it = typeScopes_.rbegin(); it != typeScopes_.rend(); ++it)
+      if (auto p = it->find(n.text); p != it->end()) {
+        if (spellShape(p->second))
+          return p->second;
+        break;
+      }
+  }
+  auto elements = shapeElements(n);
+  if (!elements) {
+    diags_.error(n.loc, "a shape is a list of extents, as in '[4; 4]'");
+    return {};
+  }
+  llvm::SmallVector<mlir::Type> extents;
+  for (const Node *e : *elements) {
+    auto v = valueArg(*e, usize());
+    if (!v)
+      return {};
+    extents.push_back(IntType::get(&ctx_, *v, *v));
+  }
+  return mlir::TupleType::get(&ctx_, extents);
 }
 
 bool TypeResolver::plainElement(mlir::Type elem, syntax::SourceLoc at) {
@@ -213,15 +438,28 @@ bool TypeResolver::plainElement(mlir::Type elem, syntax::SourceLoc at) {
   return true;
 }
 
+namespace {
+mlir::Type functionReferenceType(const Node &arrow, TypeResolver &types,
+                                 syntax::Diagnostics &diags);
+} // namespace
+
 mlir::Type TypeResolver::resolve(const Node &type) {
   switch (type.kind) {
     case NodeKind::Annot:  // `(borrowed(m) [u8])` in a result type (#70)
       return resolveAnnot(type);
     case NodeKind::TypeName: {
+      if (values_.count(type.text)) {
+        diags_.error(type.loc, "'" + type.text +
+                                   "' is a value parameter, "
+                                   "not a type");
+        return {};
+      }
       for (auto it = typeScopes_.rbegin(); it != typeScopes_.rend(); ++it)
         if (auto p = it->find(type.text); p != it->end()) return p->second;
       if (mlir::Type t = builtin(type.text)) return t;
       if (mlir::Type t = named(type.text)) return t;
+      if (type.text == "range")
+        return rangeType();
       if (isTypeFunction(type.text)) {
         diags_.error(type.loc, "'" + type.text + "' is a type-level "
                                "metaprogram: apply it to types, as in '" +
@@ -236,6 +474,10 @@ mlir::Type TypeResolver::resolve(const Node &type) {
                                    ", as in '" + type.text + " u8'");
         return {};
       }
+      if (isRecursive(type.text)) {
+        diags_.error(type.loc, recursiveNotYet(type.text));
+        return {};
+      }
       diags_.error(type.loc, "unknown type '" + type.text + "'");
       return {};
     }
@@ -247,18 +489,60 @@ mlir::Type TypeResolver::resolve(const Node &type) {
       if (head.kind == NodeKind::TypeName && isTypeFunction(head.text)) {
         llvm::SmallVector<mlir::Type> args;
         for (size_t i = 1; i < type.kids.size(); ++i) {
-          mlir::Type a = resolve(*type.kids[i]);
+          const Node &arg = *type.kids[i];
+          // A value, `8` or the type's own `k`, for a `usize` parameter
+          // (ADR 0087), as int{v..v}.
+          bool value =
+              arg.kind == NodeKind::IntLit ||
+              ((arg.kind == NodeKind::Name || arg.kind == NodeKind::TypeName) &&
+               values_.count(arg.text));
+          mlir::Type a;
+          if (value) {
+            std::optional<llvm::APInt> v = valueArg(arg, usize());
+            if (!v)
+              return {};
+            a = IntType::get(&ctx_, *v, *v);
+          } else {
+            a = resolve(arg);
+          }
           if (!a) return {};
           args.push_back(a);
         }
         return callTypeFunction_(head.text, args, type.loc);
       }
+      if (head.kind == NodeKind::TypeName && isRecursive(head.text)) {
+        diags_.error(head.loc, recursiveNotYet(head.text));
+        return {};
+      }
       if (head.kind != NodeKind::TypeName || !generic(head.text)) {
         diags_.error(head.loc, "only a generic type can take type arguments");
         return {};
       }
+      // A value argument, `4` in `vec u8 4`, is carried as the type that
+      // holds only it, int{4..4}, so instances and deduction compare
+      // value arguments the way they compare types (ADR 0074).
+      const Generic *g = generic(head.text);
       llvm::SmallVector<mlir::Type> args;
       for (size_t i = 1; i < type.kids.size(); ++i) {
+        const Node *valueType =
+            i - 1 < g->valueTypes.size() ? g->valueTypes[i - 1] : nullptr;
+        if (valueType && valueType->text == "shape") {
+          mlir::Type s = shapeArg(*type.kids[i]);
+          if (!s)
+            return {};
+          args.push_back(s);
+          continue;
+        }
+        if (valueType) {
+          mlir::Type want = resolve(*valueType);
+          if (!want)
+            return {};
+          auto v = valueArg(*type.kids[i], want);
+          if (!v)
+            return {};
+          args.push_back(IntType::get(&ctx_, *v, *v));
+          continue;
+        }
         mlir::Type a = resolve(*type.kids[i]);
         if (!a) return {};
         args.push_back(a);
@@ -299,6 +583,30 @@ mlir::Type TypeResolver::resolve(const Node &type) {
       if (!elem) return {};
       if (!plainElement(elem, type.kids[0]->loc)) return {};
       const Node &len = *type.kids[1];
+      // `[t; r]` over a range parameter: its length is the range's.
+      if ((len.kind == NodeKind::Name || len.kind == NodeKind::TypeName) &&
+          rangeParams_.count(len.text))
+        return SliceType::get(&ctx_, elem);
+      if (len.kind == NodeKind::Name || len.kind == NodeKind::TypeName)
+        if (auto v = values_.find(len.text);
+            v != values_.end() && !v->second.isShape) {
+          if (v->second.value.isNegative() ||
+              v->second.value.ugt(unsignedMax(64))) {
+            diags_.error(len.loc,
+                         "an array's length cannot be " +
+                             llvm::toString(v->second.value, 10, true));
+            return {};
+          }
+          return ArrayType::get(&ctx_, v->second.value.getZExtValue(), elem);
+        }
+      // In an instance of a function generic over `(k : usize)`, `k` is
+      // bound to its argument, `int{4..4}`, so `[f32; k]` is `[f32; 4]`
+      // there, as it is in the signature (ADR 0074).
+      if (len.kind == NodeKind::Name || len.kind == NodeKind::TypeName)
+        if (auto single = mlir::dyn_cast_or_null<IntType>(typeParam(len.text));
+            single && single.getLo() == single.getHi() &&
+            !single.getLo().isNegative())
+          return ArrayType::get(&ctx_, single.getLo().getZExtValue(), elem);
       auto lit = len.kind == NodeKind::IntLit ? parseIntLiteral(len.text)
                                               : std::nullopt;
       if (!lit || !lit->suffix.empty()) {
@@ -313,6 +621,72 @@ mlir::Type TypeResolver::resolve(const Node &type) {
       if (!elem) return {};
       if (!plainElement(elem, type.kids[0]->loc)) return {};
       return SliceType::get(&ctx_, elem);
+    }
+    case NodeKind::ArrowType: {
+      // `option (u8 -> u8)`: a bare arrow as a type is a function reference
+      // with no contract (ADR 0071). A contract would be lost here, since
+      // arrows with different contracts share one type, so it goes on a
+      // distinct arrow type instead (the amendment of 2026-11-28).
+      for (const Node *a = &type; a->kind == NodeKind::ArrowType;
+           a = a->kids[1].get())
+        if (a->kids.size() > 2) {
+          diags_.error(a->kids[2]->loc,
+                       "an arrow in a type takes no contract; name it with "
+                       "'let op = type (x : u8) -> u8 requires ...' and use "
+                       "'op' (ADR 0071)");
+          return {};
+        }
+      mlir::Type t = functionReferenceType(type, *this, diags_);
+      if (t && !bareArrows_.count(t.getAsOpaquePointer()))
+        bareArrows_[t.getAsOpaquePointer()] = &type;
+      return t;
+    }
+    case NodeKind::Field: {
+      // A sort of a generated theory instance: `lanes_theory<f32, 4>.vec`
+      // or `M.lanes_theory<t, k>.vec` (ADR 0088, section 3).
+      if (type.kids.size() == 1 && type.kids[0]->kind == NodeKind::TypeInst) {
+        const Node &inst = *type.kids[0];
+        std::string args;
+        for (size_t i = 0; i < inst.kids.size(); ++i) {
+          const Node &a = *inst.kids[i];
+          std::string piece;
+          if (a.kind == NodeKind::IntLit) {
+            piece = a.text;
+          } else if (a.kind == NodeKind::StringLit ||
+                     a.kind == NodeKind::BoolLit ||
+                     a.kind == NodeKind::FloatLit) {
+            piece = a.text;
+          } else if (a.kind == NodeKind::TypeName && valueParam(a.text)) {
+            piece = llvm::toString(valueParam(a.text)->value, 10, true);
+          } else if (a.kind == NodeKind::Name && valueParam(a.text)) {
+            piece = llvm::toString(valueParam(a.text)->value, 10, true);
+          } else {
+            mlir::Type rt = resolve(a);
+            if (!rt)
+              return {};
+            if (onStandIn_ && onStandIn_(rt))
+              return {};
+            auto single = mlir::dyn_cast<IntType>(rt);
+            if (single && single.getLo() == single.getHi())
+              piece = llvm::toString(single.getLo(), 10, true);
+            else
+              piece = typeName(rt);
+          }
+          args += (i ? ", " : "") + piece;
+        }
+        std::string suffix = "<" + args + ">." + type.text;
+        if (mlir::Type found = named(inst.text + suffix))
+          return found;
+        if (inst.text.find('.') == std::string::npos && !moduleName_.empty())
+          if (mlir::Type found = named(moduleName_ + "." + inst.text + suffix))
+            return found;
+        diags_.error(type.loc, "unknown type '" + inst.text + suffix + "'");
+        return {};
+      }
+      diags_.error(type.loc, std::string("the type form '") +
+                                 syntax::nodeKindName(type.kind) +
+                                 "' is not supported yet");
+      return {};
     }
     default:
       diags_.error(type.loc, std::string("the type form '") +
@@ -334,6 +708,11 @@ mlir::Type TypeResolver::unionOf(llvm::ArrayRef<mlir::Type> in,
     if (!isVariant(m)) {
       diags_.error(at, "an error set is a union of variants, but " +
                            typeName(m) + " is not one");
+      return {};
+    }
+    if (mlir::isa<RecType>(m) && in.size() > 1) {
+      diags_.error(at, "'" + typeName(m) + "' is a recursive variant, which "
+                       "cannot be in an error set yet (ADR 0047)");
       return {};
     }
     members.push_back(m);
@@ -419,10 +798,12 @@ bool isGenericTypeItem(const Node &item) {
     return false;
   for (size_t i = 0; i + 1 < value.kids.size(); ++i) {
     const Node &p = *value.kids[i];
+    // `(t : type)`, or a value parameter `(n : usize)` (ADR 0074).
     if (p.kind != NodeKind::LParam || p.kids.size() < 2 ||
         p.kids[0]->kind != NodeKind::PVar ||
         p.kids[1]->kind != NodeKind::Annot ||
-        p.kids[1]->kids[1]->kind != NodeKind::TypeKind)
+        (p.kids[1]->kids[1]->kind != NodeKind::TypeKind &&
+         p.kids[1]->kids[1]->kind != NodeKind::TypeName))
       return false;
   }
   return true;
@@ -441,6 +822,23 @@ bool TypeResolver::unify(const Node &written, mlir::Type actual,
                          const std::vector<std::string> &params,
                          std::map<std::string, mlir::Type> &bound) const {
   if (!actual) return true;
+  // `[m; k]` against a shape argument, tuple<int{2..2}, int{3..3}>: each
+  // name binds to its extent (ADR 0074).
+  if (auto tuple = mlir::dyn_cast<mlir::TupleType>(actual))
+    if (auto elements = shapeElements(written)) {
+      if (elements->size() != tuple.size())
+        return false;
+      for (size_t i = 0; i < elements->size(); ++i) {
+        const Node &e = *(*elements)[i];
+        if ((e.kind != NodeKind::TypeName && e.kind != NodeKind::Name) ||
+            std::find(params.begin(), params.end(), e.text) == params.end())
+          continue;
+        auto [it, fresh] = bound.emplace(e.text, tuple.getType(i));
+        if (!fresh && it->second != tuple.getType(i))
+          return false;
+      }
+      return true;
+    }
   switch (written.kind) {
     case NodeKind::TypeName: {
       if (std::find(params.begin(), params.end(), written.text) == params.end())
@@ -498,7 +896,7 @@ namespace {
 // field per payload (struct Ctor in Sema.h).
 mlir::Type buildVariant(const std::string &name, const Node &body,
                         TypeResolver &types, syntax::Diagnostics &diags,
-                        bool instance) {
+                        bool instance, mlir::Type rec) {
   mlir::MLIRContext *ctx = types.boolType().getContext();
   std::vector<std::pair<std::string, mlir::Type>> ctors;
   for (const syntax::NodePtr &c : body.kids) {
@@ -540,12 +938,290 @@ mlir::Type buildVariant(const std::string &name, const Node &body,
       names.push_back(mlir::StringAttr::get(ctx, name));
       fieldTypes.push_back(t);
     }
-  mlir::Type variant = RecordType::get(ctx, name, names, fieldTypes);
+  // A recursive variant (ADR 0047) is its leaf type, whose constructors
+  // the module's pia.datatype lists.
+  mlir::Type variant =
+      rec ? rec : mlir::Type(RecordType::get(ctx, name, names, fieldTypes));
   if (types.isVariant(variant)) return variant;  // made before
+  if (rec) types.addDatatype(rec);
   for (unsigned i = 0; i < ctors.size(); ++i)
     types.defineCtor(Ctor{ctors[i].first, variant, i, ctors[i].second},
                      !instance);
   return variant;
+}
+
+// `@lower(mlir_type, field)` on the record `name` (ADR 0074, section 3):
+// checks it and records the view. `$n` splices a value parameter, `$s` a
+// shape as `4x4`, and `$t` the buffer's element type parameter. False
+// after an error.
+bool lowerRecord(const std::string &name, const Node &attr,
+                 llvm::ArrayRef<mlir::StringAttr> names,
+                 llvm::ArrayRef<mlir::Type> fieldTypes, TypeResolver &types,
+                 syntax::Diagnostics &diags) {
+  auto usage = [&] {
+    diags.error(attr.loc,
+                "@lower on a type takes its MLIR type and the field that "
+                "holds its elements, as in '@lower(\"memref<4x4xi8>\", "
+                "data)'");
+    return false;
+  };
+  if (attr.kids.size() < 2 || attr.kids[0]->kind != NodeKind::StringLit ||
+      attr.kids[1]->kind != NodeKind::Name)
+    return usage();
+  if (attr.kids.size() > 2) {
+    diags.error(attr.kids[2]->loc,
+                "@lower on a type takes no extent fields yet: every extent "
+                "is a literal or a value parameter, which the type gives");
+    return false;
+  }
+  const std::string &field = attr.kids[1]->text;
+  auto at = llvm::find_if(
+      names, [&](mlir::StringAttr n) { return n.getValue() == field; });
+  if (at == names.end()) {
+    diags.error(attr.kids[1]->loc,
+                "'" + name + "' has no field '" + field + "' to lower");
+    return false;
+  }
+  unsigned index = at - names.begin();
+  mlir::Type buffer = fieldTypes[index], element;
+  if (auto a = mlir::dyn_cast<ArrayType>(buffer))
+    element = a.getElementType();
+  else if (auto sl = mlir::dyn_cast<SliceType>(buffer))
+    element = sl.getElementType();
+  if (!element ||
+      !(mlir::isa<IntType>(element) || element == types.boolType() ||
+        mlir::isa<mlir::FloatType>(element))) {
+    diags.error(attr.kids[1]->loc,
+                "the field '" + field + "' of '" + name + "' is " +
+                    typeName(buffer) +
+                    "; a lowered type's elements are an array or a slice "
+                    "of integers, bools or floats");
+    return false;
+  }
+
+  // Splices first, then the type: `memref<` extents `x` element `>`.
+  const std::string &spelling = attr.kids[0]->text;
+  std::string text = spelling.substr(1, spelling.size() - 2);
+  // `shown` is the text for messages, with `$t` where the element is.
+  std::string spliced, shown;
+  constexpr llvm::StringLiteral kElement = "$";
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != '$') {
+      if (!std::isspace(static_cast<unsigned char>(text[i]))) {
+        spliced += text[i];
+        shown += text[i];
+      }
+      continue;
+    }
+    size_t end = i + 1;
+    while (end < text.size() &&
+           (std::isalnum(static_cast<unsigned char>(text[end])) ||
+            text[end] == '_' || text[end] == '\''))
+      ++end;
+    std::string splice = text.substr(i + 1, end - i - 1);
+    i = end - 1;
+    if (const TypeResolver::ValueArg *v = types.valueParam(splice)) {
+      std::string value;
+      if (!v->isShape)
+        value = llvm::toString(v->value, 10, /*Signed=*/true);
+      for (size_t k = 0; v->isShape && k < v->shape.size(); ++k)
+        value += (k ? "x" : "") + llvm::toString(v->shape[k], 10, true);
+      spliced += value;
+      shown += value;
+      continue;
+    }
+    if (mlir::Type t = types.typeParam(splice)) {
+      if (t != element) {
+        diags.error(attr.loc, "@lower on '" + name + "' splices '$" + splice +
+                                  "', which is " + typeName(t) +
+                                  ", not the element type of '" + field +
+                                  "'; a type's lowering splices only its "
+                                  "elements' type, for now");
+        return false;
+      }
+      spliced += kElement;
+      shown += "$" + splice;
+      continue;
+    }
+    diags.error(attr.loc, "@lower on '" + name + "' splices '$" + splice +
+                              "', which is not a value or type parameter "
+                              "of '" +
+                              name + "'");
+    return false;
+  }
+
+  llvm::StringRef rest(spliced);
+  // A `vector` is a value (ADR 0087): its lanes are part of it, so they
+  // are an array, never a loan.
+  bool vector = rest.consume_front("vector<");
+  if (vector && !mlir::isa<ArrayType>(buffer)) {
+    diags.error(attr.kids[1]->loc, "'" + name + "' lowers to '" + shown +
+                                       "', a value, so its "
+                                       "lanes '" +
+                                       field + "' are an array, not " +
+                                       typeName(buffer));
+    return false;
+  }
+  // A tensor is a value, which a lowering reads as a tensor of its
+  // buffer's view, and writes only as a destination (ADR 0074, step 3b).
+  bool tensor = !vector && rest.consume_front("tensor<");
+  if ((!vector && !tensor && !rest.consume_front("memref<")) ||
+      !rest.consume_back(">")) {
+    diags.error(attr.loc, "@lower on '" + name + "' names '" + shown +
+                              "'; a type lowers to a ranked memref or "
+                              "tensor, as in 'memref<4x4xi8>', or to a "
+                              "vector, as in 'vector<4xf32>'");
+    return false;
+  }
+  TypeResolver::TypeLowering l;
+  l.vector = vector;
+  l.tensor = tensor;
+  l.field = field;
+  l.fieldIndex = index;
+  l.text = shown;
+  l.at = attr.loc;
+  uint64_t count = 1;
+  for (;;) {
+    size_t digits = 0;
+    while (digits < rest.size() &&
+           std::isdigit(static_cast<unsigned char>(rest[digits])))
+      ++digits;
+    if (digits == 0 || digits >= rest.size() || rest[digits] != 'x')
+      break;
+    uint64_t extent = 0;
+    if (rest.substr(0, digits).getAsInteger(10, extent) || extent == 0 ||
+        count > (uint64_t(1) << 48) / extent) {
+      diags.error(attr.loc, "@lower on '" + name + "' names '" + shown +
+                                "', whose extents are not each between 1 "
+                                "and 2^48 in all");
+      return false;
+    }
+    count *= extent;
+    l.extents.push_back(static_cast<int64_t>(extent));
+    rest = rest.drop_front(digits + 1);
+  }
+  if (rest.starts_with("?")) {
+    diags.error(attr.loc, "@lower on '" + name + "' names '" + shown +
+                              "'; a '?' extent, fixed at run time, is not "
+                              "built yet");
+    return false;
+  }
+  if (l.extents.empty() || rest.empty() || rest.contains(',')) {
+    diags.error(attr.loc,
+                "@lower on '" + name + "' names '" + shown +
+                    "'; a type lowers to a ranked memref or tensor of static "
+                    "extents with the identity layout, as in "
+                    "'memref<4x4xi8>'");
+    return false;
+  }
+  if (vector && l.extents.size() != 1) {
+    diags.error(attr.loc, "@lower on '" + name + "' names '" + shown +
+                              "'; a type lowers to a vector of one "
+                              "dimension, as in 'vector<4xf32>'");
+    return false;
+  }
+  if (rest != kElement)
+    l.element = rest.str();
+  if (auto a = mlir::dyn_cast<ArrayType>(buffer); a && a.getLength() != count) {
+    diags.error(attr.loc, "@lower on '" + name + "' names '" + shown +
+                              "', of " + std::to_string(count) +
+                              " elements, but '" + field + "' holds " +
+                              std::to_string(a.getLength()));
+    return false;
+  }
+  types.lowerType(name, std::move(l));
+  return true;
+}
+
+// `@fp(reassoc)`, `@fp(contract)` or both on a type (ADR 0012): a type of
+// one float field, which a distinct type over f32 or f64 is, whose `+ - *
+// /` carry the licence. In a generic type's definition the field is a
+// type parameter, a record of no fields, and each instance is checked.
+static bool licenseRecord(const std::string &name, const Node &attr,
+                          llvm::ArrayRef<mlir::StringAttr> names,
+                          llvm::ArrayRef<mlir::Type> fieldTypes,
+                          TypeResolver &types, syntax::Diagnostics &diags) {
+  unsigned flags = 0;
+  bool ok = !attr.kids.empty();
+  for (const syntax::NodePtr &k : attr.kids) {
+    if (k->kind == NodeKind::Name && k->text == "reassoc")
+      flags |= TypeResolver::kReassoc;
+    else if (k->kind == NodeKind::Name && k->text == "contract")
+      flags |= TypeResolver::kContract;
+    else
+      ok = false;
+  }
+  if (!ok) {
+    diags.error(attr.loc, "@fp takes reassoc, contract or both, as in "
+                          "@fp(reassoc, contract)");
+    return false;
+  }
+  if (names.size() == 1) {
+    if (auto stand = mlir::dyn_cast<RecordType>(fieldTypes[0]);
+        stand && stand.getFieldNames().empty())
+      return true;
+    if (mlir::isa<mlir::FloatType>(fieldTypes[0])) {
+      types.licenseFloats(name, flags);
+      return true;
+    }
+  }
+  diags.error(attr.loc, "@fp on a type licenses the arithmetic of one float, "
+                        "as in 'let fast = let (t : type) => type t "
+                        "@fp(reassoc, contract)'; '" +
+                            name + "' is not a type of one f32 or f64");
+  return false;
+}
+
+// The function type a function reference field holds at run time
+// (ADR 0071): integers, bools, floats and fixed arrays of them in, a
+// scalar or unit out, as a mutable local reference takes.
+mlir::Type functionReferenceType(const Node &arrow, TypeResolver &types,
+                                 syntax::Diagnostics &diags) {
+  auto scalar = [](mlir::Type t) {
+    return t && (mlir::isa<IntType>(t) || t.isInteger(1) ||
+                 mlir::isa<mlir::FloatType>(t));
+  };
+  // A fixed array travels as the address of its first element, which is
+  // what C passes for `const T *`, so qsort can call a comparator; a
+  // slice as that address and its length.
+  auto scalarArray = [&](mlir::Type t) {
+    if (auto s = mlir::dyn_cast_or_null<SliceType>(t))
+      return scalar(s.getElementType());
+    auto a = mlir::dyn_cast_or_null<ArrayType>(t);
+    return a && scalar(a.getElementType());
+  };
+  llvm::SmallVector<mlir::Type> inputs, results;
+  const Node *cur = &arrow;
+  for (; cur->kind == NodeKind::ArrowType; cur = cur->kids[1].get()) {
+    const Node &d = *cur->kids[0];
+    if (!d.kids[0]->text.empty()) {
+      diags.error(d.loc, "a parameter of a stored function reference takes "
+                         "no modifiers yet (ADR 0071)");
+      return {};
+    }
+    mlir::Type t = types.resolve(*d.kids[1]);
+    if (!t)
+      return {};
+    if (!scalar(t) && !scalarArray(t)) {
+      diags.error(d.loc, "a stored function reference takes integers, bools, "
+                         "floats, and fixed arrays and slices of them, for "
+                         "now (ADR 0071)");
+      return {};
+    }
+    inputs.push_back(t);
+  }
+  mlir::Type r = types.resolve(*cur);
+  if (!r)
+    return {};
+  if (!scalar(r) && !types.isUnit(r)) {
+    diags.error(cur->loc, "a stored function reference returns an integer, a "
+                          "bool, a float or unit for now (ADR 0071)");
+    return {};
+  }
+  if (!types.isUnit(r))
+    results.push_back(r);
+  return mlir::FunctionType::get(types.boolType().getContext(), inputs,
+                                 results);
 }
 
 }  // namespace
@@ -554,24 +1230,47 @@ mlir::Type buildVariant(const std::string &name, const Node &body,
 // variant, or another type. An instance's constructors are not global.
 static mlir::Type buildType(const std::string &name, const Node &value,
                      TypeResolver &types, syntax::Diagnostics &diags,
-                     bool instance) {
+                     bool instance, mlir::Type rec = {}) {
   const Node &body = *value.kids[0];
   // `@linear` (#56) is read by IRGen; `@derive` is expanded before this.
-  for (const syntax::NodePtr &attr : value.kids[1]->kids)
-    if (attr->text != "linear")
+  // `@lower` is read once the record is built.
+  const Node *lower = nullptr;
+  const Node *fp = nullptr;
+  for (const syntax::NodePtr &attr : value.kids[1]->kids) {
+    if (attr->text == "lower" && body.kind == NodeKind::RecordType) {
+      lower = attr.get();
+      continue;
+    }
+    if (attr->text == "fp") {
+      fp = attr.get();
+      continue;
+    }
+    if (attr->text == "lower")
+      diags.error(attr->loc, "@lower on a type is for a record whose field "
+                             "holds its elements, as in 'type { data : "
+                             "[i8; 16] } @lower(\"memref<4x4xi8>\", data)'");
+    else if (attr->text != "linear")
       diags.error(attr->loc, "the attribute @" + attr->text +
                                  " on a type is not supported yet");
+  }
+  // `type { ... } where p` on a record is its invariant over all its
+  // fields (ADR 0074, step 1); on any other type it is not built yet.
+  const Node *invariant = nullptr;
   if (value.kids.size() > 2 && value.kids[2]->kind != NodeKind::None) {
-    diags.error(value.kids[2]->loc,
-                "refinements ('where') are not supported yet");
-    return {};
+    if (body.kind != NodeKind::RecordType) {
+      diags.error(value.kids[2]->loc,
+                  "refinements ('where') are not supported yet");
+      return {};
+    }
+    invariant = value.kids[2].get();
   }
   mlir::MLIRContext *ctx = types.boolType().getContext();
   if (body.kind == NodeKind::Variants)
-    return buildVariant(name, body, types, diags, instance);
+    return buildVariant(name, body, types, diags, instance, rec);
   if (body.kind != NodeKind::RecordType) return types.resolve(body);
   llvm::SmallVector<mlir::StringAttr> names;
   llvm::SmallVector<mlir::Type> fieldTypes;
+  llvm::SmallVector<unsigned> spec; // spec fields (ADR 0058)
   std::vector<std::pair<std::string, const Node *>> refined;
   for (const syntax::NodePtr &f : body.kids) {
     // `p : real where 0.0 <= p && p <= 1.0`: the predicate holds of every
@@ -579,8 +1278,18 @@ static mlir::Type buildType(const std::string &name, const Node &value,
     const Node &annot = *f->kids[0];
     bool where = annot.kids.size() > 2 && annot.kids[2]->kind != NodeKind::None;
     if (where) refined.emplace_back(f->text, annot.kids[2].get());
-    mlir::Type t = where ? types.resolve(*annot.kids[1])
-                         : types.resolveAnnot(annot);
+    const Node &ftype = *annot.kids[1];
+    mlir::Type t;
+    if (ftype.kind == NodeKind::ArrowType && !where) {
+      // `op : (x : u8) -> u8 requires x < 50`: the field holds a function
+      // reference (ADR 0071), the address of a function checked against
+      // the arrow where it is stored.
+      t = functionReferenceType(ftype, types, diags);
+      if (t)
+        types.setFieldArrow(name, f->text, &ftype);
+    } else {
+      t = where ? types.resolve(ftype) : types.resolveAnnot(annot);
+    }
     if (!t) return {};
     if (!f->kids[0]->kids[0]->text.empty()) {
       diags.error(f->loc, "a field cannot have modifiers");
@@ -588,11 +1297,6 @@ static mlir::Type buildType(const std::string &name, const Node &value,
     }
     if (types.isUnit(t)) {
       diags.error(f->loc, "a field cannot have type unit");
-      return {};
-    }
-    if (mlir::isa<ArrayType>(t)) {
-      diags.error(f->loc, "a record field cannot be an array yet; a slice "
-                          "field can hold one");
       return {};
     }
     if (mlir::isa<AtomicType>(t)) {
@@ -606,6 +1310,8 @@ static mlir::Type buildType(const std::string &name, const Node &value,
         diags.error(f->loc, "the field '" + f->text + "' is already declared");
         return {};
       }
+    if (f->flags == "spec")
+      spec.push_back(names.size());
     names.push_back(mlir::StringAttr::get(ctx, f->text));
     fieldTypes.push_back(t);
   }
@@ -613,8 +1319,87 @@ static mlir::Type buildType(const std::string &name, const Node &value,
     diags.error(body.loc, "a record needs at least one field");
     return {};
   }
+  // The invariant goes last, after the fields' own refinements, so a field
+  // bound it relies on, such as `rows : usize where rows <= 65536`, is
+  // assumed first. Its empty name means every field is in scope.
+  // Constraints on the arguments, `where supports t k`, are checked here,
+  // once per instance, and leave the invariant (ADR 0087).
+  if (invariant && instance) {
+    bool ok = true;
+    invariant = types.checkTypeConstraints(name, *invariant, ok);
+    if (!ok)
+      return {};
+  }
+  if (invariant)
+    refined.emplace_back("", invariant);
   if (!refined.empty()) types.refine(name, std::move(refined));
-  return RecordType::get(ctx, name, names, fieldTypes);
+  if (lower && !lowerRecord(name, *lower, names, fieldTypes, types, diags))
+    return {};
+  // A wrong licence is reported, and the type is still the record, so
+  // its uses say nothing more.
+  if (fp)
+    licenseRecord(name, *fp, names, fieldTypes, types, diags);
+  return RecordType::get(ctx, name, names, fieldTypes, spec);
+}
+
+const Node *TypeResolver::checkTypeConstraints(const std::string &instance,
+                                               const Node &p, bool &ok) {
+  auto isAnd = [](const Node &n) {
+    return n.kind == NodeKind::Apply && n.kids.size() == 3 &&
+           n.kids[0]->kind == NodeKind::Name && n.kids[0]->text == "and";
+  };
+  std::vector<const Node *> conjuncts, kept;
+  std::function<void(const Node &)> split = [&](const Node &n) {
+    if (isAnd(n)) {
+      split(*n.kids[1]);
+      split(*n.kids[2]);
+      return;
+    }
+    conjuncts.push_back(&n);
+  };
+  split(p);
+  // The arguments: type parameters as types, value parameters as
+  // int{v..v}.
+  std::map<std::string, mlir::Type> bound;
+  std::set<std::string> valueNames;
+  if (!typeScopes_.empty())
+    bound = typeScopes_.back();
+  for (const auto &[name, arg] : values_) {
+    if (arg.isShape)
+      continue;
+    bound[name] = IntType::get(&ctx_, arg.value, arg.value);
+    valueNames.insert(name);
+  }
+  for (const Node *c : conjuncts) {
+    bool constraint = c->kind == NodeKind::Apply && !c->kids.empty() &&
+                      c->kids[0]->kind == NodeKind::Name &&
+                      isTypePredicate(c->kids[0]->text);
+    if (!constraint) {
+      kept.push_back(c);
+      continue;
+    }
+    if (std::optional<std::string> why =
+            checkTypePredicate_(*c, bound, valueNames)) {
+      // At the use that forms the instance, which is what is wrong.
+      diags_.error(formedAt_.line ? formedAt_ : c->loc,
+                   "'" + instance + "' cannot be formed: " + *why);
+      ok = false;
+    }
+  }
+  if (kept.size() == conjuncts.size())
+    return &p;
+  if (kept.empty())
+    return nullptr;
+  syntax::NodePtr rest = syntax::clone(*kept[0]);
+  for (size_t i = 1; i < kept.size(); ++i) {
+    syntax::NodePtr both = syntax::makeNode(NodeKind::Apply, kept[i]->loc);
+    both->add(syntax::makeNode(NodeKind::Name, kept[i]->loc, "and"));
+    both->add(std::move(rest));
+    both->add(syntax::clone(*kept[i]));
+    rest = std::move(both);
+  }
+  residues_.push_back(std::move(rest));
+  return residues_.back().get();
 }
 
 mlir::Type TypeResolver::instantiate(const std::string &name,
@@ -622,15 +1407,56 @@ mlir::Type TypeResolver::instantiate(const std::string &name,
                                      syntax::SourceLoc at) {
   const Generic *g = generic(name);
   if (!g) return {};
+  bool hasValues = std::any_of(g->valueTypes.begin(), g->valueTypes.end(),
+                               [](const Node *v) { return v != nullptr; });
   if (args.size() != g->params.size()) {
-    diags_.error(at, "'" + name + "' takes " + std::to_string(g->params.size()) +
-                         " type argument" + (g->params.size() == 1 ? "" : "s") +
-                         ", given " + std::to_string(args.size()));
+    diags_.error(at, "'" + name + "' takes " +
+                         std::to_string(g->params.size()) +
+                         (hasValues ? " argument" : " type argument") +
+                         (g->params.size() == 1 ? "" : "s") + ", given " +
+                         std::to_string(args.size()));
     return {};
   }
+  // A value argument is int{v..v}, and is spelled v: `vec<u8, 4>`.
+  ValueArgs values;
   std::string key = name + "<";
-  for (size_t i = 0; i < args.size(); ++i)
-    key += (i ? ", " : "") + typeName(args[i]);
+  for (size_t i = 0; i < args.size(); ++i) {
+    const Node *valueType =
+        i < g->valueTypes.size() ? g->valueTypes[i] : nullptr;
+    if (!valueType) {
+      key += (i ? ", " : "") + typeName(args[i]);
+      continue;
+    }
+    if (valueType->text == "shape") {
+      std::optional<std::string> spelled = spellShape(args[i]);
+      if (!spelled) {
+        diags_.error(at, "'" + g->params[i] + "' of '" + name +
+                             "' is a shape: give its extents, as in '[4; 4]'");
+        return {};
+      }
+      key += (i ? ", " : "") + *spelled;
+      ValueArg arg{usize(), llvm::APInt(kWidth, 0)};
+      arg.isShape = true;
+      auto tuple = mlir::cast<mlir::TupleType>(args[i]);
+      for (mlir::Type e : tuple.getTypes())
+        arg.shape.push_back(mlir::cast<IntType>(e).getLo().sextOrTrunc(kWidth));
+      values[g->params[i]] = std::move(arg);
+      continue;
+    }
+    auto single = mlir::dyn_cast<IntType>(args[i]);
+    if (!single || single.getLo() != single.getHi()) {
+      diags_.error(at, "'" + g->params[i] + "' of '" + name +
+                           "' is a value: give an integer, not " +
+                           typeName(args[i]));
+      return {};
+    }
+    mlir::Type want = resolve(*valueType);
+    if (!want)
+      return {};
+    llvm::APInt v = single.getLo().sextOrTrunc(kWidth);
+    key += (i ? ", " : "") + llvm::toString(v, 10, true);
+    values[g->params[i]] = ValueArg{want, v};
+  }
   key += ">";
   if (auto it = instances_.find(key); it != instances_.end()) return it->second;
   if (instantiating_.count(key)) {
@@ -639,21 +1465,49 @@ mlir::Type TypeResolver::instantiate(const std::string &name,
     return {};
   }
   instantiating_.insert(key);
+  // An instance of a recursive variant is a leaf, known before its body
+  // is built, so the body can refer to it (ADR 0047).
+  mlir::Type rec;
+  if (g->rec && g->value->kids[0]->kind == NodeKind::Variants) {
+    rec = RecType::get(context(), key);
+    instances_[key] = rec;
+    instanceOf_.try_emplace(
+        rec, Instance{name, std::vector<mlir::Type>(args.begin(), args.end())});
+  }
   std::map<std::string, mlir::Type> scope;
-  for (size_t i = 0; i < args.size(); ++i) scope[g->params[i]] = args[i];
+  for (size_t i = 0; i < args.size(); ++i)
+    if (!values.count(g->params[i]))
+      scope[g->params[i]] = args[i];
   // The body sees only its parameters and top-level names.
   std::vector<std::map<std::string, mlir::Type>> saved;
   saved.swap(typeScopes_);
   pushTypeScope(std::move(scope));
-  mlir::Type t = buildType(key, *g->value, *this, diags_, /*instance=*/true);
+  if (!values.empty())
+    valueArgs_[key] = values;
+  ValueArgs savedValues = std::move(values_);
+  values_ = std::move(values);
+  syntax::SourceLoc savedAt = formedAt_;
+  formedAt_ = at;
+  mlir::Type t =
+      buildType(key, *g->value, *this, diags_, /*instance=*/true, rec);
+  formedAt_ = savedAt;
+  values_ = std::move(savedValues);
   typeScopes_.swap(saved);
   instantiating_.erase(key);
-  if (!t) return {};
+  if (!t) {
+    if (rec) {
+      instances_.erase(key);
+      instanceOf_.erase(rec);
+    }
+    return {};
+  }
   instances_[key] = t;
   // An alias such as `let id = let (t : type) => type t` makes no new type.
   if (auto r = mlir::dyn_cast<RecordType>(t); r && r.getName() == key)
     instanceOf_.try_emplace(
         t, Instance{name, std::vector<mlir::Type>(args.begin(), args.end())});
+  if (g->value->kids.size() > 3 && onTypeTheory_)
+    onTypeTheory_(*g, args, at);
   return t;
 }
 
@@ -690,6 +1544,30 @@ void defineGenericType(const Node &item, TypeResolver &types,
   }
   const Node &value = *item.kids[3]->kids.back();
   Generic g{item.text, genericParams(item), &value, item.loc};
+  g.rec = item.flags.find("rec") != std::string::npos;
+  // `(n : usize)`: a value parameter (ADR 0074, section 2), of an integer
+  // type, so that its arguments are literals that instances compare.
+  const Node &lambda = *item.kids[3];
+  for (size_t i = 0; i + 1 < lambda.kids.size(); ++i) {
+    const Node &annot = *lambda.kids[i]->kids[1];
+    if (annot.kids[1]->kind == NodeKind::TypeKind) {
+      g.valueTypes.push_back(nullptr);
+      continue;
+    }
+    // `(s : shape)`: a list of extents, `[4; 4]`, whose length is its rank.
+    if (annot.kids[1]->text == "shape") {
+      g.valueTypes.push_back(annot.kids[1].get());
+      continue;
+    }
+    mlir::Type t = types.builtin(annot.kids[1]->text);
+    if (!t || !mlir::isa<IntType>(t)) {
+      diags.error(annot.loc, "the value parameter '" + g.params[i] +
+                                 "' must have an integer type, such as "
+                                 "usize, or be a shape, for now");
+      return;
+    }
+    g.valueTypes.push_back(annot.kids[1].get());
+  }
   std::set<std::string> seen;
   for (const std::string &p : g.params)
     if (!seen.insert(p).second) {
@@ -723,14 +1601,250 @@ void typeNames(const Node &n, std::set<std::string> &out) {
 // Defines each type after the types it mentions, so a type may use one
 // defined later in the file, as metaprograms often produce. Types left in a
 // cycle are defined in source order, which reports the unknown name.
+namespace {
+
+// The last part of a qualified name: `box` of `Pia.Mem.Box.box`.
+std::string lastPart(const std::string &n) {
+  size_t dot = n.rfind('.');
+  return dot == std::string::npos ? n : n.substr(dot + 1);
+}
+
+// The indirections a recursive occurrence may sit in (ADR 0047, section
+// 2): they hold their argument behind a pointer, so the type's size is
+// known. The prelude's `Indirect` concept over type constructors waits for
+// concepts on them; until then these are the ones.
+bool isIndirect(const std::string &n) {
+  std::string b = lastPart(n);
+  return b == "box" || b == "vec" || b == "ref" || b == "weak";
+}
+
+// ADR 0047, step 1: explicit, regular, guarded and inhabited recursion.
+// Returns the names of the recursive types that pass, which are not built
+// yet.
+std::set<std::string> checkRecursion(const Node &program,
+                                     syntax::Diagnostics &diags) {
+  std::vector<syntax::TypeItem> items = syntax::typeItems(program);
+  std::set<std::string> out;
+  for (const std::vector<const syntax::TypeItem *> &group :
+       syntax::typeCycles(items)) {
+    std::set<std::string> names;
+    for (const syntax::TypeItem *t : group) names.insert(t->item->text);
+    auto list = [&] {
+      std::string s;
+      for (size_t i = 0; i < group.size(); ++i)
+        s += (i == 0 ? "'" : i + 1 == group.size() ? "' and '" : "', '") +
+             group[i]->item->text;
+      return s + "'";
+    };
+    bool ok = true;
+    // 1. Explicit: every type in the cycle is marked.
+    for (const syntax::TypeItem *t : group)
+      if (!t->rec) {
+        ok = false;
+        if (group.size() == 1)
+          diags.error(t->item->loc,
+                      "'" + t->item->text + "' refers to itself; declare it "
+                      "'let rec " + t->item->text + " = ...' (ADR 0047)");
+        else
+          diags.error(t->item->loc,
+                      list() + " refer to each other; declare '" +
+                          t->item->text + "' with 'let rec' too, as every "
+                          "type in the cycle must be (ADR 0047)");
+      }
+    // 2. Guarded and regular: every cycle goes through an indirection, so
+    // each type has a size, and a generic occurrence applies the type to
+    // its own parameters, in order. An occurrence outside an indirection
+    // is an edge of the "holds directly" graph, which must have no cycle.
+    struct Direct {
+      std::string from, to;
+      syntax::SourceLoc at;
+    };
+    std::vector<Direct> direct;
+    for (const syntax::TypeItem *t : group) {
+      std::function<void(const Node &, bool)> walk = [&](const Node &n,
+                                                         bool guarded) {
+        if (n.kind == NodeKind::TypeApp && !n.kids.empty() &&
+            n.kids[0]->kind == NodeKind::TypeName) {
+          const std::string &head = n.kids[0]->text;
+          if (names.count(head)) {
+            if (!guarded) direct.push_back({t->item->text, head, n.loc});
+            bool regular = n.kids.size() == t->params.size() + 1;
+            for (size_t i = 1; regular && i < n.kids.size(); ++i)
+              regular = n.kids[i]->kind == NodeKind::TypeName &&
+                        n.kids[i]->text == t->params[i - 1];
+            if (!regular) {
+              ok = false;
+              std::string own = head;
+              for (const std::string &p : t->params) own += " " + p;
+              diags.error(n.loc, "the recursive occurrence of '" + head +
+                                     "' must apply it to its own parameters "
+                                     "in order, as '" + own +
+                                     "' (regular recursion, ADR 0047)");
+            }
+            for (size_t i = 1; i < n.kids.size(); ++i) walk(*n.kids[i], guarded);
+            return;
+          }
+          bool inner = guarded || isIndirect(head);
+          for (size_t i = 1; i < n.kids.size(); ++i) walk(*n.kids[i], inner);
+          return;
+        }
+        if (n.kind == NodeKind::TypeName && names.count(n.text)) {
+          if (!t->params.empty()) {
+            ok = false;
+            std::string own = n.text;
+            for (const std::string &p : t->params) own += " " + p;
+            diags.error(n.loc, "the recursive occurrence of '" + n.text +
+                                   "' must apply it to its own parameters "
+                                   "in order, as '" + own +
+                                   "' (regular recursion, ADR 0047)");
+          } else if (!guarded) {
+            direct.push_back({t->item->text, n.text, n.loc});
+          }
+          return;
+        }
+        for (const syntax::NodePtr &k : n.kids) walk(*k, guarded);
+      };
+      walk(*t->body->kids[0], false);
+    }
+    // A direct edge from a to b on a cycle of direct edges: b reaches a.
+    auto reaches = [&](const std::string &from, const std::string &to) {
+      std::set<std::string> seen;
+      std::vector<std::string> todo{from};
+      while (!todo.empty()) {
+        std::string v = todo.back();
+        todo.pop_back();
+        if (v == to) return true;
+        if (!seen.insert(v).second) continue;
+        for (const Direct &d : direct)
+          if (d.from == v) todo.push_back(d.to);
+      }
+      return false;
+    };
+    for (const Direct &d : direct)
+      if (reaches(d.to, d.from)) {
+        ok = false;
+        if (d.from == d.to)
+          diags.error(d.at, "'" + d.from + "' holds '" + d.to +
+                                "' directly here, so it would have no size; "
+                                "a recursive occurrence must be inside an "
+                                "indirection, such as 'box " + d.to +
+                                "' or 'vec " + d.to + "' (ADR 0047)");
+        else
+          diags.error(d.at, "'" + d.from + "' holds '" + d.to +
+                                "' directly here, and '" + d.to + "' holds '" +
+                                d.from + "' the same way, so neither would "
+                                "have a size; put one inside an indirection, "
+                                "such as 'box " + d.to + "' (ADR 0047)");
+      }
+    // 3. Inhabited: some value can be built without already having one.
+    // A least fixed point over the group; outside types are inhabited.
+    std::map<std::string, bool> inhabited;
+    for (const std::string &n : names) inhabited[n] = false;
+    std::function<bool(const Node &)> inh = [&](const Node &n) -> bool {
+      switch (n.kind) {
+        case NodeKind::TypeName:
+          return names.count(n.text) ? inhabited[n.text] : true;
+        case NodeKind::TypeApp: {
+          if (n.kids.empty() || n.kids[0]->kind != NodeKind::TypeName) return true;
+          const std::string &head = n.kids[0]->text;
+          if (names.count(head)) return inhabited[head];
+          std::string b = lastPart(head);
+          // An empty vector, None and a dangling weak need nothing.
+          if (b == "vec" || b == "option" || b == "weak") return true;
+          for (size_t i = 1; i < n.kids.size(); ++i)
+            if (!inh(*n.kids[i])) return false;
+          return true;
+        }
+        case NodeKind::Variants:
+          for (const syntax::NodePtr &c : n.kids)
+            if (c->kids.empty() || c->kids[0]->kind == NodeKind::None ||
+                inh(*c->kids[0]))
+              return true;
+          return false;
+        default:
+          for (const syntax::NodePtr &k : n.kids)
+            if (!inh(*k)) return false;
+          return true;
+      }
+    };
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const syntax::TypeItem *t : group)
+        if (!inhabited[t->item->text] && inh(*t->body->kids[0])) {
+          inhabited[t->item->text] = true;
+          changed = true;
+        }
+    }
+    for (const syntax::TypeItem *t : group)
+      if (!inhabited[t->item->text]) {
+        ok = false;
+        // A lifted payload record's variant says it.
+        if (t->item->flags.find("payload") != std::string::npos) continue;
+        diags.error(t->item->loc,
+                    "'" + t->item->text + "' has no values: each of its "
+                    "constructors needs a value of a recursive type to build "
+                    "one, and a box is never empty; add a constructor without "
+                    "one, or hold it in 'option' or 'vec' (ADR 0047)");
+      }
+    if (ok)
+      for (const std::string &n : names) out.insert(n);
+  }
+  return out;
+}
+
+}  // namespace
+
 void defineTypes(const Node &program, TypeResolver &types,
                  syntax::Diagnostics &diags) {
+  // Recursive types (ADR 0047): a group of `let rec` types that passes
+  // step 1's checks is built if it has a variant. Each variant of the
+  // group is a leaf type, !pia.rec<"name">, defined first, so the
+  // records of the group (such as lifted payloads) can hold it inside a
+  // box or vec; the variants' constructors are built last. A group that
+  // fails, or holds only records, is set aside.
+  std::set<std::string> asideNames, leafNames;
+  std::vector<const Node *> leaves;
+  std::vector<syntax::TypeItem> items = syntax::typeItems(program);
+  std::set<std::string> passing = checkRecursion(program, diags);
+  auto isVariantItem = [](const Node &item) {
+    const Node &value = isGenericTypeItem(item) ? *item.kids[3]->kids.back()
+                                                : *item.kids[3];
+    return value.kids[0]->kind == NodeKind::Variants;
+  };
+  for (const std::vector<const syntax::TypeItem *> &g : syntax::typeCycles(items)) {
+    bool pass = true, variant = false;
+    for (const syntax::TypeItem *t : g) {
+      if (!passing.count(t->item->text)) pass = false;
+      if (isVariantItem(*t->item)) variant = true;
+    }
+    for (const syntax::TypeItem *t : g) {
+      if (!pass || !variant) {
+        asideNames.insert(t->item->text);
+        if (pass) types.markRecursive(t->item->text);
+      } else if (isTypeItem(*t->item) && isVariantItem(*t->item)) {
+        leafNames.insert(t->item->text);
+      }
+    }
+  }
   for (const syntax::NodePtr &item : program.kids)
-    if (isGenericTypeItem(*item)) defineGenericType(*item, types, diags);
+    if (leafNames.count(item->text)) {
+      if (types.named(item->text) || types.builtin(item->text) ||
+          types.generic(item->text)) {
+        diags.error(item->loc,
+                    "the type '" + item->text + "' is already defined");
+        continue;
+      }
+      types.define(item->text, RecType::get(types.context(), item->text));
+      leaves.push_back(item.get());
+    }
+  for (const syntax::NodePtr &item : program.kids)
+    if (isGenericTypeItem(*item) && !asideNames.count(item->text))
+      defineGenericType(*item, types, diags);
   std::vector<const Node *> pending;
   std::set<std::string> declared;
   for (const syntax::NodePtr &item : program.kids)
-    if (isTypeItem(*item)) {
+    if (isTypeItem(*item) && !asideNames.count(item->text) &&
+        !leafNames.count(item->text)) {
       pending.push_back(item.get());
       declared.insert(item->text);
     }
@@ -757,6 +1871,9 @@ void defineTypes(const Node &program, TypeResolver &types,
     }
     pending = std::move(blocked);
   }
+  for (const Node *item : leaves)
+    buildType(item->text, *item->kids[3], types, diags, false,
+              types.named(item->text));
 }
 
 }  // namespace
@@ -766,9 +1883,56 @@ void defineTypeItems(const Node &program, TypeResolver &types,
   defineTypes(program, types, diags);
 }
 
+// The names in a value parameter's place in `t`, `n` in `vec u8 n`, that
+// are no parameter of `sig`'s function: its implicit value parameters
+// (ADR 0074), added to its type parameters.
+static void valueParamsIn(const Node &t, TypeResolver &types,
+                          const std::set<std::string> &declared, FuncSig &sig) {
+  if (t.kind == NodeKind::TypeApp && !t.kids.empty() &&
+      t.kids[0]->kind == NodeKind::TypeName)
+    if (const Generic *g = types.generic(t.kids[0]->text))
+      for (size_t i = 1; i < t.kids.size() && i - 1 < g->valueTypes.size();
+           ++i) {
+        const Node &arg = *t.kids[i];
+        // `[m; k]` in a shape's place names one value parameter per extent;
+        // a single name, `s`, names the whole shape.
+        std::vector<const Node *> names{&arg};
+        if (g->valueTypes[i - 1] && g->valueTypes[i - 1]->text == "shape")
+          if (auto elements = shapeElements(arg))
+            names = *elements;
+        for (const Node *n : names) {
+          const Node &a = *n;
+          if (!g->valueTypes[i - 1] ||
+              (a.kind != NodeKind::TypeName && a.kind != NodeKind::Name) ||
+              declared.count(a.text) ||
+              // A type's name stays a type, and is an error here.
+              types.builtin(a.text) || types.named(a.text) ||
+              types.generic(a.text) ||
+              std::find(sig.typeParams.begin(), sig.typeParams.end(), a.text) !=
+                  sig.typeParams.end())
+            continue;
+          sig.typeParams.push_back(a.text);
+          sig.valueParams.push_back(a.text);
+        }
+      }
+  for (const syntax::NodePtr &k : t.kids)
+    valueParamsIn(*k, types, declared, sig);
+}
+
+static void implicitValueParams(const Node &item, TypeResolver &types,
+                                FuncSig &sig) {
+  std::set<std::string> declared;
+  for (const syntax::NodePtr &p : item.kids[0]->kids)
+    declared.insert(p->text);
+  for (const syntax::NodePtr &p : item.kids[0]->kids)
+    valueParamsIn(*p, types, declared, sig);
+  valueParamsIn(*item.kids[1], types, declared, sig);
+}
+
 // "regions:r,s" (irgen/Regions.cpp) -> {r, s}.
 static std::vector<std::string> regionsOf(llvm::StringRef flags) {
   std::vector<std::string> out;
+  flags.consume_front("keeps;");
   if (!flags.consume_front("regions:")) return out;
   llvm::SmallVector<llvm::StringRef> names;
   flags.split(names, ',', -1, false);
@@ -783,15 +1947,72 @@ bool isTypeParam(const Node &p) {
 }
 
 bool isFunctionParam(const Node &p) {
+  // `(f : borrowed (u8 -> u8))` takes a reference, so the function has
+  // one instance for every argument (ADR 0071, section 2).
   return p.kind == NodeKind::Param && !p.kids.empty() &&
          p.kids[0]->kind == NodeKind::Annot &&
-         p.kids[0]->kids[1]->kind == NodeKind::ArrowType;
+         p.kids[0]->kids[1]->kind == NodeKind::ArrowType &&
+         !hasModifier(p.kids[0]->kids[0]->text, "borrowed");
+}
+
+mlir::Type TypeResolver::borrowedReference(mlir::Type ref, const Node *arrow) {
+  auto ft = mlir::dyn_cast_or_null<mlir::FunctionType>(ref);
+  std::string name;
+  if (auto rt = mlir::dyn_cast_or_null<RecordType>(ref)) {
+    // A distinct arrow type is a record of one `raw#` field.
+    if (rt.getFieldNames().size() != 1 ||
+        !rt.getFieldNames()[0].getValue().starts_with("raw#"))
+      return {};
+    ft = mlir::dyn_cast<mlir::FunctionType>(rt.getFieldTypes()[0]);
+    arrow = fieldArrow(rt.getName().str(), rt.getFieldNames()[0].str());
+    name = rt.getName().str();
+  }
+  if (!ft || !arrow)
+    return {};
+  // Every bare arrow of one function type says the same, nothing, so they
+  // share one borrowed type.
+  if (name.empty()) {
+    for (mlir::Type in : ft.getInputs())
+      name += typeName(in) + " -> ";
+    name += ft.getNumResults() ? typeName(ft.getResult(0)) : "unit";
+  }
+  llvm::SmallVector<mlir::Type> inputs{usize()};
+  inputs.append(ft.getInputs().begin(), ft.getInputs().end());
+  auto code = mlir::FunctionType::get(&ctx_, inputs, ft.getResults());
+  mlir::MLIRContext *ctx = &ctx_;
+  llvm::SmallVector<mlir::StringAttr> names{mlir::StringAttr::get(ctx, "code"),
+                                            mlir::StringAttr::get(ctx, "env")};
+  llvm::SmallVector<mlir::Type> fieldTypes{code, usize()};
+  mlir::Type t = RecordType::get(ctx, "borrowed#" + name, names, fieldTypes);
+  borrowedArrows_.emplace(t.getAsOpaquePointer(), arrow);
+  return t;
+}
+
+mlir::Type TypeResolver::rangeType() {
+  mlir::MLIRContext *ctx = &ctx_;
+  llvm::SmallVector<mlir::StringAttr> names{mlir::StringAttr::get(ctx, "lo"),
+                                            mlir::StringAttr::get(ctx, "hi")};
+  llvm::SmallVector<mlir::Type> fieldTypes{usize(), usize()};
+  return RecordType::get(ctx, "range", names, fieldTypes);
 }
 
 bool resolveSignature(FuncSig &sig, TypeResolver &types,
                       syntax::Diagnostics &diags) {
   const Node &item = *sig.item;
   sig.params.clear();
+  // `(r : range)`, which `[t; r]` may name (ADR 0086).
+  std::set<std::string> ranges;
+  for (const syntax::NodePtr &p : item.kids[0]->kids)
+    if (p->kind == NodeKind::Param && !p->kids.empty() &&
+        p->kids[0]->kind == NodeKind::Annot &&
+        p->kids[0]->kids[1]->kind == NodeKind::TypeName &&
+        p->kids[0]->kids[1]->text == "range")
+      ranges.insert(p->text);
+  types.setRangeParams(ranges);
+  struct ClearRanges {
+    TypeResolver &types;
+    ~ClearRanges() { types.setRangeParams({}); }
+  } clearRanges{types};
   std::vector<std::map<std::string, mlir::Type>> saved;
   if (!sig.typeArgs.empty()) saved = types.replaceTypeScopes({sig.typeArgs});
   bool ok = true;
@@ -812,6 +2033,14 @@ bool resolveSignature(FuncSig &sig, TypeResolver &types,
     const Node &annot = *p->kids[0];
     Param param;
     param.regions = regionsOf(p->flags);
+    param.spec = p->flags == "spec";
+    param.keeps = llvm::StringRef(p->flags).starts_with("keeps");
+    if (param.keeps && !sema::hasModifier(annot.kids[0]->text, "inout")) {
+      diags.error(p->loc, "'@keeps' is for an 'inout' parameter, whose "
+                          "loans it promises survive the call; '" +
+                              p->text + "' is not 'inout' (ADR 0103)");
+      ok = false;
+    }
     if (const Node *l = findLender(annot); l && l->flags == "region") {
       const std::string &mods = annot.kids[0]->text;
       if (findLentAnnot(annot) != &annot ||
@@ -842,6 +2071,11 @@ bool resolveSignature(FuncSig &sig, TypeResolver &types,
       ok = false;
       continue;
     }
+    // `(f : borrowed op)` may hold a closure (ADR 0071, section 4).
+    if (hasModifier(param.modifiers, "borrowed"))
+      if (mlir::Type b =
+              types.borrowedReference(param.type, annot.kids[1].get()))
+        param.type = b;
     if (types.isUnit(param.type)) {
       diags.error(p->loc, "a parameter cannot have type unit");
       ok = false;
@@ -956,6 +2190,55 @@ std::map<std::string, FuncSig> collectSignatures(const Node &program,
     // Type-level metaprograms run in IRGen, when a type or a `where`
     // predicate calls them (ADR 0035).
     if (syntax::isTypeLevelMetaItem(*item) && adapter.empty()) continue;
+    // Theory-building metaprograms kept for generic type `with` clauses run
+    // before IRGen flattens theories (ADR 0088, section 3).
+    if (item->flags.find("theory_gen") != std::string::npos && adapter.empty())
+      continue;
+    if (const Node *embedAttr = syntax::findEmbedAttr(*item)) {
+      if (!adapter.empty()) {
+        diags.error(embedAttr->loc, "@embed is not allowed inside an adapter");
+        continue;
+      }
+      if (!item->flags.empty() && item->flags.rfind("import", 0) != 0) {
+        diags.error(item->loc,
+                    "an @embed binding cannot be 'rec', 'spec', 'lemma' or "
+                    "'meta'");
+        continue;
+      }
+      if (syntax::countEmbedAttrs(*item) > 1) {
+        diags.error(embedAttr->loc,
+                    "a binding cannot have more than one @embed attribute");
+        continue;
+      }
+      if (!item->kids[0]->kids.empty()) {
+        diags.error(item->kids[0]->loc,
+                    "an @embed binding cannot take parameters");
+        continue;
+      }
+      if (!item->kids[2]->kids.empty()) {
+        diags.error(item->kids[2]->loc,
+                    "an @embed binding cannot have contracts");
+        continue;
+      }
+      const Node &ret = *item->kids[1];
+      if (ret.kind != NodeKind::RetAnnot || ret.kids.empty() ||
+          ret.kids[0]->kind != NodeKind::Annot) {
+        diags.error(embedAttr->loc,
+                    "an @embed binding must declare type '[u8]'");
+        continue;
+      }
+      const std::string &mods = ret.kids[0]->kids[0]->text;
+      if (hasModifier(mods, "mutable")) {
+        diags.error(ret.kids[0]->loc,
+                    "an @embed binding is always 'fixed'; remove 'mutable'");
+        continue;
+      }
+      if (!mods.empty() && mods != "fixed") {
+        diags.error(ret.kids[0]->loc,
+                    "an @embed binding cannot have modifier '" + mods + "'");
+        continue;
+      }
+    }
     if (item->flags.find("meta") != std::string::npos) {
       diags.error(item->loc, "metaprograms are not supported yet");
       continue;
@@ -974,10 +2257,22 @@ std::map<std::string, FuncSig> collectSignatures(const Node &program,
       }
     for (const syntax::NodePtr &p : item->kids[0]->kids)
       if (isFunctionParam(*p)) sig.fnParams.push_back(p->text);
+    implicitValueParams(*item, types, sig);
     // A generic function's types are resolved for each instance, and a
     // higher-order function's for each specialisation (ADR 0044).
     bool ok = sig.isGeneric() || sig.isHigherOrder() ||
               resolveSignature(sig, types, diags);
+    if (ok && syntax::findEmbedAttr(*item)) {
+      auto slice = mlir::dyn_cast_or_null<SliceType>(sig.result);
+      auto elem =
+          slice ? mlir::dyn_cast<IntType>(slice.getElementType()) : IntType();
+      if (!slice || !elem || elem.getLo() != 0 || elem.getHi() != 255) {
+        diags.error(item->kids[1]->loc,
+                    "an @embed binding must have type '[u8]', found " +
+                        (sig.result ? typeName(sig.result) : std::string("?")));
+        ok = false;
+      }
+    }
     if (isCoreBuiltin(sig.name)) {
       diags.error(item->loc, "'" + sig.name + "' is a core builtin; Pia does "
                              "not allow shadowing (ADR 0022), so rename it "
@@ -992,8 +2287,8 @@ std::map<std::string, FuncSig> collectSignatures(const Node &program,
   }
 
   // Functions that share a name are overloads (ADR 0034). Each needs its
-  // own parameter types, and a definition with no parameters is a value,
-  // which cannot be overloaded. Overloads are named after their parameter
+  // own parameter types, and values, definitions with no parameters, their
+  // own types. Overloads are named after their parameter
   // types, `eq(u8, u8)`; a lone function keeps its name, and so does the
   // generic overload, whose instances are named after their arguments.
   std::map<std::string, std::vector<size_t>> byName;
@@ -1014,11 +2309,25 @@ std::map<std::string, FuncSig> collectSignatures(const Node &program,
       bool valueLike = true;
       for (const syntax::NodePtr &p : item.kids[0]->kids)
         if (p->kind != NodeKind::ParamUnit) valueLike = false;
+      // Values are told apart by their types, as each monoid's `empty`
+      // is (ADR 0106, section 4), and named after them, `empty:least`.
+      // A use picks the one its context expects.
       if (valueLike && item.kids[0]->kids.empty()) {
-        error(item.loc, "'" + name + "' is already defined; a "
-                              "definition with no parameters cannot be "
-                              "overloaded");
-        drop[group[k]] = true;
+        bool twin = !sig.result;
+        for (size_t j = 0; j < k && !twin; ++j) {
+          const FuncSig &other = all[group[j]];
+          twin = !drop[group[j]] && other.params.empty() &&
+                 !other.isGeneric() && other.result == sig.result;
+        }
+        if (twin) {
+          error(item.loc, "'" + name +
+                              "' is already defined; values "
+                              "with no parameters are told apart only "
+                              "by their types");
+          drop[group[k]] = true;
+          continue;
+        }
+        sig.name = name + ":" + typeName(sig.result);
         continue;
       }
       // A higher-order overload is chosen by which arguments are functions

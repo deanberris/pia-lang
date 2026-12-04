@@ -1,0 +1,15 @@
+(* What the GPU's float model leaves out (ADR 0068, section 7): division
+   is not correctly rounded on every Apple GPU, and Metal has no f64, so a
+   spread that uses either cannot be placed.
+// RUN: not piac --emit=msl --no-lint %s 2>&1 | FileCheck %s
+*)
+
+let halve (a : [f32]) (c : out mutable [f32]) : result unit gpu_error
+  requires len a = len c
+= spread i in 0 .. len c @place(gpu) do
+    c.[i] <- a.[i] / 2.0
+  done
+
+(*
+// CHECK: gpu_float_errors.pia":10:{{[0-9]+}}): error: 'arith.divf' is not in the GPU's float model, which has f32 +, -, * and comparisons (ADR 0068, section 7)
+*)

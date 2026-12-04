@@ -1,0 +1,20 @@
+(* An interface's contract for a generic that is proved only at its
+   instances cannot be checked against the definition over its type
+   parameters, so it must be the definition's exactly (#725).
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+module Boxed : B
+
+interface B = sig
+  let box = let (t : type) => type { v : t }
+  (*
+  // CHECK: generic_interface_errors.pia:[[@LINE+2]]:3: error: the interface's contract of 'wrap' is not its definition's, and cannot be proved from it over its type parameters, since it makes a value of box<t>; state the definition's contract in the interface exactly
+  *)
+  let wrap : (t : type) -> (x : t) -> box t
+    ensures result.v = x
+end
+
+let box = let (t : type) => type { v : t }
+
+let wrap (t : type) (x : t) : box t
+= { v = x }

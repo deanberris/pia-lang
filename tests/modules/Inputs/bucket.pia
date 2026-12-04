@@ -1,0 +1,13 @@
+(* A module whose exported function says, in its `ensures`, which range its
+   result is in, for ensures_facts.pia (#684). *)
+module Hash.Bucket : Buckets
+
+interface Buckets = sig
+  let bucket : (x : u32) -> (n : usize) -> usize
+    requires n > 0
+    ensures result < n
+end
+
+let bucket (x : u32) (n : usize) : usize
+= let h : usize = x in
+  (h * 2654435761) % n

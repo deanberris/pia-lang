@@ -10,7 +10,7 @@ Dean asked whether metaprograms could add facts and domains that reach the solve
 
 Pia already has most of the pieces, but not this one:
 
-- **Spec functions and lemmas** ([PR #133](https://github.com/deanberris/pia-lang/pull/133), [docs/verifier.md](../verifier.md#spec-functions-and-lemmas)) add defined functions to the solver. Each is an uninterpreted function `F` plus its definition, guarded by its precondition, and a lemma is proved once and then assumed at its call. Everything they add is definitional, so they can never make the solver accept something false.
+- **Spec functions and lemmas** ([PR #133](https://github.com/pia-language/pia-lang/pull/133), [docs/verifier.md](../verifier.md#spec-functions-and-lemmas)) add defined functions to the solver. Each is an uninterpreted function `F` plus its definition, guarded by its precondition, and a lemma is proved once and then assumed at its call. Everything they add is definitional, so they can never make the solver accept something false.
 - **Concepts** ([ADR 0034](0034-concepts-and-overload-resolution.md)) are signatures with laws, and every instance proves the laws. An **adapter** supplies an instance.
 - **Trusted items** ([ADR 0023](0023-minimal-core-self-hosted-stdlib.md)): `assume` and `addr` only in `@trusted` modules, `unsafe` calls, foreign contracts. Each is listed in its module's certificate ([ADR 0024](0024-published-proof-certificates.md)), and `piac --trust-report` lists them for a whole program.
 - **Slicing and the proof cache** ([ADR 0032](0032-parallel-sliced-cached-proving.md)) keep each goal's query small and avoid re-proving.

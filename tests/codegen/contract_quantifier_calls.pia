@@ -1,0 +1,25 @@
+(* A call in a contract never runs, even under a quantifier: here a
+   postcondition's `forall` calls `alike`, an ordinary function, next to
+   `old` of a record's buffer, as Pia.Mem.HashMap's insert calls Hash's
+   `same`. The quantifier goes with the contract, so no `old` or `forall`
+   is left for code, and `put` keeps only its store.
+// RUN: piac --emit=core %s 2>&1 | FileCheck %s
+*)
+
+(*
+// CHECK-LABEL: func.func @put
+// CHECK-NOT: call @alike
+// CHECK: memref.store
+// CHECK-NEXT: return
+*)
+let cells = let (r : region) => type { a : borrowed(r) mutable [u32]; n : usize }
+
+let spec has (xs : [u32]) (x : u32) : bool = exists (i in 0 .. len xs). xs.[i] = x
+
+let alike (a : u32) (b : u32) : bool = a = b
+
+let put (r : region) (c : inout mutable cells r) (x : u32) : bool
+  requires len c.a > 0
+  ensures result ==> (forall (z : u32). has c.a z ==> has (old c.a) z || alike x z || true)
+= c.a.[0] <- x;
+  true

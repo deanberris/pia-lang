@@ -2,11 +2,11 @@
 
 Date: 2026-11-21
 
-Status: Proposed
+Status: Accepted (Dean, 2026-11-27)
 
 ## Context
 
-Dean wants Pia usable interactively, building up an environment the way a Lisp REPL does: each definition joins a persistent environment, and later input can use and redefine it. Claude should be able to drive it too, so it needs a scriptable mode with machine-readable output, then an MCP server with just two tools, `execute` and `poll`, in the style of Code Mode. The planned Jupyter kernel ([#64](https://github.com/deanberris/pia-lang/issues/64)) needs the same core.
+Dean wants Pia usable interactively, building up an environment the way a Lisp REPL does: each definition joins a persistent environment, and later input can use and redefine it. Claude should be able to drive it too, so it needs a scriptable mode with machine-readable output, then an MCP server with just two tools, `execute` and `poll`, in the style of Code Mode. The planned Jupyter kernel ([#64](https://github.com/pia-language/pia-lang/issues/64)) needs the same core.
 
 Dean also wants code sent to the REPL to change the environment the way Lisp code can, including metaprograms that modify live, running code. Two constraints come with that. Every live transformation must be proved safe with all of the language's verification facilities: there are no unchecked hot-swaps. And the live facilities belong to the REPL, which is a self-contained programming environment. `Pia.Rt` must not carry them, so a normal compiled program has none of that machinery unless it explicitly imports it.
 

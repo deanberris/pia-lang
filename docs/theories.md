@@ -14,7 +14,7 @@ Every theory has the same four parts.
 3. **A proof that uses it.** A lemma or a function contract that the axioms prove.
 4. **A mistake it catches.** A version that is wrong and fails with a counterexample.
 
-A module cannot import another's theory yet, since interfaces do not carry theories, so each entry is one program, with the theory, its model and its clients together. A client still sees only the theory's axioms, because the model is sealed. The report under each program shows the lines that matter: the client's goals, and the model meeting each axiom. When a theory has a model, a counterexample is found in the model, where everything is concrete, and the report says so: a goal that is false in a model that meets the axioms is not a consequence of them.
+Each entry is one program, with the theory, its model and its clients together, so that the documentation test can prove it on its own. A library exports its theory through an interface instead ([Theories across modules](#theories-across-modules)). A client still sees only the theory's axioms, because the model is sealed. The report under each program shows the lines that matter: the client's goals, and the model meeting each axiom. When a theory has a model, a counterexample is found in the model, where everything is concrete, and the report says so: a goal that is false in a model that meets the axioms is not a consequence of them.
 
 An entry also says whether anything in it is **trusted**. A trusted theory has no model that the program can find, so it is declared in a `@trusted` module and imported with `trusting`. Trust covers the whole theory, and the compiler lists every axiom it brings in `piac --trust-report`.
 
@@ -42,7 +42,7 @@ The steps are the implementation order of ADR 0036: (1) spec-only `real` and `in
 <!-- example: levels.pia -->
 <!-- expect: fail -->
 ```ocaml
-let level = type int{0..63}
+let level = int{0..63}
 
 let theory Levels = sig
   let sort held
@@ -168,7 +168,7 @@ order.pia:36:3: proved: the postcondition holds [smt]
 order.pia:44:3: failed: the postcondition holds
   counterexample: data_w = Order.event!val!0, flag_w = Order.event!val!1, flag_r = Order.event!val!2, data_r = Order.event!val!3
 ...
-order.pia:16:35: proved: the model 'timeline' meets the axiom 'Order.hb_irrefl' [smt]
+order.pia:16:35: proved: the model 'timeline' meets the axiom 'Order.hb_irrefl' [presburger]
 5 proved, 1 failed, 0 skipped
 ```
 
@@ -221,7 +221,7 @@ A request fails if any of three stages fails. Each stage's failure rate is at mo
 
 **Independence is a trusted axiom.** A tighter bound, such as "two replicas both lose a write with probability at most p²", needs independence, and no deterministic random number generator is truly independent. That is the idealisation every analysis of a randomised algorithm makes, so Pia makes it visible: the axiom lives in a theory with no model, which only a `@trusted` module may declare, and its users import it with `trusting`. Trust covers the whole theory, so `Ideal` holds only the axiom that needs it.
 
-A module cannot import another's theory yet, so this program repeats `Prob` and its model, and declares `Ideal` in the same `@trusted` file. In a library, `Ideal` would be its own module, `Pia.Rand.Ideal`, and the client would write `import Pia.Rand.Ideal trusting`.
+To be proved on its own, this program repeats `Prob` and its model, and declares `Ideal` in the same `@trusted` file. In a library, `Ideal` would be its own module, `Pia.Rand.Ideal`, exported by an interface, and the client would write `import Pia.Rand.Ideal.Ideals trusting` ([Theories across modules](#theories-across-modules)).
 
 <!-- example: ideal.pia -->
 ```ocaml
@@ -360,7 +360,7 @@ The counterexample, found in the model, has `sensor_ok = false` and `want = Fill
 
 ## The memory model: RC11
 
-`Memory` is the language's memory model, RC11 (Lahav, Vafeiadis, Kang, Hur and Dreyer, 2017), the repaired C11 model ([ADR 0052](adr/0052-atomics.md), section 4). It is built into `piac`, as `Target` is: a program that names `Memory` gets the theory, written in [src/irgen/Memory.pia](https://github.com/deanberris/pia-lang/blob/main/src/irgen/Memory.pia). It is the larger theory of the same shape that the happens-before entry above calls for. An execution is a sort of events with program order `po`, reads-from `rf`, the modification order `mo` and the read-modify-write pairs `rmw`. From-reads `fr`, the extended coherence order `eco`, release sequences `rs`, synchronises-with `sw`, happens-before `hb` and the SC order `psc` are given by lower bounds: each axiom says what makes them hold. RC11's own axioms only forbid: `hb` is irreflexive and `hb ; eco` is too (coherence), nothing comes between a read-modify-write's read and write in `mo` (atomicity), and `psc` and `po ∪ rf` are acyclic, which is said with a rank of each event (the SC order, and no values out of thin air). So whatever follows from the lower bounds holds of every consistent execution, and message passing proves from the axioms:
+`Memory` is the language's memory model, RC11 (Lahav, Vafeiadis, Kang, Hur and Dreyer, 2017), the repaired C11 model ([ADR 0052](adr/0052-atomics.md), section 4). It is built into `piac`, as `Target` is: a program that names `Memory` gets the theory, written in [src/irgen/Memory.pia](https://github.com/pia-language/pia-lang/blob/main/src/irgen/Memory.pia). It is the larger theory of the same shape that the happens-before entry above calls for. An execution is a sort of events with program order `po`, reads-from `rf`, the modification order `mo` and the read-modify-write pairs `rmw`. From-reads `fr`, the extended coherence order `eco`, release sequences `rs`, synchronises-with `sw`, happens-before `hb` and the SC order `psc` are given by lower bounds: each axiom says what makes them hold. RC11's own axioms only forbid: `hb` is irreflexive and `hb ; eco` is too (coherence), nothing comes between a read-modify-write's read and write in `mo` (atomicity), and `psc` and `po ∪ rf` are acyclic, which is said with a rank of each event (the SC order, and no values out of thin air). So whatever follows from the lower bounds holds of every consistent execution, and message passing proves from the axioms:
 
 <!-- example: memory.pia -->
 ```ocaml
@@ -373,7 +373,7 @@ let lemma publish (dw : Memory.event) (fw : Memory.event) (fr : Memory.event)
 = ()
 ```
 
-The model `timeline` gives every event a time and makes every relation follow it, which is a sequentially consistent execution, so the axioms are consistent. [tests/memory/theory.pia](https://github.com/deanberris/pia-lang/blob/main/tests/memory/theory.pia) proves it once, when the compiler is tested.
+The model `timeline` gives every event a time and makes every relation follow it, which is a sequentially consistent execution, so the axioms are consistent. [tests/memory/theory.pia](https://github.com/pia-language/pia-lang/blob/main/tests/memory/theory.pia) proves it once, when the compiler is tested.
 
 **Litmus tests.** A litmus test is a small concurrent program, a few threads over a few locations, with an outcome that RC11 allows or forbids. The prelude's `litmus` turns one into a lemma. Threads are lists of events: `write loc v` and `read loc r` are plain accesses, `store o loc v`, `load o loc r`, `swap o loc v r` and `fetch_add o loc v r` are atomic, and `barrier o` is a fence, each with its order as a string. The outcome is a list of `is r v` (register `r` read `v`) and `final loc v` (the last write to `loc` in `mo` stored `v`):
 
@@ -403,7 +403,7 @@ Both lemmas claim that no consistent execution ends with the outcome. A forbidde
 
 A test has a handful of events, so the lemma is finite. `litmus` numbers the events, starting with an initial write of 0 to each location, and each relation becomes an array of booleans indexed by pairs of events: `rf` with each read reading exactly one write to its location, a rank per write for `mo`, and lower bounds for the derived relations, exactly as in the theory. Each acyclicity is a rank per event. The query is a few thousand clauses over booleans and integers, which Z3 decides in well under a second. Expanding the test takes longer than solving it: the expansion is the interpreter building those clauses.
 
-[tests/memory/](https://github.com/deanberris/pia-lang/tree/main/tests/memory) is the battery, one file per family: message passing with every pairing of orders and fences, store buffering, load buffering, the four coherence shapes, read-modify-write atomicity and release sequences, WRC, ISA2, IRIW, S, R and 2+2W, and races. Each expected result is RC11's. When tasks land, each test also becomes a program of spawned tasks with the same outcomes, for the model checker, and the hardware models of each target are checked against the same battery (ADR 0052, section 5).
+[tests/memory/](https://github.com/pia-language/pia-lang/tree/main/tests/memory) is the battery, one file per family: message passing with every pairing of orders and fences, store buffering, load buffering, the four coherence shapes, read-modify-write atomicity and release sequences, WRC, ISA2, IRIW, S, R and 2+2W, and races. Each expected result is RC11's. When tasks land, each test also becomes a program of spawned tasks with the same outcomes, for the model checker, and the hardware models of each target are checked against the same battery (ADR 0052, section 5).
 
 ## State machines
 
@@ -438,7 +438,7 @@ conn.pia:11:3: proved: the postcondition holds [smt]
 conn.pia:16:3: failed: the postcondition holds
   counterexample in the model 'conn_states': c.tag = 0
 ...
-conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'Conn.close_from_Draining' [smt]
+conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #dedff1b9>.close_from_Draining' [presburger]
 10 proved, 1 failed, 0 skipped
 ```
 
@@ -516,10 +516,10 @@ let lemma unaided (c : Clock.clock) (n : int) : unit
 $ piac --verify clock.pia
 ...
 clock.pia:25:3: proved: the postcondition holds [smt]
-clock.pia:31:23: proved: the precondition of 'ticks' holds [smt]
+clock.pia:31:23: proved: the precondition of 'ticks' holds [presburger]
 clock.pia:31:3: failed: the postcondition holds [the solver gave up: smt tactic failed to show goal to be sat/unsat (incomplete quantifiers)]
   hint: a recursive spec function was unfolded only as far as its @fuel allows, so this goal may hold; raise @fuel on the function or the lemma, or prove the fact by induction in a lemma
-clock.pia:5:35: proved: the model 'counter' meets the axiom 'Clock.tick_time' [smt]
+clock.pia:5:35: proved: the model 'counter' meets the axiom 'Clock.tick_time' [presburger]
 8 proved, 1 failed, 0 skipped
 ```
 
@@ -596,7 +596,7 @@ dim.pia:47:3: proved: the postcondition holds [smt]
 dim.pia:51:3: failed: the postcondition holds
   false in the model 'exponents'
 ...
-dim.pia:25:5: proved: the model 'exponents' meets the axiom 'Dim.same' [smt]
+dim.pia:25:5: proved: the model 'exponents' meets the axiom 'Dim.same' [presburger]
 8 proved, 1 failed, 0 skipped
 ```
 
@@ -610,12 +610,12 @@ The worked example of [ADR 0036](adr/0036-library-theories.md#worked-example) is
 
 ## Allocators
 
-An allocator promises a few things about the blocks it hands out: a block it hands out was not live, its memory is apart from every other block's, and a block given back is dead until it is handed out again. Each allocator keeps those promises with its own data structure, such as the free stack of [tests/verify/pool.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/pool.pia), and proving them there takes quantifiers over the pool's arrays. A theory states them once, as facts about an abstract heap, so the users of any allocator reason with small axioms instead ([ADR 0041](adr/0041-allocator-semantics-as-a-theory.md)):
+An allocator promises a few things about the blocks it hands out: a block it hands out was not live, its memory is apart from every other block's, and a block given back is dead until it is handed out again. Each allocator keeps those promises with its own data structure, such as the free stack of [tests/verify/pool.pia](https://github.com/pia-language/pia-lang/blob/main/tests/verify/pool.pia), and proving them there takes quantifiers over the pool's arrays. A theory states them once, as facts about an abstract heap, so the users of any allocator reason with small axioms instead ([ADR 0041](adr/0041-allocator-semantics-as-a-theory.md)):
 
 <!-- example: alloc.pia -->
 <!-- expect: fail -->
 ```ocaml
-let blk = type int{0..63}
+let blk = int{0..63}
 
 let theory Alloc = sig
   let sort heap
@@ -680,7 +680,7 @@ alloc.pia:18:5: proved: the model 'bits' meets the axiom 'Alloc.apart' [smt]
 
 `fresh_apart` and `reuse` prove from the axioms alone, with no quantifier in sight, and `use_after_give` fails: using a block after giving it back is the use-after-free the theory exists to rule out. In the counterexample, `h` is `0xAAAA...AAAA`, whose bit 2 is clear, so block 2 is dead after the give. The `bits` model proves every axiom, so nothing is trusted.
 
-A running allocator follows the theory through spec-only state ([ADR 0041](adr/0041-allocator-semantics-as-a-theory.md)): a field of a spec-only type, such as `heap : Alloc.heap`, which the verifier sees and codegen erases, with no new keyword. [tests/verify/pool_alloc.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/pool_alloc.pia) is the pool with such a field. Its `take_slot` sets `p.heap <- Alloc.take p.heap s` and ensures `p.heap = Alloc.take (old p.heap) b.i` and `Alloc.live (old p.heap) b.i = false`; its `give_slot` requires `Alloc.live p.heap b.i`. The pool proves once, in the spec `ok`, that its arrays match the heap: a slot is live in the heap exactly when it sits at or above the free stack's top. Its users prove from `Alloc`'s axioms alone, as `reuse` there does. Each pool also has a spec-only `id`, and each block a spec-only `owner`: `give_slot` requires `b.owner = p.id`, so a block goes back only to the pool that handed it out, at no run-time cost (tests/verify/pool_owner_errors.pia shows the failure). Size classes compose pools: in [tests/verify/size_classes.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/size_classes.pia), `general` holds a 16-byte and a 64-byte pool, `alloc n` takes from the smallest class that holds `n` bytes, and `free` gives the block back to the pool of its class. Generic code reaches an allocator through the `Allocator` concept, whose requirements are stated with the theory: in [tests/verify/vec_allocator.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/vec_allocator.pia), `Allocator a t r` requires `held : a -> Alloc.heap` and an `alloc` that leaves the heap unchanged when it fails, and a vector that stores an allocator of any such type proves that a failed `push` leaves the allocator's heap alone.
+A running allocator follows the theory through spec-only state ([ADR 0041](adr/0041-allocator-semantics-as-a-theory.md)): a field of a spec-only type, such as `heap : Alloc.heap`, which the verifier sees and codegen erases, with no new keyword. [tests/verify/pool_alloc.pia](https://github.com/pia-language/pia-lang/blob/main/tests/verify/pool_alloc.pia) is the pool with such a field. Its `take_slot` sets `p.heap <- Alloc.take p.heap s` and ensures `p.heap = Alloc.take (old p.heap) b.i` and `Alloc.live (old p.heap) b.i = false`; its `give_slot` requires `Alloc.live p.heap b.i`. The pool proves once, in the spec `ok`, that its arrays match the heap: a slot is live in the heap exactly when it sits at or above the free stack's top. Its users prove from `Alloc`'s axioms alone, as `reuse` there does. Each pool also has a spec-only `id`, and each block a spec-only `owner`: `give_slot` requires `b.owner = p.id`, so a block goes back only to the pool that handed it out, at no run-time cost (tests/verify/pool_owner_errors.pia shows the failure). Size classes compose pools: in [tests/verify/size_classes.pia](https://github.com/pia-language/pia-lang/blob/main/tests/verify/size_classes.pia), `general` holds a 16-byte and a 64-byte pool, `alloc n` takes from the smallest class that holds `n` bytes, and `free` gives the block back to the pool of its class. Generic code reaches an allocator through the `Allocator` concept, whose requirements are stated with the theory: in [tests/verify/vec_allocator.pia](https://github.com/pia-language/pia-lang/blob/main/tests/verify/vec_allocator.pia), `Allocator a t r` requires `held : a -> Alloc.heap` and an `alloc` that leaves the heap unchanged when it fails, and a vector that stores an allocator of any such type proves that a failed `push` leaves the allocator's heap alone. The library's freeing allocators follow the same plan with a theory of their own, [`Pia.Mem.Blocks`](library.md#memory), whose heap is modelled in Lean by a set of block numbers and so has no bound ([ADR 0100](adr/0100-freeing-allocators.md)).
 
 ## The target
 
@@ -725,6 +725,7 @@ let theory Target = sig
   let spec rmw_flags : bool     \ an atomic add sets overflow and carry flags
   let spec store_releases : bool  \ every atomic store releases (TSO)
   let spec load_acquires : bool   \ every atomic load acquires (TSO)
+  let spec masked_bits : usize  \ the narrowest lane a vector load or store can mask, 0 if none
 
   let spec is_pow2 (n : usize) : bool = popcount n = 1
 
@@ -739,11 +740,14 @@ let theory Target = sig
      (ADR 0052, section 2). store_releases and load_acquires differ too:
      only a `@target(x86_64_linux)` item sees that they hold there, and
      codegen emits its relaxed accesses as release and acquire to match,
-     then checks after optimisation that they still are (section 6). *)
+     then checks after optimisation that they still are (section 6). Nor
+     has masked_bits: codegen reads it to give a vectorised loop a masked
+     tail rather than a scalar one (#674). *)
 end
 
-(* Apple silicon: 16 KiB pages, 128-byte cache lines, 128-bit NEON, and
-   LSE atomics, whose `ldadd` sets no flags. *)
+(* Apple silicon: 16 KiB pages, 128-byte cache lines, 128-bit NEON, with
+   no masked loads or stores, and LSE atomics, whose `ldadd` sets no
+   flags. *)
 let model arm64_macos : Target = struct
   let spec ptr_bits : usize = 64
   let spec little_endian : bool = true
@@ -754,10 +758,11 @@ let model arm64_macos : Target = struct
   let spec rmw_flags : bool = false
   let spec store_releases : bool = false
   let spec load_acquires : bool = false
+  let spec masked_bits : usize = 0
 end
 
 (* x86_64 Linux at x86-64-v3: 4 KiB pages, 64-byte lines, 256-bit AVX2,
-   and a `lock`-prefixed add that sets the overflow and carry flags. *)
+   whose `vmaskmov` masks 32- and 64-bit lanes, and a `lock`-prefixed add that sets the overflow and carry flags. *)
 let model x86_64_linux : Target = struct
   let spec ptr_bits : usize = 64
   let spec little_endian : bool = true
@@ -768,10 +773,11 @@ let model x86_64_linux : Target = struct
   let spec rmw_flags : bool = true
   let spec store_releases : bool = true
   let spec load_acquires : bool = true
+  let spec masked_bits : usize = 32
 end
 ```
 
-Each model is proved to meet the axioms when the compiler is tested ([tests/verify/target_theory.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/target_theory.pia)), not again in every program that uses it. Code that needs one target's own values says so with `@target(m)`, after the return type like `@overflow`:
+Each model is proved to meet the axioms when the compiler is tested ([tests/verify/target_theory.pia](https://github.com/pia-language/pia-lang/blob/main/tests/verify/target_theory.pia)), not again in every program that uses it. Code that needs one target's own values says so with `@target(m)`, after the return type like `@overflow`:
 
 ```ocaml
 let take_page (n : usize) : usize
@@ -789,7 +795,7 @@ let whole_page (x : u8) : usize @target(x86_64_linux)
 = take_page 4096
 ```
 
-A function marked `@target(m)` is compiled, and proved, only for the target whose model is `m`, and its proofs see `m`'s values as well as the axioms. So `huge_page_count` can use the page size of 4096, and `whole_page` meets `take_page`'s target-generic precondition with it. Only a function for the same target may use one, on every target: a target-generic function that called `whole_page` would be an error even on x86_64, so a program that compiles for one target compiles for the others. [tests/verify/target_items.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/target_items.pia) proves functions for both targets.
+A function marked `@target(m)` is compiled, and proved, only for the target whose model is `m`, and its proofs see `m`'s values as well as the axioms. So `huge_page_count` can use the page size of 4096, and `whole_page` meets `take_page`'s target-generic precondition with it. Only a function for the same target may use one, on every target: a target-generic function that called `whole_page` would be an error even on x86_64, so a program that compiles for one target compiles for the others. [tests/verify/target_items.pia](https://github.com/pia-language/pia-lang/blob/main/tests/verify/target_items.pia) proves functions for both targets.
 
 Code can also use the constants as values. `Target.cache_line` in a function body compiles to 128 on Apple silicon and 64 on x86_64, while its proof still sees only the axioms. `if Target.is m then a else b` is folded when the program is compiled, so `a` is compiled only for `m`'s target and `b` only for the others, and `a` may call `@target(m)` functions:
 
@@ -801,7 +807,87 @@ let vector_width (x : u8) : usize
 = if Target.is x86_64_linux then wide x else Target.vector_bits
 ```
 
-[tests/codegen/target_values.pia](https://github.com/deanberris/pia-lang/blob/main/tests/codegen/target_values.pia) checks the values each target compiles to.
+[tests/codegen/target_values.pia](https://github.com/pia-language/pia-lang/blob/main/tests/codegen/target_values.pia) checks the values each target compiles to.
+
+## Theories across modules
+
+A library exports a theory by listing it in an interface, `let theory T` ([ADR 0088](adr/0088-theories-cross-module-boundaries.md)). The interface artifact carries the theory's declaration, its sorts, abstract functions and axioms, but not its model, which stays sealed in the library. The declaration is part of the interface's hash, so a changed axiom makes importers prove again. `piac --emit=interface` records the theory's status beside it: `@modelled` when the module has a model that proves every axiom, or `@trusted` when it has none.
+
+<!-- untested: needs the interface artifact of Lib.Gauge, built with --emit=interface; tests/modules/theories.pia proves it -->
+```ocaml
+module Lib.Gauge : Gauges
+
+interface Gauges = sig
+  let theory Gauge
+end
+
+let theory Gauge = sig
+  let sort reading
+  let spec value : (r : reading) -> u8
+  let axiom value_small (r : reading) ensures value r <= 100
+end
+
+let level = type { v : u8 where v <= 100 }
+
+let model levels : Gauge = struct
+  let sort reading = level
+  let spec value (r : level) : u8 = r.v
+end
+```
+
+An importer names the theory's items through the module, `Lib.Gauge.Gauge.value`, or through an alias, `G.Gauge.value` after `import Lib.Gauge.Gauges as G`, and proves against its axioms as the library does:
+
+<!-- untested: needs the interface artifact of Lib.Gauge -->
+```ocaml
+import Lib.Gauge.Gauges as G
+
+let lemma small (r : G.Gauge.reading) : unit
+  ensures G.Gauge.value r <= 100
+= ()
+```
+
+A modelled theory needs nothing more: its axioms are facts a model proved, and the importer's `--trust-report` lists none of them. A trusted theory needs `import M.I trusting`. Without it the import is an error that names the axioms, and with it they are trusted items in the importer's report. A theory that names a type of its module must have that type listed by the interface too, as an exported generic must. An interface's contracts can name the theory's items, `T.f x`, which importers see as `M.T.f x`: `Pia.Float.Exp`'s `exp` states its error against `RealExp.rexp`, and a caller proves from that and `RealExp`'s axioms ([float_exp_use.pia](../tests/std/float_exp_use.pia)). [tests/modules/theories.pia](../tests/modules/theories.pia) has both kinds, and [theory_trust_errors.pia](../tests/modules/theory_trust_errors.pia) and [theory_export_errors.pia](../tests/modules/theory_export_errors.pia) the mistakes.
+
+A theory built by a metaprogram crosses modules as the exported metaprogram (`let meta gen : list`), which each importer applies with `let theory T = M.gen args` (ADR 0088, section 3). The importer gets both the theory and its model and proves the model's obligations itself, so nothing is trusted. The generated instance is named canonically after the metaprogram and its arguments, `M.gen<args>`, wherever it is built, so two modules that build the same instance share its sorts, abstract functions and SMT symbols and their proofs combine. A generic type can attach a theory-building metaprogram with `with`, as in `let pack = let (t : type) (k : usize) => type { lanes : [t; k] } with lane_theory t k`: each concrete instance of the type builds the corresponding `M.lane_theory<t, k>` instance once per module, and functions generic over the type can refer to `M.lane_theory<t, k>.vec` and `M.lane_theory<t, k>.at` for their instance's `t` and `k` ([tests/modules/theory_instances.pia](../tests/modules/theory_instances.pia)).
+
+A generated model whose sort is a fixed array, `let sort vec = [$t; $k]`, builds its operations' results with a spec comprehension, `let spec plus ($a : [$t; $k]) ($b : [$t; $k]) : [$t; $k] = [$a.[j] +| $b.[j] for j < $k]` (ADR 0088, section 5), and each instance's model is proved to meet the axioms at its own `k` ([tests/verify/array_for.pia](../tests/verify/array_for.pia)).
+
+## Testing a theory
+
+A theory's sorts give a case space ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md)). `G.laws T`, from `Pia.Test.Gen`, builds the terms of each sort of `T` from its constructors, which are its spec functions that return the sort. It instantiates each axiom at every combination of those terms and its other parameters' boundary values, and writes one lemma per combination:
+
+<!-- untested: needs Pia.Test.Gen's interface artifact; tests/std/test_gen_laws.pia proves it -->
+```ocaml
+import Pia.Test.Gen.Gen as G
+
+let theory Stack = sig
+  let sort stack
+  let spec empty : stack
+  let spec push : (s : stack) -> (x : u8) -> stack
+  let spec depth : (s : stack) -> u8
+  let axiom empty_depth ensures depth empty = 0
+  let axiom push_depth (s : stack) (x : u8)
+    requires depth s < 255
+    ensures depth (push s x) = depth s + 1
+end
+
+let small = type { n : u8 }
+
+let model counts : Stack = struct
+  let sort stack = small
+  let spec empty : small = { n = 0 }
+  let spec push (s : small) (x : u8) : small = { n = if s.n < 255 then s.n + 1 else 255 }
+  let spec depth (s : small) : u8 = s.n
+end
+
+G.laws Stack
+```
+
+- **Terms.** `G.terms T depth doms` gives the terms of each sort. Depth 1 is the sort's variable, which stands for any value of the sort, and the constructors that take no sort, such as `Stack.empty`. Each further depth applies every constructor to the terms so far, such as `Stack.push Stack.empty 255`. A constructor's other parameters take the values that `doms` gives their type, as `[["u8"; [0; 7]]]`, or else their edges. Terms that are the same code are kept once. Each constructor makes at most 16 terms per depth.
+- **Rows.** `G.laws` uses depth 2 and gives each axiom's other parameters their edges. It combines the parameters as `G.cases` combines a function's, within 256 rows. `G.laws_with T depth doms budget` sets each of these.
+- **Lemmas.** Row `k` of the axiom `push_depth` is the lemma `Stack_push_depth_law_k`, tagged `@case(law, Stack.push_depth, k)`. In the lemma, each sort parameter is replaced by its term, and each other parameter is pinned to its value. When a term is the sort's variable, that variable becomes the lemma's parameter. `Stack.push_depth`'s rows above give 40 lemmas, and each one reports as `case 7: 'Stack.push_depth' holds of these values`.
+
+With a proved model, every instance is proved. A theory whose model is trusted or foreign (its spec functions are `extern`) is refused for now. Its instances are meant to run against the implementation as run cases ([meta](meta.md#run-cases)), and that is not built yet ([#766](https://github.com/pia-language/pia-lang/issues/766)).
 
 ## Writing a theory
 

@@ -16,8 +16,12 @@
 #include <thread>
 
 #include "codegen/Codegen.h"
+#include "codegen/Lowerings.h"
+#include "comptime/Comptime.h"
+#include "comptime/Jit.h"
 #include "dialect/PiaDialect.h"
 #include "irgen/IRGen.h"
+#include "irgen/Target.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/ExecutionEngine/ExecutionEngine.h"
@@ -381,6 +385,10 @@ struct Layout {
 std::optional<Layout> layoutOf(mlir::Type t) {
   if (t.isInteger(1))
     return Layout{1, 1};
+  if (t.isF32())
+    return Layout{4, 4};
+  if (t.isF64())
+    return Layout{8, 8};
   if (auto it = mlir::dyn_cast<IntType>(t)) {
     size_t bytes = it.getStorageWidth() / 8;
     return Layout{bytes, bytes};
@@ -415,12 +423,36 @@ std::string formatInt(IntType it, const unsigned char *p) {
 }
 
 // Formats the value of type `t` stored at `p` in C layout.
+// A float's value, as the shortest literal that reads back as it.
+std::string formatFloat(mlir::Type t, const unsigned char *p) {
+  unsigned bits = t.isF32() ? 32 : 64;
+  uint64_t u = 0;
+  std::memcpy(&u, p, bits / 8); // little endian, like every target Pia has
+  return sema::floatText(llvm::APFloat(t.isF32() ? llvm::APFloat::IEEEsingle()
+                                                 : llvm::APFloat::IEEEdouble(),
+                                       llvm::APInt(bits, u)));
+}
+
 std::string formatValue(mlir::Type t, const unsigned char *p) {
   if (t.isInteger(1))
     return *p ? "true" : "false";
+  if (t.isF32() || t.isF64())
+    return formatFloat(t, p);
   if (auto it = mlir::dyn_cast<IntType>(t))
     return formatInt(it, p);
   auto r = mlir::cast<RecordType>(t);
+  // A distinct type (ADR 0064) is one field named `raw#<type>`: it shows
+  // as the conversion that makes it, `length 5`.
+  if (r.getFieldTypes().size() == 1) {
+    llvm::StringRef f = r.getFieldNames()[0].getValue();
+    if (f.consume_front("raw#")) {
+      mlir::Type u = r.getFieldTypes()[0];
+      std::string inner = formatValue(u, p);
+      bool wrap =
+          inner[0] == '-' || (mlir::isa<RecordType>(u) && inner[0] != '{');
+      return f.str() + " " + (wrap ? "(" + inner + ")" : inner);
+    }
+  }
   std::string out = "{ ";
   size_t offset = 0;
   for (size_t i = 0; i < r.getFieldTypes().size(); ++i) {
@@ -436,6 +468,51 @@ std::string formatValue(mlir::Type t, const unsigned char *p) {
   return out + " }";
 }
 
+// Calls a JIT-compiled entry point that takes nothing and returns an integer,
+// a float or a bool, and stores the result at `out` in C layout.
+void callInto(void *fp, mlir::Type t, unsigned char *out) {
+  auto store = [&](auto v) { std::memcpy(out, &v, sizeof v); };
+  if (t.isInteger(1)) {
+    store(reinterpret_cast<bool (*)()>(fp)());
+    return;
+  }
+  if (t.isF32() || t.isF64()) {
+    t.isF32() ? store(reinterpret_cast<float (*)()>(fp)())
+              : store(reinterpret_cast<double (*)()>(fp)());
+    return;
+  }
+  auto it = mlir::cast<IntType>(t);
+  bool s = it.getLo().isNegative();
+  switch (it.getStorageWidth()) {
+  case 8:
+    s ? store(reinterpret_cast<int8_t (*)()>(fp)())
+      : store(reinterpret_cast<uint8_t (*)()>(fp)());
+    break;
+  case 16:
+    s ? store(reinterpret_cast<int16_t (*)()>(fp)())
+      : store(reinterpret_cast<uint16_t (*)()>(fp)());
+    break;
+  case 32:
+    s ? store(reinterpret_cast<int32_t (*)()>(fp)())
+      : store(reinterpret_cast<uint32_t (*)()>(fp)());
+    break;
+  default:
+    s ? store(reinterpret_cast<int64_t (*)()>(fp)())
+      : store(reinterpret_cast<uint64_t (*)()>(fp)());
+    break;
+  }
+}
+
+// The one scalar a record flattens to, or null if it has more than one.
+mlir::Type onlyLeaf(mlir::Type t) {
+  auto r = mlir::dyn_cast<RecordType>(t);
+  if (!r)
+    return t;
+  if (r.getFieldTypes().size() != 1)
+    return nullptr;
+  return onlyLeaf(r.getFieldTypes()[0]);
+}
+
 // Calls a JIT-compiled C entry point that takes no arguments and returns a
 // value of type `t` (null for unit), and formats the result.
 std::string callAndFormat(void *fp, mlir::Type t) {
@@ -445,6 +522,13 @@ std::string callAndFormat(void *fp, mlir::Type t) {
   }
   if (t.isInteger(1))
     return reinterpret_cast<bool (*)()>(fp)() ? "true" : "false";
+  if (t.isF32() || t.isF64()) {
+    unsigned char buf[8] = {0};
+    auto store = [&](auto v) { std::memcpy(buf, &v, sizeof v); };
+    t.isF32() ? store(reinterpret_cast<float (*)()>(fp)())
+              : store(reinterpret_cast<double (*)()>(fp)());
+    return formatFloat(t, buf);
+  }
   if (auto it = mlir::dyn_cast<IntType>(t)) {
     unsigned char buf[8] = {0};
     bool s = it.getLo().isNegative();
@@ -469,7 +553,15 @@ std::string callAndFormat(void *fp, mlir::Type t) {
     }
     return formatInt(it, buf);
   }
-  // A record comes back through a pointer to a C struct of its fields.
+  // Codegen flattens a record into its scalar fields (docs/codegen.md, "C
+  // ABI"). One scalar, as in a one-field record such as a distinct type,
+  // comes back as itself, at offset 0 of the record's C layout.
+  if (mlir::Type leaf = onlyLeaf(t)) {
+    unsigned char buf[8] = {0};
+    callInto(fp, leaf, buf);
+    return formatValue(t, buf);
+  }
+  // More come back through a pointer to a C struct of the fields.
   Layout l = *layoutOf(t);
   std::vector<uint64_t> storage(l.size / 8 + 1, 0);
   reinterpret_cast<void (*)(void *)>(fp)(storage.data());
@@ -478,36 +570,6 @@ std::string callAndFormat(void *fp, mlir::Type t) {
 }
 
 bool showable(mlir::Type t) { return !t || layoutOf(t).has_value(); }
-
-// Calls a JIT-compiled entry point that takes nothing and returns an integer
-// or a bool, and stores the result at `out` in C layout.
-void callInto(void *fp, mlir::Type t, unsigned char *out) {
-  auto store = [&](auto v) { std::memcpy(out, &v, sizeof v); };
-  if (t.isInteger(1)) {
-    store(reinterpret_cast<bool (*)()>(fp)());
-    return;
-  }
-  auto it = mlir::cast<IntType>(t);
-  bool s = it.getLo().isNegative();
-  switch (it.getStorageWidth()) {
-  case 8:
-    s ? store(reinterpret_cast<int8_t (*)()>(fp)())
-      : store(reinterpret_cast<uint8_t (*)()>(fp)());
-    break;
-  case 16:
-    s ? store(reinterpret_cast<int16_t (*)()>(fp)())
-      : store(reinterpret_cast<uint16_t (*)()>(fp)());
-    break;
-  case 32:
-    s ? store(reinterpret_cast<int32_t (*)()>(fp)())
-      : store(reinterpret_cast<uint32_t (*)()>(fp)());
-    break;
-  default:
-    s ? store(reinterpret_cast<int64_t (*)()>(fp)())
-      : store(reinterpret_cast<uint64_t (*)()>(fp)());
-    break;
-  }
-}
 
 // Adds `__pia_thunk_<e>` for each expression `e` that takes states: it calls
 // `e`'s entry point with the states' storage, which the session registers as
@@ -566,6 +628,15 @@ void collectRefs(const Node &n, std::set<std::string> &out) {
     out.insert(n.text);
   for (const NodePtr &k : n.kids)
     collectRefs(*k, out);
+}
+
+// The types and concepts `n` names, as `square` and `Shape` in a
+// `box Shape` that holds a square.
+void collectTypeRefs(const Node &n, std::set<std::string> &out) {
+  if (n.kind == NodeKind::TypeName || n.kind == NodeKind::TypeInst)
+    out.insert(n.text);
+  for (const NodePtr &k : n.kids)
+    collectTypeRefs(*k, out);
 }
 
 const char *helpText =
@@ -678,6 +749,8 @@ struct Session::Impl {
   std::map<std::string, std::string> shapes; // name -> type, unnamed
   // What each definition refers to, for the reach of running tasks.
   std::map<std::string, std::set<std::string>> refs;
+  // The types and concepts each definition names, as `box Shape` does.
+  std::map<std::string, std::set<std::string>> typeRefs;
 
   // Live code (ADR 0031): each definition is called through its slot, which
   // points at its newest code. Engines stay alive while a task runs code in
@@ -701,6 +774,7 @@ struct Session::Impl {
   std::map<std::string, std::vector<std::string>> stateUses;
   // The expressions of the cell being compiled that take states.
   std::map<std::string, std::vector<std::string>> pendingThunks;
+  std::vector<syntax::EmbeddedBlob> resolvedEmbeds;
   std::set<std::string> pendingSpawnStates;
   std::vector<std::unique_ptr<uint64_t>> retiredStates;
 
@@ -912,6 +986,22 @@ struct Session::Impl {
     syntax::Diagnostics d;
     meta::Options mo = options.meta;
     mo.live = true;
+    mo.embeds = options.embeds;
+    // A cell is compiled for the host, so that is the target a metaprogram
+    // reads (ADR 0087).
+    mo.target = [](const std::string &name) {
+      return irgen::targetModelValue("", name);
+    };
+    // A metaprogram may call a proved function of the session, run
+    // compiled in an engine of its own (ADR 0097).
+    if (options.run) {
+      comptime::Options ct;
+      ct.file = "[cell]";
+      ct.source = a.source;
+      ct.verify.timeoutMs = options.timeoutMs;
+      ct.meta = mo;
+      mo.comptime = comptime::makeHost(std::move(ct));
+    }
     meta::expand(*a.tree, d, mo);
     takeDiagnostics(a, d);
     if (!a.errors.empty())
@@ -1127,6 +1217,25 @@ struct Session::Impl {
     for (const std::string &n : replaced)
       if (live.count(n))
         mustRefine.push_back(n);
+    // A concept lays out the table of every box made for it, and code a
+    // task runs indexes those tables, so a concept that a running task's
+    // code names does not change until the task ends (ADR 0071, section
+    // 6a), even when its new requirements would still prove.
+    for (const std::string &n : replaced) {
+      auto o = oldItems.find(n);
+      if (o == oldItems.end() || !syntax::isConceptItem(*o->second))
+        continue;
+      std::string using_ = tasksNamingType(n);
+      if (using_.empty())
+        continue;
+      error(r.events,
+            "'" + n + "' is a concept that running code uses (" + using_ +
+                "), and its requirements lay out the tables of its boxes, so "
+                "it cannot change while that code runs; wait for the task "
+                "with :wait",
+            Where{cellNo, 0, 0});
+      r.ok = false;
+    }
     for (const std::string &n : forgotten)
       if (live.count(n)) {
         error(r.events, "'" + n + "' is in use by a running task (" +
@@ -1174,9 +1283,20 @@ struct Session::Impl {
       return mlir::success();
     });
     syntax::Diagnostics gd;
+    resolvedEmbeds.clear();
+    irgen::Options irOpts;
+    irOpts.embeds = options.embeds;
+    // A box over a concept copies its requirements' contracts from the
+    // source (ADR 0046), the combined one the tree was parsed from.
+    irOpts.source = a.source;
+    irOpts.resolvedEmbeds = &resolvedEmbeds;
     mlir::OwningOpRef<mlir::ModuleOp> module =
-        irgen::generate(*a.tree, kFile, ctx, gd);
+        irgen::generate(*a.tree, kFile, ctx, gd, irOpts);
     takeDiagnostics(a, gd);
+    // A lowering's MLIR is checked here, although the JIT runs the body
+    // (ADR 0065, step 2).
+    if (module && a.errors.empty())
+      (void)codegen::checkLowerings(*module);
     for (Event &e : mlirErrors)
       a.errors.push_back(std::move(e));
     mlirErrors.clear();
@@ -1227,8 +1347,12 @@ struct Session::Impl {
     for (const std::string &n : live)
       if (!refinesWhy.count(n) && shapes.count(n) && newShapes.count(n) &&
           newShapes[n] != shapes[n])
+        // The same text with another shape: a type it uses was laid out
+        // again, as a record's field that widened.
         refinesWhy[n] =
-            "its type changed from " + types[n] + " to " + newTypes[n];
+            types[n] == newTypes[n]
+                ? "the layout of a type in " + types[n] + " changed"
+                : "its type changed from " + types[n] + " to " + newTypes[n];
 
     if (mode == Mode::Type) {
       for (auto &[name, t] : evals) {
@@ -1254,6 +1378,9 @@ struct Session::Impl {
     auto verifyBegin = std::chrono::steady_clock::now();
     std::vector<verify::Outcome> outcomes =
         verify::verifyModule(*module, vo, &vst);
+    // Which facts rest on trusted items, so the JIT leaves them out as
+    // piac does by default (ADR 0098, section 2).
+    verify::classifyTrust(*module, outcomes);
     r.stats.verified = true;
     r.stats.verifyMs = msSince(verifyBegin);
     r.stats.solveMs = vst.solveMs;
@@ -1340,7 +1467,8 @@ struct Session::Impl {
     for (const auto &[n, why] : refinesWhy)
       quiet.insert(n);
     for (const std::string &m : live)
-      for (const auto &[n, why] : refinesWhy) {
+      for (const auto &entry : refinesWhy) {
+        const std::string &n = entry.first;
         if (m == n)
           continue;
         auto calls =
@@ -1497,6 +1625,10 @@ struct Session::Impl {
       for (const std::string &n : it.entry.names) {
         if (!types.count(n))
           continue; // a type, metaprogram or operator
+        // A name with `#` is one a metaprogram generated, which no source
+        // can write, such as a distinct type's conversions `length#of`.
+        if (n.find('#') != std::string::npos)
+          continue;
         Event e;
         bool redefined =
             std::find(replaced.begin(), replaced.end(), n) != replaced.end();
@@ -1543,7 +1675,7 @@ struct Session::Impl {
       for (const Event &e : r.events)
         if (e.name == n && (e.kind == Event::Kind::Redefined))
           shown = true;
-      if (shown || !types.count(n))
+      if (shown || !types.count(n) || n.find('#') != std::string::npos)
         continue;
       Event e;
       e.kind = Event::Kind::Redefined;
@@ -1577,6 +1709,7 @@ struct Session::Impl {
   std::shared_ptr<mlir::ExecutionEngine>
   compile(mlir::ModuleOp module, const std::set<std::string> &defs,
           CellResult &r, std::vector<Event> &mlirErrors, bool gated) {
+    codegen::resolveFacts(module);
     codegen::eraseContracts(module);
     if (mlir::failed(codegen::lowerToCore(module)) ||
         mlir::failed(codegen::lowerToLLVM(module)) ||
@@ -1588,32 +1721,16 @@ struct Session::Impl {
       r.ok = false;
       return nullptr;
     }
-    codegen::Options cg;
-    cg.triple = llvm::sys::getProcessTriple();
-    cg.cpu = llvm::sys::getHostCPUName().str();
+    // The engine compile-time calls run in too (ADR 0097).
     std::string jitError;
-    mlir::ExecutionEngineOptions eo;
-    auto builder = [&](mlir::Operation *op, llvm::LLVMContext &llvmCtx) {
-      std::unique_ptr<llvm::Module> m = codegen::translate(
-          mlir::cast<mlir::ModuleOp>(op), llvmCtx, cg, jitError);
-      return m;
-    };
-    auto keep = [](llvm::Module *) { return llvm::Error::success(); };
-    eo.llvmModuleBuilder = builder;
-    eo.transformer = keep;
-    eo.enableGDBNotificationListener = false;
-    eo.enablePerfNotificationListener = false;
-    llvm::Expected<std::unique_ptr<mlir::ExecutionEngine>> created =
-        mlir::ExecutionEngine::create(module, eo);
+    std::unique_ptr<mlir::ExecutionEngine> created =
+        comptime::hostEngine(module, resolvedEmbeds, jitError);
     if (!created) {
-      error(r.events, "JIT: " + (jitError.empty()
-                                     ? llvm::toString(created.takeError())
-                                     : (llvm::consumeError(created.takeError()),
-                                        jitError)));
+      error(r.events, jitError);
       r.ok = false;
       return nullptr;
     }
-    std::shared_ptr<mlir::ExecutionEngine> engine = std::move(*created);
+    std::shared_ptr<mlir::ExecutionEngine> engine = std::move(created);
     for (const std::string &n : defs) {
       if (!slots.count(n))
         slots[n] = std::make_unique<std::atomic<void *>>(nullptr);
@@ -1808,6 +1925,23 @@ struct Session::Impl {
     return out;
   }
 
+  // The running tasks whose code names the type or concept `n`.
+  std::string tasksNamingType(const std::string &n) const {
+    std::string out;
+    for (const auto &t : tasks) {
+      if (t->done.load(std::memory_order_acquire))
+        continue;
+      bool names = false;
+      for (const std::string &d : t->reach)
+        if (auto it = typeRefs.find(d);
+            it != typeRefs.end() && it->second.count(n))
+          names = true;
+      if (names)
+        out += (out.empty() ? "task " : ", ") + std::to_string(t->id);
+    }
+    return out;
+  }
+
   std::string tasksReaching(const std::string &n) const {
     std::string out;
     for (const auto &t : tasks)
@@ -1874,6 +2008,7 @@ struct Session::Impl {
       else
         types[name] = std::move(t);
     refs.clear();
+    typeRefs.clear();
     for (const NodePtr &k : tree.kids) {
       if (k->kind != NodeKind::LetItem)
         continue;
@@ -1884,6 +2019,7 @@ struct Session::Impl {
         continue;
       }
       refs[k->text] = std::move(rs);
+      collectTypeRefs(*k, typeRefs[k->text]);
     }
     // Running tasks can now reach what the new definitions call.
     for (auto &t : tasks)
@@ -2142,6 +2278,7 @@ struct Session::Impl {
       }
       env.clear();
       refs.clear();
+      typeRefs.clear();
       shapes.clear();
       stateUses.clear();
       for (auto &[n, st] : stateSlots)
@@ -2199,7 +2336,8 @@ bool Session::isComplete(std::string_view text) {
   // contract clause needs the body still to come.
   size_t nl = t.rfind('\n');
   std::string lastLine = trim(t.substr(nl == std::string::npos ? 0 : nl + 1));
-  for (const char *clause : {"requires", "ensures", "decreases", "invariant"}) {
+  for (const char *clause :
+       {"requires", "ensures", "decreases", "invariant", "costs"}) {
     size_t n = std::strlen(clause);
     if (lastLine.compare(0, n, clause) == 0 &&
         (lastLine.size() == n ||

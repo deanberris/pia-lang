@@ -4,8 +4,10 @@
 #ifndef PIA_VERIFY_VERIFIER_H
 #define PIA_VERIFY_VERIFIER_H
 
-#include <optional>
 #include <array>
+#include <map>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -28,7 +30,8 @@ struct Outcome {
   std::string where;   // "file:line:col"
   std::string function;  // the enclosing function's symbol name
   std::string claim;   // what must hold, e.g. "'+' does not overflow u8"
-  std::string method;  // "intervals" or "smt" when proved, else the reason
+  std::string method;  // "intervals", "presburger" or "smt" when proved,
+                       // else the reason
   std::vector<ModelValue> counterexample;
   unsigned long long cost = 0;  // Z3's resource count, with reportCost
   // Wall-clock milliseconds spent solving it, 0 for a goal decided without
@@ -50,6 +53,13 @@ struct Outcome {
   // A goal of a generic's proof over sorts, which holds at every type that
   // meets its concepts (ADR 0043).
   bool generic = false;
+  // What the goal's query was given besides the function's code, which a
+  // proof may rest on (ADR 0098): `assume file:line:col` and
+  // `contract <callee>`. Theory axioms are in `axioms`.
+  std::vector<std::string> premises;
+  // The goal's id in its function (`pia.goal` on its op), or -1 for a
+  // goal about the whole function.
+  int64_t goal = -1;
 };
 
 struct Options {
@@ -89,16 +99,49 @@ struct Options {
   // "file:line:col". Empty selects every goal. Unselected goals are left out
   // of the outcomes; earlier goals are still assumed, as in a full run.
   std::vector<std::string> only;
+  // The lemmas proved in Lean (ADR 0061), by the Pia lemma's name: whether
+  // a receipt proves the statement as it is now, and if not, why. A lemma
+  // with no entry has no receipt, so its goal fails.
+  struct LeanProof {
+    bool proved = false;
+    std::string why;  // "stale receipt", "no receipt" and so on
+    std::string hint; // what to do about it
+    // From the receipt, for the certificate and --trust-report.
+    std::string theorem, statement, toolchain;
+    std::vector<std::string> axioms;
+    // Whether the proof trusts Lean's compiler, through `native_decide`,
+    // which only a `@trusted` file may do.
+    bool trustsCompiler = false;
+  };
+  std::map<std::string, LeanProof> leanProofs;
   // `--check-vacuity` (ADR 0036, step 7): solve each goal proved with a
   // trusted axiom or an `assume` again, without its negation, and fail it
   // if its hypotheses alone are unsatisfiable.
   bool checkVacuity = false;
+  // Probe each match arm and error handler for whether it can run, and mark
+  // those that cannot for codegen to drop (#685). Set when compiling.
+  bool probeArms = false;
   // Solve each proof over theory axioms again, tracked, to report which
   // axioms it used (ADR 0036): for --verify-stats, --trust-report,
   // --check-vacuity and the proof cache, which keeps each core. That
   // second solve can cost far more than the proof, so without it a proof
   // reports every axiom it was given, a superset.
   bool trackAxioms = true;
+  // Int-blasting (ADR 0066): a goal that multiplies or divides two values
+  // that are not constants is first given to Z3's int-blasting solver,
+  // which decides products as integer arithmetic instead of bit-blasting a
+  // multiplier. Off (--no-int-blast) solves every goal as before.
+  bool intBlast = true;
+  // The Presburger stage (ADR 0020): a goal whose query is affine is
+  // decided by MLIR's Fast Presburger Library after interval analysis and
+  // before Z3, exactly and with no solver. Off (--no-presburger) sends
+  // every goal the intervals leave to Z3.
+  bool presburger = true;
+  // Test only (--presburger-check): solve every goal FPL proves with Z3
+  // as well, and fail it if Z3 finds a counterexample, so the two
+  // decision procedures are checked against each other (ADR 0020,
+  // Consequences). The goal is still reported as proved by `presburger`.
+  bool presburgerCheck = false;
 };
 
 // What one verifyModule call did, for --verify-stats and the build-time
@@ -115,6 +158,7 @@ struct Stats {
   unsigned goals = 0;        // selected goals
   unsigned unselected = 0;   // goals --verify-only left out
   unsigned intervals = 0;    // proved without the solver
+  unsigned presburger = 0;   // proved by FPL, without Z3 (ADR 0020)
   unsigned skipped = 0;
   unsigned solved = 0;       // queries sent to Z3
   unsigned cached = 0;       // goals the proof cache answered
@@ -122,8 +166,13 @@ struct Stats {
   // those the check's budget could not decide, and Z3's resource count.
   unsigned vacuityChecks = 0, vacuous = 0, vacuityUnknown = 0;
   unsigned long long vacuityCost = 0;
+  // Reachability probes on match arms (#685): those solved, the arms they
+  // showed cannot run, and Z3's resource count.
+  unsigned probes = 0, deadArms = 0;
+  unsigned long long probeCost = 0;
   unsigned sliced = 0;       // queries slicing made smaller
   unsigned unsliced = 0;     // sliced queries solved again in full
+  unsigned intBlasted = 0;   // goals int-blasting proved (ADR 0066)
   unsigned threads = 0;
   unsigned long long cost = 0;  // Z3 resource count over every query
   double encodeMs = 0, solveMs = 0;
@@ -157,7 +206,8 @@ bool selects(const std::string &spec, const std::string &where,
              const std::string &function);
 
 // Checks every function in `module`, in order, and marks each op whose
-// obligations all hold with `pia.proved = "intervals"` or `"smt"`. It first
+// obligations all hold with `pia.proved = "intervals"`, `"presburger"` or
+// `"smt"`. It first
 // replaces record values with their fields (transforms/ScalarizeRecords.h),
 // so the module afterwards has no records.
 //
@@ -166,6 +216,19 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
                                   const Options &options = {},
                                   Stats *stats = nullptr);
 
+// Marks each proved goal whose proof may rest on a trusted item (ADR 0098,
+// section 2) with `pia.trusted`, the list of those items, on its op (by
+// `pia.goal`), or on its function for a goal about the whole function. A
+// trusted item is an `assume`, an axiom of a theory with no model, the
+// contract of an extern, of a function in `trustedFunctions` (a lowering
+// not proved to refine its body), or of any function one of whose goals
+// is itself trusted, to a fixpoint; an instance discharged by a generic's
+// proof is trusted if that proof is. Every premise a goal's query was
+// given counts, not only its unsat core: the function's earlier goals are
+// assumed untracked and can stand in for any of them.
+void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
+                   const std::set<std::string> &trustedFunctions = {});
+
 // Decides each call IRGen left open between overloads told apart by their
 // preconditions, a `func.call` with `pia.overload_candidates` listing them
 // most specific first (ADR 0034). The call goes to the first whose
@@ -173,11 +236,28 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
 // to the last, the least specific. This is part of compiling, not of
 // optional verification: it runs with or without --verify, and
 // `options.only` does not limit it.
+//
+// A box's direct overloads (ADR 0046, 2026-11-30: one per type, by its
+// `holds_t`) are each tried with a small solver budget, since a call that
+// cannot be proved direct is the common case in code that must be
+// polymorphic at run time. Each call through a box left to its descriptor
+// is added to `dispatch`, when given, for the box_dispatch lint, unless
+// its function says `@allow(box_dispatch)`.
+struct Dispatch {
+  std::string where;    // the call, "file:line:col"
+  std::string function; // the function that makes it
+  std::string callee;   // the requirement, as "area"
+};
 mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
-                                     const Options &options = {});
+                                     const Options &options = {},
+                                     std::vector<Dispatch> *dispatch = nullptr);
 
 // "file:line:col" for the innermost file location in `loc`.
 std::string formatLoc(mlir::Location loc);
+
+// The version of Z3 that decides goals, `5.4.1`, as a certificate records
+// it (ADR 0073).
+std::string solverVersion();
 
 }  // namespace pia::verify
 

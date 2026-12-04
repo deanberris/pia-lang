@@ -1,0 +1,36 @@
+(* Pia.Linalg through its interface (ADR 0090, step 2): a 64 x 128 by
+   128 x 32 product, whose caller proves only the call's precondition,
+   from its own buffers' lengths, and reads a cell from the contract.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Linalg.pia
+// RUN: not piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Linalg.Linalg
+
+(* Cell (1, 2) of the product is cell's value there.
+// CHECK: linalg_use.pia:[[@LINE+8]]:{{[0-9]+}}: proved: the precondition of 'Pia.Linalg.matmul' holds
+*)
+let product (c : borrowed inout mutable [i32]) (a : [i8]) (b : [i8]) : unit
+  requires len a = 8192 && len b = 4096 && len c = 2048
+  ensures c.[Pia.Linalg.at2 1 2 64 32] = Pia.Linalg.cell a b 0i32 1 2 128 64 128 32
+= Pia.Linalg.size_of 64 128 (len a);
+  Pia.Linalg.size_of 128 32 (len b);
+  Pia.Linalg.size_of 64 32 (len c);
+  Pia.Linalg.matmul c a b 64 128 32
+
+(* A buffer one element short fails the precondition.
+// CHECK: linalg_use.pia:[[@LINE+6]]:{{[0-9]+}}: failed: the precondition of 'Pia.Linalg.matmul' holds
+*)
+let short (c : borrowed inout mutable [i32]) (a : [i8]) (b : [i8]) : unit
+  requires len a = 8192 && len b = 4096 && len c = 2047
+= Pia.Linalg.size_of 64 128 (len a);
+  Pia.Linalg.size_of 128 32 (len b);
+  Pia.Linalg.matmul c a b 64 128 32
+
+(* Then c = d + d, and zero. c is written, so it is apart from d.
+// CHECK: linalg_use.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds
+*)
+let twice_then_zero (c : borrowed inout mutable [i32]) (d : [i32]) : unit
+  requires len c = 16 && len d = 16
+  ensures c.[3] = 0i32
+= Pia.Linalg.plus c d d;
+  Pia.Linalg.fill c 0i32

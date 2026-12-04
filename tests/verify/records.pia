@@ -31,7 +31,7 @@ let check (p : pixel) : u8
 // CHECK: records.pia:8:40: proved: '+' does not overflow u16 [intervals]
 // CHECK: records.pia:10:32: failed: '+' does not overflow u8
 // CHECK-NEXT: counterexample: p.r = {{-?[0-9]+}}, p.g = {{-?[0-9]+}}, p.b = {{-?[0-9]+}}, p.a = {{-?[0-9]+}}, result = {{-?[0-9]+}}
-// CHECK: records.pia:15:3: proved: the postcondition holds [smt]
-// CHECK: records.pia:27:7: proved: '+' does not overflow u8 [smt]
+// CHECK: records.pia:15:3: proved: the postcondition holds [presburger]
+// CHECK: records.pia:27:7: proved: '+' does not overflow u8 [presburger]
 // CHECK: 4 proved, 1 failed, 0 skipped
 *)

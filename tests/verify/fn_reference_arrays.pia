@@ -1,0 +1,44 @@
+(* A function reference may take fixed arrays (ADR 0071, step 3), which
+   it passes as the address of the first element, as C passes `const T *`,
+   and slices, which it passes as that address and the length.
+   The arrow's contract may read them, and a function is checked against
+   it where the reference is made.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+
+let bounded = type (a : [i32; 1]) -> i32
+  requires a.[0] < 100 ensures result <= a.[0] + 1
+
+let inc (a : [i32; 1]) : i32 requires a.[0] < 100 ensures result = a.[0] + 1 =
+  a.[0] + 1
+let jump (a : [i32; 1]) : i32 requires a.[0] < 100 = a.[0] + 2
+
+(* A call through the reference sees only the arrow's contract. *)
+let use (a : [i32; 1]) : i32 requires a.[0] < 50 ensures result <= 51 =
+  let h : mutable bounded = bounded inc in
+  h a
+
+(* jump gives more than the arrow allows. *)
+let wrong (a : [i32; 1]) : i32 requires a.[0] < 50 =
+  let h : mutable bounded = bounded jump in
+  h a
+
+(* A slice: the arrow's contract may read its length. *)
+let measure = type (xs : [u8]) -> u32 ensures result <= len xs
+let length (xs : [u8]) : u32 ensures result <= len xs =
+  if len xs < 1000000 then len xs else 0
+let longer (xs : [u8]) : u32 = if len xs < 1000000 then len xs + 1 else 0
+let measured (xs : [u8]) : u32 ensures result <= len xs =
+  let h : mutable measure = measure length in
+  h xs
+let too_long (xs : [u8]) : u32 =
+  let h : mutable measure = measure longer in
+  h xs
+
+(* CHECK: fn_reference_arrays.pia:19:3: proved: the precondition of {{.*}} holds [presburger]
+   CHECK: fn_reference_arrays.pia:18:37: proved: the precondition of 'inc' holds [presburger]
+   CHECK: fn_reference_arrays.pia:18:37: proved: the postcondition holds [presburger]
+   CHECK: fn_reference_arrays.pia:23:37: failed: the postcondition holds
+   CHECK: fn_reference_arrays.pia:35:37: failed: the postcondition holds
+   CHECK: 17 proved, 2 failed, 0 skipped
+*)

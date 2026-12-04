@@ -5,7 +5,7 @@ description: Prove only the part of a Pia program you changed, quickly, with `pi
 
 # Proving a subset fast
 
-Proof time is a tracked benchmark in Pia (ADR 0032, [docs/verifier.md](../../docs/verifier.md#parallel-sliced-and-cached-proving)). Goals are encoded on one thread, then solved in parallel, one Z3 context per thread, and the result of every goal is the same on any number of threads. Use these levers in this order.
+Proof time is a tracked benchmark in Pia (ADR 0032, [docs/verifier.md](../../docs/verifier.md#parallel-sliced-and-cached-proving)). Goals are listed on one thread, then encoded and solved in parallel, one Z3 context per thread, and the result of every goal is the same on any number of threads. Use these levers in this order.
 
 ## 1. Select only the goals you are working on
 
@@ -17,7 +17,7 @@ piac --verify-only=edges.pia:41 edges.pia         # the goals on one line
 piac --verify-only=streams.pia.md streams.pia.md  # one file (module)
 ```
 
-Earlier goals are still *assumed*, as in a full run, so a selected goal is proved exactly as it would be in the whole file. Unselected goals are left out of the report. A selective run never generates code: always finish with a full `--verify` (or a build) before you call the work done.
+A function's name selects all its overloads; `'sqrt(f64)'`, quoted for the shell, selects one. Earlier goals are still *assumed*, as in a full run, so a selected goal is proved exactly as it would be in the whole file. Unselected goals are left out of the report. A selective run never generates code: always finish with a full `--verify` (or a build) before you call the work done.
 
 <!-- example: two.pia -->
 ```ocaml
@@ -35,13 +35,13 @@ let halve (x : u32) : u32
 $ piac --verify-only=halve two.pia
 two.pia:8:5: proved: the divisor is not zero [intervals]
 two.pia:8:5: proved: '/' does not overflow u32 [intervals]
-two.pia:7:3: proved: the postcondition holds [smt]
+two.pia:7:3: proved: the postcondition holds [presburger]
 3 proved, 0 failed, 0 skipped
 ```
 
 ## 2. Cache proved goals
 
-`--proof-cache=<dir>` keeps one file per proved goal, keyed by the SHA-256 of the Z3 version, the rlimit and the query. An unchanged query is not solved again. Since calls are encoded from contracts, editing a callee's *body* leaves its callers' queries, and so their cache entries, unchanged; editing its *contract* invalidates them. Failures are never cached, so a cached run can never hide a failure.
+`--proof-cache=<dir>` keeps one file per proved goal, keyed by the SHA-256 of the Z3 version, the rlimit and the query. An unchanged query is not solved again. Since calls are encoded from contracts, editing a callee's *body* leaves its callers' queries, and so their cache entries, unchanged; editing its *contract* invalidates them. Failures are never cached, so a cached run can never hide a failure. If an advisory revokes your Z3 ([docs/advisories.md](../../docs/advisories.md)), piac warns and skips the cache: upgrade piac.
 
 A second run of an unchanged file answers from the cache (here on a two-function file):
 
@@ -72,10 +72,13 @@ verify-stats: goals=243 unselected=0 intervals=21 skipped=0 solved=222 cached=0 
 | `solved`, `cached` | sent to Z3, and answered by the proof cache |
 | `sliced`, `unsliced` | queries slicing made smaller, and slices solved again in full |
 | `threads` | solver threads used |
+| `intblast` | nonlinear goals proved by Z3's int-blasting solver (ADR 0066) |
 | `cost` | Z3's deterministic resource count over every query: the number to compare between runs |
 | `encode_ms`, `solve_ms` | wall time; depends on the machine |
 
-Compare `cost`, not milliseconds, when you judge a change to a proof: it does not depend on load, and varies by only about 1% run to run. `python3 tools/bench/proof_bench.py --piac bazel-bin/tools/piac/piac --baseline tools/bench/baseline.json --out bench.json` runs the whole corpus, and CI fails when cost grows by more than 10%.
+When compiling (`--emit=obj` and the rest) at `-O1` and above, a second line, `verify-stats-probes: probes=N dead=D cost=C`, gives what the reachability probes on `match` arms cost (#685): each arm that tests a variant's tag is asked, on a budget of 20,000, whether it can run, and the `D` that cannot are dropped. They are not goals and `--verify` asks none, so a compile costs a few percent more than `--verify` on code with many matches.
+
+Compare `cost`, not milliseconds, when you judge a change to a proof: it does not depend on load, and varies by only about 1% run to run. `python3 tools/bench/proof_bench.py --piac bazel-bin/tools/piac/piac --baseline tools/bench/baseline.json --out bench.json` runs the whole corpus, and CI fails when the cost of any corpus file grows by more than 10%. When a change makes a file legitimately costlier, such as new goals, record its new cost in the same pull request: `python3 tools/bench/proof_bench.py --piac bazel-bin/tools/piac/piac --passes=parallel --only=lib/Pia/Core/Charconv.pia --write-baseline` updates just that file's entry (cost does not depend on the machine, so the iMac or a cloud session's prebuilt `piac` will do), or `--write-baseline --merge=bench-1.json --merge=bench-2.json --merge=bench-3.json` takes every file from CI's `proof-bench-linux-*` artifacts.
 
 ## 4. Threads
 
@@ -89,6 +92,19 @@ Slicing cuts a query down to the goal's cone of influence. It is automatic, and 
 - `--no-slice` always solves the full query, which is the way to check that slicing is not the cause of a surprise.
 
 Slicing never makes a goal fail that would otherwise prove, and a counterexample always comes from the full query.
+
+## 6. Products: int-blasting is automatic
+
+A goal that multiplies two values that are not constants, or divides by one, is first given to Z3's int-blasting solver, which decides it as integer arithmetic instead of building a 68- or 132-bit multiplier ([ADR 0066](../../docs/adr/0066-int-blasting-for-nonlinear-goals.md)). Goals like `a <= b ==> a * c <= b * c` prove in about a second with no lemma and no `@solver` annotation. `intblast=` in `--verify-stats` counts them. If int-blasting cannot prove a goal, the bit-blaster runs as before and gives any counterexample.
+
+- `--no-int-blast` turns the attempt off: use it to compare `cost`, or to rule int-blasting out when a goal surprises you.
+
+## 7. Affine goals: the Presburger stage is automatic
+
+Before Z3, a goal whose arithmetic is linear (sums and products with constants: affine subscripts like `xs.[2 * i + 1]`, whether two views of a buffer overlap, a `spread`'s ownership goals, most bounds and overflow goals in loops) is decided by MLIR's Presburger library, exactly and with no solver cost ([ADR 0020](../../docs/adr/0020-presburger-for-affine-goals.md)). Such goals report `[presburger]`, and `presburger=` in `--verify-stats` counts them. Keeping index arithmetic linear (multiply by constants, not by other variables) keeps goals on this path. A goal it cannot prove goes to Z3 as before, which gives the counterexample.
+
+- `--no-presburger` sends those goals to Z3 instead: use it to compare, or to rule the stage out.
+- `--presburger-check` has Z3 solve every goal FPL proves as well and fails one Z3 refutes: a soundness check for the stage, slower, for tests.
 
 ## In the REPL
 

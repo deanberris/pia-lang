@@ -34,9 +34,9 @@ let double (x : u8) : u16
 The end of the file is prose too.
 
 <!--
-CHECK: literate.pia.md:15:3: proved: the postcondition holds [smt]
+CHECK: literate.pia.md:15:3: proved: the postcondition holds [presburger]
 CHECK: literate.pia.md:31:7: proved: '*' does not overflow u16 [intervals]
-CHECK: literate.pia.md:30:3: proved: the postcondition holds [smt]
+CHECK: literate.pia.md:30:3: proved: the postcondition holds [presburger]
 CHECK: 3 proved, 0 failed, 0 skipped
 
 AST:      (Program

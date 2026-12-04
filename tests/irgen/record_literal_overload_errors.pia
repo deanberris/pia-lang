@@ -1,0 +1,17 @@
+(* A record literal passed to an overloaded function is typed by the
+   parameter it goes to (ADR 0103): one whose fields no candidate's
+   parameter has exactly removes every candidate.
+// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+*)
+
+let just = let (v : type) => type { val : v }
+let both = let (k : type) (v : type) => type { key : k; val : v }
+let pair = let (k : type) (v : type) => type { first : k; second : v }
+
+let update (k : type) (v : type) (p : pair k v) (e : just v) : v = e.val
+let update (k : type) (v : type) (p : pair k v) (e : both k v) : k = e.key
+
+(* CHECK: record_literal_overload_errors.pia:[[@LINE+3]]:{{[0-9]+}}: error: no overload of 'update' takes (pair<u32, usize>, a record literal); the generic 'update' at line 11 does not take these types; the generic 'update' at line 12 does not take these types
+*)
+let misspelt (p : pair u32 u64) (a : u64) : u64 =
+  update p { key = 1; vals = a }

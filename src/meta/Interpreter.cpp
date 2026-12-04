@@ -1,10 +1,13 @@
 #include "meta/Interpreter.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <set>
+#include <sstream>
 
+#include "meta/Reflect.h"
 #include "syntax/Comments.h"
 
 namespace pia::meta {
@@ -18,15 +21,62 @@ using K = Value::Kind;
 
 namespace {
 
-// Steps one expansion may take before it is stopped (design.md,
-// "Termination").
-constexpr uint64_t kFuel = 1'000'000;
+constexpr uint64_t kFuel = Interpreter::kStepBudget;
 
 ValuePtr make(Value v) { return std::make_shared<const Value>(std::move(v)); }
 
 ValuePtr unitValue() { return make({}); }
 
+// Whether two trees are the same code: kinds, text, flags and children,
+// but not where they were written.
+bool sameCode(const Node &a, const Node &b) {
+  if (a.kind != b.kind || a.text != b.text || a.flags != b.flags ||
+      a.kids.size() != b.kids.size())
+    return false;
+  for (size_t i = 0; i < a.kids.size(); ++i)
+    if (!sameCode(*a.kids[i], *b.kids[i]))
+      return false;
+  return true;
+}
+
+uint64_t nowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
 }  // namespace
+
+bool parseIntLiteral(const std::string &text, MetaInt &v) {
+  std::string_view t = text;
+  unsigned radix = 10;
+  if (t.size() > 2 && t[0] == '0' &&
+      (t[1] == 'x' || t[1] == 'X' || t[1] == 'o' || t[1] == 'b')) {
+    radix = t[1] == 'o' ? 8 : t[1] == 'b' ? 2 : 16;
+    t.remove_prefix(2);
+  }
+  v = 0;
+  for (char c : t) {
+    if (syntax::isDigitSeparator(c))
+      continue;
+    unsigned d;
+    if (c >= '0' && c <= '9')
+      d = static_cast<unsigned>(c - '0');
+    else if (radix == 16 && c >= 'a' && c <= 'f')
+      d = static_cast<unsigned>(c - 'a' + 10);
+    else if (radix == 16 && c >= 'A' && c <= 'F')
+      d = static_cast<unsigned>(c - 'A' + 10);
+    else
+      break;
+    if (d >= radix)
+      break;
+    if (__builtin_mul_overflow(v, static_cast<MetaInt>(radix), &v) ||
+        __builtin_add_overflow(v, static_cast<MetaInt>(d), &v))
+      return false;
+  }
+  return true;
+}
 
 std::string decimal(MetaInt v) {
   if (v == 0) return "0";
@@ -46,20 +96,6 @@ std::string decimal(MetaInt v) {
 
 namespace {
 
-ValuePtr intValue(MetaInt i) {
-  Value v;
-  v.kind = K::Int;
-  v.i = i;
-  return make(std::move(v));
-}
-
-ValuePtr boolValue(bool b) {
-  Value v;
-  v.kind = K::Bool;
-  v.b = b;
-  return make(std::move(v));
-}
-
 ValuePtr strValue(std::string s) {
   Value v;
   v.kind = K::Str;
@@ -74,16 +110,27 @@ ValuePtr listValue(std::vector<ValuePtr> xs) {
   return make(std::move(v));
 }
 
+ValuePtr bytesValue(std::shared_ptr<const std::vector<uint8_t>> bs) {
+  Value v;
+  v.kind = K::Bytes;
+  v.bytes = std::move(bs);
+  return make(std::move(v));
+}
+
 const char *kindName(K k) {
   switch (k) {
     case K::Unit: return "unit";
     case K::Int: return "an integer";
     case K::Bool: return "a bool";
     case K::Str: return "a string";
+    case K::Bytes:
+      return "an embedded byte array";
     case K::Syntax: return "syntax";
     case K::List: return "a list";
     case K::Closure: case K::Builtin: return "a function";
     case K::Type: return "a type";
+    case K::Arena:
+      return "the arena";
   }
   return "?";
 }
@@ -94,20 +141,25 @@ const std::map<std::string, size_t> &metaBuiltins() {
   // clang-format off
   static const std::map<std::string, size_t> table = {
       {"map", 2},   {"fold", 3},   {"fields", 1},
-      {"name", 1},  {"concat", 2}, {"length", 1},
+      {"name", 1},  {"concat", 2}, {"length", 1}, {"len", 1},
+      {"symbol", 1},
       // Lists, for generators (ADR 0056).
       {"nth", 2},     {"zip", 2},    {"range", 1},
       {"reverse", 1}, {"filter", 2}, {"product", 1},
       // Signatures and substitution, for generators (ADR 0056).
       {"param_types", 1}, {"return_type", 1}, {"range_of", 1},
       {"constructors", 1}, {"subst", 3},
+      // Theories and concepts, for generators over them (ADR 0093).
+      {"members", 1}, {"member_kind", 1}, {"signature", 1}, {"models", 1},
       // Type items, for derives (ADR 0045, step 3).
       {"field_type", 2}, {"variants", 1}, {"attrs", 1},
-      {"field_attrs", 2}, {"ctor_attrs", 2}, {"bytes", 1},
+      {"field_attrs", 2}, {"ctor_attrs", 2}, {"bytes", 1}, {"value", 1},
       // Comments and literate programs (ADR 0029).
       {"listing", 1}, {"comments", 1}, {"doc", 1},   {"text", 1},
       {"style", 1},   {"place", 1},    {"kind", 1},  {"with_doc", 2},
-      {"fail", 1},
+      {"fail", 1}, {"note", 2},
+      // `piac --seed=N`, for sampled test cases (ADR 0093, section 4).
+      {"test_seed", 1},
       // Tactics (ADR 0036, step 6): a goal and the syntax of its terms.
       {"hypotheses", 1}, {"conclusion", 1}, {"params", 1},
       {"children", 1},   {"op", 1},         {"make_call", 2},
@@ -117,8 +169,8 @@ const std::map<std::string, size_t> &metaBuiltins() {
       // Pia.Live, in the REPL only (ADR 0031).
       {"redefine", 1},
       // Types, in type-level metaprograms (ADR 0035).
-      {"size_of", 1}, {"type_kind", 1}, {"element", 1},
-      {"field_types", 1}, {"type_args", 1},
+      {"size_of", 1}, {"type_kind", 1}, {"element", 1}, {"type_named", 1},
+      {"field_types", 1}, {"type_args", 1}, {"target_value", 1},
       // The core builtins that operators expand to, so a `where`
       // predicate, which is expanded code, can run (ADR 0035).
       {"eq", 2}, {"ne", 2}, {"lt", 2}, {"gt", 2}, {"le", 2}, {"ge", 2},
@@ -231,6 +283,20 @@ bool Interpreter::isCoreBuiltin(const std::string &name) {
   return names.count(name);
 }
 
+ValuePtr Interpreter::intValue(MetaInt i) {
+  Value v;
+  v.kind = K::Int;
+  v.i = i;
+  return make(std::move(v));
+}
+
+ValuePtr Interpreter::boolValue(bool b) {
+  Value v;
+  v.kind = K::Bool;
+  v.b = b;
+  return make(std::move(v));
+}
+
 ValuePtr Interpreter::syntaxValue(NodePtr node) {
   Value v;
   v.kind = K::Syntax;
@@ -285,9 +351,88 @@ size_t Interpreter::arity(const std::string &name) const {
 }
 
 void Interpreter::tick(const Node &) {
+  if (stats_) {
+    ++stats_->steps;
+    if (!frames_.empty())
+      ++frames_.back().entry->steps;
+  }
   if (++fuel_ > kFuel)
     throw MetaError{site_, "the metaprogram ran out of fuel after " +
                                std::to_string(kFuel) + " steps"};
+}
+
+bool Interpreter::isOrdinaryFunction(const Node &item) {
+  return item.kind == NodeKind::LetItem &&
+         item.flags.find("meta") == std::string::npos && !item.kids.empty() &&
+         item.kids[0]->kind == NodeKind::Params && !item.kids[0]->kids.empty();
+}
+
+void Interpreter::charge(uint64_t steps, const std::string &what) {
+  if (steps > kFuel)
+    throw MetaError{site_, what + " may take more than the " +
+                               std::to_string(kFuel) +
+                               " steps an expansion may take"};
+  if (steps > stepsLeft())
+    throw MetaError{site_, what + " may take " + std::to_string(steps) +
+                               " steps, but only " +
+                               std::to_string(stepsLeft()) + " of the " +
+                               std::to_string(kFuel) +
+                               " this expansion may take are left"};
+  fuel_ += steps;
+  if (stats_) {
+    stats_->steps += steps;
+    if (!frames_.empty())
+      frames_.back().entry->steps += steps;
+  }
+}
+
+ValuePtr Interpreter::compiledCall(const Node &fn,
+                                   const std::vector<ValuePtr> &args) {
+  if (!comptime_.call)
+    throw MetaError{site_, "'" + fn.text +
+                               "' is an ordinary function, and a metaprogram "
+                               "that calls one runs it compiled (ADR 0097), "
+                               "which needs piac built with MLIR"};
+  uint64_t start = nowNs();
+  CompileCost cost;
+  ValuePtr out = comptime_.call(*this, fn, args, cost);
+  if (stats_) {
+    MetaStats::Entry &e = frames_.empty() ? stats_->entries["(top level)"]
+                                          : *frames_.back().entry;
+    uint64_t total = nowNs() - start;
+    ++e.compiledCalls;
+    if (!frames_.empty())
+      stats_->compiledInRunsNs += total;
+    e.compileNs += cost.ns;
+    e.compiledNs += total > cost.ns ? total - cost.ns : 0;
+    stats_->builtFunctions += cost.built;
+    stats_->cachedFunctions += cost.cached;
+  }
+  return out;
+}
+
+void Interpreter::enter(const std::string &name) {
+  MetaStats::Entry *e = &stats_->entries[name];
+  ++e->calls;
+  if (frames_.empty())
+    ++e->runs;
+  ++depth_[e];
+  frames_.push_back({e, nowNs()});
+}
+
+void Interpreter::leave() {
+  Frame f = frames_.back();
+  frames_.pop_back();
+  uint64_t now = nowNs();
+  // Only the outermost frame of a recursive metaprogram counts its time.
+  if (--depth_[f.entry] == 0)
+    f.entry->ns += now - f.start;
+  if (frames_.empty()) {
+    stats_->runNs += now - f.start;
+    // The run's steps so far, its arguments' included: what counts
+    // against the budget.
+    f.entry->maxRunSteps = std::max(f.entry->maxRunSteps, fuel_);
+  }
 }
 
 ValuePtr Interpreter::eval(const Node &expr) {
@@ -313,6 +458,17 @@ static std::vector<std::string> paramNames(const Node &params) {
   return out;
 }
 
+std::vector<const Node *>
+Interpreter::functionsNamed(const std::string &name) const {
+  std::vector<const Node *> out;
+  for (const Node *item : listing_)
+    if (item->kind == NodeKind::LetItem && item->text == name &&
+        item->flags.find("meta") == std::string::npos && !item->kids.empty() &&
+        item->kids[0]->kind == NodeKind::Params && !item->kids[0]->kids.empty())
+      out.push_back(item);
+  return out;
+}
+
 ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
   for (const Env *e = env.get(); e; e = e->parent.get())
     if (e->name == n.text) return e->value;
@@ -333,14 +489,49 @@ ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
   if (host_.named)
     if (std::optional<std::string> t = host_.named(n.text))
       return typeValue(*t);
+  // A name Expand pinned to one of its overloads (ADR 0093).
+  if (auto p = pins_.find(n.text); p != pins_.end())
+    return syntaxValue(clone(*p->second));
   // In a top-level call, the name of one of the program's items is that
   // item, and a variant's constructor is its name, so a call can take a
   // type and its constructors as arguments: `machine conn_state Closed`
   // (ADR 0036, theory-building metaprograms).
   for (const Node *item : listing_) {
-    if (item->kind != NodeKind::LetItem) continue;
-    if (item->text == n.text && item->flags.find("meta") == std::string::npos)
+    // A theory or a model, for a generator that reads it (ADR 0093). A
+    // theory a metaprogram builds (`flags` "call") is not one yet.
+    if ((item->kind == NodeKind::Theory || item->kind == NodeKind::Model) &&
+        item->text == n.text && item->flags != "call")
       return syntaxValue(clone(*item));
+    if (item->kind != NodeKind::LetItem) continue;
+    if (item->text == n.text && item->flags.find("meta") == std::string::npos) {
+      if (const Node *embedAttr = syntax::findEmbedAttr(*item)) {
+        auto cached = embedCache_.find(item->text);
+        if (cached != embedCache_.end())
+          return bytesValue(cached->second);
+        if (item->flags.rfind("import", 0) == 0)
+          throw MetaError{site_,
+                          "imported @embed binding '" + item->text +
+                              "' bytes are not available to metaprograms in "
+                              "importers; inspect them in the defining module"};
+        syntax::Diagnostics d;
+        auto spec = syntax::parseEmbedAttr(*embedAttr, d);
+        if (!spec)
+          throw MetaError{site_, d.hasErrors() ? d.errors()[0].message
+                                               : "invalid @embed attribute"};
+        syntax::EmbedOptions emptyOpts;
+        auto data = syntax::resolveEmbedFile(
+            spec->file, embedOptions_ ? *embedOptions_ : emptyOpts,
+            embedAttr->loc, d);
+        if (!data)
+          throw MetaError{site_, d.hasErrors() ? d.errors()[0].message
+                                               : "cannot read embedded file"};
+        auto ptr =
+            std::make_shared<const std::vector<uint8_t>>(std::move(*data));
+        embedCache_[item->text] = ptr;
+        return bytesValue(std::move(ptr));
+      }
+      return syntaxValue(clone(*item));
+    }
     if (item->kids.size() > 3 && item->kids[3]->kind == NodeKind::TypeValue &&
         !item->kids[3]->kids.empty() &&
         item->kids[3]->kids[0]->kind == NodeKind::Variants)
@@ -350,6 +541,22 @@ ValuePtr Interpreter::lookup(const Node &n, const EnvPtr &env) {
           return syntaxValue(std::move(name));
         }
   }
+  // The expansion's memory, for a compile-time call that allocates (ADR
+  // 0097, section 3).
+  if (n.text == "arena") {
+    Value v;
+    v.kind = K::Arena;
+    return make(std::move(v));
+  }
+  // Built-in type names (`f32`, `u8`, `i32`, ...), so a theory-building
+  // metaprogram can take a type argument such as `lanes_theory f32 4`
+  // (ADR 0088, section 3).
+  static const std::set<std::string> builtinTypes = {
+      "u8",    "u16",   "u32", "u64", "i8",   "i16",  "i32", "i64",
+      "usize", "isize", "f32", "f64", "bool", "unit", "int", "real",
+  };
+  if (builtinTypes.count(n.text))
+    return syntaxValue(makeNode(NodeKind::TypeName, site_, n.text));
   throw MetaError{site_, "unknown name '" + n.text + "' in a metaprogram"};
 }
 
@@ -357,29 +564,12 @@ ValuePtr Interpreter::eval(const Node &n, const EnvPtr &env) {
   tick(n);
   switch (n.kind) {
     case NodeKind::IntLit: {
-      // Decimal, or 0x, 0o or 0b, with `_` between digits; a suffix such
+      // Decimal, or 0x, 0o or 0b, with `_` or `'` between digits; a suffix such
       // as u8 ends the digits.
-      std::string_view t = n.text;
-      unsigned radix = 10;
-      if (t.size() > 2 && t[0] == '0' &&
-          (t[1] == 'x' || t[1] == 'X' || t[1] == 'o' || t[1] == 'b')) {
-        radix = t[1] == 'o' ? 8 : t[1] == 'b' ? 2 : 16;
-        t.remove_prefix(2);
-      }
       MetaInt v = 0;
-      for (char c : t) {
-        if (c == '_') continue;
-        unsigned d;
-        if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
-        else if (radix == 16 && c >= 'a' && c <= 'f') d = static_cast<unsigned>(c - 'a' + 10);
-        else if (radix == 16 && c >= 'A' && c <= 'F') d = static_cast<unsigned>(c - 'A' + 10);
-        else break;
-        if (d >= radix) break;
-        if (__builtin_mul_overflow(v, static_cast<MetaInt>(radix), &v) ||
-            __builtin_add_overflow(v, static_cast<MetaInt>(d), &v))
-          throw MetaError{site_, "the integer " + n.text +
-                                     " is too large for a metaprogram"};
-      }
+      if (!parseIntLiteral(n.text, v))
+        throw MetaError{site_, "the integer " + n.text +
+                                   " is too large for a metaprogram"};
       return intValue(v);
     }
     case NodeKind::BoolLit:
@@ -394,6 +584,28 @@ ValuePtr Interpreter::eval(const Node &n, const EnvPtr &env) {
       std::vector<ValuePtr> xs;
       for (const NodePtr &k : n.kids) xs.push_back(eval(*k, env));
       return listValue(std::move(xs));
+    }
+    case NodeKind::Index: {
+      ValuePtr obj = eval(*n.kids[0], env);
+      ValuePtr idx = eval(*n.kids[1], env);
+      if (obj->kind != K::Bytes && obj->kind != K::List)
+        throw MetaError{site_, std::string("indexing needs an embedded byte "
+                                           "array or list, found ") +
+                                   kindName(obj->kind)};
+      if (idx->kind != K::Int)
+        throw MetaError{site_, std::string("index must be an integer, found ") +
+                                   kindName(idx->kind)};
+      size_t size =
+          obj->kind == K::Bytes ? obj->bytes->size() : obj->list.size();
+      if (idx->i < 0 || static_cast<size_t>(idx->i) >= size)
+        throw MetaError{site_,
+                        "index " + decimal(idx->i) + " is outside a length-" +
+                            std::to_string(size) + " " +
+                            (obj->kind == K::Bytes ? "byte array" : "list")};
+      if (obj->kind == K::Bytes)
+        return intValue(
+            static_cast<MetaInt>((*obj->bytes)[static_cast<size_t>(idx->i)]));
+      return obj->list[static_cast<size_t>(idx->i)];
     }
     case NodeKind::Apply: {
       ValuePtr fn = eval(*n.kids[0], env);
@@ -634,6 +846,11 @@ ValuePtr Interpreter::binop(const std::string &op, const ValuePtr &a,
       case K::Bool: eq = a->b == b->b; break;
       case K::Str: case K::Type: eq = a->s == b->s; break;
       case K::Unit: eq = true; break;
+      // Code as written, wherever it is: a generator dedupes the terms it
+      // builds this way (ADR 0093).
+      case K::Syntax:
+        eq = a->syntax && b->syntax && sameCode(*a->syntax, *b->syntax);
+        break;
       default:
         throw MetaError{site_, std::string("'") + op + "' cannot compare " +
                                    kindName(a->kind)};
@@ -667,6 +884,22 @@ ValuePtr Interpreter::apply(const ValuePtr &fnIn, std::vector<ValuePtr> args) {
   ValuePtr fn = fnIn;
   size_t next = 0;
   while (next < args.size()) {
+    // The name of an ordinary function is its item, as syntax; applied, it
+    // is a compile-time call (ADR 0097).
+    if (fn->kind == K::Syntax && fn->syntax &&
+        isOrdinaryFunction(*fn->syntax)) {
+      size_t arity = fn->syntax->kids[0]->kids.size();
+      std::vector<ValuePtr> bound = fn->list;
+      while (bound.size() < arity && next < args.size())
+        bound.push_back(args[next++]);
+      if (bound.size() < arity) {
+        Value partial = *fn;
+        partial.list = std::move(bound);
+        return make(std::move(partial));
+      }
+      fn = compiledCall(*fn->syntax, bound);
+      continue;
+    }
     if (fn->kind != K::Closure && fn->kind != K::Builtin)
       throw MetaError{site_, std::string("cannot apply ") + kindName(fn->kind) +
                                  " to arguments"};
@@ -694,6 +927,17 @@ ValuePtr Interpreter::apply(const ValuePtr &fnIn, std::vector<ValuePtr> args) {
       env = e;
     }
     if (!fn->name.empty()) ran_.push_back(fn->name);
+    if (!stats_ || fn->name.empty()) {
+      fn = eval(*fn->body, env);
+      continue;
+    }
+    // Leave the frame on the way out of an error too, so a run that
+    // fails (or waits for a type) is still counted.
+    enter(fn->name);
+    struct Leave {
+      Interpreter &in;
+      ~Leave() { in.leave(); }
+    } leaveFrame{*this};
     fn = eval(*fn->body, env);
   }
   return fn;
@@ -826,9 +1070,25 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     for (const ValuePtr &x : needList(args[2])) acc = apply(args[0], {acc, x});
     return acc;
   }
-  if (name == "length")
+  if (name == "length" || name == "len") {
+    if (args[0]->kind == K::Bytes)
+      return intValue(static_cast<int64_t>(args[0]->bytes->size()));
     return intValue(static_cast<int64_t>(needList(args[0]).size()));
+  }
   if (name == "nth") {
+    if (args[0]->kind == K::Bytes) {
+      if (args[1]->kind != K::Int)
+        throw MetaError{site_, std::string("'nth' needs an integer index, "
+                                           "found ") +
+                                   kindName(args[1]->kind)};
+      const auto &bs = *args[0]->bytes;
+      if (args[1]->i < 0 || static_cast<size_t>(args[1]->i) >= bs.size())
+        throw MetaError{site_, "'nth' index " + decimal(args[1]->i) +
+                                   " is outside a byte array of length " +
+                                   std::to_string(bs.size())};
+      return intValue(
+          static_cast<MetaInt>(bs[static_cast<size_t>(args[1]->i)]));
+    }
     const std::vector<ValuePtr> &xs = needList(args[0]);
     if (args[1]->kind != K::Int)
       throw MetaError{site_, std::string("'nth' needs an integer index, "
@@ -1001,9 +1261,24 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     const Node &annot = *f.kids[0];
     return syntaxValue(clone(*annot.kids[1]));
   }
+  // A member's attributes, with those a derive has already read
+  // (settleAttr), which come after the ones still on it.
+  auto memberAttrs = [&](const Node &member) {
+    Node all;
+    all.kind = NodeKind::Attrs;
+    if (const Node *as = attrsOf(member))
+      for (const NodePtr &a : as->kids)
+        all.add(clone(*a));
+    if (const Node *item = findTypeItem(args[0]))
+      if (auto it = settled_.find(item->text + "." + member.text);
+          it != settled_.end())
+        for (const NodePtr &a : it->second)
+          all.add(clone(*a));
+    return attrList(&all);
+  };
   if (name == "field_attrs")
-    return attrList(attrsOf(child(needRecord(args[0]),
-                                  needName(args[1], "a field name"), "field")));
+    return memberAttrs(
+        child(needRecord(args[0]), needName(args[1], "a field name"), "field"));
   if (name == "variants") {
     std::vector<ValuePtr> out;
     for (const NodePtr &c : needVariants(args[0]).kids) {
@@ -1016,9 +1291,9 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     return listValue(std::move(out));
   }
   if (name == "ctor_attrs")
-    return attrList(attrsOf(child(needVariants(args[0]),
-                                  needName(args[1], "a constructor name"),
-                                  "constructor")));
+    return memberAttrs(child(needVariants(args[0]),
+                             needName(args[1], "a constructor name"),
+                             "constructor"));
   if (name == "attrs") {
     const Node *item = findTypeItem(args[0]);
     if (item) return attrList(item->kids[3]->kids[1].get());
@@ -1028,6 +1303,21 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
         args[0]->syntax->kids[1]->kind == NodeKind::RetAnnot)
       return attrList(attrsOf(*args[0]->syntax->kids[1]));
     throw MetaError{site_, "'attrs' needs a type item or a function"};
+  }
+  if (name == "value") {
+    // A literal's value: an integer, a bool or a string, as an array
+    // type's length is written (ADR 0045, step 5).
+    if (args[0]->kind != K::Syntax || !args[0]->syntax)
+      throw MetaError{site_, std::string("'value' needs a literal, found ") +
+                                 kindName(args[0]->kind)};
+    const Node &lit = *args[0]->syntax;
+    if (lit.kind == NodeKind::IntLit || lit.kind == NodeKind::BoolLit ||
+        lit.kind == NodeKind::StringLit ||
+        (lit.kind == NodeKind::Neg && !lit.kids.empty() &&
+         lit.kids[0]->kind == NodeKind::IntLit))
+      return eval(lit, nullptr);
+    throw MetaError{site_, std::string("'value' needs a literal, found ") +
+                               syntax::nodeKindName(lit.kind)};
   }
   if (name == "bytes") {
     // A string's UTF-8 bytes, as integers: what a derive matches a key
@@ -1046,6 +1336,40 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
   };
   if (auto op = ops.find(name); op != ops.end())
     return binop(op->second, args[0], args[1]);
+  // The type a name names, as a type-level metaprogram builds a derived
+  // type's name: `type_named (concat (name t) "_json_error")` (ADR 0045).
+  if (name == "type_named") {
+    if (args[0]->kind != K::Str)
+      throw MetaError{site_, std::string("'type_named' needs a type's name as "
+                                         "a string, found ") +
+                                 kindName(args[0]->kind)};
+    if (!host_.named)
+      throw MetaError{site_, "'type_named' is only available in types and "
+                             "constraints"};
+    if (std::optional<std::string> t = host_.named(args[0]->s))
+      return typeValue(*t);
+    throw MetaError{site_, "there is no type named '" + args[0]->s + "'"};
+  }
+  // A fact of the target being compiled for, as `Pia.Simd`'s `natural`
+  // reads its vector width (ADR 0087): what the target's model gives a
+  // `Target` spec, so a type-level metaprogram answers for that target.
+  if (name == "target_value") {
+    if (args[0]->kind != K::Str)
+      throw MetaError{site_, std::string("'target_value' needs the name of a "
+                                         "'Target' spec as a string, as in "
+                                         "'target_value \"vector_bits\"', "
+                                         "found ") +
+                                 kindName(args[0]->kind)};
+    if (!host_.target)
+      throw MetaError{site_, "'target_value' needs a target: it is available "
+                             "in a compiled program's metaprograms, types "
+                             "and constraints"};
+    if (std::optional<int64_t> v = host_.target(args[0]->s))
+      return intValue(*v);
+    throw MetaError{site_, "the target's model gives no integer for "
+                           "'Target." +
+                               args[0]->s + "'"};
+  }
   if (name == "size_of" || name == "type_kind" || name == "element" ||
       name == "field_types" || name == "type_args") {
     if (args[0]->kind != K::Type)
@@ -1082,14 +1406,36 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     const Value &v = *args[0];
     if (v.kind == K::Str) return args[0];
     if (v.kind == K::Type) return strValue(v.s);
-    if (v.kind == K::Syntax && v.syntax &&
-        (v.syntax->kind == NodeKind::LetItem ||
-         v.syntax->kind == NodeKind::Name ||
-         v.syntax->kind == NodeKind::TypeName))
-      return strValue(v.syntax->text);
-    throw MetaError{site_, std::string("'name' needs an item or a name, found ") +
-                               kindName(v.kind)};
+    // A concept, as an argument, is its metaprogram (ADR 0093).
+    if (v.kind == K::Closure && !v.name.empty())
+      return strValue(v.name);
+    if (v.kind == K::Syntax && v.syntax)
+      if (std::optional<std::string> n = nodeName(*v.syntax))
+        return strValue(*n);
+    throw MetaError{site_,
+                    std::string("'name' needs an item or a name, found ") +
+                        (v.kind == K::Syntax && v.syntax
+                             ? syntax::nodeKindName(v.syntax->kind)
+                             : kindName(v.kind))};
   }
+  // `note at s`: a note the compiler prints, at the syntax `at` or, given
+  // unit, at the expansion site, for what a metaprogram reports without
+  // failing.
+  if (name == "test_seed")
+    return intValue(static_cast<MetaInt>(testSeed_));
+  if (name == "note") {
+    if (args[1]->kind != K::Str)
+      throw MetaError{site_, std::string("'note' needs a message, found ") +
+                                 kindName(args[1]->kind)};
+    syntax::SourceLoc at = site_;
+    if (args[0]->kind == K::Syntax && args[0]->syntax)
+      at = args[0]->syntax->loc;
+    if (notes_)
+      notes_->push_back({at, args[1]->s});
+    return unitValue();
+  }
+  if (isReflectBuiltin(name))
+    return reflect(name, args, listing_, site_);
   if (name == "concat") {
     const Value &a = *args[0], &b = *args[1];
     if (a.kind == K::List && b.kind == K::List) {
@@ -1145,16 +1491,43 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
   if (name == "kind") {
     // Unit, as `variants` gives for a constructor with no payload.
     if (args[0]->kind == K::Unit) return strValue("Unit");
+    // A value that is not syntax says which kind of value it is, so a
+    // generator can tell a list of values from a list of terms (ADR 0093).
+    switch (args[0]->kind) {
+    case K::Int:
+      return strValue("int");
+    case K::Bool:
+      return strValue("bool");
+    case K::Str:
+      return strValue("string");
+    case K::List:
+      return strValue("list");
+    case K::Bytes:
+      return strValue("bytes");
+    case K::Type:
+      return strValue("type");
+    case K::Closure:
+    case K::Builtin:
+      return strValue("function");
+    default:
+      break;
+    }
     return strValue(syntax::nodeKindName(needSyntax(args[0]).kind));
   }
   // A goal is the lemma it is the goal of (ADR 0036, step 6): its
   // hypotheses are its `requires`, its conclusion its `ensures`.
   auto needGoal = [&](const ValuePtr &v) -> const Node & {
     const Node &n = needSyntax(v);
+    // A concept's law is a goal too: Params, then Contracts (ADR 0093).
+    if (n.kind == NodeKind::SigLemma && n.kids.size() >= 2)
+      return n;
     if (n.kind != NodeKind::LetItem || n.kids.size() < 3)
       throw MetaError{site_, "'" + name + "' needs a goal, found " +
                                  syntax::nodeKindName(n.kind)};
     return n;
+  };
+  auto contractsOf = [](const Node &g) -> const Node & {
+    return g.kind == NodeKind::SigLemma ? *g.kids[1] : *g.kids[2];
   };
   if (name == "hypotheses" || name == "conclusion") {
     const Node &g = needGoal(args[0]);
@@ -1165,8 +1538,9 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
     // (a tactic's goal) that is the operator `&&`; once operators have
     // expanded (an item from `listing`) it is a call of `and`, so code
     // that walks the conclusion sees one form throughout.
-    bool expanded = !hasBinary(*g.kids[2]) && hasPreludeCall(*g.kids[2]);
-    for (const NodePtr &c : g.kids[2]->kids) {
+    const Node &contracts = contractsOf(g);
+    bool expanded = !hasBinary(contracts) && hasPreludeCall(contracts);
+    for (const NodePtr &c : contracts.kids) {
       if (c->kind != want || c->kids.empty()) continue;
       out.push_back(syntaxValue(clone(*c->kids[0])));
       if (!all) {
@@ -1190,9 +1564,48 @@ ValuePtr Interpreter::callBuiltin(const std::string &name,
   }
   if (name == "params") {
     std::vector<ValuePtr> out;
+    // A concept, as an argument, is its metaprogram: its type parameters
+    // (ADR 0093).
+    if (args[0]->kind == K::Closure) {
+      for (const std::string &p : args[0]->params)
+        out.push_back(strValue(p));
+      return listValue(std::move(out));
+    }
     for (const NodePtr &p : needGoal(args[0]).kids[0]->kids)
       if (p->kind == NodeKind::Param) out.push_back(strValue(p->text));
     return listValue(std::move(out));
+  }
+  // `symbol f`: f's name, with its parameters' types when the name is
+  // overloaded (`bit_floor_u16`), so what a generator names after f is
+  // distinct for each overload (ADR 0093).
+  if (name == "symbol") {
+    const Node &f = needGoal(args[0]);
+    std::vector<const Node *> all = functionsNamed(f.text);
+    if (all.size() < 2)
+      return strValue(f.text);
+    std::string s = f.text;
+    for (const NodePtr &p : f.kids[0]->kids) {
+      const Node *annot = p->kids.empty() ? nullptr : p->kids[0].get();
+      const Node *t =
+          annot && annot->kind == NodeKind::Annot && annot->kids.size() >= 2
+              ? annot->kids[1].get()
+              : nullptr;
+      if (!t || t->kind != NodeKind::TypeName ||
+          t->text.find('.') != std::string::npos) {
+        // A type with no short spelling: the overload's place instead.
+        auto params = [](const Node &g) {
+          std::ostringstream os;
+          syntax::dump(os, *g.kids[0], false);
+          return os.str();
+        };
+        for (size_t i = 0; i < all.size(); ++i)
+          if (params(*all[i]) == params(f))
+            return strValue(f.text + "_" + std::to_string(i + 1));
+        return strValue(f.text);
+      }
+      s += "_" + t->text;
+    }
+    return strValue(s);
   }
   // A function's signature (ADR 0056): the type of each parameter, and
   // the return type, as written.
@@ -1478,8 +1891,11 @@ class QuoteBuilder {
       } else if (n.kind == NodeKind::Name) {
         // A free name means what it means where the metaprogram is defined:
         // a core builtin, or a top-level definition, never a local at the
-        // expansion site.
-        out->flags = Interpreter::isCoreBuiltin(n.text) ? "prelude" : "toplevel";
+        // expansion site. A name the parser made a builtin, such as `@wrap
+        // e`'s `#overflow`, stays one.
+        out->flags = n.flags == "prelude" || Interpreter::isCoreBuiltin(n.text)
+                         ? "prelude"
+                         : "toplevel";
       }
     }
     bool members = n.kind == NodeKind::Theory || n.kind == NodeKind::Model;
@@ -1524,6 +1940,36 @@ class QuoteBuilder {
             for (const NodePtr &k : p.kids) out->add(clone(*k));
           else
             out->add(clone(p));
+        }
+        continue;
+      }
+      // `type | $cs`: a variant's constructors, a list whose elements
+      // are names, for constructors with no payload, or [name; type]
+      // pairs, so a derive can make an error set with one constructor
+      // per field it found (ADR 0045). A `$c` bound to a string stays
+      // one constructor, which the binder splice above names.
+      if (n.kind == NodeKind::Variants && n.kids[i]->kind == NodeKind::Ctor &&
+          n.kids[i]->text.size() > 1 && n.kids[i]->text[0] == '$' &&
+          n.kids[i]->text[1] != '!' && n.kids[i]->kids.size() == 1 &&
+          n.kids[i]->kids[0]->kind == NodeKind::None &&
+          var(n.kids[i]->text)->kind == K::List) {
+        auto bad = [&] {
+          return MetaError{site, "'type | $constructors' needs a list of names "
+                                 "or [name; type] pairs"};
+        };
+        for (const ValuePtr &c : var(n.kids[i]->text)->list) {
+          if (c->kind == K::Str) {
+            auto ctor = makeNode(NodeKind::Ctor, site, c->s);
+            ctor->add(makeNode(NodeKind::None, site));
+            out->add(std::move(ctor));
+            continue;
+          }
+          if (c->kind != K::List || c->list.size() != 2 ||
+              c->list[0]->kind != K::Str)
+            throw bad();
+          auto ctor = makeNode(NodeKind::Ctor, site, c->list[0]->s);
+          ctor->add(fromValue(c->list[1], /*typePos=*/true));
+          out->add(std::move(ctor));
         }
         continue;
       }

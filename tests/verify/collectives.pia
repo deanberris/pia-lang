@@ -1,0 +1,185 @@
+(* Collectives in a spread (ADR 0086): functions marked @collective, which
+   every iteration calls once, together. `sum` gathers every iteration's
+   argument into a slice and adds it up with an ordinary proved loop, and
+   `exchange` gathers nothing: it is a barrier, and the buffer it takes is
+   published, readable by every iteration until the next collective. A
+   stencil over time steps reads its neighbours after an exchange, and
+   every iteration knows that the sum is at least its own contribution.
+   Reading a neighbour without an exchange races with its owner, and a
+   range longer than sum's precondition allows could overflow.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+
+let sum (r : range) (xs : [u32; r]) : u64
+  @collective(xs)
+  requires len xs <= 4'294'967'295
+  ensures forall (k in r.lo .. r.hi). result >= xs.[k]
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant forall (k in r.lo .. j). xs.[k] <= s
+    invariant s <= (j - r.lo) << 32
+  do s <- s + xs.[j] done;
+  s
+
+let most (r : range) (xs : [u32; r]) : u32
+  @collective(xs)
+  ensures forall (k in r.lo .. r.hi). result >= xs.[k]
+= let m : mutable u32 = 0 in
+  for j in r.lo .. r.hi
+    invariant forall (k in r.lo .. j). m >= xs.[k]
+  do if xs.[j] > m then m <- xs.[j] else () done;
+  m
+
+let exchange (b : [u32]) : unit @collective = ()
+
+let relax (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) (steps : u32) : unit
+  requires len b = len a && len a <= 1000000
+= let n = len a in
+  spread i in 0 .. n do
+    for t in 0 .. steps do
+      exchange a;
+      let l = if i > 0 then a.[i - 1] else a.[i] in
+      let r = if i + 1 < n then a.[i + 1] else a.[i] in
+      b.[i] <- l / 2 + r / 2;
+      exchange b;
+      a.[i] <- b.[i]
+    done
+  done
+
+let share (xs : [u32]) (ys : out mutable [u64]) : unit
+  requires len ys = len xs && len xs <= 4294967295
+= spread i in 0 .. len xs do
+    let total = sum xs.[i] in
+    ys.[i] <- total - xs.[i]
+  done
+
+let below_max (xs : [u32]) (ys : out mutable [u32]) : unit
+  requires len ys = len xs
+= spread i in 0 .. len xs do
+    let m = most xs.[i] in
+    ys.[i] <- m - xs.[i]
+  done
+
+(* Without the exchange, a.[i - 1] is a cell its owner may be writing. *)
+let unexchanged (a : borrowed inout mutable [u32]) : unit
+  requires len a >= 2
+= spread i in 1 .. len a do
+    let m = most a.[i] in
+    a.[i] <- m - a.[i - 1]
+  done
+
+(* Nothing bounds the range, so sum's precondition may not hold. *)
+let unbounded (xs : [u32]) (ys : out mutable [u64]) : unit
+  requires len ys = len xs
+= spread i in 0 .. len xs do ys.[i] <- sum xs.[i] done
+
+(* A buffer an exchange published may be passed to a function that only
+   reads it: no iteration writes it until the next collective. *)
+let neighbour (a : [u32]) (k : usize) : u32
+  requires k < len a
+= a.[k]
+
+let smooth (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) : unit
+  requires len b = len a
+= spread i in 0 .. len a do
+    exchange a;
+    b.[i] <- (if i > 0 then neighbour a (i - 1) else a.[i]) / 2;
+    exchange b;
+    a.[i] <- b.[i]
+  done
+
+(* A loop around a collective runs in step in every iteration, so its
+   invariant is shared (ADR 0089): each iteration proves its own instance
+   at the collective, whatever the others write, and then knows every
+   iteration's. Here the left neighbour's cell holds the step number. *)
+let counts (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) (n : u32) : unit
+  requires len b = len a
+  requires forall (k in 0 .. len a). a.[k] = 0
+= spread i in 0 .. len a do
+    for t in 0 .. n
+      invariant a.[i] = t
+    do
+      exchange a;
+      b.[i] <- (if i > 0 then a.[i - 1] else t);
+      assert b.[i] = t;
+      exchange b;
+      a.[i] <- t + 1
+    done
+  done
+
+(* Wrong: an iteration cannot prove a fact about a cell another owns, at a
+   collective or at the loop's entry, which is a barrier too. *)
+let claims (a : borrowed inout mutable [u32]) (b : [u32]) (n : u32) : unit
+  requires len a > 0
+= spread i in 0 .. len a do
+    a.[i] <- 0;
+    for t in 0 .. n
+      invariant a.[0] = 0
+    do
+      exchange b;
+      a.[i] <- 0
+    done
+  done
+
+(* A gathered argument made only of reads of published or read-only
+   buffers is the same function of the iteration in every iteration, so
+   every cell of the gathered array is known (#595): a collective's
+   precondition may say what each iteration passes, and its result is
+   exact. *)
+let spec term (a : [u32]) (w : [u32]) (k : usize) : u32
+= if k < len a && k < len w then (if a.[k] = 1 then w.[k] else 0) else 0
+
+let spec tsum (a : [u32]) (w : [u32]) (j : usize) : u64
+  requires j < 4'294'967'296
+  ensures result <= j << 32
+  decreases j
+= if j = 0 then 0 else tsum a w (j - 1) + term a w (j - 1)
+
+let total_of (r : range) (xs : [u32; r]) (a : [u32]) (w : [u32]) : u64
+  @collective(xs)
+  requires r.lo = 0 && len xs <= 4'294'967'295
+  requires forall (k in r.lo .. r.hi). xs.[k] = term a w k
+  ensures result = tsum a w r.hi
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant s = tsum a w j && s <= j << 32
+  do s <- s + xs.[j] done;
+  s
+
+let totals (a : borrowed inout mutable [u32]) (w : [u32]) : unit
+  requires len a = len w && len a < 4'294'967'295
+= spread i in 0 .. len a do
+    a.[i] <- 1;
+    exchange a;
+    let s = total_of (if a.[i] = 1 then w.[i] else 0) a w in
+    assert s = tsum a w (len a)
+  done
+
+(* Wrong: before the exchange, the other cells of `a` are their owners'
+   to write, so the argument is known only at this iteration's cell. *)
+let early (a : borrowed inout mutable [u32]) (w : [u32]) : unit
+  requires len a = len w && len a < 4'294'967'295
+= spread i in 0 .. len a do
+    a.[i] <- 1;
+    let s = total_of (if a.[i] = 1 then w.[i] else 0) a w in
+    ()
+  done
+
+(*
+// CHECK: 21:13: proved: '+' does not overflow usize
+// CHECK: 16:3: proved: the postcondition holds
+// CHECK: 41:29: proved: the index is within bounds
+// CHECK: 52:17: proved: the precondition of 'sum' holds
+// CHECK: 53:21: proved: '-' does not overflow usize
+// CHECK: 60:17: proved: '-' does not overflow u32
+// CHECK: 68:18: failed: the iteration owns the cell it reads in 'a' (c = i)
+// CHECK: 74:40: failed: the precondition of 'sum' holds
+// CHECK: 86:29: proved: the precondition of 'neighbour' holds
+// CHECK: 100:23: proved: the loop invariant holds for this iteration at the collective, whatever the others write
+// CHECK: 104:7: proved: the assertion holds
+// CHECK: 117:7: failed: the loop invariant holds on entry
+// CHECK: 117:23: failed: the loop invariant holds for this iteration at the collective, whatever the others write
+// CHECK: 155:5: proved: the assertion holds
+// CHECK: 164:13: failed: the precondition of 'total_of' holds
+// CHECK: 114 proved, 5 failed, 0 skipped
+*)

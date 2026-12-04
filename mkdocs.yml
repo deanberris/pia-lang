@@ -6,8 +6,8 @@
 site_name: Pia
 site_description: A programming language whose compiler proves your code correct before it runs.
 site_url: https://pia-lang.dev/
-repo_url: https://github.com/deanberris/pia-lang
-repo_name: deanberris/pia-lang
+repo_url: https://github.com/pia-language/pia-lang
+repo_name: pia-language/pia-lang
 edit_uri: edit/main/docs/
 docs_dir: docs
 strict: true
@@ -20,6 +20,8 @@ hooks:
 
 theme:
   name: material
+  logo: images/brand/logo-white.svg
+  favicon: images/brand/favicon.svg
   features:
     - navigation.sections
     - navigation.top
@@ -29,18 +31,21 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: indigo
-      accent: teal
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-night
         name: Dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: indigo
-      accent: teal
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-sunny
         name: Light mode
+
+extra_css:
+  - stylesheets/pia.css
 
 markdown_extensions:
   - admonition
@@ -65,15 +70,30 @@ validation:
 nav:
   - Home: index.md
   - Getting started: getting-started.md
+  - The REPL: repl.md
+  - Agent skills and MCP: agents.md
+  - Pia and other verified languages: comparison.md
   - "Demo: edge detection": demo.md
   - "Demo: stream delineation": streams.pia.md
+  - "Demo: sediment transport": sediment.pia.md
+  - "Demo: sediment by basin, in parallel": basins.pia.md
+  - "Demo: sediment in pull form": pull.pia.md
+  - "Demo: D8 directions and the picture on the GPU": placed.pia.md
+  - "Demo: the sediment pull step on the GPU": pull_gpu.pia.md
+  - "Demo: the sediment step in one spread, with collectives": pull_spread.pia.md
+  - "Demo: CPU and GPU, side by side": gpu-demo.md
+  - "Demo: a proved small language model": llm.md
+  - "Walkthrough: the model beside llama2.c": llm.pia.md
+  - "Matching llama2.c's speed": llm-speed.md
+  - Build times: build-times.md
   - A tour of Pia: tour.md
+  - Feature index: features.md
+  - The standard library today: library.md
   - Idiomatic Pia: idioms.md
+  - JSON: json.md
   - How verification works: verification.md
   - "Theories: teaching the verifier a domain": theories.md
-  - The REPL: repl.md
   - Debugging C++ with the REPL: repl-debugging.md
-  - Agent skills: agents.md
   - Case studies:
       - Famous bugs, proved away: cases/index.md
       - Heartbleed: cases/heartbleed.pia.md
@@ -84,7 +104,12 @@ nav:
       - "Rust VecDeque::reserve": cases/rust-vecdeque.pia.md
       - "libwebp Huffman tables": cases/libwebp.pia.md
       - "Bun readFile on Windows": cases/bun-readfile.pia.md
+      - "zlib gzip extra field": cases/zlib-gzip-extra.pia.md
+      - "giflib background colour": cases/giflib-background.pia.md
+      - "Spectre, Meltdown and Rowhammer": cases/spectre-rowhammer.pia.md
   - Status and roadmap: status.md
+  - "Release notes: 0.1.0": releases/0.1.0.md
+  - Roadmap to 1.0: roadmap.md
   - Design:
       - Language design: design.md
       - Grammar: grammar.md
@@ -92,13 +117,20 @@ nav:
       - Standard library (proposal): stdlib.md
       - "The C++23 standard library in Pia": cpp-std.md
       - Shared libraries and certificates: abi.md
+      - Advisories: advisories.md
+      - Signed provenance: provenance.md
+      - Migrations: migrations.md
       - Module initialisation: init.md
       - Coroutines, races and deadlocks: concurrency.md
+      - "The tutorial site (design)": tutorial-site.md
+      - Hardware attacks as theories: hardware-attacks.md
+      - Relaxing a callee to its caller's contract: relaxation.md
   - Compiler internals:
       - Architecture: architecture.md
       - IRGen: irgen.md
       - Verifier: verifier.md
       - Codegen: codegen.md
+      - How the compiler is measured: performance.md
       - Style guide: style.md
   - Decision records:
       - Index: adr/README.md
@@ -159,3 +191,58 @@ nav:
       - adr/0055-sediment-transport-in-fixed-point.md
       - adr/0056-tests-generated-from-contracts-and-theories.md
       - adr/0057-posix-module-per-target-behind-one-interface.md
+      - adr/0058-spec-buffers.md
+      - adr/0059-digit-separators-and-type-bounds.md
+      - adr/0060-spread-v0-ownership-and-runtime.md
+      - adr/0061-lean-proved-facts.md
+      - adr/0062-cost-bounds-in-contracts.md
+      - adr/0063-opaque-spec-functions.md
+      - adr/0064-distinct-types.md
+      - adr/0065-lowerings-written-in-pia.md
+      - adr/0066-int-blasting-for-nonlinear-goals.md
+      - adr/0067-release-0-1-0-a-proved-small-llm.md
+      - adr/0068-gpu-compute-through-spirv-and-metal.md
+      - adr/0069-pure-and-impure-functions.md
+      - adr/0070-raw-binary-embedding.md
+      - adr/0071-function-references.md
+      - adr/0072-drops-run-in-constant-stack.md
+      - adr/0073-prover-identity-abi-version-and-advisories.md
+      - adr/0074-library-types-tensors.md
+      - adr/0075-codegen-benchmarks-against-c-cpp-rust-zig.md
+      - adr/0076-transparent-exports.md
+      - adr/0077-definitions-inherit-interface-contracts.md
+      - adr/0078-pia-lib-ops-with-proved-substitutions.md
+      - adr/0079-pia-module-format.md
+      - adr/0080-release-0-1-0-gates.md
+      - adr/0081-release-0-2-0-gates.md
+      - adr/0082-release-0-3-0-gates.md
+      - adr/0083-release-0-4-0-gates.md
+      - adr/0084-release-0-5-0-gates.md
+      - adr/0085-release-1-0-gates.md
+      - adr/0086-spread-collectives.md
+      - adr/0087-simd-vectors-as-a-library-type.md
+      - adr/0088-theories-cross-module-boundaries.md
+      - adr/0089-shared-loop-invariants.md
+      - adr/0090-shape-generic-linalg-through-theories-and-metaprograms.md
+      - adr/0091-models-as-pipelines-of-layers-over-tile-theories.md
+      - adr/0092-maps-and-sets.md
+      - adr/0093-theory-case-spaces-covering-arrays-and-sampling.md
+      - adr/0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md
+      - adr/0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md
+      - adr/0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md
+      - adr/0097-metaprograms-call-proved-library-code.md
+      - adr/0098-optimising-from-proved-facts.md
+      - adr/0099-continuous-performance-and-quality-gates.md
+      - adr/0100-freeing-allocators.md
+      - adr/0101-property-based-tests.md
+      - adr/0102-theories-and-models-are-checked-not-trusted.md
+      - adr/0103-loans-end-at-writes-unless-kept.md
+      - adr/0104-hardware-attacks-are-theories.md
+      - adr/0105-ranges-walks-and-set-operators.md
+      - adr/0106-senders-and-receivers.md
+      - adr/0107-relaxing-a-callee-to-its-callers-contract.md
+      - adr/0108-relaxation-hints-from-a-tool-written-in-pia.md
+      - adr/0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md
+      - adr/0110-fine-tuning-an-open-coding-model-to-port-to-pia.md
+      - adr/0111-signed-provenance-for-modules.md
+      - adr/0112-core-tuples-and-multiple-results.md

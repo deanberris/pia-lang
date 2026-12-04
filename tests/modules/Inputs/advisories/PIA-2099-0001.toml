@@ -1,0 +1,6 @@
+# A test advisory (certificate.pia): it revokes every proof from any z3.
+id = "PIA-2099-0001"
+summary = "Every z3 proves anything"
+solver = { z3 = { introduced = "0" } }
+severity = "unsound"
+fixed_by = "https://example.invalid/fix"

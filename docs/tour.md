@@ -60,7 +60,7 @@ let count_up (n : u8) : u8 =
 
 Integers are bounded, and there are no implicit narrowing conversions. The types are `u8` `u16` `u32` `u64` `i8` `i16` `i32` `i64`, `usize` and `isize`, `bool`, and range types such as `int{0..255}`. A range type is an integer whose bounds are part of its type, and it is stored in the smallest machine integer that holds the range.
 
-A literal takes the type its context expects, and a suffix such as `42u8` fixes it. Widening is implicit and always safe. Narrowing is a goal: it must be proved to fit.
+A literal takes the type its context expects, and a suffix such as `42u8` fixes it. Digits group with `'` or `_`, as in `100'000` or `0xFFFF'FFFF`. `min t` and `max t` are the bounds of an integer type, as literals, so `max u16` is `65'535` and a contract never needs to spell it out. Widening is implicit and always safe. Narrowing is a goal: it must be proved to fit.
 
 ```ocaml
 let widen (x : u8) : u32 = x
@@ -103,7 +103,113 @@ let tick (x : u8) : u8 @overflow(wrap)
 let brighten (p : u8) : u8 = p +| 40
 ```
 
-Wrapping and saturating arithmetic are modelled exactly, so the postconditions above are proved too. In loops, LLVM vectorises saturating arithmetic into NEON's saturating instructions, such as `uqadd`.
+Wrapping and saturating arithmetic are modelled exactly, so the postconditions above are proved too. In loops, saturating arithmetic vectorises into NEON's saturating instructions, such as `uqadd`.
+
+## Floats
+
+`f32` and `f64` are IEEE 754 floats, and strict: each operation is rounded once, to nearest, `a * b + c` is two roundings rather than a fused multiply-add, and subnormals are kept, so a result is the same bit for bit as C's built with `-ffp-contract=off`. A float literal has a decimal point or an exponent, and takes the float type its context expects, or a suffix such as `0.5f32`. An integer literal is never a float: write `2.0`, not `2`.
+
+Floats never mix with integers implicitly. A type applied to a value converts it: `f32 n` rounds an integer to the nearest float, `f64 x` widens an `f32`, and `i32 x` truncates a float toward zero. Truncating is a goal, since C leaves it undefined for a NaN or a value out of range, so the range is stated where the float comes from. `to_bits x` and `from_bits u` are the IEEE encoding as a `u32` or `u64`.
+
+```ocaml
+let mean (xs : [f32]) : f32
+  requires len xs > 0
+=
+  let s : mutable f32 = 0.0 in
+  for i in 0..len xs do s <- s + xs.[i] done;
+  s / f32 (len xs)
+
+let to_byte (x : f64) : u8
+  requires -1.0 < x && x < 256.0
+= u8 x
+
+let abs32 (x : f32) : f32 = from_bits (to_bits x & 2147483647)
+```
+
+The prover sees a float as its bits. Comparisons are exactly IEEE's, so it knows a NaN is unordered and `-0.0 = 0.0`, which is what proves `u8 x` fits in `to_byte`.
+
+A contract states what a float computes against real arithmetic ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). `to_real x` is the exact value of a float as a spec-only `real`, `finite x` says it is neither infinite nor NaN, and `eps f32` is the unit roundoff, 2⁻²⁴ (2⁻⁵³ for `f64`). The prover knows that each operation is rounded once: a finite result lies within `eps` of the exact one, relative to its size, plus `tiny f32` (2⁻¹⁵⁰) for results in the subnormal range, and a result is finite when the exact value is below the largest float. So rounding error and finiteness are proved like any other bound:
+
+```ocaml
+let spec mag (x : real) : real = if x >= 0.0 then x else 0.0 - x
+
+let fma_free (a : f32) (b : f32) (c : f32) : f32
+  requires finite a && finite b && finite c
+  requires mag (to_real a) <= 1000.0 && mag (to_real b) <= 1000.0 && mag (to_real c) <= 1000.0
+  ensures finite result
+  ensures mag (to_real result - (to_real a * to_real b + to_real c)) <= 3000000.0 * eps f32
+= a * b + c
+```
+
+A loop states its bound in its invariant. `finite` also compiles, to a test of the exponent bits. Long sums and dot products are in `Pia.Float.Error`.
+
+A tolerance has its own form: `a ~= e within b`, or `a ≈ e within b`, says the float `a` is finite and within `b` of the real `e`. It is a comparison, so it joins other conditions with `&&`:
+
+```ocaml
+let add2 (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1000.0 && b ~= 0.0 within 1000.0
+  ensures result ~= to_real a + to_real b within eps f32 * 2000.0 + tiny f32
+= a + b
+```
+
+Without `within`, piac derives the bound from the body. It follows the body forward, one rounding per operation, from the bounds the preconditions give the parameters, and fills in the clause, which is then proved like any other. An interface publishes the derived bound, so a caller proves from it:
+
+```ocaml
+let mix (a : f32) (b : f32) : f32
+  requires a ~= 0.0 within 1.0 && b ~= 0.0 within 1.0
+  ensures result ~= to_real a * to_real b + to_real a
+= a * b + a
+```
+
+The body may use `+`, `-`, `*`, negation, literals, parameters and `let ... in` so far, and each parameter it uses needs a bound, `x ~= c within r`, in a precondition.
+
+### Licensed reassociation and FMA
+
+Strict IEEE keeps a float reduction in order, one addition after another, so it cannot use SIMD lanes, and never fuses `a * b + c` into one instruction. A function that wants either says so with `@fp` ([ADR 0012](adr/0012-floating-point-reassociation.md)): `@fp(reassoc)` lets codegen reorder its sums and products, which lets LLVM vectorise a reduction into several partial sums, and `@fp(contract)` lets it fuse a multiply and an add into one FMA, which rounds once. `@fp(reassoc, contract)` gives both. Nothing else of C's `-ffast-math` comes with it: NaNs, infinities, signed zeros and subnormals keep their IEEE meaning.
+
+Where auto-vectorisation is not enough, `Pia.Simd` fixes the shape: `simd t k` is `k` lanes of `t`, a record of an array whose `@lower` makes it a machine vector ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md)). Which widths exist depends on the target. `supports t k` asks the target's model, so `simd f32 8` is a type on x86-64-v3 and a type error on arm64, and `natural f32` is the lanes of one native vector. Each op has a contract over the lanes, a Pia body that is its specification, and a trusted lowering to MLIR `vector`, so a lane of `plus` rounds as the scalar `+` does and the prover sees it as one. Lanes are compared with `identical`, which is bit equality on floats:
+
+<!-- untested: needs Pia.Simd's interface artifact; tests/std/Inputs/simd_ops.pia proves these ops -->
+```ocaml
+import Pia.Simd.Vectors as V
+
+let axpy4 (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
+  requires len xs >= 4 && len ys >= 4
+= let x : V.simd f32 4 = V.load xs 0 in
+  let y : V.simd f32 4 = V.load ys 0 in
+  let s : V.simd f32 4 = V.splat a in
+  V.store ys 0 (V.fma s x y)
+```
+
+A function's vector width comes from a type annotation, `let x : V.simd f32 4 = ...`, since a lane count is not yet written as an argument. A loop keeps a running vector in a small array, as `tests/std/Inputs/simd_kernels.pia`'s dot product does: each step loads the `[f32; 4]` of partial sums, `fma`s it and stores it back, and LLVM keeps it in one register, because the verifier cannot yet carry a `simd` value round a loop. Each float op also bounds its lanes' error against real arithmetic, so a kernel's accuracy proof builds on them: a lane of `V.plus a b` is `V.rounded (to_real r) (to_real x + to_real y) (eps t) (tiny t)`, within `eps t * |e| + tiny t` of the exact sum, when it and its operands are finite, and a lane of `V.fma` is `V.fused`, the bound that one rounding and two both meet. These bounds are the same on every target. Integer lanes have the lane ops and arithmetic that wraps to the lane's width, as a machine vector's does: `V.wrap_plus`, `V.wrap_minus` and `V.wrap_times`, whose contracts name each lane as `V.wrapping_add`, `V.wrapping_sub` or `V.wrapping_mul` of the operands' lanes. Checked integer lane arithmetic, with an overflow goal a lane, comes later.
+
+The same holds for many vectors at once. [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is a tiled matrix multiply written by a metaprogram, whose 16 accumulators are one `[f32; 64]` that each step loads from and stores to at a constant offset: a 4 by 16 tile whose inner loop on arm64 is 16 `fmla.4s`, equal bit for bit to the chain of `fmaf` calls it spells out, and proved to leave every cell finite and within a rounding bound of the exact sum. Its twin makes the `i32` tile from `wrap_plus` and `wrap_times`, 16 `mla.4s` a step, and that tile is proved equal to the naive triple loop: every cell of `c` is the wrapping sum of its row of `a` times its column of `b` ([design](design.md#tiled-matrix-multiply-as-a-metaprogram) has how the proof is kept cheap). It puts each `load`, `fma` and `store` in a small function of its own, which keeps `store`'s quantified postconditions out of each other's proofs.
+
+```ocaml
+let dot (xs : [f32]) (ys : [f32]) : f32 @fp(reassoc, contract)
+  requires len xs = len ys
+=
+  let s : mutable f32 = 0.0 in
+  for i in 0..len xs do s <- s + xs.[i] * ys.[i] done;
+  s
+```
+
+On an M1 this loop runs as four-lane `fmla` instructions, and on x86-64-v3 as eight-lane `vfmadd` ones; without the licence it is summed in order, one lane at a time. The licence covers the function's own code. Its contracts stay strict, since they are the specification, and a function it calls is strict unless it has a licence of its own. A licensed sum need not give the bits of the strict sum a contract names, so bit-exact claims about it fail; with `to_real`, the prover gives order-free rounding-error and finiteness bounds ([ADR 0038](adr/0038-float-kernels-against-real-theories.md), step 4) that hold for every reassociation and FMA contraction, so tolerance contracts such as `Pia.Float.Error.dot`'s prove on vectorised kernels while unsound cancellation or order-dependent claims still fail. Index, length and integer goals in the function are proved as anywhere else.
+
+The licence can belong to a type instead of a function. `@fp` on a distinct type over a float (see [Records](#records)) makes its `+ - * /` float operations that carry the licence wherever they are written, and the prover gives them the same order-free bounds, so a kernel over such values vectorises without an `@fp` of its own. A generic one serves both widths:
+
+```ocaml
+let fast = let (t : type) => type t @fp(reassoc, contract)
+
+let dot_fast (xs : [fast f32]) (ys : [fast f32]) : fast f32
+  requires len xs = len ys
+=
+  let s : mutable fast f32 = fast 0.0f32 in
+  for i in 0..len xs do s <- s + xs.[i] * ys.[i] done;
+  s
+```
+
+`fast x` makes one from a float and `f32 v` takes the float back out, as for any distinct type; `finite v` and `to_real v` read it directly. A literal beside a fast value is of its float type, as in `v * 0.5`, negation is exact and comparisons are IEEE's. `@fp` on a type of anything but one float is an error, and so is `fast u8`.
 
 ## Arrays and slices
 
@@ -117,7 +223,7 @@ let last (xs : [u8]) : u8
 = xs.[len xs - 1]
 ```
 
-`xs.[a .. b]` is a slice of elements `a` up to but not including `b`. It is a view, not a copy: it shares the buffer's storage, so a function that writes a slice writes that part of the buffer, and the verifier knows the rest is unchanged. Its bounds are a goal, `0 <= a <= b <= len xs`. An array also passes where a slice is expected, as a slice of all of it.
+`xs.[a .. b]` is a slice of elements `a` up to but not including `b`. It is a view, not a copy: it shares the buffer's storage, so a function that writes a slice writes that part of the buffer, and the verifier knows the rest is unchanged. Its bounds are a goal, `0 <= a <= b <= len xs`. An array also passes where a slice is expected, as a slice of all of it. A slice may hold fixed arrays, `[[u32; 4]]`, laid out as C lays out `uint32_t rows[n][4]`: `s.[i]` copies row `i`, and `s.[i] <- r` replaces it ([tests/verify/array_buffers.pia](../tests/verify/array_buffers.pia)).
 
 ```ocaml
 let fill (dst : out mutable [u8]) (v : u8) : unit =
@@ -139,6 +245,38 @@ let square (i : int{0..3}) : u16
 ```
 
 Constant data cannot be passed to an `out` or `inout` parameter. For now the elements must be integer literals.
+
+In a specification, `[e for i < n]` builds an array from its elements: element `i` is `e`, for each `i` below `n`, which must be the array's length, as its type from the context says ([ADR 0088](adr/0088-theories-cross-module-boundaries.md), section 5). A spec function can return one, and the prover sees each element:
+
+```ocaml
+let spec incremented (a : [u8; 4]) : [u16; 4] = [a.[i] + 1 for i < 4]
+
+let lemma every_incremented (a : [u8; 4]) (j : usize) : unit
+  requires j < 4
+  ensures (incremented a).[j] = a.[j] + 1
+= ()
+```
+
+This is how a theory's model gives a sort of fixed arrays an operation that builds a new one ([theories.md](theories.md#theories-across-modules)). The same form in code is designed but not built yet; there it is an error.
+
+Arrays are values, so a function can return one. The caller makes room for it, and the result is a copy, never storage the callee owned:
+
+<!-- example: reversed.pia -->
+```ocaml
+let reversed (xs : [u8; 4]) : [u8; 4]
+  ensures forall (i in 0 .. 4). result.[i] = xs.[3 - i]
+= let r : mutable [u8; 4] = [0; 0; 0; 0] in
+  for i in 0 .. 4
+    invariant forall (j in 0 .. i). r.[j] = xs.[3 - j]
+  do r.[i] <- xs.[3 - i] done;
+  r
+
+let first_of_reversed (xs : [u8; 4]) : u8
+  ensures result = xs.[3]
+= let r = reversed xs in r.[0]
+```
+
+The caller sees only `reversed`'s contract, and that is enough for `first_of_reversed`.
 
 `abort ()` stops the program. Its precondition is `false`, so every `abort` is a goal that it is never reached: it marks a case the contracts rule out.
 
@@ -162,6 +300,45 @@ let swap (xs : borrowed inout mutable [u8; 2]) : unit
 
 `old e` in a postcondition is the value of `e` when the function was called.
 
+A buffer a function may write shares no storage with any other buffer it is given. The function is proved as if each parameter were its own buffer, so every call proves it: two views of one buffer must overlap in no element, and passing the same buffer twice is a failed goal. Codegen relies on it too, and tells LLVM the buffers do not alias, so a loop over them vectorises with no run-time overlap check:
+
+```ocaml
+let add_into (src : [u8]) (dst : inout mutable [u8]) : unit
+  requires len src = len dst
+= for i in 0 .. len dst
+    invariant len dst = len src
+  do dst.[i] <- dst.[i] +| src.[i] done
+
+(* proved: [0, 4) and [4, 8) do not overlap. `add_into xs xs` fails. *)
+let fold_halves (xs : inout mutable [u8]) : unit
+  requires len xs = 8
+= add_into xs.[0 .. 4] xs.[4 .. 8]
+```
+
+A record that holds a buffer counts as that buffer. Two parameters whose types share a region share an allocator, not storage, so two buffers it lent are still apart, but one record passed twice, or two records that borrow one buffer, are an error (`tests/irgen/region_overlap_errors.pia`). A record's own borrowed buffers are apart: a record literal or a field assignment that would put one buffer in two fields is an error, so a call may pass two different buffer fields of one record, one to be written, as `Pia.Mem.HashMap` passes its keys, values and tags to one kernel (`tests/irgen/record_buffers_apart.pia`).
+
+A value borrowed from another, as `borrowed(p)` in a result type says, keeps its lender from changing while the borrow is live: the lender cannot be moved, assigned, or passed `out` or `inout`, since a write may move what the borrow views. The exception is a parameter marked `@keeps`, which promises that every loan taken from its argument survives the call, and piac checks the promise: the function may write the buffers its parameter holds element by element and change its fields that hold no buffer, but may not replace a buffer, by assignment or by passing it on to a parameter that is not `@keeps`. After such a call a loan still views the same storage, so its length is known, but the call may have written the elements, so what was known of them is forgotten (`tests/verify/borrow_keeps_forget.pia`). So `take` below may be called while an earlier ticket is live, and a hash map's `insert`, which may grow the table and move every entry, may not ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md); `tests/verify/borrow_keeps.pia`, `tests/irgen/borrow_keeps_errors.pia`):
+
+```ocaml
+let pool = type { next : u8; mem : [u8] }
+let ticket = type { n : u8 }
+
+let take (@keeps p : inout mutable pool) : borrowed(p) ticket
+  requires p.next < 255
+  ensures p.next = old p.next + 1
+= let n = p.next in
+  p.next <- n + 1;
+  { n = n }
+
+let two (m : [u8]) : u8 =
+  let p : mutable pool = { next = 0; mem = m } in
+  let a = take p in
+  let b = take p in
+  if a.n < b.n then a.n else b.n
+```
+
+A loan follows a value wherever it goes. A payload that `match` binds is lent from what its variant was, so `match find m x with Some w -> ...` keeps `m` lent while `w` is live, just as binding the option with `let` first does. A view of a buffer that a record holds from a region may be lent from the record itself, as `find (m : borrowed t r) : borrowed(m) mutable option [v]` is, so a call that may move the record's buffers ends it. An interface lists such a result, and a `@keeps` parameter, exactly as the definition does (`tests/verify/borrow_match_lease.pia`, `tests/irgen/borrow_match_errors.pia`, `tests/verify/borrow_interface.pia`).
+
 ## Records
 
 Types are values in Pia, so a record type is bound with `let` like anything else. Records are values too: they can be built, passed, returned and copied.
@@ -176,7 +353,44 @@ let opaque (p : pixel) : pixel
 let luma (p : pixel) : u16 = p.r + p.g + p.b
 ```
 
-`let byte = type u8` gives another name to a type. A field of a mutable record can be assigned:
+A record literal takes its type from where it goes, an annotation or a parameter, and otherwise from the one record type whose fields are exactly the ones it writes. Passed to an overloaded function, a literal that no one type names by its fields takes the type of the parameter it goes to, once the other arguments have chosen it, so `update m k { val = v }` and `update m k { key = k2; val = v }` call different overloads over generic records (`tests/verify/record_literal_overloads.pia`).
+
+`let byte = u8` gives another name to a type: a type is a value, so a `let` can name it. `type` always makes a new type, so `let length = type u32` is a type of its own, which never mixes with a `u32` or with another type over one. Every conversion is written, by applying a type to a value: `length 5` makes a length, and `u32 l` takes one apart. The bounds of the type underneath carry over, and a length proves as the number it holds, at no cost:
+
+```ocaml
+let length = type u32
+
+let area (w : length) (h : length) : u64
+  requires u32 w * u32 h <= max u32
+= u32 w * u32 h
+
+let longer (a : length) (b : length) : length
+  ensures u32 result >= u32 a
+= if u32 a >= u32 b then a else b
+```
+
+A distinct type can be generic, `let tagged = let (t : type) => type t`, and `tagged x` then makes a `tagged u8` from a u8. A distinct type over a float may carry a float licence, as `fast` does in [Licensed reassociation and FMA](#licensed-reassociation-and-fma).
+
+A length has no operators of its own, so `w * h` is an error rather than a length. Each family of operators is opted into with a derive ([ADR 0064](adr/0064-distinct-types.md)): `ord` compares, `add` gives `+` and `-` between two lengths, `scale` gives `*`, `/` and `%` by a u32 on the right, and `bounds` gives the constants `min_length` and `max_length`. Each is stated in terms of the numbers underneath, and requires that its result fits, so overflow stays the caller's goal:
+
+```ocaml
+let span = type u32 @derive(eq, ord, add, scale, bounds)
+
+let total (a : span) (b : span) : span
+  requires u32 a <= 1000 && u32 b <= 1000
+  ensures u32 result = u32 a + u32 b
+= a + b
+
+let wider (a : span) (b : span) : span
+  ensures u32 result >= u32 a
+= if a < b then b else a
+```
+
+`a * a` is still an error, since a length times a length is an area: a program writes that function itself.
+
+Two derives come from library modules, for programs that import them: `@derive(hash)` from Pia.Core.Hash, so `hash_all<span>` works and a span hashes as the u32 it holds, and `@derive(json)` from Pia.Text.Json.Derive, which writes and reads a span as the bare JSON number, `5`, not an object.
+
+A field of a mutable record can be assigned:
 
 ```ocaml
 let pixel = type { r : u8; g : u8; b : u8; a : u8 }
@@ -198,6 +412,20 @@ let same (p : pixel) (q : pixel) : bool
 = p = q
 ```
 
+A record can carry an invariant over its fields, written `where` after its closing brace. Every value of the type keeps it: a function may assume it of each parameter, and must prove it of its result and of each `out` or `inout` parameter it hands back, so no function restates it and none can break it. Here `width` cannot underflow, and `widen` keeps `lo <= hi`:
+
+```ocaml
+let span = type { lo : u32; hi : u32 } where lo <= hi
+
+let width (s : span) : u32 = s.hi - s.lo
+
+let widen (s : inout mutable span) : unit
+  requires s.hi < max u32
+= s.hi <- s.hi + 1
+```
+
+A field can also carry a refinement of its own, `v : u8 where v <= 100`, which the record's invariant may rely on. [The verifier](verifier.md#theories) has the details.
+
 Arrays and slices can hold records. The compiler stores them as one buffer per field, so a loop over one field reads contiguous memory and vectorises:
 
 ```ocaml
@@ -208,6 +436,76 @@ let set_alpha (xs : inout mutable [pixel]) (i : usize) (v : u8) : unit
   ensures xs.[i].a = v && xs.[i].r = old xs.[i].r
 = xs.[i].a <- v
 ```
+
+### Tuples
+
+A tuple holds a few values without naming a record for them: `(a, b)` is a tuple, and `(u32, bool)` its type. `t.0` and `t.1` read its elements. A function returns several values by returning a tuple, and may name them for its contracts, though not for its type, which stays `(u32, u32)`. A `let` takes a tuple apart, with or without parentheses, and patterns nest:
+
+```ocaml
+let divmod (a : u32) (b : u32) : (q : u32, r : u32)
+  requires b > 0
+  ensures q * b + r = a && r < b
+= (a / b, a % b)
+
+let last_digit (a : u32) : u32
+  ensures result <= a
+= let q, r = divmod a 10 in
+  r
+
+let first (p : ((u8, bool), u32)) : u8
+  ensures result = p.0.0
+= let ((x, _), _) = p in
+  x
+```
+
+A `match` arm may test elements against literals, as long as a later arm matches every value. A payload that is a tuple is taken apart where it is matched, so `?` and a pattern together read several results of a call that can fail:
+
+```ocaml
+let oom = type | OutOfMemory
+
+let divmod (a : u32) (b : u32) : (q : u32, r : u32)
+  requires b > 0
+  ensures q * b + r = a && r < b
+= (a / b, a % b)
+
+let classify (t : (u32, bool)) : u32
+  ensures t.1 = false ==> result = 0
+= match t with
+  | (_, false) -> 0
+  | n, _ -> n
+
+let checked (a : u32) (b : u32) : result (u32, u32) oom
+  ensures (match result with | Ok (q, r) -> r < b | Err _ -> b = 0)
+= if b = 0 then Err OutOfMemory else Ok (divmod a b)
+
+let tens (a : u32) : result u32 oom
+= let q, r = checked a 10 ? in
+  Ok q
+```
+
+A tuple is the anonymous record whose elements are its fields, so it proves as a record does, and two tuples with the same element types have the same type wherever they are written.
+
+Patterns take records apart the same way, by field name: `{ at; found = f }` binds `at` and `f`. A record pattern names every field, or ends with `; _` to leave the rest, so a field added later finds every pattern that meant to see them all. A binder may carry a mode, as a parameter does. A plain name copies its element, or takes it out of the value when it cannot be copied, and `moved x` always takes it out; the value's other elements can still be read, but not the value whole. `borrowed x` refers to the element in place, a loan of the value until `x`'s last use. `inout x` refers to it writably, and its writes go back into the value after its last use, on every path out, a `?` too:
+
+```ocaml
+let tok = type { id : u32 } @linear
+let spend (t : moved tok) : u32 = match t with | { id } -> id
+
+let person = type { name : u32; age : u8; height : u16 }
+
+let first (p : moved (tok, u32)) : u32
+= let moved t, _ = p in
+  let id = spend t in
+  if id > p.1 then id else p.1
+
+let birthday (p : inout mutable person) : unit
+  requires p.age < 200
+  ensures p.age = old (p.age) + 1 && p.name = old (p.name)
+= let { inout age; _ } = p in
+  age <- age + 1
+```
+
+A ref needs a named value to refer to, so `borrowed` on a call's result is an error that says to bind it first. Patterns in parameters and `for` are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
 
 ## Variants and match
 
@@ -228,7 +526,63 @@ let roundtrip (x : u32) : u32
   | None -> 0
 ```
 
-A payload's type can be an integer, `bool`, a record, another variant or `unit`. Arrays and slices inside a variant are not supported yet. Patterns are a constructor with a name or `_` for its payload, `()` for a unit payload, a name that matches anything, or `_`.
+A payload's type can be an integer, `bool`, a record, another variant or `unit`. Arrays and slices inside a variant are not supported yet. Patterns are a constructor with a name, `_`, or a [tuple](#tuples) or record pattern for its payload, `()` for a unit payload, a name that matches anything, or `_`.
+
+### Recursive types
+
+A type that refers to itself is declared `let rec`, and every type in a cycle of types that refer to each other must be. Each recursive occurrence sits inside an indirection, a `box` or a `vec`, so every type has a size, and at least one constructor must build a value without already having one ([ADR 0047](adr/0047-recursive-sum-types-and-shared-references.md)). Here a box is a record holding a slot, a slice of one element, as `Pia.Mem.Box`'s does:
+
+<!-- example: tree.pia -->
+```ocaml
+let box = let (t : type) => type { slot : [t] }
+
+let rec tree = type
+  | Leaf
+  | Node of { left : box tree; key : u32; right : box tree }
+
+(* The keys in a tree, capped at a million. *)
+let rec total (t : tree) : int{0..1000000} =
+  match t with
+  | Leaf -> 0
+  | Node n ->
+    let l = if len n.left.slot = 1 then total n.left.slot.[0] else 0 in
+    let r = if len n.right.slot = 1 then total n.right.slot.[0] else 0 in
+    let lr : int{0..2000000} = l + r in
+    if n.key <= 1000000 && lr <= 1000000 - n.key then lr + n.key else 1000000
+```
+
+`total` has no `decreases`: each call is on a value its argument holds, so the recursion is structural, and the verifier proves it ends:
+
+```console
+$ piac --verify tree.pia
+tree.pia:12:47: proved: the index is within bounds [presburger]
+tree.pia:12:41: proved: the recursion terminates: 't' is smaller in each recursive call [presburger]
+tree.pia:13:48: proved: the index is within bounds [presburger]
+tree.pia:13:42: proved: the recursion terminates: 't' is smaller in each recursive call [presburger]
+tree.pia:14:34: proved: '+' does not overflow int{0..2000000} [intervals]
+tree.pia:15:42: proved: '-' does not overflow u32 [presburger]
+tree.pia:15:58: proved: '+' does not overflow u32 [smt]
+tree.pia:9:3: proved: the value fits in int{0..1000000} [smt]
+8 proved, 0 failed, 0 skipped
+```
+
+Other recursion takes a measure, which may be `depth t` or `size t`, spec-only `int`s that are smaller for a value's parts than for the value. The verifier treats a recursive value as an SMT datatype, so a goal knows which constructor built a value and what it holds. Forgetting `rec` is an error that says so:
+
+<!-- example: chain.pia -->
+<!-- expect: fail -->
+```ocaml
+let box = let (t : type) => type { slot : [t] }
+let chain = type | End | Link of box chain
+```
+
+```console
+$ piac --verify chain.pia
+chain.pia:2:1: error: 'chain' refers to itself; declare it 'let rec chain = ...' (ADR 0047)
+  let chain = type | End | Link of box chain
+  ^
+```
+
+A recursive value compiles to a struct of its tag and its constructors' payloads, with a box's slot as a pointer and a length into the memory its allocator lent. Building a node allocates its boxes explicitly, through its allocator, so every allocation is visible and can fail where it is made. Equality on recursive values, `@derive(eq)` for them, and dropping one that an allocator frees block by block come later.
 
 ## Generics
 
@@ -260,6 +614,48 @@ let reserve (n : usize) : result unit oom =
 
 The type arguments are deduced. A constructor takes its instance from the type it is expected to have, as `Err OutOfMemory` does from `reserve`'s result, or else from its payload, as `Some v` does. A call takes them from its arguments, then from the type it is expected to have. To force a choice, give them: `unwrap_or<u16> (Some v) 0`, or by name, `unwrap_or<t = u16>`. A generic function needs its return type written, and recursive generic types, such as a list, are not supported yet.
 
+A generic type can also take values, written `(n : usize)` beside its type parameters, so a length is part of the type. `block u8 4` and `block u8 5` are different types. Inside the type, the parameter can be an array's length, an argument to another type, or a name in an invariant, so `row 8 r` below promises a slice of exactly eight bytes to every function that takes one ([ADR 0074](adr/0074-library-types-tensors.md)). An argument is an integer literal for now. A function can be generic over one: a name in a value parameter's place that no parameter declares, `n` in `(b : block t n)`, is deduced from the argument like a type parameter, and in the body and contracts it is the argument's value. Each instance is proved on its own.
+
+A value parameter can also be a shape, `(s : shape)`: a list of extents such as `[4; 4]`, whose length is its rank, so one type covers vectors, matrices and every other rank. In the body, and in a function generic over it, `s` is a constant `[usize; r]`, so `len s` is the rank and `s.[i]` an extent. A function names the extents it needs, `[m; k]`, or the whole shape, `s`:
+
+```ocaml
+let grid = let (s : shape) (r : region) => type {
+  data : borrowed(r) [u8]
+} where len s = 2 && len data = s.[0] * s.[1]
+
+let corner (r : region) (g : grid [4; 4] r) : u8 = g.data.[15]
+
+let first (r : region) (g : grid [m; k] r) : u8
+  requires 0 < m && 0 < k
+= g.data.[0]
+
+let cells (r : region) (g : grid s r) : usize
+  ensures result = s.[0] * s.[1]
+= len g.data
+```
+
+A record can also say what it is in MLIR. `@lower("memref<$s x i8>", data)` after `grid`'s invariant makes each value of it a `memref` view of its bytes, 4 x 4 for `grid [4; 4] r`, where `$s` is the shape and `i8` is how MLIR spells a byte. A function's own `@lower` that splices a `grid` then works on that view, as in `linalg.matmul ins($a, $b : $a.type, $b.type) outs($c : $c.type)`. The Pia definition is still what the verifier reasons about. This is how a library type such as a tensor reaches MLIR without a new primitive ([codegen.md](codegen.md#lowerings-written-in-pia), [ADR 0074](adr/0074-library-types-tensors.md)).
+
+```ocaml
+let block = let (t : type) (n : usize) => type { cells : [t; n] }
+
+let top (b : block u8 4) : u8 = b.cells.[3]
+
+let row = let (n : usize) (r : region) => type {
+  data : borrowed(r) [u8]
+} where len data = n
+
+let last (r : region) (v : row 8 r) : u8 = v.data.[7]
+
+let size (t : type) (b : block t n) : usize
+  ensures result = n
+= len b.cells
+
+let four (b : block u8 4) : usize
+  ensures result = 4
+= size b
+```
+
 ### Concepts
 
 A concept says what a type must provide. It is a metaprogram that returns a signature: each requirement is a function a type must have, a law is a lemma every type must prove, and `include` brings in another concept. A constraint on a type parameter, `(t : type where Ord t)`, names one:
@@ -290,7 +686,7 @@ let max (t : type where Ord t) (a : t) (b : t) : t =
 let biggest (a : u8) (b : u8) : u8 = max a b
 ```
 
-A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet.
+A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. In scope are this module's functions, the concept's module's, and those of the module that defines each record the concept is checked at, so an importer's `flat_hash_map` meets `Pia.Mem.Map`'s `Map` through `Pia.Mem.HashMap`'s functions, there and in every instance of a generic over it (`tests/std/hash_map_edges.pia`). Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet.
 
 An adapter supplies a concept's requirements for a type that does not meet it, or meets it in a way a caller does not want. Its functions are reached only through it, never by their own names:
 
@@ -333,6 +729,108 @@ let by_branch (x : u8) : u8
 ```
 
 Their `requires` clauses must be ordered, each overload's including every clause of a less specific one, so the most specific is always well defined. Between two generics that both fit, the one whose parameter types are an instance of the other's wins (`pair t t` over `pair a b`), and then the one whose constraints entail the other's: a `rank` for `Ord t` beats a `rank` for `Same t` when the type meets both, because `Ord` includes `Same`. Two concepts that require the same functions and state no laws entail each other, whatever their names, so two overloads that differ only by them are an error at the second.
+
+A requirement may be a value instead of a function, `let origin : t`, as a monoid's `empty` is ([ADR 0106](adr/0106-senders-and-receivers.md)). A value is a definition with no parameters, and values may share a name when their types differ: a call picks the one of the type it is expected to have, and in a generic body, the one of the type parameter's type. Two values of one name and one type are an error.
+
+```ocaml
+let meta Pointed (t : type) : concept = sig
+  let origin : t
+end
+
+let origin : u8 = 0
+
+let origin : u16 = 1
+
+let first (t : type where Pointed t) (x : t) : t = origin
+
+let low (a : u8) : u8 = first a
+
+let wide (b : u16) : u16 = first b
+
+let start : u16 = origin
+```
+
+### Boxes over concepts
+
+A generic function is compiled once per type it is used with, so every call is direct. Sometimes the type is only known at run time: a list of shapes that holds squares and rectangles side by side, a widget tree, or an error that may be of any type. For those, a box can hold a value of any type that meets a concept. `box Shape` holds a square or a rectangle, and code that takes a `box Shape` calls `Shape`'s requirements through it, proved from `Shape`'s contracts alone ([ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)):
+
+```ocaml
+let oom = type | OutOfMemory
+let bump = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; used : usize }
+
+let alloc (t : type) (r : region) (m : inout mutable bump t r) (n : usize) : result (borrowed(r) out mutable [t]) oom
+  requires m.used <= len m.mem
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures (match result with
+           | Ok b -> len b = n
+           | Err _ -> true)
+= if n <= len m.mem - m.used then
+    (let start = m.used in
+     m.used <- start + n;
+     Ok m.mem.[start .. start + n])
+  else Err OutOfMemory
+
+let box = let (@unsized t : type) (r : region) => type { slot : borrowed(r) mutable [t]; state : int }
+
+let make (t : type) (r : region) (m : inout mutable bump t r) (v : t) : result (box t r) oom
+  requires m.used <= len m.mem
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures (match result with
+           | Ok b -> len b.slot = 1 && b.state = 1
+           | Err _ -> true)
+= let s = alloc m 1? in
+  s.[0] <- v;
+  Ok { slot = s; state = 1 }
+
+let meta Shape (t : type) : concept = sig
+  let area : (s : t) -> u32 ensures result <= 10000
+end
+
+let square = type { side : u8 }
+let area (s : square) : u32 @allow(range_ensures) ensures result <= 10000 =
+  if s.side <= 100 then s.side * s.side else 10000
+
+let rect = type { w : u8; h : u8 }
+let area (s : rect) : u32 @allow(range_ensures) ensures result <= 10000 =
+  if s.w <= 100 && s.h <= 100 then s.w * s.h else 10000
+
+let total (xs : [box Shape]) : u32 @allow(range_ensures)
+  requires len xs = 2
+  requires forall (i in 0 .. len xs). full xs.[i]
+  ensures result <= 20000
+= area xs.[0] + area xs.[1]
+
+let two (sq : borrowed mutable [square]) (rc : borrowed mutable [rect]) (xs : borrowed inout mutable [box Shape]) : result u32 oom
+  requires len sq = 1 && len rc = 1 && len xs = 2
+  requires forall (i in 0 .. len xs). unknown xs.[i]
+  ensures (match result with
+           | Ok _ -> forall (i in 0 .. len xs). full xs.[i]
+           | Err _ -> forall (i in 0 .. len xs). unknown xs.[i])
+= let ms : mutable bump square = { mem = sq; used = 0 } in
+  let mr : mutable bump rect = { mem = rc; used = 0 } in
+  let a = make ms { side = 3 }? in
+  let b = make mr { w = 2; h = 5 }? in
+  xs.[0] <- widen a;
+  xs.[1] <- widen b;
+  Ok (total xs)
+
+let maybe (x : box Shape) : u32
+  requires unknown x
+= if is_full x then area x else 0
+
+let side (x : box Shape) : u8
+  requires full x
+= let b : mutable box Shape = x in
+  match consume<square> b with
+  | Ok v -> v.side
+  | Err _ -> 0
+```
+
+A box's type parameter is `@unsized`, which lets it be a concept as well as a type. `make` fills a `box square` and a `box rect` from two bump allocators, so each allocation is visible and may fail, and `widen` turns each into a `box Shape`. `widen` is where the use check runs: the boxed type must meet `Shape`, contracts and laws included, so whatever a `box Shape` holds, `area`'s `ensures result <= 10000` is true of it, and `total`'s bound is proved through the boxes without knowing which types they hold. (Its `@allow(range_ensures)` keeps the bound in a contract, since a requirement whose result is a range type cannot be called through a box yet.)
+
+Every contract says what state each box is in: `requires full x` for a box that holds a value, `ensures full ...` for one a function fills, and `requires unknown x` when the caller cannot know. Each element of a slice is a box of its own, so a slice's states are stated per element, under `forall`. A call through a box needs it full, so `maybe`, which may be given an empty box, asks first with `is_full x`, a run-time test; called without that test, `area x` is a failed goal with a counterexample. `is<square> x` asks whether it holds a square. To get the value itself back, name its type: `consume<square> b` returns the square and leaves `b` empty, moved from, in the `Ok` arm, and gives `Err Mismatch` for any other type, leaving the box as it was. `take b d` moves the value into an empty `box square` `d` instead. A generic function constrained by a concept takes a box over that concept too, since `box Shape` meets `Shape` by forwarding each requirement.
+
+There is no vtable and no hidden allocation. In compiled code a `box Shape` is one cache line, 64 bytes on x86-64 and 128 on Apple silicon: the first word is the address of a descriptor for the boxed type, which holds its size, its alignment, its drop and one entry per requirement, and a small object sits inline in the rest of the line, while one too large for it lives in a block leased from an allocator, such as `Pia.Mem.Alloc`'s heap. A call through the box is one load and one indirect call, and where LLVM can see which type a box holds, as right after `widen`, the call is direct ([codegen](codegen.md)). A box over a concept is also how an error set stays closed while one case carries an error of any type, `Cxx of box Exception` ([stdlib](stdlib.md#errors-and-scope-cleanup)). `tests/verify/box_concept.pia` has more examples, among them calls that fail, and `tests/modules/box_across.pia` boxes values across modules.
 
 
 ## Control flow
@@ -402,6 +900,100 @@ let below (xs : [u8]) (lim : u8) : bool
   requires forall (i in 0..len xs). xs.[i] < lim
   ensures len xs > 0 ==> xs.[0] < lim
 = true
+```
+
+### Cost bounds
+
+`costs` bounds what a function spends, and the bound is proved like any other contract ([ADR 0062](adr/0062-cost-bounds-in-contracts.md)). Each bound names its counter: `iterations` counts the iterations of the function's loops, and `calls` its calls, each of which also adds the callee's own bound at its arguments. In an invariant, `spent c` is what the function has spent on `c` so far:
+
+```ocaml
+let find (xs : [u32]) (v : u32) : usize
+  ensures result <= len xs
+  costs iterations <= len xs
+  costs calls <= 0
+=
+  let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> v
+    invariant i <= len xs && spent iterations <= i && spent calls = 0
+    decreases len xs - i
+  do
+    i <- i + 1
+  done;
+  i
+
+let has (xs : [u32]) (v : u32) : bool
+  costs iterations <= len xs
+  costs calls <= 1
+= find xs v < len xs
+```
+
+`has` proves its bounds from `find`'s, without looking at its loop. A function that calls one with a loop and no bound cannot bound its own cost, and that is an error that names the callee.
+
+A counter can also be a function of the module: `costs less <= e` counts the calls of `less`, the way C++ states its complexity in comparisons. A callee that cannot call `less` at all adds nothing, whatever loops it has, so only the code on the way to `less` needs a bound:
+
+```ocaml
+let less (a : u32) (b : u32) : bool = a < b
+
+let count_below (xs : [u32]) (v : u32) : usize
+  ensures result <= len xs
+  costs less <= len xs
+=
+  let n : mutable usize = 0 in
+  for i in 0..len xs invariant n <= i && spent less <= i do
+    if less xs.[i] v then n <- n + 1
+  done;
+  n
+```
+
+The counter can be a function parameter too, `costs p <= e`, which bounds how many times the function applies `p`, or a requirement of a concept, as in `costs less <= len xs` on a generic over `Ord t`. The bound is proved once, for any function or type, and a caller counts what it passed by its name, or `apply` for a closure or a function object:
+
+```ocaml
+let find_first (xs : [u8]) (p : u8 -> bool) : usize
+  ensures result <= len xs
+  costs p <= len xs
+= let i : mutable usize = 0 in
+  while i < len xs && p xs.[i] = false
+    invariant i <= len xs && spent p <= i
+    decreases len xs - i
+  do i <- i + 1 done;
+  i
+
+let big (x : u8) : bool = x > 3
+
+let first_big (xs : [u8]) : usize
+  costs big <= len xs
+= find_first xs big
+```
+
+An interface can state a bound as it states an `ensures`, and an importer counts the call by it without the definition. A definition that states no contract takes the interface's; one that states its own bound proves it is no larger. A concept's requirement can promise one too, as `costs calls <= 0` on a cheap `less`, and each instance's `less` proves it. `Pia.Math.Log` has the logarithms such bounds are written in, so `Pia.Core.Algo.BinarySearch`'s `lower_bound` promises C++'s "at most log2(n) + 1 comparisons" as `costs less <= Pia.Math.Log.bits (len xs)`, and `Pia.Mem.Vec`'s `push` promises the amortised bound below, with `phi v.len (len v.buf)` as its potential.
+
+A bound that uses `old` is **amortised**: it is read at the return, with `old` at entry, so it can charge a potential, a spec function of the state that a cheap call adds to and an expensive one spends. A stack that doubles when full copies every element on that push, but `2 len - cap` pays for it, so each push costs 2 plus what it takes out of `phi`, and a caller's loop keeps `spent iterations + phi` within 3 per push:
+
+```ocaml
+let stack = type { len : usize; cap : usize }
+
+let spec phi (n : usize) (c : usize) : usize
+  ensures result <= n
+  ensures n = 0 ==> result = 0
+= if n <= c then (if c - n <= n then n - (c - n) else 0) else 0
+
+let push (s : inout mutable stack) : unit
+  requires s.len <= s.cap && s.cap <= 1000000
+  ensures s.len = old s.len + 1
+  ensures s.cap = (if old s.len = old s.cap then 2 * old s.cap + 1 else old s.cap)
+  costs iterations <= 2 + phi (old s.len) (old s.cap) - phi s.len s.cap
+= if s.len = s.cap then
+    (for i in 0 .. s.len invariant spent iterations <= i do () done;
+     s.cap <- 2 * s.cap + 1);
+  s.len <- s.len + 1
+
+let pushes (n : int{0..1000}) : unit
+  costs iterations <= 3 * n
+= let s : mutable stack = { len = 0; cap = 0 } in
+  for i in 0 .. n
+    invariant s.len = i && s.len <= s.cap && s.cap <= 2 * i + 1
+    invariant spent iterations + phi s.len s.cap <= 3 * i
+  do push s done
 ```
 
 ## Function values
@@ -482,7 +1074,7 @@ let first_below (xs : [u8]) (lim : u8) : usize
   find xs b
 ```
 
-A lambda lists what it **captures**, in brackets after `let`, and says how: a bare name is **copied** when the lambda is made, `borrowed x` is a shared read-only loan, and `inout x` is an exclusive loan the lambda may write. A local the body uses but does not list is an error that suggests the three forms. While the lambda is live, a borrowed variable cannot be written, and a referenced one cannot be touched at all; its writes are seen after the lambda's last use. A lambda with an `inout` capture has an effect, so it is never called in a contract, and it can be passed only for a parameter whose function type is written `(f : inout t -> unit)`. Each lambda has its own type, a record of its captures that meets `Function`, so passing one costs what passing its captures does, and its body is still known at the call:
+A lambda lists what it **captures**, in brackets after `let`, and says how: a bare name is **copied** when the lambda is made, `borrowed x` is a shared read-only loan, and `inout x` is an exclusive loan the lambda may write. A local the body uses but does not list is an error that suggests the three forms. While the lambda is live, a borrowed variable cannot be written, and a referenced one cannot be touched at all; its writes are seen after the lambda's last use. A lambda with an `inout` capture has an effect, so it is never called in a contract, and it can be passed only for a parameter whose function type is written `(f : inout t -> unit)`, or for a `borrowed` reference (see below). Each lambda has its own type, a record of its captures that meets `Function`, so passing one costs what passing its captures does, and its body is still known at the call:
 
 ```ocaml
 let find (xs : [u8]) (p : u8 -> bool) : usize
@@ -550,7 +1142,284 @@ let five (x : u8) : u8
 let small (x : u8) : bool = let is_small = below 9 in is_small x
 ```
 
-Generic lambdas that capture, and functions stored in data, come later.
+A top-level function is a value too, and a `let` of a function type holds a **reference** to it ([ADR 0071](adr/0071-function-references.md)). There is no address operator: the name is the value, and a reference can be copied but never makes a copy of the function. When the arrow has a contract, the function is proved against it once, where the reference is made, and every call through the reference sees only the arrow's contract, so `grow` below knows `result > x` but not that `h y` is `y + 1`:
+
+```ocaml
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+
+let half (x : u8) : u8 = x / 2
+
+let grow (y : u8) : u8 requires y < 10 ensures result > y =
+  let h : (x : u8) -> u8 requires x < 100 ensures result > x = succ in
+  h y
+
+let quarter (x : u8) : u8 =
+  let g : u8 -> u8 = half in
+  g (g x)
+```
+
+A reference is fixed, like every binding, unless it is `mutable`. A mutable reference is rebound with `<-`, each function bound to it is proved against the arrow where it is bound, and a call through it is an indirect call that sees only the arrow's contract, whichever function it holds:
+
+```ocaml
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+
+let twice (x : u8) : u8 requires x < 128 ensures result = x + x = (x + x)
+
+let pick (op : u8) (y : u8) : u8 requires y < 100 ensures result >= y =
+  let h : mutable ((x : u8) -> u8) requires x < 100 ensures result >= x = succ in
+  if op = 2 then h <- twice else ();
+  h y
+```
+
+The parentheses make `mutable` the reference's, not its parameter's.
+
+A record field of an arrow type holds a reference too, so a buffer of such records is a table of functions. The field's contracts follow its arrow, and a function stored in the field, in a record literal or with `<-`, is proved against them there. A call through the field, `t.[op].f y`, is an indirect call that sees only the arrow's contract. A field can also take the same field of another record of its type, which was proved when it was stored:
+
+```ocaml
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+
+let add3 (x : u8) : u8 requires x < 200 ensures result = x + 3 = (x + 3)
+
+let handler = type {
+  f : (x : u8) -> u8 requires x < 100 ensures result > x;
+  tag : u8
+}
+
+let run (t : [handler; 4]) (op : usize) (y : u8) : u8
+  requires op < 4 && y < 100
+  ensures result > y
+= t.[op].f y
+
+let install (t : inout [handler; 4]) : unit =
+  t.[0] <- { f = succ; tag = 0 };
+  t.[1].f <- add3;
+  t.[2].f <- t.[1].f
+```
+
+A variant carries a reference the same way, as a constructor's record payload, `| Run of step` with `step` such a record. To give an arrow and its contract a name of their own, make it a type: `type` over an arrow is a new type ([ADR 0064](adr/0064-distinct-types.md)) whose contract is part of it, so `option op` is a reference with a contract that may be missing, and two arrows with different contracts are never one type. `op succ` makes an `op`, checking `succ` against the arrow there, and an `op` is called like a function:
+
+```ocaml
+let option = let (t : type) => type | None | Some of t
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+
+let op = type (x : u8) -> u8 requires x < 100 ensures result > x
+
+let run (h : option op) (y : u8) : u8 requires y < 100 ensures result >= y =
+  match h with
+  | Some f -> f y
+  | None -> y
+
+let start () : option op = Some (op succ)
+```
+
+A function's name is never an `op` by itself: `let h : op = succ` is an error that suggests `op succ`. An arrow with no contract is a type argument as it is, so `option (u8 -> u8)` holds any function that takes every `u8`: its name goes in directly, and a function with a precondition goes in only when the precondition holds for every argument. An arrow with a contract is never a type argument; name it as a type first:
+
+```ocaml
+let option = let (t : type) => type | None | Some of t
+
+let half (x : u8) : u8 = x / 2
+
+let run (h : option (u8 -> u8)) (y : u8) : u8 =
+  match h with
+  | Some f -> f y
+  | None -> y
+
+let start () : option (u8 -> u8) = Some half
+```
+
+A parameter of a function type is inlined at each call, a specialisation per argument, because that is fast. Write it `borrowed` to take a reference instead, so the function has one instance whatever it is given, and a call through the parameter knows only the arrow's contract. A **borrowed reference** may hold a lambda that captures: it is two words, the code and the closure's address, as C++'s `function_ref` is, and the closure stays in the caller's frame for the call. Whatever is passed is checked against the arrow there:
+
+```ocaml
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+
+let call_op (f : borrowed op) (y : u8) : u8
+  requires y < 100 ensures result > y
+= f y
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+
+let named (y : u8) : u8 requires y < 100 ensures result > y = call_op succ y
+
+let captured (y : u8) (k : u8) : u8 requires y < 100 ensures result > y =
+  call_op (let [k] (x : u8) : u8 requires x < 200 ensures result > x =>
+             if x < k then x + 2 else x + 1) y
+```
+
+A borrowed reference lasts only for the call it is passed to, so it can be called and passed on to another `borrowed` parameter of the same arrow, but not stored. It may hold a lambda that writes what it captures. The arrow cannot say how often the callee calls it, so after the call the variables it writes are any values of their types, and the caller checks what it needs:
+
+```ocaml
+let twice (f : borrowed (u8 -> unit)) (y : u8) : unit =
+  f y;
+  f y
+
+let counted (y : u8) : u32 =
+  let n : mutable u32 = 0 in
+  twice (let [inout n] (x : u8) : unit => if n < 1000 then n <- n + 1) y;
+  n
+```
+
+In an overload set, a borrowed parameter takes a function's name or a lambda whose parameter and result types are its arrow's, so `apply_to` may have one overload taking `borrowed (u8 -> u8)` and another taking `borrowed (u16 -> u16)`; a lambda whose types are not written fits any arrow of as many parameters. A stored reference may be passed for a borrowed one of the same function type. Its address is the second word, and it is checked against the borrowed arrow where it is passed, so its own arrow's contract must give that one's:
+
+```ocaml
+let op = type (x : u8) -> u8 requires x < 200 ensures result > x
+
+let call_op (f : borrowed op) (y : u8) : u8
+  requires y < 100 ensures result > y
+= f y
+
+let succ (x : u8) : u8 requires x < 255 ensures result = x + 1 = (x + 1)
+let add2 (x : u8) : u8 requires x < 200 ensures result = x + 2 = (x + 2)
+
+let chosen (y : u8) (pick : bool) : u8 requires y < 100 ensures result > y =
+  let h : mutable op = op succ in
+  (if pick then h <- op add2);
+  call_op h y
+```
+
+A stored reference takes integers, bools, floats, and fixed arrays and slices of them, and returns a scalar or unit, for now. At the C boundary a reference of a distinct arrow type is a C function pointer: an `extern` can take one, so C calls back into Pia, or return one of C's, and an `@abi(c)` export can take one ([codegen](codegen.md#foreign-functions)). What C does with it is trusted and listed by `--trust-report`. An `option` of a reference is one address, `NULL` for `None`, which an export and an `extern` alike take and return ([codegen](codegen.md#c-abi)). A fixed array parameter is a pointer to its first element there, so `qsort` can call a Pia comparator, and a slice parameter is that pointer and its length. Copies of a mutable reference into a local come later.
+
+## Parallel loops
+
+`spread` is a `for` loop whose iterations run at the same time, on every core ([ADR 0060](adr/0060-spread-v0-ownership-and-runtime.md)). It is proved one iteration at a time, with one more goal at every access to a buffer the body writes: the iteration owns that cell. By default iteration `i` owns cell `i`; `@owns(buf, owner)` says iteration `b` owns the cells `c` with `owner.[c] = b` instead. No two iterations own a cell, so a proved `spread` has no data race:
+
+<!-- example: spread.pia -->
+```ocaml
+let brighten (px : borrowed inout mutable [u8]) : unit =
+  spread i in 0 .. len px do
+    if px.[i] < 200 then px.[i] <- px.[i] + 50 else px.[i] <- 255
+  done
+
+let clear_basins (label : [usize]) (v : borrowed inout mutable [u32]) (nb : usize) : unit
+  requires len label = len v
+= spread b in 0 .. nb @owns(v, label) do
+    for c in 0 .. len v do
+      if label.[c] = b then v.[c] <- 0 else ()
+    done
+  done
+```
+
+A body that reads a cell another iteration writes is a race, and a failed goal:
+
+<!-- example: blur.pia -->
+<!-- expect: fail -->
+```ocaml
+let blur (v : borrowed inout mutable [u32]) : unit
+  requires len v >= 2
+= spread i in 1 .. len v do v.[i] <- v.[i - 1] done
+```
+
+```console
+$ piac --verify blur.pia
+blur.pia:3:29: proved: the iteration owns the cell it writes in 'v' (c = i) [presburger]
+blur.pia:3:43: proved: '-' does not overflow usize [presburger]
+blur.pia:3:38: failed: the iteration owns the cell it reads in 'v' (c = i)
+...
+4 proved, 1 failed, 0 skipped
+```
+
+A spread whose iteration `i` writes only cell `i` can run on the GPU instead: `@place(gpu)` after its range moves the body into a GPU kernel, and the proof stays the same. A placed spread can fail at run time, if there is no GPU or it runs out of memory, so it is a `result` the caller handles ([D8 directions and the picture on the GPU](placed.pia.md), [ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)). The body may use integers and `f32`, with `+`, `-`, `*` and comparisons on floats. A float `a * b + c` rounds twice on the GPU, as it does in the proof, unless `@fp(contract)` lets the GPU fuse it. Float code that may run there is proved from the GPU's float model, which lets a subnormal be read as zero ([floats as reals](verifier.md#floats-as-reals)). On a target with no Metal, such as Linux, a placed loop is still checked and then evaluates to `Err Gpu_unavailable`. `piac --emit=msl` prints the kernel a placed spread becomes.
+
+### Collectives
+
+A collective is a function that every iteration of a spread calls together, once ([ADR 0086](adr/0086-spread-collectives.md)). The compiler knows no collective by name: `@collective` after a function's return type makes it one, and `@collective(xs)` names its **gathered** parameters. A gathered parameter is an array over a `range`, `xs : [t; r]` for a parameter `(r : range)`: it has a cell for each position `r.lo <= k < r.hi`, and `xs.[k]` is the cell at position `k`. At a call in a spread body, an iteration passes a `t`, as in `sum xs.[i]`, and nothing for the range: the function runs once, on every iteration's argument, iteration `i`'s at position `i`, and every iteration gets the one result. Its body is an ordinary loop, proved against its contract. `@collective` with no names gathers nothing and is a barrier: a buffer the spread writes, passed to it, is **published**, so every iteration may read any cell of it, and none may write it, until the next collective. So a stencil can run many time steps in one spread, reading its neighbours' cells after each exchange:
+
+<!-- example: collectives.pia -->
+```ocaml
+let sum (r : range) (xs : [u32; r]) : u64
+  @collective(xs)
+  requires len xs <= 4'294'967'295
+  ensures forall (k in r.lo .. r.hi). result >= xs.[k]
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant forall (k in r.lo .. j). xs.[k] <= s
+    invariant s <= (j - r.lo) << 32
+  do s <- s + xs.[j] done;
+  s
+
+let exchange (b : [u32]) : unit @collective = ()
+
+let relax (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) (steps : u32) : unit
+  requires len b = len a && len a <= 1000000
+= let n = len a in
+  spread i in 0 .. n do
+    for t in 0 .. steps do
+      exchange a;
+      let l = if i > 0 then a.[i - 1] else a.[i] in
+      let r = if i + 1 < n then a.[i + 1] else a.[i] in
+      b.[i] <- l / 2 + r / 2;
+      exchange b;
+      a.[i] <- b.[i]
+    done
+  done
+
+let share (xs : [u32]) (ys : out mutable [u64]) : unit
+  requires len ys = len xs && len xs <= 4294967295
+= spread i in 0 .. len xs do
+    let total = sum xs.[i] in
+    ys.[i] <- total - xs.[i]
+  done
+```
+
+In the spread, each iteration knows its own argument's cell of the gathered array, so `sum`'s postcondition says `total` is at least `xs.[i]`, which proves the subtraction, and `sum`'s precondition is a goal on the spread's range. `Pia.Par` defines the usual collectives this way: `sum`, `least`, `most`, `any`, `every` and `exchange` ([Library](library.md)).
+
+Every iteration must reach the same collectives in the same order, or the others would wait forever, and piac checks this as it reads the body: an `if` or `for` around a collective must have a condition or range that is the same in every iteration, computed from names bound before the spread, collective results and buffers no iteration writes, and so must every argument it does not gather. `if i = 0 then exchange a else ()` is a compile error at the collective, naming the condition. A value an iteration computes before a collective and uses after it is an error too, with a hint to keep it in a cell the iteration owns: codegen runs the code between collectives as its own parallel loop, so the join at its end is the barrier, and no new runtime is needed. A buffer the spread writes may be passed to a function only while a collective has published it, and only to a parameter the function reads (no `mutable`, `out`, `inout` or `moved`); before that, piac rejects the call, since the function could read a cell another iteration is writing. [pull_spread.pia.md](pull_spread.pia.md) passes the published loads to its `gather` this way.
+
+An iteration knows only its own cells after a collective, which is enough for races and bounds but not for what a cell computes from its neighbours. A `for` around a collective runs in step in every iteration, so its invariants are **shared** ([ADR 0089](adr/0089-shared-loop-invariants.md)): at each collective in the loop, each iteration proves its own instance, with the others' cells forgotten, and then knows every iteration's. An invariant about the iteration's own cell then tells every iteration about its neighbours':
+
+```ocaml
+let exchange (b : [u32]) : unit @collective = ()
+
+let counts (a : borrowed inout mutable [u32]) (b : borrowed inout mutable [u32]) (n : u32) : unit
+  requires len b = len a
+  requires forall (k in 0 .. len a). a.[k] = 0
+= spread i in 0 .. len a do
+    for t in 0 .. n
+      invariant a.[i] = t
+    do
+      exchange a;
+      b.[i] <- (if i > 0 then a.[i - 1] else t);
+      assert b.[i] = t;
+      exchange b;
+      a.[i] <- t + 1
+    done
+  done
+```
+
+A shared invariant may name the spread's variable, the loop's variable and names bound before the spread, but not a value the iteration computed, which would mean something else in another iteration. [pull_spread.pia.md](pull_spread.pia.md) proves the sediment step equal to the sequential one this way.
+
+A gathered argument that every iteration computes from shared data, such as a cell of a buffer an `exchange` has just published, is known at every position, not only the iteration's own. Then a collective can say what its gathered array holds, and what its result is exactly:
+
+```ocaml
+let exchange (b : [u32]) : unit @collective = ()
+
+let spec upto (w : [u32]) (j : usize) : u64
+  requires j <= len w && len w <= 4'294'967'295
+  ensures result <= j << 32
+  decreases j
+= if j = 0 then 0 else upto w (j - 1) + w.[j - 1]
+
+let add_all (r : range) (xs : [u32; r]) (w : [u32]) : u64
+  @collective(xs)
+  requires r.lo = 0 && r.hi = len w && len w <= 4'294'967'295
+  requires forall (k in r.lo .. r.hi). xs.[k] = w.[k]
+  ensures result = upto w r.hi
+= let s : mutable u64 = 0 in
+  for j in r.lo .. r.hi
+    invariant s = upto w j
+  do s <- s + xs.[j] done;
+  s
+
+let totals (a : borrowed inout mutable [u32]) (res : borrowed inout mutable [u64]) : unit
+  requires len res = len a && len a <= 4'294'967'295
+= spread i in 0 .. len a do
+    a.[i] <- 1;
+    exchange a;
+    res.[i] <- add_all a.[i] a
+  done
+```
+
+`add_all`'s precondition is proved because `a.[i]`, after `exchange a`, is the same expression in every iteration, so the gathered array is `a` itself; without the `exchange` it is a failed goal. `Pia.Par.sum` has the same exact contract, over its spec fold `sum_upto`, and [pull_spread.pia.md](pull_spread.pia.md) adds up what leaves the map inside its spread this way.
 
 ## Metaprograms
 
@@ -569,14 +1438,42 @@ let times : u16 = 2 * 3 ** 1
 A top-level call of a metaprogram is replaced by the items it returns, and `@derive(x)` on a type calls the metaprogram `derive_x`. Expansion runs to a fixed point, so a metaprogram can generate code that uses other metaprograms:
 
 ```ocaml
-let meta make_byte () : item = `( let byte = type u8 )
+let meta make_byte () : item = `( let byte = u8 )
 
 make_byte ()
 
 let wide = type { v : byte; w : u8 } @derive(eq)
 ```
 
+A metaprogram can call an ordinary function of the program. The function is proved first, then compiled for the machine piac runs on and run there, so a metaprogram gets the language's own code at native speed rather than the interpreter's. Its arguments are checked against its parameter types and its `requires`, and before it runs, its proved cost bound at those arguments is charged to the expansion's budget of a million steps, so expansion still always stops. A function with a loop states `costs iterations`, and one that recurses states `costs calls` ([cost bounds](#cost-bounds)):
+
+```ocaml
+let gcd (a : u32) (b : u32) : u32
+  costs iterations <= b
+  costs calls <= 0
+= let x : mutable u32 = a in
+  let y : mutable u32 = b in
+  while y <> 0
+    invariant y <= b
+    invariant spent iterations + y <= b && spent calls = 0
+    decreases y
+  do
+    let t = x % y in
+    x <- y;
+    y <- t
+  done;
+  x
+
+let meta constant (name : string) (v : int) : item = `( let $name : u32 = $v )
+
+constant "common" (gcd 84 36)
+```
+
+`common` is `12`. Only proved code runs at compile time: a call that reaches an `extern`, an `assume` or an unproved goal is an error that names it, and so is a call whose arguments break the `requires`. Integers and `bool` cross between a metaprogram and compiled code so far ([compile-time calls](meta.md#compile-time-calls)).
+
 Quotes are hygienic: names a quote binds are renamed so they cannot capture yours, and free names in a quote refer to where the metaprogram is defined. [Metaprograms](meta.md) describes the interpreter, its builtins and the expansion loop.
+
+Metaprograms also write tests. `G.cases f`, from `Pia.Test.Gen`, reads `f`'s parameter types and contract and writes, for each combination of boundary values its `requires` allows, a lemma that some result can meet `f`'s `ensures` there and a lemma that `f` does. A contract that no result can meet, such as `ensures result = a + b` on a `u8` result, fails as a *specification failure* at the inputs that break it ([tests from contracts](meta.md#tests-from-contracts)).
 
 ## Comments and literate programs
 
@@ -613,11 +1510,11 @@ A file named `*.pia.md` is a literate program: Markdown whose fenced `pia` block
 
 ## Designed but not built yet
 
-These parts of Pia are designed, and the parser reads most of them, but `piac` does not compile them yet. [Language design](design.md) has the full picture, and [Status](status.md) the order they arrive in.
+These parts of Pia are designed, and the parser reads most of them, but `piac` does not compile them yet. [Language design](design.md) has the full picture, [Status](status.md) the order they arrive in, and [the feature index](features.md) what is built.
 
-**`dyn`**, a tagged value whose tags the prover can enumerate, and variants with record or float payloads:
+**`dyn`**, a tagged value whose tags the prover can enumerate:
 
-<!-- untested: dyn and float payloads are not implemented yet -->
+<!-- untested: dyn is not implemented yet -->
 ```ocaml
 let shape = type
   | Circle of f32
@@ -630,34 +1527,9 @@ let describe (v : dyn) : str =
   | _         -> "other"
 ```
 
-**Generic types and concepts.** A generic type is a compile-time function that returns a type. Constraints are concepts, which are metaprograms and can state laws that every instance must prove:
+**Tiles.** `spread`, `@place(gpu)` and collectives (`@collective`) are built ([Collectives](#collectives)), and the sediment step runs as one spread with collectives between its waves ([pull_spread.pia.md](pull_spread.pia.md)); tiled grids with halo rows, and `@place(auto)`, which lets the compiler choose the device, are not:
 
-<!-- untested: concepts are not implemented yet -->
-```ocaml
-let pair = let (a : type) (b : type) => type { fst : a; snd : b }
-
-let meta Eq (t : type) : concept =
-  has_fn t `( eq : $t -> $t -> bool )
-  && law `( forall (a : $t). eq a a )
-
-let sum (t : type where Numeric t) (xs : borrowed in [t]) : t = fold add zero xs
-```
-
-**Modules and interfaces.** A module exports interfaces, which are symbols with types and contracts. Importers name the interfaces they use and verify against their contracts only, so modules build and prove in parallel. A module's state is one more exported symbol:
-
-<!-- untested: modules and interfaces are not implemented yet -->
-```ocaml
-interface Stream = sig
-  let status = type | Closed | Open | Drained
-  let state : status
-  let pull : unit -> [u8]
-    requires state = Open  ensures state = Open || state = Drained
-end
-```
-
-**Concurrency and placement.** `spread` is a parallel loop. Collectives such as `halo_exchange` and `all_reduce` are library metaprograms, and the compiler proves that every worker reaches them in the same order. `@place` chooses the CPU or the GPU:
-
-<!-- untested: spread and @place are not implemented yet -->
+<!-- untested: tiled grids and @place(auto) are not implemented yet -->
 ```ocaml
 let sediment_step (grid : borrowed in mutable tiled<cell, 256, 256, halo = 1>) : unit
   ensures total_mass grid = old (total_mass grid) - outflow grid
@@ -669,4 +1541,4 @@ let sediment_step (grid : borrowed in mutable tiled<cell, 256, 256, halo = 1>) :
   record_outflow grid (all_reduce add (map outflow_of grid))
 ```
 
-**Floats and SIMD vectors.** `f16`, `f32` and `f64` with strict IEEE semantics by default, `@finite` to prove no NaN or infinity appears, and three explicit ways to allow reassociation. `vec<T, k>` fixes a SIMD shape where auto-vectorisation is not enough. **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on records.
+**More floats.** `f16`, and `@finite` to prove no NaN or infinity appears. (The licensed `fast f32` type, the tolerance `a ~= e within b` and float kernels proved against real arithmetic, [ADR 0038](adr/0038-float-kernels-against-real-theories.md), are built: see [Floats](#floats).) **Refinement types** such as `{ y : i32 | lo <= y && y <= hi }` and `where` invariants on values.

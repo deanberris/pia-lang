@@ -1,0 +1,27 @@
+(* Pia.Float.Trig through its interface (ADR 0088): the interface exports
+   RealTrig, modelled in Lean by Mathlib's Real.sin and Real.cos, and states
+   sin's and cos's error against RealTrig.rsin and RealTrig.rcos. A caller
+   proves from both and trusts nothing: sin(x)^2 + cos(x)^2 is within 1e-6
+   of 1, by the axiom pythag, which Mathlib proves.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Float/Trig.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Float.Trig.Trig.piai
+// RUN: piac --verify --trust-report --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Float.Trig.Trig
+
+(* sin(x)^2 + cos(x)^2 is close to 1, from RealTrig.pythag and both bounds.
+// CHECK: 0 trusted items
+// CHECK: float_trig_use.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds
+*)
+let unit_circle (x : f32) : f32
+  requires finite x && Pia.Float.Trig.near (to_real x) 0.0 65536.0
+  ensures finite result && Pia.Float.Trig.near (to_real result) 1.0 1.0e-6
+= let s = Pia.Float.Trig.sin x in
+  let c = Pia.Float.Trig.cos x in
+  Pia.Float.Trig.pythag (to_real x);
+  s * s + c * c
+
+(*
+// IFACE: {{^}}  let theory RealTrig @modelled{{$}}
+// IFACE: {{^}}  let lemma pythag : (x : real) -> unit ensures RealTrig.rsin x * RealTrig.rsin x + RealTrig.rcos x * RealTrig.rcos x = 1.0{{$}}
+*)

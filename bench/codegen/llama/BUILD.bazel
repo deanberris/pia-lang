@@ -1,0 +1,49 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bench/codegen:flags.bzl", "C_OPTS")
+load("//tools/piac:targets.bzl", "PIA_TARGETS")
+
+# Llama 2 inference (ADR 0067): greedy generation on a synthetic model of
+# stories260K's shape, by the proved engine (Pia.Llm.Llama through
+# examples/llm/stories.pia) and by llama2.c's run.c forward pass, both
+# from examples/llm/llama_diff_test.c. The weights are made in memory, so
+# the benchmark needs no download and its instruction count is the same on
+# every run. It tracks the demo's speed on every PR; docs/llm-speed.md has
+# the M3 numbers against run.c itself.
+cc_binary(
+    name = "llama_pia",
+    srcs = ["//examples/llm:llama_diff_test.c"],
+    # The bench build leaves the diff test's own cases unused.
+    copts = C_OPTS + ["-Wno-unused-function"],
+    linkopts = ["-lm"],
+    local_defines = ["LLAMA_BENCH=1"],
+    target_compatible_with = PIA_TARGETS,
+    deps = ["//examples/llm:stories_pia"],
+)
+
+cc_binary(
+    name = "llama_c",
+    srcs = ["//examples/llm:llama_diff_test.c"],
+    # The bench build leaves the diff test's own cases unused.
+    copts = C_OPTS + ["-Wno-unused-function"],
+    linkopts = ["-lm"],
+    local_defines = ["LLAMA_BENCH=2"],
+    target_compatible_with = PIA_TARGETS,
+    deps = ["//examples/llm:stories_pia"],
+)
+
+sh_test(
+    name = "llama_test",
+    srcs = ["//bench/codegen:same_output_test.sh"],
+    args = [
+        "'16 tokens, checksum 14389658129881385800'",
+        "'16'",
+        "$(rootpath :llama_pia)",
+        "$(rootpath :llama_c)",
+    ],
+    data = [
+        ":llama_c",
+        ":llama_pia",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)

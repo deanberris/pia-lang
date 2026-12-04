@@ -1,0 +1,60 @@
+(* An importer of Pia.Math.Log bounds a binary search in comparisons, as
+   C++ does: at most bits (len xs) calls of `less`, which is log2 n + 1
+   for n >= 1 (ADR 0062). Each step costs one `less` and halves the range,
+   and `bits_half` and `bits_mono` say that takes a digit off, so the
+   invariant's goal is linear.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Math/Log.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Math.Log.Bits
+
+let less (a : u32) (b : u32) : bool = a < b
+
+let lower_bound (xs : [u32]) (v : u32) : usize
+  ensures result <= len xs
+  costs less <= Pia.Math.Log.bits (len xs)
+= let lo : mutable usize = 0 in
+  let hi : mutable usize = len xs in
+  while lo < hi
+    invariant lo <= hi && hi <= len xs
+    invariant spent less + Pia.Math.Log.bits (hi - lo) <= Pia.Math.Log.bits (len xs)
+    decreases hi - lo
+  do
+    let mid = lo + (hi - lo) / 2 in
+    Pia.Math.Log.bits_half (hi - lo);
+    if less xs.[mid] v then (
+      Pia.Math.Log.bits_mono (hi - mid - 1) ((hi - lo) / 2);
+      lo <- mid + 1)
+    else (
+      Pia.Math.Log.bits_mono (mid - lo) ((hi - lo) / 2);
+      hi <- mid)
+  done;
+  lo
+
+(* A caller adds the callee's bound: two searches cost two of them. *)
+let between (xs : [u32]) (a : u32) (b : u32) : usize
+  costs less <= 2 * Pia.Math.Log.bits (len xs)
+= let i = lower_bound xs a in
+  let j = lower_bound xs b in
+  if i <= j then j - i else 0
+
+(* The edges: bits of 0, 1, a power of two and the largest usize. bits is
+   opaque, so the constants need its definition revealed. *)
+let lemma edges (k : usize) : unit
+  requires k < 64
+  ensures Pia.Math.Log.bits 0 = 0
+  ensures Pia.Math.Log.bits 1 = 1
+  ensures Pia.Math.Log.bits (1 << k) = k + 1
+  ensures Pia.Math.Log.bits 18'446'744'073'709'551'615 = 64
+  ensures Pia.Math.Log.log2 1024 = 10
+  ensures Pia.Math.Log.clog2 1 = 0 && Pia.Math.Log.clog2 1025 = 11
+  with Pia.Math.Log.bits
+= Pia.Math.Log.bits_zero 0;
+  Pia.Math.Log.bits_pow 0;
+  Pia.Math.Log.bits_pow k
+
+(*
+// CHECK-DAG: log_edges.pia:15:3: proved: the cost on less is within its bound
+// CHECK-DAG: log_edges.pia:36:3: proved: the cost on less is within its bound
+// CHECK: 0 failed
+*)

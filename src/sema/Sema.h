@@ -17,12 +17,13 @@
 #include <string_view>
 #include <vector>
 
-#include "llvm/ADT/APInt.h"
 #include "mlir/IR/MLIRContext.h"
-#include "llvm/ADT/DenseMap.h"
 #include "mlir/IR/Types.h"
 #include "syntax/Diagnostics.h"
 #include "syntax/Syntax.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 
 namespace pia::sema {
 
@@ -42,7 +43,12 @@ std::string typeName(mlir::Type type);
 // through arrays, slices and record fields; null when there is none.
 mlir::Type specOnlyPart(mlir::Type type);
 
-// Whether `name` is a builtin type: u8 ... usize, bool, unit, int, real.
+// A float's value as the shortest literal that reads back as the same
+// value, such as `0.1`, `1.0e+30` or `-0.0`; `nan`, `inf` and `-inf`.
+std::string floatText(const llvm::APFloat &value);
+
+// Whether `name` is a builtin type: u8 ... usize, f32, f64, bool, unit,
+// int, real.
 bool isBuiltinTypeName(std::string_view name);
 
 // Whether a modifier list such as "borrowed in mutable" has `word`.
@@ -75,6 +81,10 @@ struct Generic {
   std::vector<std::string> params;
   const syntax::Node *value = nullptr;  // the TypeValue body
   syntax::SourceLoc loc;
+  bool rec = false;  // `let rec`: its variant instances are leaves (ADR 0047)
+  // Per parameter: null for a type, else the type of a value parameter,
+  // `(n : usize)` (ADR 0074, section 2).
+  std::vector<const syntax::Node *> valueTypes = {};
 };
 
 // What an instance was made from: `option<u8>` is `option` applied to u8.
@@ -117,8 +127,20 @@ class TypeResolver {
   // A named type from a `let name = type ...` item: a record or an alias.
   void define(const std::string &name, mlir::Type type) { named_[name] = type; }
 
+  // A `let rec` type that passed ADR 0047's checks but is not built, as
+  // a group of recursive records is not yet: a use of it says so rather
+  // than that it is unknown.
+  void markRecursive(const std::string &name) { recursive_.insert(name); }
+  // The leaf types of recursive variants, !pia.rec<"name">, in the order
+  // they were built: IRGen declares a pia.datatype for each.
+  void addDatatype(mlir::Type t) { datatypes_.push_back(t); }
+  const std::vector<mlir::Type> &datatypes() const { return datatypes_; }
+  bool isRecursive(const std::string &name) const { return recursive_.count(name) != 0; }
+
   // A record's field refinements, `{ p : real where 0 <= p }` (ADR 0036):
   // each field's name and its predicate, in which the name is the field.
+  // An empty name is the record's invariant, `type { ... } where p` (ADR
+  // 0074), in which every field's name is that field.
   using Refinements = std::vector<std::pair<std::string, const syntax::Node *>>;
   void refine(const std::string &record, Refinements r) {
     refinements_[record] = std::move(r);
@@ -126,6 +148,101 @@ class TypeResolver {
   const Refinements *refinements(const std::string &record) const {
     auto it = refinements_.find(record);
     return it == refinements_.end() ? nullptr : &it->second;
+  }
+  // The arrow a record's function reference field was declared with, `{ op
+  // : (x : u8) -> u8 requires x < 50 }` (ADR 0071): its contract is what a
+  // call through the field may assume, and what a function stored in it
+  // is checked against.
+  void setFieldArrow(const std::string &record, const std::string &field,
+                     const syntax::Node *arrow) {
+    fieldArrows_[{record, field}] = arrow;
+  }
+  // An arrow of no contract written for the function type `t`, which
+  // stands for every such arrow, since they all say the same: nothing.
+  const syntax::Node *bareArrow(mlir::Type t) const {
+    auto it = bareArrows_.find(t.getAsOpaquePointer());
+    return it == bareArrows_.end() ? nullptr : it->second;
+  }
+  // `(f : borrowed op)` or `(f : borrowed (u8 -> u8))`, a reference that
+  // may hold a closure (ADR 0071, section 4): a record of two words,
+  // `code`, which takes the closure's address before the arrow's
+  // arguments, and `env`, that address, or 0 for a function that captures
+  // nothing. Null when `ref` is not a function reference type. `arrow` is
+  // the arrow type written for a bare `ref`.
+  mlir::Type borrowedReference(mlir::Type ref, const syntax::Node *arrow);
+  // The arrow a borrowed reference type was made for, or null.
+  const syntax::Node *borrowedArrow(mlir::Type t) const {
+    auto it = borrowedArrows_.find(t.getAsOpaquePointer());
+    return it == borrowedArrows_.end() ? nullptr : it->second;
+  }
+  const syntax::Node *fieldArrow(const std::string &record,
+                                 const std::string &field) const {
+    auto it = fieldArrows_.find({record, field});
+    return it == fieldArrows_.end() ? nullptr : it->second;
+  }
+  // An instance's value arguments (ADR 0074): `vec u8 4` has `n`, a
+  // usize, equal to 4. Its body's array lengths and refinements see them,
+  // and a refinement's predicate binds each name to its value.
+  struct ValueArg {
+    mlir::Type type;
+    llvm::APInt value;
+    // A `(s : shape)` parameter's extents, `[4; 4]`, when `isShape`.
+    bool isShape = false;
+    std::vector<llvm::APInt> shape = {};
+  };
+  using ValueArgs = std::map<std::string, ValueArg>;
+  const ValueArgs *valueArgs(const std::string &record) const {
+    auto it = valueArgs_.find(record);
+    return it == valueArgs_.end() ? nullptr : &it->second;
+  }
+  // The value parameter `name` of the body being built, or null.
+  const ValueArg *valueParam(const std::string &name) const {
+    auto it = values_.find(name);
+    return it == values_.end() ? nullptr : &it->second;
+  }
+  // The type parameter `name` of the body being built, or null.
+  mlir::Type typeParam(const std::string &name) const;
+
+  // `@lower("memref<4x4xi8>", data)` on a record (ADR 0074, section 3):
+  // the MLIR type a value of it has, a view of the buffer in one field.
+  // Version 1 is a ranked memref with static extents and the identity
+  // (row-major) layout.
+  struct TypeLowering {
+    std::vector<int64_t> extents;
+    // The element type as written, such as `i8`, or empty when it is the
+    // buffer's element type parameter, `$t`, which codegen spells.
+    std::string element;
+    std::string field;
+    unsigned fieldIndex = 0;
+    std::string text; // as written, for messages
+    syntax::SourceLoc at;
+    // `vector<...>` (ADR 0087): a value, loaded whole where a lowering
+    // splices it, rather than a view of its buffer.
+    bool vector = false;
+    // A `tensor<...>`, which a lowering splices as a tensor of the
+    // buffer's view, rather than a `memref<...>` (ADR 0074, step 3b).
+    bool tensor = false;
+  };
+  void lowerType(const std::string &record, TypeLowering l) {
+    lowerings_[record] = std::move(l);
+  }
+  const TypeLowering *lowering(const std::string &record) const {
+    auto it = lowerings_.find(record);
+    return it == lowerings_.end() ? nullptr : &it->second;
+  }
+  // `@fp(reassoc, contract)` on a type of one float field, such as `let
+  // fast = let (t : type) => type t @fp(reassoc, contract)` (ADR 0012):
+  // `+ - * /` on its values are float operations carrying the licence's
+  // fast-math flags, as in a function with that `@fp`, so the verifier's
+  // order-free bounds (ADR 0038, step 4) prove them. The flags are
+  // kReassoc and kContract; 0 for an unlicensed type.
+  static constexpr unsigned kReassoc = 1, kContract = 2;
+  void licenseFloats(const std::string &record, unsigned flags) {
+    licences_[record] = flags;
+  }
+  unsigned floatLicence(const std::string &record) const {
+    auto it = licences_.find(record);
+    return it == licences_.end() ? 0 : it->second;
   }
   mlir::Type named(const std::string &name) const {
     auto it = named_.find(name);
@@ -228,20 +345,82 @@ class TypeResolver {
   bool isTypeFunction(const std::string &name) const {
     return isTypeFunction_ && isTypeFunction_(name);
   }
+  // A type-level predicate in a generic type's invariant, `where supports
+  // t k` (ADR 0087), is a constraint on the type's arguments: it is
+  // checked where an instance is formed, with each type parameter bound
+  // to its argument and each value parameter to int{v..v}, and is not
+  // part of the invariant the prover sees. `check` says why it fails, or
+  // nothing when it holds.
+  using TypePredicateCheck = std::function<std::optional<std::string>(
+      const syntax::Node &, const std::map<std::string, mlir::Type> &,
+      const std::set<std::string> &)>;
+  void setTypePredicates(std::function<bool(const std::string &)> is,
+                         TypePredicateCheck check) {
+    isTypePredicate_ = std::move(is);
+    checkTypePredicate_ = std::move(check);
+  }
+  bool isTypePredicate(const std::string &name) const {
+    return isTypePredicate_ && isTypePredicate_(name);
+  }
+  // Splits the constraints out of an instance's invariant `p` and checks
+  // them; returns what is left for the prover (null when nothing is), and
+  // false in `ok` after an error.
+  const syntax::Node *checkTypeConstraints(const std::string &instance,
+                                           const syntax::Node &p, bool &ok);
+
+  // Module name of the file being checked, for resolving canonical
+  // generated theory names `M.gen<args>.sort` inside the defining module
+  // (ADR 0088, section 3).
+  void setModuleName(std::string name) { moduleName_ = std::move(name); }
+  // Called whenever a generic type with a `with` theory clause is
+  // instantiated (ADR 0088, section 3).
+  using TypeTheoryHook = std::function<void(
+      const Generic &, llvm::ArrayRef<mlir::Type>, syntax::SourceLoc)>;
+  void setOnTypeTheory(TypeTheoryHook h) { onTypeTheory_ = std::move(h); }
+  // Returns true when `t` is a stand-in for a generic's definition check,
+  // marking the check opaque so each concrete instance is proved instead.
+  void setOnStandIn(std::function<bool(mlir::Type)> f) {
+    onStandIn_ = std::move(f);
+  }
 
   mlir::Type usize() { return builtin("usize"); }
   mlir::Type i32() { return builtin("i32"); }
+  // `range` (ADR 0086): the positions `lo <= i < hi` a spread runs over,
+  // as a record of its bounds.
+  mlir::Type rangeType();
+  // The `(r : range)` parameters of the signature being resolved: in it,
+  // `[t; r]` is an array indexed by the positions of `r`, a slice of
+  // `r.hi - r.lo` elements (ADR 0086).
+  void setRangeParams(std::set<std::string> names) {
+    rangeParams_ = std::move(names);
+  }
   mlir::Type boolType();
   mlir::Type unitType();
   bool isUnit(mlir::Type t) const;
 
  private:
   std::optional<llvm::APInt> constantBound(const syntax::Node &n);
+  // The value of the argument `n` to a value parameter of type `want`.
+  std::optional<llvm::APInt> valueArg(const syntax::Node &n, mlir::Type want);
+  // The argument `n` to a `(s : shape)` parameter, `[4; 4]` or `[m; k]`:
+  // a tuple of int{v..v}, one per extent. Null after an error.
+  mlir::Type shapeArg(const syntax::Node &n);
 
   mlir::MLIRContext &ctx_;
   syntax::Diagnostics &diags_;
   std::map<std::string, mlir::Type> named_;
+  std::set<std::string> recursive_;
+  std::vector<mlir::Type> datatypes_;
   std::map<std::string, Refinements> refinements_;
+  std::map<std::pair<std::string, std::string>, const syntax::Node *>
+      fieldArrows_;
+  std::map<const void *, const syntax::Node *> bareArrows_;
+  std::map<const void *, const syntax::Node *> borrowedArrows_;
+  std::map<std::string, ValueArgs> valueArgs_; // by instance, `vec<u8, 4>`
+  std::map<std::string, TypeLowering> lowerings_; // by record name
+  std::map<std::string, unsigned> licences_;      // by record name
+  ValueArgs values_; // the value parameters of the body being built
+  std::set<std::string> rangeParams_;
   std::map<std::string, Ctor> ctors_;
   llvm::DenseMap<mlir::Type, std::vector<Ctor>> variants_;
   std::map<std::string, GenericCtor> genericCtors_;
@@ -252,7 +431,16 @@ class TypeResolver {
   std::set<std::string> instantiating_;
   std::vector<std::map<std::string, mlir::Type>> typeScopes_;
   std::function<bool(const std::string &)> isTypeFunction_;
+  std::function<bool(const std::string &)> isTypePredicate_;
+  TypePredicateCheck checkTypePredicate_;
+  // The invariants left once constraints are split out of them.
+  std::vector<syntax::NodePtr> residues_;
+  // Where the instance being formed is used.
+  syntax::SourceLoc formedAt_;
   TypeFunctionCall callTypeFunction_;
+  std::string moduleName_;
+  TypeTheoryHook onTypeTheory_;
+  std::function<bool(mlir::Type)> onStandIn_;
 };
 
 // Whether a top-level `let` defines a type: `let pixel = type { ... }`.
@@ -266,6 +454,14 @@ bool isGenericTypeItem(const syntax::Node &item);
 // (docs/meta.md). No definition may take their names.
 bool isCoreBuiltin(std::string_view name);
 
+// `[4; 4]`, `[m; k]` or `s`: the extents written in a shape argument, or
+// null when `n` is a single name (a whole shape) or no list.
+std::optional<std::vector<const syntax::Node *>>
+shapeElements(const syntax::Node &n);
+// A shape argument's type, tuple<int{4..4}, int{4..4}>, spelled `[4; 4]`;
+// nullopt for any other type.
+std::optional<std::string> spellShape(mlir::Type t);
+
 struct Param {
   std::string name;
   mlir::Type type;
@@ -278,6 +474,13 @@ struct Param {
   // step 2): its value may hold loans from whatever the arguments for
   // that region's parameters borrow from.
   std::vector<std::string> regions;
+  // `(spec ref : inout [u8; 4096])`: spec state the caller and the callee
+  // share (ADR 0058). Code passes it and writes it, and codegen erases it.
+  bool spec = false;
+  // `(@keeps m : inout mutable t)`: every loan taken from the argument
+  // before the call is still valid after it, which the callee proves
+  // (ADR 0103). A lent value may be passed only to such a parameter.
+  bool keeps = false;
 };
 
 struct FuncSig {
@@ -290,6 +493,11 @@ struct FuncSig {
   // instance has them, with `typeArgs` binding the type parameters.
   std::vector<std::string> typeParams;
   std::map<std::string, mlir::Type> typeArgs;
+  // The type parameters that are values (ADR 0074): a name in a value
+  // parameter's place, `n` in `(v : vec u8 n)`, which no parameter
+  // declares. Deduced like a type, its argument is int{v..v}, and in the
+  // body and contracts it is the constant v.
+  std::vector<std::string> valueParams;
   bool isGeneric() const { return !typeParams.empty() && typeArgs.empty(); }
   // A higher-order function, `let find (xs : [u8]) (p : u8 -> bool)`, has
   // parameters of function type (ADR 0044). It is not lowered itself:

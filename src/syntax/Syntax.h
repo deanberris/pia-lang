@@ -18,6 +18,9 @@
 
 namespace pia::syntax {
 
+// The node kinds and what each holds, aligned by hand for reading: clang-format
+// would reflow the table, and does not reach a fixed point on it.
+// clang-format off
 #define PIA_NODE_KINDS(X)                                                    \
   X(None)                                                                    \
   /* items */                                                                \
@@ -35,11 +38,13 @@ namespace pia::syntax {
   X(Sig)           /* a signature value: sig items */                        \
   X(SigInclude)    /* text=concept; type arguments */                        \
   X(SigLemma)      /* text=name; Params, Contracts */                        \
+  X(SigTheory)     /* text=name; Attrs: `let theory T` (ADR 0088) */         \
+  X(ArrayFor)      /* text=index; body, bound: `[e for i < n]` (ADR 0088) */ \
   X(Adapter)       /* text=name; concept type, item* */                      \
   X(Theory)        /* text=name; SortItem|LetItem* (ADR 0036) */            \
   X(SortItem)      /* text=name; abbreviated type? */                        \
-  X(Model)         /* text=name; TypeName theory, SortItem|LetItem* */       \
-  X(FileAttr)      /* text=name: `@trusted` on its own line, for the file */ \
+  X(Model)         /* text=name; TypeName theory, SortItem|LetItem*|ByLean */\
+  X(FileAttr)      /* text=name: `@trusted` for the file; `@test` holds an item */ \
   X(Paths)         /* Path* */                                               \
   X(Path)          /* text=A.B.C */                                          \
   /* bindings */                                                             \
@@ -48,10 +53,12 @@ namespace pia::syntax {
   X(ParamUnit)                                                               \
   X(ParamHole)                                                               \
   X(RetAnnot)      /* Annot?, Attrs */                                       \
-  X(Contracts)     /* Requires|Ensures|Decreases* */                         \
+  X(Contracts)     /* Requires|Ensures|Decreases|Costs* */                   \
   X(Requires)      /* predicate */                                           \
   X(Ensures)       /* predicate */                                           \
+  X(Reads)         /* footprint: `xs.[lo .. hi]` (ADR 0060) */               \
   X(Decreases)     /* measure */                                             \
+  X(Costs)         /* text=counter; bound: `costs c <= e` (ADR 0062) */      \
   X(Invariant)     /* predicate */                                           \
   X(Attrs)         /* Attribute* */                                          \
   X(Attribute)     /* text=name; args */                                     \
@@ -73,7 +80,7 @@ namespace pia::syntax {
   X(ArrowType)     /* Domain, result, Contracts? (innermost, ADR 0044) */    \
   X(Domain)        /* text=parameter name or empty; Modifiers, type, where? */ \
   X(TypeApp)       /* head, argument* */                                     \
-  X(TypeValue)     /* body, Attrs, where-predicate? */                       \
+  X(TypeValue)     /* body, Attrs, where-predicate?, with-theory? */         \
   X(Variants)      /* Ctor* */                                               \
   X(Ctor)          /* text=name; payload? */                                 \
   /* expressions */                                                          \
@@ -107,6 +114,8 @@ namespace pia::syntax {
   X(Binder)        /* text=name; type? (typed) */                            \
   X(RangeBinder)   /* text=name; range */                                    \
   X(Assert) X(Assume) /* predicate */                                        \
+  X(ByLean)        /* text=Lean theorem: a lemma's body `by lean N` (ADR 0061) */ \
+  X(Reveal)        /* Name+, then the body (none in a clause): ADR 0063 */   \
   X(Try)           /* operand: `e?` (ADR 0028) */                            \
   X(Handle)        /* body, Arm+: `body handle | p -> e ...` (ADR 0028) */   \
   X(Defer)         /* cleanup: `defer e`, first part of a Sequence */        \
@@ -132,6 +141,7 @@ namespace pia::syntax {
   X(PSplice)       /* text=name */                                           \
   /* comments, kept beside a node's children, never among them */            \
   X(Comment)       /* text=content; flags="<style> <place>" (ADR 0029) */
+// clang-format on
 
 enum class NodeKind : uint8_t {
 #define PIA_NODE_ENUM(name) name,
@@ -156,11 +166,50 @@ struct Node {
   // are Comment nodes, and no pass but the meta engine looks at them.
   std::vector<NodePtr> comments;
 
+  Node() = default;
+  Node(Node &&) = default;
+  Node &operator=(Node &&) = default;
+  // Frees the subtree with its own stack: a chain of operators is one node
+  // deeper per link, and freeing it by recursion overflowed the stack
+  // (#642).
+  ~Node();
+
   Node *add(NodePtr kid) {
     kids.push_back(std::move(kid));
     return kids.back().get();
   }
 };
+
+// Calls `visit` on `root` and on each node under it, a parent before its
+// children and children in order, with an explicit stack rather than a
+// recursion, so a chain of thousands of operators, one node deeper per
+// link, cannot overflow the stack (#642). `visit` returns whether to go on
+// into the node's children, which it may change first.
+template <typename NodeT, typename Visit>
+void preorder(NodeT &root, Visit &&visit) {
+  std::vector<NodeT *> todo{&root};
+  while (!todo.empty()) {
+    NodeT &n = *todo.back();
+    todo.pop_back();
+    if (!visit(n))
+      continue;
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      if (*k)
+        todo.push_back(k->get());
+  }
+}
+
+// Whether `pred` holds for `root` or a node under it, found with preorder.
+template <typename Pred> bool containsNode(const Node &root, Pred &&pred) {
+  bool found = false;
+  preorder(root, [&](const Node &n) {
+    if (found)
+      return false;
+    found = pred(n);
+    return !found;
+  });
+  return found;
+}
 
 NodePtr makeNode(NodeKind kind, SourceLoc loc, std::string text = "");
 

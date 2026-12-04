@@ -152,8 +152,10 @@ class Lexer:
     def emit(self, type_, start, line, column):
         value = self.text[start:self.pos]
         tok = Tok(type_, value, line, column, start, self.pos)
+        # `@test item` starts an item too (ADR 0093), unlike other attributes.
+        starts = type_ in ITEM_STARTERS or (type_ == "ATTR" and value == "@test")
         if column == 1 and self.depth == 0 and self.out and \
-                type_ in ITEM_STARTERS and self.out[-1].type != "SEP":
+                starts and self.out[-1].type != "SEP":
             self.out.append(Tok("SEP", "", line, column, start, start))
         if type_ in OPENERS:
             self.depth += 1
@@ -183,23 +185,35 @@ class Lexer:
             else:
                 self.advance()
 
-    def scan_number(self):
-        if self.peek() == "0" and self.peek(1) in "xXbBoO":
-            digits = {"x": "0123456789abcdefABCDEF_", "b": "01_",
-                      "o": "01234567_"}[self.peek(1).lower()]
-            self.advance(2)
-            while self.peek() != "" and self.peek() in digits:
+    def scan_digits(self, digits):
+        # A ' must sit between two digits, as in C++14; _ may go anywhere
+        # after the first digit (docs/grammar.md, "Literals").
+        while True:
+            c = self.peek()
+            if c != "" and (c in digits or c == "_"):
                 self.advance()
+            elif c == "'" and self.pos > 0 and self.text[self.pos - 1] in digits:
+                if self.peek(1) == "" or self.peek(1) not in digits:
+                    self.error("a digit separator ' must sit between two digits")
+                self.advance()
+            else:
+                return
+
+    def scan_number(self):
+        decimal = "0123456789"
+        if self.peek() == "0" and self.peek(1) in "xXbBoO":
+            digits = {"x": "0123456789abcdefABCDEF", "b": "01",
+                      "o": "01234567"}[self.peek(1).lower()]
+            self.advance(2)
+            self.scan_digits(digits)
             kind = "INT"
         else:
-            while self.peek().isdigit() or self.peek() == "_":
-                self.advance()
+            self.scan_digits(decimal)
             kind = "INT"
             if self.peek() == "." and self.peek(1).isdigit():
                 kind = "FLOAT"
                 self.advance()
-                while self.peek().isdigit() or self.peek() == "_":
-                    self.advance()
+                self.scan_digits(decimal)
             if self.peek() in "eE" and (self.peek(1).isdigit() or
                                         (self.peek(1) in "+-" and
                                          self.peek(2).isdigit())):
@@ -207,7 +221,6 @@ class Lexer:
                 self.advance(2)
                 while self.peek().isdigit():
                     self.advance()
-        # Type suffix: 42u8, 1i64, 2.0f32, 0usize.
         if self.peek() in "uif" and (self.peek(1).isdigit() or
                                      self.text.startswith("size", self.pos + 1)):
             self.advance()
@@ -262,6 +275,12 @@ class Lexer:
                         self.out[-1].type in ("LET", "REC") and \
                         self.name_follows():
                     kind = word.upper()
+                # `(spec ref : t)`: a spec parameter, and `{ spec f : t }`
+                # or `; spec f : t`: a spec field (ADR 0058).
+                if word == "spec" and self.out and \
+                        self.out[-1].type in ("LPAREN", "LBRACE", "SEMI") and \
+                        self.name_then_colon_follows():
+                    kind = "SPEC"
                 # `theory`, `sort` and `axiom` are keywords only between
                 # `let` and a name (ADR 0036).
                 if word in ("theory", "sort", "axiom") and self.out and \
@@ -420,4 +439,12 @@ class Lexer:
 
 
 def tokenize(text):
-    return Lexer(text).tokenize()
+    toks = Lexer(text).tokenize()
+    # `costs` is a keyword only where a cost clause starts, `costs c <= e`
+    # (ADR 0062), so it takes no name away from code.
+    for i in range(len(toks) - 2):
+        t, c, le = toks[i], toks[i + 1], toks[i + 2]
+        if (t.type == "IDENT" and t.value == "costs" and c.type == "IDENT"
+                and le.type == "OP_CMP" and le.value == "<="):
+            t.type = "COSTS"
+    return toks

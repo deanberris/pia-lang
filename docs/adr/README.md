@@ -2,6 +2,17 @@
 
 Each file records one decision: its context, the decision, and its consequences. See [ADR 0001](0001-record-architecture-decisions.md) for the process, and [`../design.md`](../design.md) for the readable overview.
 
+## Before you propose an ADR
+
+Check each of these, and say in the ADR how it holds:
+
+- **Strongest guarantee by default.** The default is the strongest guarantee Pia can prove ([ADR 0004](0004-strongest-guarantee-by-default.md)). Every relaxation is named, explicit and opt-in.
+- **Deferred steps.** List every step the ADR defers to a later release, and for each one, what ships without it. If that leaves a core abstraction weaker than its name (an allocator that never frees, a container that cannot erase, a check that is trusted), the deferral is Dean's decision, asked on its own decision card, never settled in the ADR.
+- **No workarounds in public APIs.** No parameter, type or function exists only to stand in for a concept that is missing. Build the concept or ask. A container takes its allocator once, at construction.
+- **Benchmarks do like-for-like work.** A benchmark the ADR promises frees what it allocates, does not presize, starts empty, matches the other language's work step for step, and reports build times ([build-times.md](../build-times.md)).
+
+## Records
+
 | ADR | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
@@ -33,8 +44,8 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0027](0027-coroutines-and-race-freedom.md) | Stackless coroutines, structured tasks, and race freedom proved from permissions | Accepted |
 | [0028](0028-error-propagation-and-cleanup.md) | Errors propagate with `?` to a scope's handler; cleanup runs at scope end | Accepted |
 | [0029](0029-comments-as-syntax-and-literate-pia.md) | Comments are syntax: `\` line comments, doc comments, and literate `.pia.md` files | Accepted |
-| [0030](0030-published-object-layouts.md) | Optimised object layouts are published, and a changed layout fails to load until relinked | Proposed |
-| [0031](0031-verified-repl-and-live-environment.md) | A verified REPL over a reusable session, with proved live redefinition | Proposed |
+| [0030](0030-published-object-layouts.md) | Optimised object layouts are published, and a changed layout fails to load until relinked | Accepted |
+| [0031](0031-verified-repl-and-live-environment.md) | A verified REPL over a reusable session, with proved live redefinition | Accepted |
 | [0032](0032-parallel-sliced-cached-proving.md) | Proofs run in parallel, one goal per solver, sliced, cached and selectable | Accepted |
 | [0033](0033-module-initialisation-and-registries.md) | Module initialisation: registries, proved `@init` hooks, and opt-in dynamic registration | Accepted |
 | [0034](0034-concepts-and-overload-resolution.md) | Concepts are checked signatures with laws; overloads are chosen by type, by constraint entailment and by proved preconditions | Accepted |
@@ -51,13 +62,68 @@ Each file records one decision: its context, the decision, and its consequences.
 | [0045](0045-json-derived-codecs-and-conforming-dom.md) | JSON: derived streaming codecs, typed construction by passing the type, and a recursive DOM over the input proved to conform to a type | Accepted |
 | [0046](0046-box-over-a-type-or-a-concept.md) | A box holds a type or any type meeting a concept, and what it holds is proved to have the concept's shape | Accepted |
 | [0047](0047-recursive-sum-types-and-shared-references.md) | Recursive sum types are explicit (`let rec`), recurse through an `Indirect` owning type, and share through `ref` and `weak`, mutated only under leases proved exclusive across threads | Accepted |
-| [0048](0048-buffers-whose-elements-hold-slices.md) | Buffers may hold slices: owned slices are written through, shared ones only read | Proposed |
+| [0048](0048-buffers-whose-elements-hold-slices.md) | Buffers may hold slices: owned slices are written through, shared ones only read | Accepted |
 | [0049](0049-targets-are-theories.md) | Linux x86_64 is a second target, tested in Linux CI, and each target is a model of a built-in `Pia.Target` theory | Accepted |
 | [0050](0050-senders-and-receivers.md) | Asynchronous work is senders and receivers whose completion rules are proved, over io_uring on Linux and a kqueue completion adapter on macOS | Accepted |
 | [0051](0051-variadic-generics-and-foreign-varargs.md) | Variadic functions and types take a pack that is called and partially applied like any argument list, walked by metaprograms and proved once; sums over a pack are matched by type; foreign bindings are generated from headers | Accepted |
 | [0052](0052-atomics.md) | Atomics are a core cell type with checked orders and stated overflow, modelled by RC11 with a litmus battery before tasks exist, and lowered per target by a table proved against each hardware model | Accepted |
-| [0053](0053-protocols-checked-by-z3.md) | Protocols and deadlock are checked in Z3, as transition systems proved by constrained Horn clauses; explicit search stays for atomics, and TLA+ is an export format | Proposed |
+| [0053](0053-protocols-checked-by-z3.md) | Protocols and deadlock are checked in Z3, as transition systems proved by constrained Horn clauses; explicit search stays for atomics, and TLA+ is an export format | Accepted |
 | [0054](0054-proved-gif-and-inflate-codecs.md) | GIF and inflate are proved total on every input, decode to a written specification, and GIF round-trips exactly; JPEG is deferred | Accepted |
 | [0055](0055-sediment-transport-in-fixed-point.md) | Sediment transport is integer mass moved downhill in height order, with conservation proved exactly | Accepted |
 | [0056](0056-tests-generated-from-contracts-and-theories.md) | Tests are generated by metaprograms from contracts, types and theories; a case the verifier can decide is proved, and only the rest is run | Accepted |
-| [0057](0057-posix-module-per-target-behind-one-interface.md) | `Pia.Sys.Posix` is one generated module per target behind one hand-written interface, and the generator joins the contract overlay | Proposed |
+| [0057](0057-posix-module-per-target-behind-one-interface.md) | `Pia.Sys.Posix` is one generated module per target behind one hand-written interface, and the generator joins the contract overlay | Accepted |
+| [0058](0058-spec-buffers.md) | Spec buffers: spec-only arrays that code writes, contracts read and codegen erases | Accepted |
+| [0059](0059-digit-separators-and-type-bounds.md) | Digits group with `'` or `_`; `min t` and `max t` are an integer type's bounds, folded to literals | Accepted |
+| [0060](0060-spread-v0-ownership-and-runtime.md) | `spread` v0: iterations own the cells they write, proved one iteration at a time; MLIR's async runtime runs them | Accepted |
+| [0061](0061-lean-proved-facts.md) | Lean proves the facts Z3 cannot: lemmas and theory models proved in Lean against generated statements, recorded by statement hash, checked outside the edit loop; cost bounds proved by Z3, their asymptotics in Lean | Accepted |
+| [0062](0062-cost-bounds-in-contracts.md) | Cost bounds are contracts: `costs c <= e` bounds what a function spends on a named counter, tracked by a spec-only `spent c` and proved by Z3 | Accepted |
+| [0063](0063-opaque-spec-functions.md) | Opaque spec functions: a spec function marked `@opaque` keeps its definition out of every goal until a proof reveals it | Accepted |
+| [0064](0064-distinct-types.md) | `type` always makes a new type: `let length = type u32` is distinct from `u32`, converts only by applying a type to a value, and inherits only what it derives | Accepted |
+| [0065](0065-lowerings-written-in-pia.md) | Pia code extends the compiler's lowering: `@lower` gives a function an MLIR form and a type an MLIR type, the Pia definition stays the specification, and each lowering is proved to refine it or is listed as trusted | Accepted |
+| [0066](0066-int-blasting-for-nonlinear-goals.md) | Nonlinear goals are tried first with Z3's int-blasting solver; cvc5 is deferred, and nothing GPL is used | Accepted |
+| [0067](0067-release-0-1-0-a-proved-small-llm.md) | Release 0.1.0 is a small Llama-architecture LLM ported from PyTorch to Pia, proved where a proof means something, running inference on an M3 on CPU SIMD and on the GPU through linalg | Accepted |
+| [0068](0068-gpu-compute-through-spirv-and-metal.md) | GPU compute: a proved `spread` placed on the GPU, lowered through SPIR-V and SPIRV-Cross to Metal, launched by a small trusted shim, with an Apple GPU float model; section 9 adds a placed sequence of spreads as one command buffer | Accepted |
+| [0069](0069-pure-and-impure-functions.md) | Pure and impure functions: computed purity, `@pure` assertions, and `@impure` interface boundaries | Accepted |
+| [0070](0070-raw-binary-embedding.md) | Raw binary embedding: `@embed` for compile-time fixed byte blobs, hermetic roots, opaque verification and direct LLVM emission | Accepted |
+| [0071](0071-function-references.md) | Function references: a function is a value that travels by reference, checked against its arrow where the reference is made | Accepted |
+| [0072](0072-drops-run-in-constant-stack.md) | A drop never grows the stack: every drop is one walk, proved against the recursive drop, with a fixed stack bound per type | Accepted |
+| [0073](0073-prover-identity-abi-version-and-advisories.md) | Certificates record the piac, solvers and proof engines that proved a module and the Pia ABI version; advisories revoke trust in faulty provers; every breaking change ships a migration rule run by piac and `piac migrate` | Accepted |
+| [0074](0074-library-types-tensors.md) | Library types: a type written in Pia gets an MLIR type, ops and proofs from its library, and `Pia.Tensor` over MLIR `tensor` is the proof point | Accepted |
+| [0075](0075-codegen-benchmarks-against-c-cpp-rust-zig.md) | Codegen is benchmarked against C, C++, Rust and Zig on public problems, same algorithm first, counted in instructions on Linux and timed on Apple Silicon | Accepted |
+| [0076](0076-transparent-exports.md) | Transparent exports: an exported function the verifier can unfold is exported with its body, so a module boundary never changes what proves; `@opaque` keeps one contract-only | Proposed |
+| [0077](0077-definitions-inherit-interface-contracts.md) | A definition that states no contract takes the contract of the interface that lists it, so a module writes each contract once | Accepted |
+| [0078](0078-pia-lib-ops-with-proved-substitutions.md) | Library functions lower to `pia_lib.call`, a Pia-owned op whose meaning is its Pia body; a late pass expands it or substitutes an upstream op through a rule proved against the body | Proposed |
+| [0079](0079-pia-module-format.md) | Pia IR: a versioned op schema Pia controls, in lock-step with piac, encoding every op piac uses, with deprecations and migrations, not MLIR bytecode | Proposed |
+| [0080](0080-release-0-1-0-gates.md) | Releases ship their libraries in .0 and finish their demo in patches; tracking labels; the gates for 0.1.0 | Proposed |
+| [0081](0081-release-0-2-0-gates.md) | Release 0.2.0: an embeddable REPL and proved networking (HTTP/2, TLS through BoringSSL, gRPC) | Proposed |
+| [0082](0082-release-0-3-0-gates.md) | Release 0.3.0: a SQL DSL and a proved embedded database | Proposed |
+| [0083](0083-release-0-4-0-gates.md) | Release 0.4.0: an FFI to C++ and a proof that Pia subsumes C++ interfaces | Proposed |
+| [0084](0084-release-0-5-0-gates.md) | Release 0.5.0: a SAT and SMT solver written in Pia, beside Z3 | Proposed |
+| [0085](0085-release-1-0-gates.md) | Release 1.0: a Pia front end in Pia over Pia IR | Proposed |
+| [0086](0086-spread-collectives.md) | Collectives in a `spread`: `all_reduce` and `halo_exchange`, proved to match by uniform control flow, run as phases on the async runtime | Proposed |
+| [0087](0087-simd-vectors-as-a-library-type.md) | SIMD vectors are a library type, `simd t k` in `Pia.Simd`, lowered to MLIR `vector` values | Proposed |
+| [0088](0088-theories-cross-module-boundaries.md) | Theories cross module boundaries: exported declarations, modelled or trusted status, and generated instances built in the importer | Proposed |
+| [0089](0089-shared-loop-invariants.md) | Loop invariants every iteration of a spread shares at a collective | Proposed |
+| [0090](0090-shape-generic-linalg-through-theories-and-metaprograms.md) | Pia.Linalg is a theory of shape-generic ops, written by metaprograms and proved once for every shape | Proposed |
+| [0091](0091-models-as-pipelines-of-layers-over-tile-theories.md) | Models are pipelines of layers, built on a family of theories from scalars to tiles | Accepted |
+| [0092](0092-maps-and-sets.md) | Maps and sets are one family over shared concepts, chosen by words in brackets, with a B-tree as the default | Proposed |
+| [0093](0093-theory-case-spaces-covering-arrays-and-sampling.md) | Generated tests: run cases check their contracts at run time; theories give case spaces; rows are covered n-wise and sampled from a seed | Proposed |
+| [0094](0094-a-tutorial-site-that-proves-and-runs-in-the-browser.md) | A tutorial site that proves and runs every example in the browser, over a wasm64 target | Accepted |
+| [0095](0095-ui-components-laid-out-by-the-pia-solver-in-wasm.md) | UI components whose layout is solved from their contracts, by the Pia solver running in wasm | Accepted |
+| [0096](0096-a-tui-in-0-3-and-a-gpu-gui-in-0-5.md) | A terminal UI library in 0.3.0 and a GPU-drawn GUI in 0.5.x, both on Pia.Ui | Accepted |
+| [0097](0097-metaprograms-call-proved-library-code.md) | Metaprograms call proved, compiled library code, run through ORC in a per-expansion arena | Proposed |
+| [0098](0098-optimising-from-proved-facts.md) | The optimiser uses only facts that Z3 or Lean proved, each tied to its goal; trusted facts are an opt-in (`--optimise-from=trusted`) listed in the trust report; facts are written into Pia IR and debug info | Accepted |
+| [0099](0099-continuous-performance-and-quality-gates.md) | Every pull request measures the compiler: deterministic counters gate, wall clocks trend, and agents read one report | Accepted |
+| [0100](0100-freeing-allocators.md) | Freeing allocators: a pool of fixed blocks and a slab of size classes, handing out linear leases | Accepted |
+| [0101](0101-property-based-tests.md) | Property-based tests: a property is proved first and tested where its proof rests on something unproved; generators are proved Pia functions; failures shrink over their choices; stateful APIs are walked against a theory's model | Accepted |
+| [0102](0102-theories-and-models-are-checked-not-trusted.md) | Theories and models are checked, not trusted: every carrier is inhabited, every axiom can apply, a theory's intended model is part of what is proved, and implementations are proved or tested to refine it | Accepted |
+| [0103](0103-loans-end-at-writes-unless-kept.md) | A write to a lender ends its loans, unless the callee proves it keeps them with `@keeps` | Accepted |
+| [0104](0104-hardware-attacks-are-theories.md) | Hardware attacks are theories: leakage, speculation and faults are modelled per target, programs are proved against them, mitigations are proved lowerings, and the final object is checked | Accepted |
+| [0105](0105-ranges-walks-and-set-operators.md) | Ranges, walks, set operators and a range DSL over containers: views that lend, so operators never allocate | Accepted |
+| [0106](0106-senders-and-receivers.md) | Senders and receivers: one protocol for sequential, parallel and async pipelines, with joins proved equal to the sequential fold | Accepted |
+| [0107](0107-relaxing-a-callee-to-its-callers-contract.md) | A callee may be relaxed, at one caller, to what that caller's contract needs: a proved clone, never the callee itself | Accepted |
+| [0108](0108-relaxation-hints-from-a-tool-written-in-pia.md) | Relaxation hints come from a separate tool written in Pia; piac only checks them | Accepted |
+| [0109](0109-a-relaxation-model-trained-on-pia-and-run-by-pia.md) | A model trained to relax Pia contracts, from the verifier's own verdicts, and run by Pia | Accepted |
+| [0110](0110-fine-tuning-an-open-coding-model-to-port-to-pia.md) | Fine-tune an open coding model to port C, C++ and Rust to Pia, checked by piac and by differential tests | Accepted |
+| [0111](0111-signed-provenance-for-modules.md) | Modules carry signed provenance: who vouches for them, which measured compiler built them, and who rebuilt them | Accepted |
+| [0112](0112-core-tuples-and-multiple-results.md) | Core tuples and destructuring: several results as a tuple, and one pattern language that copies, consumes or refers (`let e, inserted = insert m k v ?`) | Accepted |

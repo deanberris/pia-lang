@@ -1,0 +1,113 @@
+# 100. Freeing allocators: a pool of fixed blocks and a slab of size classes, handing out linear leases
+
+Date: 2026-12-01
+
+Status: Accepted (Dean, 2026-12-01)
+
+Builds on [ADR 0026](0026-memory-manager.md) (explicit, fallible allocators and the free-list reuse test), [ADR 0041](0041-allocator-semantics-as-a-theory.md) (allocator semantics as laws, spec-only state, owners), [ADR 0042](0042-lifetimes-liveness-and-escape-analysis.md) (loans end at last use) and [ADR 0048](0048-buffers-whose-elements-hold-slices.md) (values that own their slices).
+
+## Context
+
+Dean asked for freeing allocators in 0.1.1 (2026-12-01): allocators that take memory back one block at a time and hand it out again, beyond the bump allocator that `Pia.Mem.Alloc` ships today.
+
+What exists:
+
+- **The library has only `bump t r`.** It never gives memory back. What it lends lasts as long as its region. `vec`'s growth abandons the old buffer in that region, and a box's slot is never reused.
+- **Freeing allocators exist only as tests.** `tests/verify/pool.pia`, `pool_alloc.pia` and `size_classes.pia` prove a pool with a free stack, its refinement of the `Alloc` theory with spec-only owners, and two size classes over two pools. They hand out block numbers, not memory: reads and writes go through the pool, and the slots are 16 bytes of one buffer.
+- **The sparse hash tables of ADR 0092 (#664) need one.** A sparse group holds only its occupied slots, between 1 and 64 of them, and grows by one slot at a time. Over a bump allocator, every growth leaks the group's old block. They need blocks of up to 64 slots that are freed and reused.
+- **A slice read out of a record could outlive the record.** `let s = l.slot in give p l; s.[0]` was accepted. Over a bump that is harmless, since the memory lasts as long as the region. Over a freeing allocator it is a use after free.
+- **`Alloc`'s model is finite.** The theory's sorts need a model, and today's models are a `u64` bitmask (64 blocks) or a spec comprehension, which takes at most 1024 elements. A library allocator has millions of blocks. A Lean model (ADR 0061) has no such bound.
+
+Prior art: TCMalloc's size classes and spans, the Linux slab allocator, mimalloc's per-page free lists, sparsehash's groups (which call `realloc` on every insert), and Rust's `slotmap` for handles that cannot be forged into live memory.
+
+## Decision
+
+### 1. A freeing allocator hands out a lease: a slice, its block, and a spec-only owner
+
+```ocaml
+let lease = let (t : type) (r : region) => type { slot : borrowed(r) mutable [t]; i : u32; owner : int } @linear
+```
+
+- `slot` is the memory, `len slot` elements from the region `r`, and comes back `out`, so the old owner's data cannot be read.
+- `i` names the block for the allocator. It is the only run-time cost a lease adds to a slice.
+- `owner` is spec-only (ADR 0041, step 4), so a block goes back only to the allocator that handed it out, at no run-time cost.
+- A lease is `@linear`, so it is given back exactly once, or the program does not compile. `give` takes it `moved`, so no stale owner can give it back twice.
+
+Code writes through `l.slot` while it holds the lease, by passing it to a kernel that takes `inout mutable [t]`, as `vec` and the sorted-run kernels already do.
+
+### 2. A slice read from a lease is lent from the lease
+
+A field that holds a slice, read from a local whose type owns its slices (`@linear`, or with a `drop`, ADR 0048), is lent from that local. So `let s = l.slot in give p l; s.[0]` is now an error, "'l' is lent to 's', so it cannot be moved here", by the borrow rule of ADR 0042. This closes the use after free above for every freeing allocator, and for boxes too. It needs no new syntax.
+
+### 3. `pool t r`: blocks of one size
+
+A pool hands out blocks of `size` elements from `mem`, block `i` being `mem.[i * size .. i * size + size]`. Its free list is side metadata, as ADR 0026 requires: `free.[0 .. top]` is a stack of free block numbers and `pos` its inverse, the design proved in `tests/verify/pool_alloc.pia`. Metadata is 8 bytes per block. `take` and `give` are O(1). Use it for many values of one type: nodes, entries, coroutine frames.
+
+### 4. `slab t r`: size classes of 1 to 64 slots over 64-slot spans
+
+A slab serves blocks of 1, 2, 4, 8, 16, 32 or 64 slots: `take p k` rounds `k` up to the next power of two. Memory is `n` spans of 64 slots. A span is given a class the first time that class needs room, and then holds `64 >> c` blocks of `2^c` slots, with a `u64` mask of its free blocks.
+
+- **Each class lists its spans.** `lst.[k * 8 + c]` for `k < cnt.[c]` lists class `c`'s spans, interleaved so that every index is linear in `k`. Those below `tops.[c]` have a free block, and the rest are full. `pos.[s]` is span `s`'s place in `lst`.
+- **No counting argument is needed.** A span moves between the two parts of its own class's list by a swap, as a pool block moves between free and live. So no list can overflow, and the proof needs no pigeonhole argument.
+- **O(1) for `take` and `give`.** `take` takes the lowest free block of the top span with a free block (`ctz`, then clearing the bit), or gives a new span to the class. `give` sets the block's bit and, if its span was full, swaps the span into the free part.
+- **Blocks are apart by arithmetic.** A block is `s * 64 + j * 2^c` to `+ 2^c`, with `j < 64 >> c`, so two different blocks never overlap (the `apart` lemma).
+- **Waste and metadata.** Rounding up wastes less than half a block, a quarter on average. Metadata is 45 bytes per span: the mask, the class, the place, and eight list entries, one per class and a spare that keeps the index arithmetic a shift.
+- **Memory never moves between classes.** A span keeps its class. TCMalloc returns empty spans to a page heap, and the slab will do the same when it gets one (step 4).
+
+This is what a sparse group needs: a group of `k` entries holds a block of class `ceil(log2 k)`, grows in place until the block is full, and then takes the next class's block, copies, and gives the old one back.
+
+### 5. The protocol is a theory, `Blocks`, modelled in Lean, and each allocator refines it
+
+Dean asked for the protocol to be modelled explicitly as a theory (2026-12-01). `Pia.Mem.Blocks` is that theory:
+
+```ocaml
+let theory Blocks = sig
+  let sort heap
+  let spec none : heap
+  let spec live : (h : heap) -> (b : u32) -> bool
+  let spec take : (h : heap) -> (b : u32) -> heap
+  let spec give : (h : heap) -> (b : u32) -> heap
+  let axiom none_live (b : u32) ensures live none b = false
+  let axiom take_live (h : heap) (b : u32) (c : u32)
+    ensures live (take h b) c = (c = b || live h c)
+  let axiom give_live (h : heap) (b : u32) (c : u32)
+    ensures live (give h b) c = (c <> b && live h c)
+end
+let model sets : Blocks = by lean BlocksProofs.sets
+```
+
+A block is free in `none`, live after `take`, and free again after `give`; nothing else changes at either step. The model is a set of block numbers, `Int → Bool`, proved in Lean (`lib/Pia/Mem/BlocksProofs.lean`). So the theory has no bound on the number of blocks, which is what kept ADR 0041's `Alloc` sort out of a library allocator (Context). Blocks are `u32`, as leases name them: the Lean translation takes a machine integer argument as an `Int` whose range the axioms carry, and so Z3 never converts a quantified `u32` to `int`, which it handles badly.
+
+Each allocator holds the theory's state as a spec-only field, `heap : Blocks.heap`, at no run-time cost, and states its operations as the theory's:
+
+| Step | Contract |
+| --- | --- |
+| `reset` | `ensures p.heap = Blocks.none` |
+| `take` | `Ok b -> Blocks.live (old p.heap) b.i = false && p.heap = Blocks.take (old p.heap) b.i`; `Err _ -> p.heap = old p.heap` |
+| `give` | `requires Blocks.live p.heap b.i && b.owner = p.id`; `ensures p.heap = Blocks.give (old p.heap) b.i` |
+
+The axioms then give every law of ADR 0041 to users: the block was not live and is now, no other block changes, a failed take changes nothing, a give frees exactly its block, and owners keep a block to its allocator. Users reason with `Blocks.live p.heap` alone.
+
+Inside each allocator, `ok` says the heap agrees with its arrays: `agree p`, `forall (x : u32). Blocks.live p.heap x = taken p x`, where `taken` reads the free stack (pool) or the masks (slab). `agree` and `taken` are opaque, and four small lemmas (`fresh`, `took`, `gave`, and for the slab `kept`) are the only places that reveal them, one per kind of step, so the proofs stay as cheap as before: the pool proves 69 goals in about 5 seconds and the slab 280 in about 17.
+
+A later `Freeing` concept (step 2) names the theory in its laws, so containers proved against it hold for every allocator that refines `Blocks`.
+
+### 6. Memory comes from the caller
+
+Both allocators work over buffers that their caller passes in: `mem`, and the metadata. The buffers can come from any region: a `with_arena`, a bump, a caller's static array, or pages mapped by `Pia.Sys`. Neither calls `malloc`, and neither is trusted. `make_pool` and `make_slab` set up the metadata and require only the buffers' lengths.
+
+## Steps
+
+1. **`Pia.Mem.Blocks`** (the protocol as a theory, modelled in Lean), **`Pia.Mem.Pool`** (`lease` and `pool`) and **`Pia.Mem.Slab`** (`slab`), both refining it, and the borrow rule of section 2. Tests in `tests/std/pool.pia` and `slab.pia` (goals), `pool_edges.pia` (an importer) and `pool_errors.pia` (the use after free refused). The slab is what #664 needs, in 0.1.1.
+2. **A `Freeing a t r` concept**, with `take`, `give` and a `heap` of the `Blocks` theory of section 5, so generic containers are proved once against it (ADR 0043).
+3. **`vec` and `box` over a freeing allocator**: a growth gives the old buffer back, and a box's `drop` gives its slot back (ADR 0046). 0.1.1 if the concept lands in time, else 0.2.0.
+4. **Spans from pages**: a slab that grows by mapping pages, and returns empty spans, which is ADR 0026's `general`. 0.2.0, with the per-task caches and `shared`.
+
+## Consequences
+
+- Programs can free and reuse memory one block at a time, proved free of double frees, use after free (by the borrow rule), frees into the wrong allocator (by owners), and overlap (by arithmetic), with O(1) operations and no trusted code.
+- Sparse groups, B-tree nodes and segmented containers stop leaking their old blocks.
+- Users of any freeing allocator reason with one theory, `Blocks.live p.heap`, whose model is unbounded and checked in Lean. A theory modelled in Lean may now take machine integers as arguments, which keeps quantified goals over `u32` free of conversions to `int`.
+- Freeing allocators need the caller to size them up front, until step 4.
+- A lease can still be forged by a record literal that copies a live lease's fields, since the owner is spec-only and the type's fields are public. That needs abstract types that importers can hold (ADR 0039), which closes it for leases and boxes alike.
+- The borrow rule of section 2 rejects some programs that it accepted before: a slice read from a linear or dropped record and used after the record is moved. None in the repository did.

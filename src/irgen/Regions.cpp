@@ -189,8 +189,12 @@ class Eraser {
          lender.flags = "region";
          addUnique(m, lender.text);
        });
+       // Kept after `keeps;`, as a definition's parameter is, so the
+       // interface still says the parameter is `@keeps` (ADR 0103).
        if (!m.empty())
-         dom.flags = "regions:" + join(m);
+         dom.flags =
+             (llvm::StringRef(dom.flags).starts_with("keeps") ? "keeps;" : "") +
+             std::string("regions:") + join(m);
      }
      forEachLender(*cur, [&](Node &lender) {
        if (isRegion(lender.text))
@@ -405,7 +409,11 @@ class Eraser {
       if (p->kind != NodeKind::Param || p->kids.empty()) continue;
       std::vector<std::string> m = mentions[p->text];
       markLenders(*p->kids[0], m);
-      if (!m.empty()) p->flags = "regions:" + join(m);
+      // `@keeps` stays in front of the regions (ADR 0103).
+      if (!m.empty())
+        p->flags =
+            (llvm::StringRef(p->flags).starts_with("keeps") ? "keeps;" : "") +
+            std::string("regions:") + join(m);
     }
     Node &ret = *item.kids[1];
     if (ret.kind == NodeKind::RetAnnot && !ret.kids.empty()) {

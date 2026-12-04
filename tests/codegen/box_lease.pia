@@ -1,0 +1,94 @@
+(* A box over a concept made through a lease (ADR 0046, the 2026-11-30
+   amendment): `make Heap v` boxes `v`, and an object too large for the
+   box's line goes in a block of its own from the heap, whose address the
+   line holds, with the lease. Calls go through the descriptor as for an
+   object inline, whose entries load the block's address first; dropping
+   the box drops the object and gives the block back, and so does taking
+   the object out. An object that fits the line takes no block, and its
+   `make` folds to `Ok`. box_lease_test.c runs it.
+// RUN: piac --verify --no-lint %s | FileCheck %s --check-prefix=PROVED
+// PROVED: proved, 0 failed, 0 skipped
+// RUN: piac --emit=llvm --no-lint -O0 %s | FileCheck %s --check-prefix=LEASE
+// LEASE: @"pia$l$heap" = linkonce_odr constant { ptr, ptr } { ptr @"pia$l$heap$give", ptr @"pia$l$heap$take" }
+// LEASE-LABEL: define internal i64 @erased_Shape_give_wide(
+// LEASE: call ptr @"pia$l$heap$give"(ptr null, i64 112, i64 8)
+// LEASE-LABEL: define internal i64 @erased_Shape_give_square(
+// LEASE-NOT: call
+// LEASE: ret i64 1
+// LEASE-LABEL: define linkonce_odr ptr @"pia$l$heap$give"(
+// LEASE: call ptr @malloc(
+// LEASE-LABEL: define linkonce_odr void @"pia$l$heap$take"(
+// LEASE: call void @free(
+// Where everything is known, nothing is left: LLVM removes the block
+// and its free, and the calls are direct.
+// RUN: piac --emit=llvm --no-lint -O2 %s | FileCheck %s
+// CHECK-LABEL: define i32 @made(
+// CHECK-NOT: call
+// CHECK: ret
+// CHECK-LABEL: define {{.*}} @small(
+// CHECK-NOT: call
+// CHECK: ret
+*)
+module BoxLease : Run
+
+interface Run @abi(c) = sig
+  let made : (k : u64) -> u32
+  let small : (k : u8) -> u32
+  let held : (fd : i32) -> u32
+  let consumed : (k : u64) -> u64
+end
+
+let oom = type | OutOfMemory
+let heap = type | Heap
+
+let box = let (@unsized t : type) (r : region) => type { slot : borrowed(r) mutable [t]; state : int }
+
+let meta Shape (t : type) : concept = sig
+  let area : (s : t) -> u32 ensures result <= 10000
+end
+
+let square = type { side : u8 }
+let area (s : square) : u32 ensures result <= 10000 =
+  if s.side <= 100 then s.side * s.side else 10000
+
+(* 112 bytes: more than a box's line holds inline on either target. *)
+let wide = type { a : u64; b : u64; c : u64; d : u64; e : u64; f : u64; g : u64; h : u64; i : u64; j : u64; k : u64; l : u64; m : u64; n : u64 }
+let area (s : wide) : u32 ensures result <= 10000 =
+  if s.a <= 5000 && s.n <= 5000 then s.a + s.n else 10000
+
+(* Wide too, and with a drop that tells C. *)
+let file = type { a : u64; b : u64; c : u64; d : u64; e : u64; f : u64; g : u64; h : u64; i : u64; j : u64; k : u64; l : u64; m : u64; fd : i32 }
+let area (s : file) : u32 ensures result <= 10000 = 1
+let closed (fd : i32) : unit
+  ensures true
+= extern "closed_c"
+let drop (h : moved file) : unit = closed h.fd
+
+let made (k : u64) : u32
+= let w : wide = { a = k; b = 2; c = 3; d = 4; e = 5; f = 6; g = 7; h = 8; i = 9; j = 10; k = 11; l = 12; m = 13; n = 14 } in
+  match make Heap w with
+  | Ok b -> area b
+  | Err _ -> 0
+
+let small (k : u8) : u32
+= let v : square = { side = k } in
+  match make Heap v with
+  | Ok b -> area b
+  | Err _ -> 0
+
+(* The file is dropped once, as its box goes out of scope. *)
+let held (fd : i32) : u32
+= let v : file = { a = 0; b = 0; c = 0; d = 0; e = 0; f = 0; g = 0; h = 0; i = 0; j = 0; k = 0; l = 0; m = 0; fd = fd } in
+  match make Heap v with
+  | Ok b -> area b
+  | Err _ -> 0
+
+let consumed (k : u64) : u64
+= let w : wide = { a = 1; b = 2; c = 3; d = 4; e = 5; f = 6; g = 7; h = 8; i = 9; j = 10; k = 11; l = 12; m = 13; n = k } in
+  match make Heap w with
+  | Ok b ->
+    (let c : mutable box Shape = b in
+     match consume<wide> c with
+     | Ok x -> x.n
+     | Err _ -> 0)
+  | Err _ -> 0

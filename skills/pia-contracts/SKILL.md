@@ -33,6 +33,8 @@ Write the body with no contracts, run it (`piac --verify`, or a REPL cell), and 
 | `the postcondition holds` | the claim is wrong | weaken the `ensures` |
 | | the claim is right but not derivable | the body lost information: add a loop invariant, or an `ensures` on a callee |
 | `the loop terminates` / `the recursion terminates` (skipped) | | add `decreases` |
+| `case k: some result can meet the ensures of 'f'`, with `hint: specification failure` | a case that `Pia.Test.Gen`'s `cases f` wrote (ADR 0056) | the contract is wrong, not the code: no value of the result type satisfies it at the counterexample's inputs (`ensures result = a + b` on a `u8` result at 255, 255). Correct the `ensures`, widen the result type, or add a `requires` that rules the inputs out |
+| `case k: 'f' meets its ensures` | | the call breaks `f`'s contract at the counterexample's inputs: fix `f` |
 
 A `requires` that only restates the failure (`requires x < 255` for `x + 1`) is right when the caller really owns that fact. If no caller can meet it, it has only moved the bug. Check callers by proving them too.
 
@@ -54,7 +56,7 @@ let total (xs : [u8]) : u32
 
 ```console
 $ piac --verify total_bare.pia
-total_bare.pia:4:36: proved: the index is within bounds [smt]
+total_bare.pia:4:36: proved: the index is within bounds [presburger]
 total_bare.pia:4:34: failed: '+' does not overflow u32
   counterexample: len xs = 1, result = 4294967550
 1 proved, 1 failed, 0 skipped
@@ -76,10 +78,10 @@ let total (xs : [u8]) : u32
 
 ```console
 $ piac --verify total.pia
-total.pia:6:5: proved: the loop invariant holds on entry [smt]
-total.pia:7:15: proved: the index is within bounds [smt]
-total.pia:7:13: proved: '+' does not overflow u32 [smt]
-total.pia:6:5: proved: the loop invariant holds after each iteration [smt]
+total.pia:6:5: proved: the loop invariant holds on entry [presburger]
+total.pia:7:15: proved: the index is within bounds [presburger]
+total.pia:7:13: proved: '+' does not overflow u32 [presburger]
+total.pia:6:5: proved: the loop invariant holds after each iteration [presburger]
 total.pia:3:3: proved: the postcondition holds [smt]
 5 proved, 0 failed, 0 skipped
 total.pia:3:3: warning: this postcondition only bounds the result by constants; say it in the type instead, the return type int{0..255000}, so the fact travels with the value and intervals can use it [range_ensures]
@@ -115,6 +117,8 @@ let find (xs : [i32]) (x : i32) : usize
 
 The measure is checked at the end of each iteration: never negative, and smaller than before. A recursive function takes `decreases` on its header, checked at each recursive call.
 
+Functions that call each other (a cycle, such as `is_even` and `is_odd`) each need `decreases`, and every call within the cycle must land on a smaller measure: "the measure of 'g' at the call is below the measure of 'f'". Without one, each call in the cycle is skipped as "'f' and 'g' call each other". This matters most for lemmas: two lemmas that call each other would otherwise prove anything.
+
 ## `old`, quantifiers and spec functions
 
 `old e` names a value on entry, for functions that change a buffer:
@@ -128,6 +132,30 @@ let swap (xs : borrowed inout mutable [u8; 2]) : unit
 
 A **spec function** (`let spec`) is pure, total and erased by codegen. It is the way to name a property in contracts: to the solver it is a function with its `ensures` and one unfolding of its body. A **lemma** (`let lemma`, returns `unit`) is proved once, and a call to it adds its `ensures` as a fact; a recursive lemma with `decreases` is a proof by induction. `@fuel(n)` on a spec function's return type unfolds it `n` levels. See [docs/verifier.md](../../docs/verifier.md#spec-functions-and-lemmas).
 
+**Opaque spec functions** (ADR 0063). A spec over a whole stream or table, put in a loop's context, makes every goal of the loop slow, even ones that never needed it. Mark it `@opaque`: calls keep its range and `ensures`, but not its definition. Reveal it with `with f` after the contracts of the small lemma that needs it, or with `with f in e` for one expression. A failed goal's hint says when an unrevealed opaque function may be the reason.
+
+**Spec state** (`let spec`, ADR 0058) is a fixed array that code writes and only specification reads, for a proof that needs state that evolves with the loop: a reference implementation run beside the real one, or a trace of what was written. Invariants relate the code's state to it. A spec parameter, `(spec log : inout [u16; 64])`, shares it with a callee. See [docs/verifier.md](../../docs/verifier.md#spec-state).
+
+<!-- example: trace.pia -->
+```ocaml
+let copy_trace (src : [u8; 8]) (dst : out [u8]) : unit
+  requires len dst = 8
+  ensures forall (k in 0 .. 8). dst.[k] = src.[k]
+= let spec seen : mutable [u8; 8] = zeros in
+  for i in 0 .. 8
+    invariant forall (k in 0 .. i). seen.[k] = src.[k] && dst.[k] = seen.[k]
+  do
+    dst.[i] <- src.[i];
+    seen.[i] <- src.[i]
+  done
+```
+
+**A whole-stream theorem** ("the decoder's output is what the format's reading of the input gives") goes in this shape, which `lib/Pia/Image/Gif/Lzw.pia`'s `decode_ref` and `lib/Pia/Compress/Huffman.pia`'s `decode` use:
+
+- **Write the reading as a trace spec.** Its spec parameters hold what each step read and wrote (positions, codes, output offsets). Make it a recursion over the steps (`lzw_from j`), not `forall j. step j`, because a quantified step in a loop's context swamps every goal of the loop.
+- **Make the big specs `@opaque`.** Reveal them only in one small lemma per kind of step, and state those lemmas' facts with explicit indices, one array cell per fact. Two foralls that have to match each other's terms are what time out.
+- **Take the theorem as a guard.** The function takes the reading as spec parameters and a `spec h : bool`, requires `h ==> reading_ok ...`, and ensures `h ==> result = ...`. The plain entry point calls it with `h = false` and any spec arrays, so codegen erases the extra parameters and there is one copy of the code.
+
 ## Pitfalls
 
 - **Calls to ordinary functions or constants inside contracts are unknown values.** `requires a < limit`, where `limit` is a `let` constant, does not give the solver `limit`'s value. Write the literal, or use a spec function.
@@ -135,4 +163,7 @@ A **spec function** (`let spec`) is pure, total and erased by codegen. It is the
 - **No shadowing.** A `let` inside a body cannot reuse any name in scope, including a parameter's.
 - **Narrow operands shift at their own width.** `buf.[i] << 8` on a `u8` fails `the shift amount is less than 8`. C promotes before shifting, Pia does not. Widening is implicit, so bind the operand to a wider `let` first (`let hi : usize = buf.[i] in hi << 8`), or write the shift first under a wide annotation, as in `let size : usize = (buf.[i + 1] << 8) | buf.[i]`.
 - **Wrap and saturate only on purpose.** `+|` saturates; overflow behaviour is otherwise a goal, not a silent wrap.
+- **Quantify over the index itself.** Write `forall (q in off .. off + n). acc.[q] = f (q - off)`, not `forall (l in 0 .. n). acc.[off + l] = f l`. The solver uses a quantified fact by matching `acc.[q]` against a term of the goal, and simplifies `off + l` before it can match it, so the second form proves slowly or not at all once `off` differs between two facts (`tests/codegen/tiled_matmul_simd.pia`: 57 s against 30 ms). Put a step that turns one form into the other in a lemma of its own.
+- **Say a float cell is unchanged with `to_bits x = to_bits y`, written out.** Float `=` is IEEE's, so it loses the sign of a zero and fails on a NaN, and an opaque predicate does not cross it. Inside a quantifier over computed indices, write the two `to_bits` in the contract itself: a call of `identical` or of a spec function there did not carry a predicate from one buffer to the next (`tests/codegen/tiled_matmul_simd.pia`).
+- **Keep float facts and real arithmetic in separate goals.** Turn `finite` and an operation's contract into facts over `to_real` in one small lemma, and do the algebra in lemmas whose parameters are all `real`. One goal holding both can run for minutes.
 - **`assume` is a hole in the proof.** It is an error outside a file marked `@trusted`. Prefer `requires`, which moves the obligation to callers, where it is proved.

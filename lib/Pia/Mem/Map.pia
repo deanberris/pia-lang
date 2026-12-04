@@ -1,0 +1,1102 @@
+(* Pia.Mem.Map: maps and sets (ADR 0092). Step 1: the Map and Set
+   concepts, and the flat ordered map and set over them.
+
+   - `Map c k v` and `Set c k`: what every map and set promises, over its
+     model, `holds m x` (it has a key equivalent to x) and `size`. Keys are
+     compared by equivalence under Ord, `equiv a b`, as std::map does.
+   - `flat_map k v ka va r`: sorted keys and their values in two buffers,
+     each from its own allocator (an allocator hands out buffers of one
+     element type), and `flat_set k ka r`, the keys alone. C++:
+     std::flat_map and std::flat_set. Search is binary; insert and erase
+     shift the tail; a full buffer grows to twice its size plus one.
+   - `with_capacity`, `size`, `contains`, `get`, `insert` (true when it
+     added the key; an equivalent key already there keeps its value),
+     `erase`, and construction from a slice: `from_entries` and
+     `from_keys`, where a key that comes twice keeps its first value, and
+     `from_sorted`, a copy with no search when the keys are already in
+     order. A failed allocation leaves the container as it was, and every
+     key stays across an insert, and every other key across an erase,
+     stated with `subset` over the keys.
+   - The kernels under them work on slices of keys and are proved once
+     for every ordered key type (ADR 0043): `lower`, `find`, `insert_at`,
+     `erase_at`, `shift_up`, `shift_down`, `copy`. Sortedness is stated on
+     neighbours, through the opaque `nb`, and the model through the opaque
+     `has` and `subset`, with lemmas that say what each change does to
+     them, so no proof searches for a witness. The records over them are
+     proved at each instance.
+
+   - `Assignable c v`: a place `move` can put a value, which an option
+     cell meets (ADR 0103).
+   - `ref v r`: the proxy a container lends for one of its values with
+     `let r = m.[k]` (ADR 0103, section 4): a view of the value's one
+     cell, `slot`, and where the cell sits in the container, `at`. `r`
+     reads through to the value wherever a `v` is wanted, through the
+     container's `read`, and `r <- y` calls the container's `set`, whose
+     contracts tie the value to the container's model; a write through the
+     slot alone would not reach it. `drop r` moves the ref, so it ends the
+     loan where the reader can see it.
+   - `spot`: where `entry m k ?` found k's slot, or made room for it, and
+     whether k was there. `let e = entry m k ? in e <- v` inserts or
+     overwrites in one search, and `e` reads through to the value where k
+     is known to be there (ADR 0103, section 4).
+
+   Not here yet: cursors and walks, the B-tree (`map`, step 2)
+   and the hash containers (steps 4 to 6). *)
+module Pia.Mem.Map : Maps
+
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+
+interface Maps = sig
+  (** A key and its value, as from_entries and from_sorted take them, until Pia has tuples (ADR 0040, section 9). *)
+  let entry = let (k : type) (v : type) => type { key : k; value : v }
+  (** An entry's new value, as `update m k { val = v }` writes it in place (ADR 0103). *)
+  let new_val = let (v : type) => type { val : v }
+  (** An entry's new key and value, as `update m k { key = k2; val = v }` moves the entry to k2 (ADR 0103). *)
+  let new_entry = let (k : type) (v : type) => type { key : k; val : v }
+  (** A place a value can be moved into, as `move m k d` moves a map's value (ADR 0103): an option cell here, and in time a box, a vector and a receiver. *)
+  let meta Assignable : concept
+  (** An option cell holds the value moved into it. *)
+  let assign : (v : type) -> (d : inout mutable Pia.Core.Option.option v) -> (x : moved v) -> unit
+    ensures d = Some x
+  (** A value in place in its container, as `let r = m.[k]` lends it: a view of its one cell, and where the cell sits. *)
+  let ref = let (v : type) (r : region) => type { slot : borrowed(r) mutable [v]; at : usize } where len slot = 1
+  (** Where `entry m k ?` found k, or made room for it: the slot, and whether k was there. *)
+  let spot = type { at : usize; found : bool }
+  (** Ends a ref's loan here: `x` is moved, so it cannot be used again, and its container may be written from this line. *)
+  let drop : (v : type) -> (r : region) -> (x : moved ref v r) -> unit
+  (** b.[j] is less than the key after it. Opaque, so that a quantifier over it does not chase b.[j + 1] to b.[j + 2] and on. *)
+  let spec nb : (k : type where Pia.Core.Order.Ord k) -> (b : [k]) -> (j : usize) -> bool
+  (** ks.[0 .. n] is strictly increasing. *)
+  let spec sorted : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> bool
+  (** a and b are equivalent: neither is less than the other. Keys are compared this way, as std::map does, never with =. *)
+  let spec equiv : (k : type where Pia.Core.Order.Ord k) -> (a : k) -> (b : k) -> bool
+  (** Everything before p is less than x. *)
+  let lemma below : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (p : usize) -> (x : k) -> unit
+  (** Nothing from p on is less than x. *)
+  let lemma above : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (p : usize) -> (x : k) -> unit
+  (** x is less than everything from p on. *)
+  let lemma beyond : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (p : usize) -> (x : k) -> unit
+  (** C++: std::lower_bound. The first position whose key is not less than x. *)
+  let lower : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (x : k) -> usize
+  (** Where x is, or n when no key is equivalent to x. *)
+  let find : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (x : k) -> usize
+  (** Moves xs.[p .. n] up one place, to xs.[p + 1 .. n + 1]. *)
+  let shift_up : (t : type) -> (xs : borrowed inout mutable [t]) -> (p : usize) -> (n : usize) -> unit
+  (** What nb says, for every neighbour pair of b at once. *)
+  let lemma nb_def : (k : type where Pia.Core.Order.Ord k) -> (b : [k]) -> unit
+  (** The order of a run with a key placed at p, pieced together. *)
+  let lemma joined : (k : type where Pia.Core.Order.Ord k) -> (b : [k]) -> (n : usize) -> (p : usize) -> unit
+  (** Inserts x at its place in ks.[0 .. n], which has room for one more. *)
+  let insert_at : (k : type where Pia.Core.Order.Ord k) -> (ks : borrowed inout mutable [k]) -> (n : usize) -> (x : k) -> usize
+  (** Moves xs.[p + 1 .. n] down one place, over xs.[p]. *)
+  let shift_down : (t : type) -> (xs : borrowed inout mutable [t]) -> (p : usize) -> (n : usize) -> unit
+  (** Copies src.[0 .. n] to dst.[0 .. n]. *)
+  let copy : (t : type) -> (dst : borrowed inout mutable [t]) -> (src : [t]) -> (n : usize) -> unit
+  (** A copy of a sorted run is sorted. *)
+  let lemma copied : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (b : [k]) -> (n : usize) -> unit
+  (** Removes ks.[p] from ks.[0 .. n]. *)
+  let erase_at : (k : type where Pia.Core.Order.Ord k) -> (ks : borrowed inout mutable [k]) -> (n : usize) -> (p : usize) -> unit
+  (** Some key of ks.[0 .. n] is equivalent to x. Opaque: the lemmas below say what a change to ks does to it, so no proof searches for a witness. *)
+  let spec has : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (x : k) -> bool
+  (** A key equivalent to x is in the run. *)
+  let lemma has_at : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (i : usize) -> (x : k) -> unit
+  (** No key equivalent to x is in the run. *)
+  let lemma has_none : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (x : k) -> unit
+  (** An empty run has no key. *)
+  let lemma has_empty : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> unit
+  (** x itself is in ks.[0 .. n]: has, with = for equivalence. Copies and shifts move keys by =, so the model is stated with it, and a key that moves is found again with no appeal to the order's laws. *)
+  let spec inside : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (x : k) -> bool
+  (** ks.[i] is x. *)
+  let lemma inside_at : (k : type where Pia.Core.Order.Ord k) -> (ks : [k]) -> (n : usize) -> (i : usize) -> (x : k) -> unit
+  (** Every key of a.[0 .. na] is in b.[0 .. mb]: the model of one map is part of the other's. Opaque, for the same reason as has. *)
+  let spec subset : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> bool
+  (** What subset says, one key at a time. *)
+  let lemma sub_by : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> unit
+  (** A key equivalent to one of a is equivalent to one of b. *)
+  let lemma has_sub : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> unit
+  (** The same for every key at once: the form a caller's proof uses. *)
+  let lemma sub_all : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> unit
+  (** Every key of b.[0 .. mb] is x or in a.[0 .. na]. Opaque, as subset is. *)
+  let spec added : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> bool
+  (** What added says, one key at a time. *)
+  let lemma added_by : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> unit
+  (** Every key of a.[0 .. na] but a.[p] is in b.[0 .. mb]. Opaque, as subset is. *)
+  let spec kept : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (p : usize) -> bool
+  (** What kept says, one key at a time. *)
+  let lemma kept_by : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (p : usize) -> unit
+  (** Every key of b is x or one of a's: what an insert adds. *)
+  let lemma sub_plus : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (x : k) -> unit
+  (** Every key of a but a.[p] is in b: what an erase keeps. *)
+  let lemma sub_but : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (na : usize) -> (b : [k]) -> (mb : usize) -> (p : usize) -> unit
+  (** A run's keys are its own. *)
+  let lemma sub_refl : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (n : usize) -> unit
+  (** Two runs with the same keys at the same places hold the same keys. *)
+  let lemma sub_same : (k : type where Pia.Core.Order.Ord k) -> (a : [k]) -> (b : [k]) -> (n : usize) -> unit
+  (** A flat map: sorted keys and their values in two buffers lent from the region r by two allocators, and how many entries it holds. *)
+  let flat_map = let (k : type) (v : type) (ka : type) (va : type) (r : region) => type { kalloc : ka; valloc : va; keys : borrowed(r) mutable [k]; vals : borrowed(r) mutable [v]; len : usize }
+  (** The map's invariant: its keys in order, in a buffer as long as its values'. *)
+  let spec valid : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (r : region) -> (m : flat_map k v ka va r) -> bool
+  (** The map's model, it has a key equivalent to x. *)
+  let spec holds : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (r : region) -> (m : flat_map k v ka va r) -> (x : k) -> bool
+  (** Some key of ks.[0 .. n] is equivalent to x, with value y. *)
+  let spec maps : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ks : [k]) -> (vs : [v]) -> (n : usize) -> (x : k) -> (y : v) -> bool
+  (** An empty map with room for n entries. *)
+  let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (km : ka) -> (vm : va) -> (n : usize) -> result (flat_map k v ka va r) Pia.Mem.Alloc.oom
+  (** How many entries the map holds. *)
+  let size : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (r : region) -> (m : borrowed flat_map k v ka va r) -> usize
+  (** The map has a key equivalent to x. *)
+  let contains : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (r : region) -> (m : borrowed flat_map k v ka va r) -> (x : k) -> bool
+  (** The value of x's key, if the map has one equivalent to it. *)
+  let get : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type) -> (va : type) -> (r : region) -> (m : borrowed flat_map k v ka va r) -> (x : k) -> Pia.Core.Option.option v
+  (** Doubles the room in both buffers, plus one. *)
+  let grow : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (m : inout mutable flat_map k v ka va r) -> result unit Pia.Mem.Alloc.oom
+  (** Room for one more entry. *)
+  let room : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (m : inout mutable flat_map k v ka va r) -> result unit Pia.Mem.Alloc.oom
+  (** Adds x, which the map has no key equivalent to, with value y, in the room the map has. *)
+  let put : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type) -> (va : type) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> (y : v) -> unit
+  (** Adds x, which the map has no key equivalent to, with value y. *)
+  let place : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> (y : v) -> result unit Pia.Mem.Alloc.oom
+  (** Adds x with value y, unless the map has a key equivalent to x, and gives where x is: e.found says whether x was there before. Every key stays, and a failed allocation leaves the map as it was. *)
+  let insert : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> (y : v) -> result spot Pia.Mem.Alloc.oom
+  (** Removes x's key and its value; true when the map had one. Every other key stays, and no key comes. *)
+  let erase : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type) -> (va : type) -> (m : inout mutable flat_map k v ka va r) -> (x : k) -> bool
+  (** Adds xs.[i] to a map that holds the keys of xs.[0 .. i]. *)
+  let absorb : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type) -> (va : type) -> (m : inout mutable flat_map k v ka va r) -> (xs : [entry k v]) -> (i : usize) -> unit
+  (** A map of xs's entries; a key that comes twice keeps its first value. *)
+  let from_entries : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (km : ka) -> (vm : va) -> (xs : [entry k v]) -> result (flat_map k v ka va r) Pia.Mem.Alloc.oom
+  (** Writes xs's entries, whose keys are in increasing order, into an empty map with room for exactly them. *)
+  let load : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type) -> (va : type) -> (m : inout mutable flat_map k v ka va r) -> (xs : [entry k v]) -> unit
+  (** A map of xs's entries, whose keys are already in increasing order: a copy, with no search. *)
+  let from_sorted : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (km : ka) -> (vm : va) -> (xs : [entry k v]) -> result (flat_map k v ka va r) Pia.Mem.Alloc.oom
+  (** Map: what every map promises, over its model. *)
+  let meta Map : concept
+  (** A flat set: sorted keys in a buffer lent from the region r by an allocator, and how many it holds. *)
+  let flat_set = let (k : type) (ka : type) (r : region) => type { kalloc : ka; keys : borrowed(r) mutable [k]; len : usize }
+  (** The set's invariant. *)
+  let spec valid : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (r : region) -> (s : flat_set k ka r) -> bool
+  (** The set's model: it has a key equivalent to x. *)
+  let spec holds : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (r : region) -> (s : flat_set k ka r) -> (x : k) -> bool
+  (** An empty set with room for n keys. *)
+  let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (km : ka) -> (n : usize) -> result (flat_set k ka r) Pia.Mem.Alloc.oom
+  (** How many keys the set holds. *)
+  let size : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (r : region) -> (s : borrowed flat_set k ka r) -> usize
+  (** The set has a key equivalent to x. *)
+  let contains : (k : type where Pia.Core.Order.Ord k) -> (ka : type) -> (r : region) -> (s : borrowed flat_set k ka r) -> (x : k) -> bool
+  (** Room for one more key. *)
+  let room : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (s : inout mutable flat_set k ka r) -> result unit Pia.Mem.Alloc.oom
+  (** Adds x, which the set has no key equivalent to, in the room it has. *)
+  let put : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type) -> (s : inout mutable flat_set k ka r) -> (x : k) -> unit
+  (** Adds x, unless the set has a key equivalent to it; true when it added one. Every key stays, and a failed allocation leaves the set as it was. *)
+  let insert : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (s : inout mutable flat_set k ka r) -> (x : k) -> result bool Pia.Mem.Alloc.oom
+  (** Removes x's key; true when the set had one. Every other key stays, and no key comes. *)
+  let erase : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type) -> (s : inout mutable flat_set k ka r) -> (x : k) -> bool
+  (** Adds xs.[i] to a set that holds xs.[0 .. i]. *)
+  let absorb : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type) -> (s : inout mutable flat_set k ka r) -> (xs : [k]) -> (i : usize) -> unit
+  (** A set of xs's keys. *)
+  let from_keys : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (km : ka) -> (xs : [k]) -> result (flat_set k ka r) Pia.Mem.Alloc.oom
+  (** A set of xs's keys, already in order: a copy, with no search. *)
+  let from_sorted : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (km : ka) -> (xs : [k]) -> result (flat_set k ka r) Pia.Mem.Alloc.oom
+  (** Set: what every set promises, over its model. *)
+  let meta Set : concept
+end
+
+(* A key and its value, as from_entries and from_sorted take them, until
+   Pia has tuples (ADR 0040, section 9). *)
+let entry = let (k : type) (v : type) => type { key : k; value : v }
+
+(* An entry's new value, as `update m k { val = v }` writes it in place
+   (ADR 0103). Callers write the literal; the overload it picks names it. *)
+let new_val = let (v : type) => type { val : v }
+
+(* An entry's new key and value, as `update m k { key = k2; val = v }`
+   moves the entry to k2 (ADR 0103). *)
+let new_entry = let (k : type) (v : type) => type { key : k; val : v }
+
+(* A place a value can be moved into (ADR 0103, section 4), as `move m k
+   d` moves a map's value into d. *)
+let meta Assignable (c : type) (v : type) : concept = sig
+  let assign : (d : inout mutable c) -> (x : moved v) -> unit
+end
+
+(* An option cell holds the value moved into it. *)
+let ref = let (v : type) (r : region) => type { slot : borrowed(r) mutable [v]; at : usize } where len slot = 1
+
+let drop (v : type) (r : region) (x : moved ref v r) : unit = ()
+
+let spot = type { at : usize; found : bool }
+
+let assign (v : type) (d : inout mutable Pia.Core.Option.option v) (x : moved v) : unit
+  ensures d = Some x
+= d <- Some x
+
+(* b.[j] is less than the key after it. Opaque, so that a quantifier over
+   it does not chase b.[j + 1] to b.[j + 2] and on. *)
+let spec nb (k : type where Pia.Core.Order.Ord k) (b : [k]) (j : usize) : bool @opaque
+  requires j + 1 < len b
+= less b.[j] b.[j + 1]
+
+(* ks.[0 .. n] is strictly increasing. *)
+let spec sorted (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) : bool
+  requires n <= len ks
+= forall (j in 0 .. n). j + 1 >= n || nb ks j
+
+(* a and b are equivalent: neither is less than the other. Keys are
+   compared this way, as std::map does, never with =. *)
+let spec equiv (k : type where Pia.Core.Order.Ord k) (a : k) (b : k) : bool = less a b = false && less b a = false
+
+(* Everything before p is less than x. *)
+let lemma below (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (p : usize) (x : k) : unit
+  requires p <= n && n <= len ks && sorted ks n
+  requires p = 0 || less ks.[p - 1] x
+  ensures forall (i in 0 .. p). less ks.[i] x
+  decreases p
+= if p <= 1 then ()
+  else (assert (nb ks (p - 2)); (with nb in assert (less ks.[p - 2] ks.[p - 1])); below ks n (p - 1) x)
+
+(* Nothing from p on is less than x. *)
+let lemma above (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (p : usize) (x : k) : unit
+  requires p <= n && n <= len ks && sorted ks n
+  requires p = n || less ks.[p] x = false
+  ensures forall (i in p .. n). less ks.[i] x = false
+  decreases n - p
+= if n - p <= 1 then ()
+  else (assert (nb ks p); (with nb in assert (less ks.[p] ks.[p + 1])); above ks n (p + 1) x)
+
+(* x is less than everything from p on. *)
+let lemma beyond (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (p : usize) (x : k) : unit
+  requires p <= n && n <= len ks && sorted ks n
+  requires p = n || less x ks.[p]
+  ensures forall (i in p .. n). less x ks.[i]
+  decreases n - p
+= if n - p <= 1 then ()
+  else (assert (nb ks p); (with nb in assert (less ks.[p] ks.[p + 1])); beyond ks n (p + 1) x)
+
+(* C++: std::lower_bound. The first position whose key is not less than x. *)
+let lower (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (x : k) : usize
+  requires n <= len ks && sorted ks n
+  ensures result <= n
+  ensures forall (i in 0 .. result). less ks.[i] x
+  ensures forall (i in result .. n). less ks.[i] x = false
+= let lo : mutable usize = 0 in
+  let hi : mutable usize = n in
+  while lo < hi
+    invariant lo <= hi && hi <= n
+    invariant lo = 0 || less ks.[lo - 1] x
+    invariant hi = n || less ks.[hi] x = false
+    decreases hi - lo
+  do
+    (let mid = lo + (hi - lo) / 2 in
+     if less ks.[mid] x then lo <- mid + 1 else hi <- mid)
+  done;
+  below ks n lo x;
+  above ks n lo x;
+  lo
+
+(* Where x is, or n when no key is equivalent to x. *)
+let find (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (x : k) : usize
+  requires n <= len ks && sorted ks n
+  ensures result <= n
+  ensures result < n ==> equiv ks.[result] x
+  ensures result = n ==> forall (i in 0 .. n). equiv ks.[i] x = false
+= let p = lower ks n x in
+  if p < n && less x ks.[p] = false then p
+  else (beyond ks n p x; n)
+
+(* Moves xs.[p .. n] up one place, to xs.[p + 1 .. n + 1]. *)
+let shift_up (t : type) (xs : borrowed inout mutable [t]) (p : usize) (n : usize) : unit
+  requires p <= n && n < len xs
+  ensures len xs = old (len xs)
+  ensures forall (i in 0 .. p + 1). xs.[i] = old (xs.[i])
+  ensures forall (j in 0 .. n). j < p || xs.[j + 1] = old (xs.[j])
+  ensures forall (j in 0 .. len xs). j <= n || xs.[j] = old (xs.[j])
+= let i : mutable usize = n in
+  while i > p
+    invariant p <= i && i <= n && len xs = old (len xs)
+    invariant forall (j in 0 .. i + 1). xs.[j] = old (xs.[j])
+    invariant forall (j in 0 .. n). j < i || xs.[j + 1] = old (xs.[j])
+    invariant forall (j in 0 .. len xs). j <= n || xs.[j] = old (xs.[j])
+    decreases i
+  do
+    xs.[i] <- xs.[i - 1];
+    i <- i - 1
+  done
+
+(* What nb says, for every neighbour pair of b at once. *)
+let lemma nb_def (k : type where Pia.Core.Order.Ord k) (b : [k]) : unit
+  ensures forall (j in 0 .. len b). j + 1 >= len b || nb b j = less b.[j] b.[j + 1]
+  with nb
+= ()
+
+(* The order of a run with a key placed at p, pieced together. *)
+let lemma joined (k : type where Pia.Core.Order.Ord k) (b : [k]) (n : usize) (p : usize) : unit
+  requires n < len b && p <= n
+  requires forall (j in 0 .. p). j + 1 = p || nb b j
+  requires p = 0 || nb b (p - 1)
+  requires p = n || nb b p
+  requires forall (j in 0 .. n). j < p || j + 1 >= n || nb b (j + 1)
+  ensures sorted b (n + 1)
+= for i in 0 .. n
+    invariant forall (j in 0 .. i). nb b j
+  do
+    (if i > p then
+       (let h = i - 1 in assert (h < p || h + 1 >= n || nb b (h + 1)))
+     else ())
+  done
+
+(* Inserts x at its place in ks.[0 .. n], which has room for one more. *)
+let insert_at (k : type where Pia.Core.Order.Ord k) (ks : borrowed inout mutable [k]) (n : usize) (x : k) : usize
+  requires n < len ks && sorted ks n
+  requires forall (i in 0 .. n). equiv ks.[i] x = false
+  ensures len ks = old (len ks)
+  ensures result <= n && ks.[result] = x
+  ensures forall (i in 0 .. result). ks.[i] = old (ks.[i])
+  ensures forall (j in 0 .. n). j < result || ks.[j + 1] = old (ks.[j])
+  ensures sorted ks (n + 1)
+= let p = lower ks n x in
+  nb_def ks;
+  shift_up ks p n;
+  ks.[p] <- x;
+  nb_def ks;
+  joined ks n p;
+  p
+
+
+(* Moves xs.[p + 1 .. n] down one place, over xs.[p]. *)
+let shift_down (t : type) (xs : borrowed inout mutable [t]) (p : usize) (n : usize) : unit
+  requires p < n && n <= len xs
+  ensures len xs = old (len xs)
+  ensures forall (i in 0 .. p). xs.[i] = old (xs.[i])
+  ensures forall (j in 0 .. n). j < p || j + 1 >= n || xs.[j] = old (xs.[j + 1])
+  ensures forall (j in 0 .. len xs). j + 1 < n || xs.[j] = old (xs.[j])
+= let i : mutable usize = p in
+  while i + 1 < n
+    invariant p <= i && i < n && len xs = old (len xs)
+    invariant forall (j in 0 .. i). j < p || xs.[j] = old (xs.[j + 1])
+    invariant forall (j in 0 .. len xs). j < i || xs.[j] = old (xs.[j])
+    invariant forall (j in 0 .. p). xs.[j] = old (xs.[j])
+    decreases n - i
+  do
+    xs.[i] <- xs.[i + 1];
+    i <- i + 1
+  done
+
+(* Copies src.[0 .. n] to dst.[0 .. n]. *)
+let copy (t : type) (dst : borrowed inout mutable [t]) (src : [t]) (n : usize) : unit
+  requires n <= len dst && n <= len src
+  ensures len dst = old (len dst)
+  ensures forall (j in 0 .. n). dst.[j] = src.[j]
+= for i in 0 .. n
+    invariant len dst = old (len dst)
+    invariant forall (j in 0 .. i). dst.[j] = src.[j]
+  do dst.[i] <- src.[i] done
+
+(* A copy of a sorted run is sorted. *)
+let lemma copied (k : type where Pia.Core.Order.Ord k) (a : [k]) (b : [k]) (n : usize) : unit
+  requires n <= len a && n <= len b && sorted a n
+  requires forall (j in 0 .. n). b.[j] = a.[j]
+  ensures sorted b n
+= nb_def a;
+  nb_def b;
+  for i in 0 .. n
+    invariant forall (j in 0 .. i). j + 1 >= n || nb b j
+  do
+    (if i + 1 < n then (assert (nb a i); (let h = i + 1 in assert (b.[h] = a.[h]))) else ())
+  done
+
+(* Removes ks.[p] from ks.[0 .. n]. *)
+let erase_at (k : type where Pia.Core.Order.Ord k) (ks : borrowed inout mutable [k]) (n : usize) (p : usize) : unit
+  requires p < n && n <= len ks && sorted ks n
+  ensures len ks = old (len ks)
+  ensures forall (i in 0 .. p). ks.[i] = old (ks.[i])
+  ensures forall (j in 0 .. n). j < p || j + 1 >= n || ks.[j] = old (ks.[j + 1])
+  ensures sorted ks (n - 1)
+= nb_def ks;
+  shift_down ks p n;
+  nb_def ks;
+  for i in 0 .. n - 1
+    invariant forall (j in 0 .. i). j + 2 >= n || nb ks j
+  do
+    (if i + 2 >= n then ()
+     else
+       (let h = i + 1 in
+        (if h < p then
+           (assert (old (nb ks i));
+            assert (ks.[i] = old (ks.[i]) && ks.[h] = old (ks.[h])))
+         else if h = p then
+           (assert (old (nb ks i));
+            assert (old (nb ks h));
+            assert (ks.[i] = old (ks.[i]) && ks.[h] = old (ks.[h + 1]));
+            assert (old (less ks.[i] ks.[h + 1])))
+         else
+           (assert (old (nb ks h));
+            assert (ks.[i] = old (ks.[h]) && ks.[h] = old (ks.[h + 1]))));
+        assert (nb ks i)))
+  done
+
+(* Some key of ks.[0 .. n] is equivalent to x. Opaque: the lemmas below
+   say what a change to ks does to it, so no proof searches for a witness. *)
+let spec has (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (x : k) : bool @opaque
+  requires n <= len ks
+= exists (i in 0 .. n). equiv ks.[i] x
+
+(* A key equivalent to x is in the run. *)
+let lemma has_at (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (i : usize) (x : k) : unit
+  requires n <= len ks && i < n && equiv ks.[i] x
+  ensures has ks n x
+  with has
+= ()
+
+(* No key equivalent to x is in the run. *)
+let lemma has_none (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (x : k) : unit
+  requires n <= len ks
+  requires forall (i in 0 .. n). equiv ks.[i] x = false
+  ensures has ks n x = false
+  with has
+= ()
+
+(* An empty run has no key. *)
+let lemma has_empty (k : type where Pia.Core.Order.Ord k) (ks : [k]) : unit
+  ensures forall (z : k). has ks 0 z = false
+  with has
+= ()
+
+(* x itself is in ks.[0 .. n]: has, with = for equivalence. Copies and
+   shifts move keys by =, so the model is stated with it, and a key that
+   moves is found again with no appeal to the order's laws. *)
+let spec inside (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (x : k) : bool @opaque
+  requires n <= len ks
+= exists (i in 0 .. n). ks.[i] = x
+
+(* ks.[i] is x. *)
+let lemma inside_at (k : type where Pia.Core.Order.Ord k) (ks : [k]) (n : usize) (i : usize) (x : k) : unit
+  requires n <= len ks && i < n && ks.[i] = x
+  ensures inside ks n x
+  with inside
+= ()
+
+(* Every key of a.[0 .. na] is in b.[0 .. mb]: the model of one map is
+   part of the other's. Opaque, for the same reason as has. *)
+let spec subset (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) : bool @opaque
+  requires na <= len a && mb <= len b
+= forall (i in 0 .. na). inside b mb a.[i]
+
+(* What subset says, one key at a time. *)
+let lemma sub_by (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) : unit
+  requires na <= len a && mb <= len b
+  requires forall (i in 0 .. na). inside b mb a.[i]
+  ensures subset a na b mb
+  with subset
+= ()
+
+(* A key equivalent to one of a is equivalent to one of b. *)
+let lemma has_sub (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (x : k) : unit
+  requires na <= len a && mb <= len b && subset a na b mb
+  ensures has a na x ==> has b mb x
+  with has, subset, inside
+= ()
+
+(* The same for every key at once: the form a caller's proof uses. *)
+let lemma sub_all (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) : unit
+  requires na <= len a && mb <= len b && subset a na b mb
+  ensures forall (z : k). has a na z ==> has b mb z
+  with has, subset, inside
+= ()
+
+(* Every key of b.[0 .. mb] is x or in a.[0 .. na]. Opaque, as subset is:
+   sub_plus reveals it with inside, so that inside unfolds under its
+   quantifier, which a precondition's quantifier would not do. *)
+let spec added (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (x : k) : bool @opaque
+  requires na <= len a && mb <= len b
+= forall (i in 0 .. mb). b.[i] = x || inside a na b.[i]
+
+(* What added says, one key at a time. *)
+let lemma added_by (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (x : k) : unit
+  requires na <= len a && mb <= len b
+  requires forall (i in 0 .. mb). b.[i] = x || inside a na b.[i]
+  ensures added a na b mb x
+  with added
+= ()
+
+(* Every key of a.[0 .. na] but a.[p] is in b.[0 .. mb]. Opaque, as added is. *)
+let spec kept (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (p : usize) : bool @opaque
+  requires na <= len a && mb <= len b
+= forall (i in 0 .. na). i = p || inside b mb a.[i]
+
+(* What kept says, one key at a time. *)
+let lemma kept_by (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (p : usize) : unit
+  requires na <= len a && mb <= len b
+  requires forall (i in 0 .. na). i = p || inside b mb a.[i]
+  ensures kept a na b mb p
+  with kept
+= ()
+
+(* Every key of b is x or one of a's: what an insert adds. *)
+let lemma sub_plus (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (x : k) : unit
+  requires na <= len a && mb <= len b
+  requires added a na b mb x
+  ensures forall (z : k). has b mb z ==> has a na z || equiv x z
+  with has, added, inside
+= ()
+
+(* Every key of a but a.[p] is in b: what an erase keeps. *)
+let lemma sub_but (k : type where Pia.Core.Order.Ord k) (a : [k]) (na : usize) (b : [k]) (mb : usize) (p : usize) : unit
+  requires na <= len a && mb <= len b && p < na
+  requires kept a na b mb p
+  ensures forall (z : k). has a na z && equiv a.[p] z = false ==> has b mb z
+  with has, kept, inside
+= ()
+
+(* A run's keys are its own. *)
+let lemma sub_refl (k : type where Pia.Core.Order.Ord k) (a : [k]) (n : usize) : unit
+  requires n <= len a
+  ensures subset a n a n
+= for i in 0 .. n
+    invariant forall (j in 0 .. i). inside a n a.[j]
+  do inside_at a n i a.[i]
+  done;
+  sub_by a n a n
+
+(* Two runs with the same keys at the same places hold the same keys. *)
+let lemma sub_same (k : type where Pia.Core.Order.Ord k) (a : [k]) (b : [k]) (n : usize) : unit
+  requires n <= len a && n <= len b
+  requires forall (j in 0 .. n). b.[j] = a.[j]
+  ensures subset a n b n && subset b n a n
+= for i in 0 .. n
+    invariant forall (j in 0 .. i). inside b n a.[j] && inside a n b.[j]
+  do (inside_at b n i a.[i]; inside_at a n i b.[i])
+  done;
+  sub_by a n b n;
+  sub_by b n a n
+
+(* A flat map: sorted keys and their values in two buffers lent from the
+   region r by two allocators, and how many entries it holds. *)
+let flat_map = let (k : type) (v : type) (ka : type) (va : type) (r : region) => type { kalloc : ka; valloc : va; keys : borrowed(r) mutable [k]; vals : borrowed(r) mutable [v]; len : usize }
+
+(* The map's invariant: its keys in order, in a buffer as long as its
+   values'. *)
+let spec valid (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (r : region) (m : flat_map k v ka va r) : bool =
+  if m.len <= len m.keys && len m.keys = len m.vals then sorted m.keys m.len else false
+
+(* The map's model, it has a key equivalent to x. *)
+let spec holds (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (r : region) (m : flat_map k v ka va r) (x : k) : bool
+  requires valid m
+= has m.keys m.len x
+
+(* Some key of ks.[0 .. n] is equivalent to x, with value y. *)
+let spec maps (k : type where Pia.Core.Order.Ord k) (v : type) (ks : [k]) (vs : [v]) (n : usize) (x : k) (y : v) : bool
+  requires n <= len ks && n <= len vs
+= exists (i in 0 .. n). equiv ks.[i] x && vs.[i] = y
+
+(* An empty map with room for n entries. *)
+let with_capacity (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (km : ka) (vm : va) (n : usize) : result (flat_map k v ka va r) Pia.Mem.Alloc.oom
+  ensures (match result with
+           | Ok m -> valid m && m.len = 0 && len m.keys = n && (forall (z : k). has m.keys m.len z = false)
+           | Err _ -> true)
+= let a : mutable ka = km in
+  let b : mutable va = vm in
+  let ks = alloc a n? in
+  let vs = alloc b n? in
+  has_empty ks;
+  Ok { kalloc = a; valloc = b; keys = ks; vals = vs; len = 0 }
+
+(* How many entries the map holds. *)
+let size (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (r : region) (m : borrowed flat_map k v ka va r) : usize
+  ensures result = m.len
+= m.len
+
+(* The map has a key equivalent to x. *)
+let contains (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (r : region) (m : borrowed flat_map k v ka va r) (x : k) : bool
+  requires valid m
+  ensures result = has m.keys m.len x
+= let p = find m.keys m.len x in
+  if p < m.len then (has_at m.keys m.len p x; true)
+  else (has_none m.keys m.len x; false)
+
+(* The value of x's key, if the map has one equivalent to it. *)
+let get (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type) (va : type) (r : region) (m : borrowed flat_map k v ka va r) (x : k) : Pia.Core.Option.option v
+  requires valid m
+  ensures (match result with
+           | Some y -> has m.keys m.len x && maps m.keys m.vals m.len x y
+           | None -> has m.keys m.len x = false)
+= let p = find m.keys m.len x in
+  if p < m.len then (has_at m.keys m.len p x; Some m.vals.[p])
+  else (has_none m.keys m.len x; None)
+
+(* Doubles the room in both buffers, plus one. *)
+let grow (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (m : inout mutable flat_map k v ka va r) : result unit Pia.Mem.Alloc.oom
+  requires valid m
+  ensures valid m && m.len = old m.len
+  ensures forall (i in 0 .. m.len). m.keys.[i] = old (m.keys.[i]) && m.vals.[i] = old (m.vals.[i])
+  ensures forall (z : k). has m.keys m.len z = has (old m.keys) (old m.len) z
+  ensures (match result with | Ok () -> m.len < len m.keys | Err _ -> true)
+= sub_refl m.keys m.len;
+  sub_all m.keys m.len m.keys m.len;
+  let cap = len m.keys in
+  if cap > 1000000 then Err OutOfMemory
+  else
+    (let nk = alloc m.kalloc (2 * cap + 1)? in
+     let nv = alloc m.valloc (2 * cap + 1)? in
+     copy nk m.keys m.len;
+     copy nv m.vals m.len;
+     copied m.keys nk m.len;
+     sub_same m.keys nk m.len;
+     sub_all m.keys m.len nk m.len;
+     sub_all nk m.len m.keys m.len;
+     m.keys <- nk;
+     m.vals <- nv;
+     Ok ())
+
+(* Room for one more entry. *)
+let room (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (m : inout mutable flat_map k v ka va r) : result unit Pia.Mem.Alloc.oom
+  requires valid m
+  ensures valid m && m.len = old m.len
+  ensures forall (i in 0 .. m.len). m.keys.[i] = old (m.keys.[i]) && m.vals.[i] = old (m.vals.[i])
+  ensures forall (z : k). has m.keys m.len z = has (old m.keys) (old m.len) z
+  ensures (match result with | Ok () -> m.len < len m.keys | Err _ -> true)
+= if m.len = len m.keys then grow m
+  else (sub_refl m.keys m.len; sub_all m.keys m.len m.keys m.len; Ok ())
+
+(* Adds x, which the map has no key equivalent to, with value y, in the
+   room the map has. *)
+let put (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type) (va : type) (m : inout mutable flat_map k v ka va r) (x : k) (y : v) : unit
+  requires valid m && has m.keys m.len x = false && m.len < len m.keys
+  ensures valid m && m.len = old m.len + 1 && len m.keys = old (len m.keys)
+  ensures has m.keys m.len x && maps m.keys m.vals m.len x y
+  ensures forall (j in 0 .. old m.len). inside m.keys m.len (old (m.keys.[j]))
+  ensures forall (z : k). has m.keys m.len z ==> has (old m.keys) (old m.len) z || equiv x z
+= let n = m.len in
+  let p = lower m.keys n x in
+  (if p < n && less x m.keys.[p] = false then has_at m.keys n p x else ());
+  beyond m.keys n p x;
+  let ks = m.keys in
+  let q = insert_at ks n x in
+  let vs = m.vals in
+  shift_up vs q n;
+  vs.[q] <- y;
+  m.len <- n + 1;
+  for j in 0 .. n
+    invariant forall (i in 0 .. j). inside m.keys m.len (old (m.keys.[i]))
+  do
+    (if j < q then inside_at m.keys m.len j (old (m.keys.[j]))
+     else inside_at m.keys m.len (j + 1) (old (m.keys.[j])))
+  done;
+  for i in 0 .. n + 1
+    invariant forall (h in 0 .. i). m.keys.[h] = x || inside (old m.keys) n m.keys.[h]
+  do
+    (if i < q then inside_at (old m.keys) n i m.keys.[i]
+     else if i = q then ()
+     else (let h = i - 1 in inside_at (old m.keys) n h m.keys.[i]))
+  done;
+  added_by (old m.keys) n m.keys m.len x;
+  sub_plus (old m.keys) n m.keys m.len x;
+  has_at m.keys m.len q x
+
+(* Adds x, which the map has no key equivalent to, with value y. *)
+let place (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (m : inout mutable flat_map k v ka va r) (x : k) (y : v) : result unit Pia.Mem.Alloc.oom
+  requires valid m && has m.keys m.len x = false
+  ensures valid m
+  ensures (match result with
+           | Ok () -> m.len = old m.len + 1 && has m.keys m.len x && maps m.keys m.vals m.len x y && (forall (z : k). has (old m.keys) (old m.len) z ==> has m.keys m.len z)
+                      && (forall (z : k). has m.keys m.len z ==> has (old m.keys) (old m.len) z || equiv x z)
+           | Err _ -> m.len = old m.len && (forall (z : k). has m.keys m.len z = has (old m.keys) (old m.len) z))
+= room m?;
+  put m x y;
+  sub_by (old m.keys) (old m.len) m.keys m.len;
+  sub_all (old m.keys) (old m.len) m.keys m.len;
+  Ok ()
+
+(* Adds x with value y, unless the map has a key equivalent to x, and
+   gives where x is: e.found says whether x was there before. Every key
+   stays, and a failed allocation leaves the map as it was. *)
+let insert (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (m : inout mutable flat_map k v ka va r) (x : k) (y : v) : result spot Pia.Mem.Alloc.oom
+  requires valid m
+  ensures valid m
+  ensures (match result with
+           | Ok e -> has m.keys m.len x && e.found = has (old m.keys) (old m.len) x && (forall (z : k). has (old m.keys) (old m.len) z ==> has m.keys m.len z)
+                     && (forall (z : k). has m.keys m.len z ==> has (old m.keys) (old m.len) z || equiv x z)
+                     && (if e.found then m.len = old m.len else m.len = old m.len + 1 && maps m.keys m.vals m.len x y)
+           | Err _ -> m.len = old m.len && (forall (z : k). has m.keys m.len z = has (old m.keys) (old m.len) z))
+= let p = find m.keys m.len x in
+  if p < m.len then (has_at m.keys m.len p x; sub_refl m.keys m.len; sub_all m.keys m.len m.keys m.len; Ok { at = p; found = true })
+  else (has_none m.keys m.len x; place m x y?; Ok { at = find m.keys m.len x; found = false })
+
+(* Removes x's key and its value; true when the map had one. Every other
+   key stays, and no key comes. *)
+let erase (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type) (va : type) (m : inout mutable flat_map k v ka va r) (x : k) : bool
+  requires valid m
+  ensures valid m && has m.keys m.len x = false
+  ensures result = has (old m.keys) (old m.len) x
+  ensures forall (z : k). has m.keys m.len z ==> has (old m.keys) (old m.len) z
+  ensures forall (z : k). has (old m.keys) (old m.len) z && equiv x z = false ==> has m.keys m.len z
+  ensures if result then m.len + 1 = old m.len else m.len = old m.len
+= let n = m.len in
+  let p = lower m.keys n x in
+  if p < n && less x m.keys.[p] = false then
+    (has_at m.keys n p x;
+     nb_def m.keys;
+     (if p + 1 < n then assert (nb m.keys p) else ());
+     beyond m.keys n (p + 1) x;
+     let ks = m.keys in
+     erase_at ks n p;
+     let vs = m.vals in
+     shift_down vs p n;
+     m.len <- n - 1;
+     has_none m.keys m.len x;
+     for j in 0 .. n - 1
+       invariant forall (i in 0 .. j). inside (old m.keys) n m.keys.[i]
+     do
+       (if j < p then inside_at (old m.keys) n j m.keys.[j]
+        else inside_at (old m.keys) n (j + 1) m.keys.[j])
+     done;
+     sub_by m.keys m.len (old m.keys) n;
+     sub_all m.keys m.len (old m.keys) n;
+     for j in 0 .. n
+       invariant forall (i in 0 .. j). i = p || inside m.keys m.len (old (m.keys.[i]))
+     do
+       (if j < p then inside_at m.keys m.len j (old (m.keys.[j]))
+        else if j = p then ()
+        else inside_at m.keys m.len (j - 1) (old (m.keys.[j])))
+     done;
+     kept_by (old m.keys) n m.keys m.len p;
+     sub_but (old m.keys) n m.keys m.len p;
+     true)
+  else
+    (beyond m.keys n p x;
+     has_none m.keys n x;
+     sub_refl m.keys n;
+     sub_all m.keys n m.keys n;
+     false)
+
+(* Adds xs.[i] to a map that holds the keys of xs.[0 .. i]. *)
+let absorb (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type) (va : type) (m : inout mutable flat_map k v ka va r) (xs : [entry k v]) (i : usize) : unit
+  requires valid m && m.len <= i && i < len xs && len m.keys = len xs
+  requires forall (j in 0 .. i). has m.keys m.len xs.[j].key
+  ensures valid m && m.len <= i + 1 && len m.keys = len xs
+  ensures forall (j in 0 .. i + 1). has m.keys m.len xs.[j].key
+= let x = xs.[i].key in
+  let p = find m.keys m.len x in
+  if p < m.len then has_at m.keys m.len p x
+  else
+    (has_none m.keys m.len x;
+     put m x xs.[i].value;
+     sub_by (old m.keys) (old m.len) m.keys m.len;
+     for j in 0 .. i
+       invariant forall (h in 0 .. j). has m.keys m.len xs.[h].key
+     do has_sub (old m.keys) (old m.len) m.keys m.len xs.[j].key
+     done)
+
+(* A map of xs's entries; a key that comes twice keeps its first value. *)
+let from_entries (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (km : ka) (vm : va) (xs : [entry k v]) : result (flat_map k v ka va r) Pia.Mem.Alloc.oom
+  ensures (match result with
+           | Ok m -> valid m && m.len <= len xs && forall (i in 0 .. len xs). has m.keys m.len xs.[i].key
+           | Err _ -> true)
+= let m : mutable flat_map k v ka va r = with_capacity<k, v> km vm (len xs)? in
+  for i in 0 .. len xs
+    invariant valid m && m.len <= i && len m.keys = len xs
+    invariant forall (j in 0 .. i). has m.keys m.len xs.[j].key
+  do absorb m xs i
+  done;
+  Ok m
+
+(* Writes xs's entries, whose keys are in increasing order, into an empty
+   map with room for exactly them. *)
+let load (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type) (va : type) (m : inout mutable flat_map k v ka va r) (xs : [entry k v]) : unit
+  requires m.len = 0 && len m.keys = len xs && len m.vals = len xs
+  requires forall (j in 0 .. len xs). j + 1 >= len xs || less xs.[j].key xs.[j + 1].key
+  ensures valid m && m.len = len xs
+  ensures forall (i in 0 .. len xs). has m.keys m.len xs.[i].key && maps m.keys m.vals m.len xs.[i].key xs.[i].value
+= let ks = m.keys in
+  let vs = m.vals in
+  for i in 0 .. len xs
+    invariant len ks = len xs && len vs = len xs
+    invariant forall (j in 0 .. i). ks.[j] = xs.[j].key && vs.[j] = xs.[j].value
+  do (ks.[i] <- xs.[i].key; vs.[i] <- xs.[i].value)
+  done;
+  nb_def ks;
+  for i in 0 .. len xs
+    invariant forall (j in 0 .. i). j + 1 >= len xs || nb ks j
+  do (if i + 1 < len xs then (let h = i + 1 in assert (ks.[h] = xs.[h].key)) else ())
+  done;
+  m.len <- len xs;
+  for i in 0 .. len xs
+    invariant forall (j in 0 .. i). has m.keys m.len xs.[j].key && maps m.keys m.vals m.len xs.[j].key xs.[j].value
+  do (has_at m.keys m.len i xs.[i].key; assert (equiv m.keys.[i] xs.[i].key && m.vals.[i] = xs.[i].value))
+  done
+
+(* A map of xs's entries, whose keys are already in increasing order: a
+   copy, with no search. *)
+let from_sorted (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (km : ka) (vm : va) (xs : [entry k v]) : result (flat_map k v ka va r) Pia.Mem.Alloc.oom
+  requires forall (j in 0 .. len xs). j + 1 >= len xs || less xs.[j].key xs.[j + 1].key
+  ensures (match result with
+           | Ok m -> valid m && m.len = len xs && forall (i in 0 .. len xs). has m.keys m.len xs.[i].key && maps m.keys m.vals m.len xs.[i].key xs.[i].value
+           | Err _ -> true)
+= let m : mutable flat_map k v ka va r = with_capacity<k, v> km vm (len xs)? in
+  load m xs;
+  Ok m
+
+(* Map: what every map promises, over its model. *)
+let meta Map (c : type) (k : type) (v : type) : concept = sig
+  let valid : (m : c) -> bool
+  let holds : (m : c) -> (x : k) -> bool
+  let size : (m : borrowed c) -> usize
+  let contains : (m : borrowed c) -> (x : k) -> bool
+    requires valid m
+    ensures result = holds m x
+  let insert : (m : inout mutable c) -> (x : k) -> (y : v) -> result spot Pia.Mem.Alloc.oom
+    requires valid m
+    ensures valid m
+    ensures (match result with | Ok _ -> holds m x | Err _ -> size m = old (size m))
+  let erase : (m : inout mutable c) -> (x : k) -> bool
+    requires valid m
+    ensures valid m && holds m x = false
+end
+
+(* A flat set: sorted keys in a buffer lent from the region r by an
+   allocator, and how many it holds. *)
+let flat_set = let (k : type) (ka : type) (r : region) => type { kalloc : ka; keys : borrowed(r) mutable [k]; len : usize }
+
+(* The set's invariant. *)
+let spec valid (k : type where Pia.Core.Order.Ord k) (ka : type) (r : region) (s : flat_set k ka r) : bool =
+  if s.len <= len s.keys then sorted s.keys s.len else false
+
+(* The set's model: it has a key equivalent to x. *)
+let spec holds (k : type where Pia.Core.Order.Ord k) (ka : type) (r : region) (s : flat_set k ka r) (x : k) : bool
+  requires valid s
+= has s.keys s.len x
+
+(* An empty set with room for n keys. *)
+let with_capacity (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (km : ka) (n : usize) : result (flat_set k ka r) Pia.Mem.Alloc.oom
+  ensures (match result with
+           | Ok s -> valid s && s.len = 0 && len s.keys = n && (forall (z : k). has s.keys s.len z = false)
+           | Err _ -> true)
+= let a : mutable ka = km in
+  let ks = alloc a n? in
+  has_empty ks;
+  Ok { kalloc = a; keys = ks; len = 0 }
+
+(* How many keys the set holds. *)
+let size (k : type where Pia.Core.Order.Ord k) (ka : type) (r : region) (s : borrowed flat_set k ka r) : usize
+  ensures result = s.len
+= s.len
+
+(* The set has a key equivalent to x. *)
+let contains (k : type where Pia.Core.Order.Ord k) (ka : type) (r : region) (s : borrowed flat_set k ka r) (x : k) : bool
+  requires valid s
+  ensures result = holds s x
+= let p = find s.keys s.len x in
+  if p < s.len then (has_at s.keys s.len p x; true)
+  else (has_none s.keys s.len x; false)
+
+(* Room for one more key. *)
+let room (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (s : inout mutable flat_set k ka r) : result unit Pia.Mem.Alloc.oom
+  requires valid s
+  ensures valid s && s.len = old s.len
+  ensures forall (i in 0 .. s.len). s.keys.[i] = old (s.keys.[i])
+  ensures forall (z : k). has s.keys s.len z = has (old s.keys) (old s.len) z
+  ensures (match result with | Ok () -> s.len < len s.keys | Err _ -> true)
+= sub_refl s.keys s.len;
+  sub_all s.keys s.len s.keys s.len;
+  if s.len < len s.keys then Ok ()
+  else
+    (let cap = len s.keys in
+     if cap > 1000000 then Err OutOfMemory
+     else
+       (let nk = alloc s.kalloc (2 * cap + 1)? in
+        copy nk s.keys s.len;
+        copied s.keys nk s.len;
+        sub_same s.keys nk s.len;
+        sub_all s.keys s.len nk s.len;
+        sub_all nk s.len s.keys s.len;
+        s.keys <- nk;
+        Ok ()))
+
+(* Adds x, which the set has no key equivalent to, in the room it has. *)
+let put (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type) (s : inout mutable flat_set k ka r) (x : k) : unit
+  requires valid s && has s.keys s.len x = false && s.len < len s.keys
+  ensures valid s && s.len = old s.len + 1 && len s.keys = old (len s.keys)
+  ensures has s.keys s.len x
+  ensures forall (j in 0 .. old s.len). inside s.keys s.len (old (s.keys.[j]))
+  ensures forall (z : k). has s.keys s.len z ==> has (old s.keys) (old s.len) z || equiv x z
+= let n = s.len in
+  let p = lower s.keys n x in
+  (if p < n && less x s.keys.[p] = false then has_at s.keys n p x else ());
+  beyond s.keys n p x;
+  let ks = s.keys in
+  let q = insert_at ks n x in
+  s.len <- n + 1;
+  for j in 0 .. n
+    invariant forall (i in 0 .. j). inside s.keys s.len (old (s.keys.[i]))
+  do
+    (if j < q then inside_at s.keys s.len j (old (s.keys.[j]))
+     else inside_at s.keys s.len (j + 1) (old (s.keys.[j])))
+  done;
+  for i in 0 .. n + 1
+    invariant forall (h in 0 .. i). s.keys.[h] = x || inside (old s.keys) n s.keys.[h]
+  do
+    (if i < q then inside_at (old s.keys) n i s.keys.[i]
+     else if i = q then ()
+     else (let h = i - 1 in inside_at (old s.keys) n h s.keys.[i]))
+  done;
+  added_by (old s.keys) n s.keys s.len x;
+  sub_plus (old s.keys) n s.keys s.len x;
+  has_at s.keys s.len q x
+
+(* Adds x, unless the set has a key equivalent to it; true when it added
+   one. Every key stays, and a failed allocation leaves the set as it was. *)
+let insert (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (s : inout mutable flat_set k ka r) (x : k) : result bool Pia.Mem.Alloc.oom
+  requires valid s
+  ensures valid s
+  ensures (match result with
+           | Ok b -> has s.keys s.len x && b = (has (old s.keys) (old s.len) x = false) && (forall (z : k). has (old s.keys) (old s.len) z ==> has s.keys s.len z)
+                     && (forall (z : k). has s.keys s.len z ==> has (old s.keys) (old s.len) z || equiv x z)
+                     && (if b then s.len = old s.len + 1 else s.len = old s.len)
+           | Err _ -> s.len = old s.len && (forall (z : k). has s.keys s.len z = has (old s.keys) (old s.len) z))
+= let p = find s.keys s.len x in
+  if p < s.len then (has_at s.keys s.len p x; sub_refl s.keys s.len; sub_all s.keys s.len s.keys s.len; Ok false)
+  else
+    (has_none s.keys s.len x;
+     room s?;
+     put s x;
+     sub_by (old s.keys) (old s.len) s.keys s.len;
+     sub_all (old s.keys) (old s.len) s.keys s.len;
+     Ok true)
+
+(* Removes x's key; true when the set had one. Every other key stays, and
+   no key comes. *)
+let erase (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type) (s : inout mutable flat_set k ka r) (x : k) : bool
+  requires valid s
+  ensures valid s && has s.keys s.len x = false
+  ensures result = has (old s.keys) (old s.len) x
+  ensures forall (z : k). has s.keys s.len z ==> has (old s.keys) (old s.len) z
+  ensures forall (z : k). has (old s.keys) (old s.len) z && equiv x z = false ==> has s.keys s.len z
+  ensures if result then s.len + 1 = old s.len else s.len = old s.len
+= let n = s.len in
+  let p = lower s.keys n x in
+  if p < n && less x s.keys.[p] = false then
+    (has_at s.keys n p x;
+     nb_def s.keys;
+     (if p + 1 < n then assert (nb s.keys p) else ());
+     beyond s.keys n (p + 1) x;
+     let ks = s.keys in
+     erase_at ks n p;
+     s.len <- n - 1;
+     has_none s.keys s.len x;
+     for j in 0 .. n - 1
+       invariant forall (i in 0 .. j). inside (old s.keys) n s.keys.[i]
+     do
+       (if j < p then inside_at (old s.keys) n j s.keys.[j]
+        else inside_at (old s.keys) n (j + 1) s.keys.[j])
+     done;
+     sub_by s.keys s.len (old s.keys) n;
+     sub_all s.keys s.len (old s.keys) n;
+     for j in 0 .. n
+       invariant forall (i in 0 .. j). i = p || inside s.keys s.len (old (s.keys.[i]))
+     do
+       (if j < p then inside_at s.keys s.len j (old (s.keys.[j]))
+        else if j = p then ()
+        else inside_at s.keys s.len (j - 1) (old (s.keys.[j])))
+     done;
+     kept_by (old s.keys) n s.keys s.len p;
+     sub_but (old s.keys) n s.keys s.len p;
+     true)
+  else
+    (beyond s.keys n p x;
+     has_none s.keys n x;
+     sub_refl s.keys n;
+     sub_all s.keys n s.keys n;
+     false)
+
+(* Adds xs.[i] to a set that holds xs.[0 .. i]. *)
+let absorb (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type) (s : inout mutable flat_set k ka r) (xs : [k]) (i : usize) : unit
+  requires valid s && s.len <= i && i < len xs && len s.keys = len xs
+  requires forall (j in 0 .. i). has s.keys s.len xs.[j]
+  ensures valid s && s.len <= i + 1 && len s.keys = len xs
+  ensures forall (j in 0 .. i + 1). has s.keys s.len xs.[j]
+= let x = xs.[i] in
+  let p = find s.keys s.len x in
+  if p < s.len then has_at s.keys s.len p x
+  else
+    (has_none s.keys s.len x;
+     put s x;
+     sub_by (old s.keys) (old s.len) s.keys s.len;
+     for j in 0 .. i
+       invariant forall (h in 0 .. j). has s.keys s.len xs.[h]
+     do has_sub (old s.keys) (old s.len) s.keys s.len xs.[j]
+     done)
+
+(* A set of xs's keys. *)
+let from_keys (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (km : ka) (xs : [k]) : result (flat_set k ka r) Pia.Mem.Alloc.oom
+  ensures (match result with
+           | Ok s -> valid s && s.len <= len xs && forall (i in 0 .. len xs). holds s xs.[i]
+           | Err _ -> true)
+= let s : mutable flat_set k ka r = with_capacity<k> km (len xs)? in
+  for i in 0 .. len xs
+    invariant valid s && s.len <= i && len s.keys = len xs
+    invariant forall (j in 0 .. i). has s.keys s.len xs.[j]
+  do absorb s xs i
+  done;
+  Ok s
+
+(* A set of xs's keys, already in order: a copy, with no search. *)
+let from_sorted (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (km : ka) (xs : [k]) : result (flat_set k ka r) Pia.Mem.Alloc.oom
+  requires forall (j in 0 .. len xs). j + 1 >= len xs || less xs.[j] xs.[j + 1]
+  ensures (match result with
+           | Ok s -> valid s && s.len = len xs && forall (i in 0 .. len xs). holds s xs.[i]
+           | Err _ -> true)
+= nb_def xs;
+  for i in 0 .. len xs
+    invariant forall (j in 0 .. i). j + 1 >= len xs || nb xs j
+  do (if i + 1 < len xs then assert (nb xs i) else ())
+  done;
+  let s : mutable flat_set k ka r = with_capacity<k> km (len xs)? in
+  let ks = s.keys in
+  copy ks xs (len xs);
+  copied xs s.keys (len xs);
+  s.len <- len xs;
+  sub_same xs s.keys (len xs);
+  for i in 0 .. len xs
+    invariant forall (j in 0 .. i). has s.keys s.len xs.[j]
+  do has_at s.keys s.len i xs.[i]
+  done;
+  Ok s
+
+(* Set: what every set promises, over its model. *)
+let meta Set (c : type) (k : type) : concept = sig
+  let valid : (s : c) -> bool
+  let holds : (s : c) -> (x : k) -> bool
+  let size : (s : borrowed c) -> usize
+  let contains : (s : borrowed c) -> (x : k) -> bool
+    requires valid s
+    ensures result = holds s x
+  let insert : (s : inout mutable c) -> (x : k) -> result bool Pia.Mem.Alloc.oom
+    requires valid s
+    ensures valid s
+    ensures (match result with | Ok _ -> holds s x | Err _ -> size s = old (size s))
+  let erase : (s : inout mutable c) -> (x : k) -> bool
+    requires valid s
+    ensures valid s && holds s x = false
+end
+
+(* The instances this module proves, at u32 keys and u64 values over
+   bumps: a record over a type parameter is proved at each instance (ADR
+   0043), and importers prove their own. *)
+let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) : result bool Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u32 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u64 = { mem = vmem; used = 0 } in
+  let m : mutable flat_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) = with_capacity<u32, u64> km vm 1? in
+  let a = insert m 3 30? in
+  let b = insert m 1 10? in
+  let c = erase m 3 in
+  let es : [entry u32 u64; 2] = [{ key = 1; value = 10 }; { key = 2; value = 20 }] in
+  let f = from_entries<u32, u64> km vm es? in
+  let g = from_sorted<u32, u64> km vm es? in
+  let ks : [u32; 2] = [5; 6] in
+  let s : mutable flat_set u32 (Pia.Mem.Alloc.bump u32) = from_keys<u32> km ks? in
+  let d = insert s 7? in
+  let e = erase s 5 in
+  let t = from_sorted<u32> km ks? in
+  Ok (a.found = false && b.found = false && c && d && e && contains m 1 && contains s 6 && contains t 5
+      && size f + size g + size t > 0
+      && (match get m 1 with | Some _ -> true | None -> false))

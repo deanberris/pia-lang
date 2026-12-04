@@ -1,0 +1,19 @@
+(* Negative tests for interface type inheritance (#602):
+   1. Two claimed interfaces defining the same shown type differently fail.
+   2. An abstract type in an interface still requires a body definition.
+// RUN: ! piac --verify %s 2>&1 | FileCheck %s
+*)
+
+module BadInheritTypes : A, B
+
+interface A = sig
+  let box_val = type { x : u32 }
+  let missing_abstract : type
+end
+
+interface B = sig
+(* CHECK: error: the interfaces 'A' and 'B' define the type 'box_val' differently *)
+  let box_val = type { x : u64 }
+end
+
+let dummy (x : u32) : u32 = x

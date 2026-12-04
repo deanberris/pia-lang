@@ -1,0 +1,31 @@
+(* A buffer a function may write overlaps no other buffer argument, which
+   every call proves (#644, tests/verify/arg_overlap.pia), so codegen marks
+   the pointers of each buffer of scalars `noalias`. LLVM then vectorises
+   axpy without checking at run time that xs and ys overlap: no
+   `vector.memcheck` block, and no `found.conflict`.
+// RUN: piac --emit=llvm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s
+*)
+
+module NoAlias : Kernels
+
+interface Kernels @abi(c) = sig
+  let axpy : (a : f32) -> (xs : [f32]) -> (ys : inout mutable [f32]) -> unit
+    requires len xs = len ys
+end
+
+let axpy (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
+= for i in 0 .. len xs
+    invariant len ys = len xs
+  do
+    ys.[i] <- ys.[i] + a * xs.[i]
+  done
+
+(* CHECK-LABEL: define void @"__pia$NoAlias$axpy"(float %0, ptr noalias {{.*}}, ptr noalias {{.*}}, ptr noalias {{.*}}, ptr noalias
+   CHECK-NOT: memcheck
+   CHECK: fmul <{{[0-9]+}} x float>
+   CHECK-NOT: found.conflict
+   CHECK-LABEL: define void @axpy(
+   CHECK-NOT: memcheck
+   CHECK: fmul <{{[0-9]+}} x float>
+   CHECK-NOT: found.conflict
+*)

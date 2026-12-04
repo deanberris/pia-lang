@@ -27,8 +27,8 @@ let twice (x : u8) : u8 = inc (inc x)
 
 ```console
 $ piac --verify limits.pia
-limits.pia:4:5: proved: '+' does not overflow u8 [smt]
-limits.pia:3:3: proved: the postcondition holds [smt]
+limits.pia:4:5: proved: '+' does not overflow u8 [presburger]
+limits.pia:3:3: proved: the postcondition holds [presburger]
 limits.pia:6:32: failed: the precondition of 'inc' holds
   counterexample: x = 255
 limits.pia:6:27: failed: the precondition of 'inc' holds
@@ -40,7 +40,7 @@ limits.pia:2:3: warning: this precondition only bounds 'x' by constants; say it 
   fix: Move the bound into the type: (x : int{0..254})
 ```
 
-- One line per goal: `file:line:col: status: claim [method]`. The method is `intervals` (range analysis, cheap) or `smt` (Z3).
+- One line per goal: `file:line:col: status: claim [method]`. The method is `intervals` (range analysis, cheap), `presburger` (MLIR's Presburger library, exact on linear integer goals such as affine subscripts and overlapping views, no solver cost) or `smt` (Z3).
 - **proved** holds for every input. **failed** has an input that breaks it, the counterexample, when Z3 found one. **skipped** means this verifier cannot decide it yet, for example a `while` loop or recursion with no `decreases`.
 - `warning: ... [name]` lines on stderr are lints (docs/idioms.md, ADR 0037): opinions about a better way to say the same thing, never errors. `@allow(name)` on a function's return annotation, or `--no-lint=name`, turns one off.
 - The last line counts them. The exit status is 0 if nothing failed and nothing was skipped without being accepted, 1 otherwise, and 2 for a usage error.
@@ -80,7 +80,9 @@ The flag repeats. Accepted goals still print as warnings, and a flag that accept
 | `piac --emit=mlir f.pia` | print the Pia dialects; with `--verify`, proved ops are marked `pia.proved` |
 | `piac --dump-smt f.pia` | prove, printing each SMT query sent to Z3 |
 | `piac --dump-ast f.pia`, `--dump-expanded` | the syntax tree, before or after metaprograms run |
+| `piac --test --test-link=f.c f.pia` | prove, then compile the file with a caller per generated run case (an `extern`'s rows, an imported function's rows, each `G.examples` row) and check each `ensures` at run time, clause by clause, on what the code returned; `--test-link` takes the C or objects that define the externs and the imported modules' objects; `--run-proved` also runs the rows of the file's proved functions; `--harness=h.c --test-object=t.o` writes the C harness and the object instead of running them (the `pia_test` Bazel rule does this); `--dump-cases` lists each case's inputs; `--seed=N` (with `--verify` too) mixes N into the seed of `G.fill_sampled` and `G.ints`, to draw other rows, and each sampled case reports its seed; `@test` before an item keeps it only in test mode. A clause that calls a spec function is not checked, and one that overflows 128 bits decides nothing |
 | `piac --check f.pia` | parse only |
+| `piac --emit=lean f.pia -o Statements.lean` | the statements of the lemmas proved in Lean (`= by lean T`), as Lean 4; `--verify --lean-receipt=<file>` reads the receipts that prove them (the `pia-lean` skill) |
 
 A `.pia.md` file is literate: only its ` ```pia ` blocks are code, and the file name alone switches that on.
 
@@ -91,3 +93,7 @@ Codegen options: `--target=<triple>`, `--cpu=<name>` (default arm64 macOS, `appl
 Whether a goal is proved must not depend on how busy the machine is, so the deterministic resource limit decides: `--solver-rlimit=N` (default 1200000000). `--solver-timeout=ms` (default 600000) is only a safety net. Raise the rlimit for a goal that runs out; never lower the timeout to make a run faster, since that turns proofs into failures that depend on load. Bazel's `pia_object` rule uses the same defaults.
 
 For large files, see the `pia-fast-proofs` skill: `--jobs`, `--verify-only`, `--proof-cache`, `--verify-stats` and slicing.
+
+## When a proved object is refused later
+
+A proof is only as sound as the piac and Z3 that found it. When one of them turns out to have a soundness bug, an advisory (`security/advisories/`, [docs/advisories.md](../../docs/advisories.md)) names the affected versions, and `pia-cert check` refuses every object they proved, even though `piac --verify` passed at the time. The fix is to prove and compile the module again with the fixed piac: the refusal names the version. `piac --version` says which piac and Z3 you have, and ends with a `revoked by <id>` line for each advisory against them (`--advisories=<dir>` adds a newer set); a revoked toolchain also warns on every run. Do not reach for `--accept-advisory` to get a build through; it is for a module whose proofs someone has checked another way, and it shows up as a trusted item.

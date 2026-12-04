@@ -1,0 +1,18 @@
+(* Pia.Scalar (ADR 0091, step 1): every goal of the module is proved: the
+   three models meet Fold's axioms, the k-split holds over the theory, and
+   one f32 step is within its two roundings of the real c + x y. The
+   interface exports the theory, modelled, and the lemmas over it.
+// RUN: FileCheck %s < %S/../../lib/Pia/scalar.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Scalar.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Scalar.Scalar.piai
+*)
+
+(* CHECK-NOT: failed
+// CHECK-DAG: proved: the model 'wrap32' meets the axiom 'Fold.fold_step'
+// CHECK-DAG: proved: the model 'widen8' meets the axiom 'Fold.fold_step'
+// CHECK-DAG: proved: the model 'float32' meets the axiom 'Fold.fold_step'
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+// IFACE: module Pia.Scalar
+// IFACE: {{^}}  let theory Fold @modelled{{$}}
+// IFACE: let lemma fold_split : (c : Fold.acc) -> (a : Fold.vec) -> (b : Fold.vec) -> (lo : usize) -> (mid : usize) -> (hi : usize) -> unit
+*)

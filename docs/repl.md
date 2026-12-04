@@ -146,6 +146,16 @@ task 2 (many 1000000) done: usize = 1497312000
 
 `chunk` still verifies with the new `step`, and `many` relies only on `chunk`'s contract, which did not change. So `step` and `chunk` are swapped together between two calls of `chunk`. Every call of `chunk` ran wholly on the old code or wholly on the new, which is why the value is a multiple of 1000.
 
+### Boxes
+
+A box over a concept, such as `box Shape` ([tour](tour.md#boxes-over-concepts)), works in the REPL as in a compiled program, and its table follows the redefinition rules above ([ADR 0071](adr/0071-function-references.md#6a-tables-in-the-repl)). The session derives each table from the type, the concept and the functions that implement it, and keeps it out of reach of cells and metaprograms:
+
+- **A table's entry calls the implementation through its slot.** Redefining `area` for `square` with a body proved against its old contract changes the slot, not the table, so a task's live boxes call the new body from their next call on.
+- **An implementation that no longer meets the concept is refused.** The use check of `square` against `Shape` is one of the definitions proved again, and its failed goal is named `Shape<square>`.
+- **A concept does not change while a task's code names it.** Adding, removing or reordering a requirement lays out every table for the concept again, and the running code indexes the old layout, so the change waits for the task. With no task running, the concept changes and every table is made again.
+
+Boxes live only in tasks and cells, since state holds integers and bools. So a type whose layout changes waits for the tasks that use it, as any type does (see [Limits](#limits)), and no table of an old layout outlives its task.
+
 ### Metaprograms that change the environment
 
 The REPL gives metaprograms the environment as data, through `Pia.Live`: `listing ()` lists every definition, and `redefine x` turns the definitions in the syntax `x` into replacements ([metaprograms](meta.md#comments-and-literate-programs)). A metaprogram's changes take exactly the same path as a `:redef` cell, so nothing it does can install code that is not proved, and a definition a running task uses is swapped in only if it refines the old one:
@@ -195,7 +205,7 @@ count : mutable u16 = 20  (redefined, migrated from mutable u8)  (* 3 proved *)
 - **Tasks.** A state that a running task uses belongs to the task until it finishes. Reading it, writing it, redefining it or forgetting it waits for the task, so a task and the session never race on it. Functions that use it can still be redefined while the task runs, as above: a new body that keeps the old contract, and with it the invariant, is swapped into the task.
 - **Cells.** A cell can be a statement, such as `count <- 7`, and its result is checked against the invariant like any definition's.
 
-A state is an integer or a `bool` for now. State belongs to the REPL until modules ([M8](https://github.com/deanberris/pia-lang/issues/9)) bring module state to compiled programs, so `piac` refuses an `invariant` on a definition.
+A state is an integer or a `bool` for now. State belongs to the REPL until modules ([M8](https://github.com/pia-language/pia-lang/issues/9)) bring module state to compiled programs, so `piac` refuses an `invariant` on a definition.
 
 ## Commands
 
@@ -354,7 +364,7 @@ The transcript is not checked by the documentation tests, since they cannot run 
 
 ## The session API
 
-Every front end is a thin layer over two C++ classes in `src/repl`, so the planned Jupyter kernel ([#64](https://github.com/deanberris/pia-lang/issues/64)) will share them too:
+Every front end is a thin layer over two C++ classes in `src/repl`, so the planned Jupyter kernel ([#64](https://github.com/pia-language/pia-lang/issues/64)) will share them too:
 
 - **`pia::repl::Session`** holds the environment. `execute(cell)` runs one cell and returns a `CellResult`: its number, whether it succeeded, and its events. `render` turns that into the text `pia repl` prints and `toJson` into the JSON above. `Session::isComplete(text)` tells a front end whether a cell needs more lines.
 - **`pia::repl::Kernel`** runs a session on a worker thread. `submit(cell)` queues a cell and returns a job number; `poll(job, wait)` returns its state, and its result once it is done. Jobs run one at a time, in order.

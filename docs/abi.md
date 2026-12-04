@@ -92,16 +92,21 @@ modules[]    one per Pia module linked into the image:
   uses[]       type name, and the shape or layout hash this module's code was
                compiled against, with a flag if a proof depended on it
   trusted[]    this module's own trusted items: kind (extern contract, @assume,
-               allowed-unproved goal, unsafe call site), symbol, source location,
-               hash of the trusted contract or goal
+               allowed-unproved goal, unsafe call site, lowering), symbol,
+               source location, hash of the trusted contract, goal or MLIR
+  lean[]       lemmas proved in Lean: lemma, statement hash, theorem,
+               Lean toolchain, axioms of the proof (ADR 0061)
 strings      string table for the names above
 ```
+
+What is built so far is a text body (src/cert/Certificate.h): format 1 has the module and its provides and requires, format 2 its trusted lowerings, and format 3 ([ADR 0073](adr/0073-prover-identity-abi-version-and-advisories.md)) the Pia ABI version and target triple (`abi 1 arm64-apple-macos`), piac's version (`prover piac 0.0.0+512.9f3c2e1a7b04`, `dev` in a build that is not stamped) and the solver's (`solver z3 5.4.1`). `piac --version` prints the same three. The link check refuses objects for different ABI versions or targets, and objects in formats 1 and 2, which record none. Format 3 also lists the proof engines that discharged a goal (`engines intervals,z3`). The check also refuses objects proved by a piac or solver version that an [advisory](advisories.md) says may prove false goals, unless they are accepted by name.
 
 Decisions behind the format:
 
 - **One certificate per image, with one entry per module.** An image can contain several Pia modules. The static link step merges the modules' object-file certificates into one image certificate and checks the requires against the provides it can already see.
 - **Trusted items are listed per module, not transitively.** A module's certificate records only its own trusted items. The whole trusted base of a program is computed by walking the certificates of every image it loads: `piac link --trust-report` at link time, and `pia-cert trust-report` on a built program. If a dependency replaces a proved body with an `@assume` behind an unchanged interface, the importer's proof is still valid by assume-guarantee, so its certificate should not go stale, but the report must still show the new trusted item. This answers the open question in [docs/stdlib.md](stdlib.md): yes, certificates list trusted contracts, and the linker and the trust report read them.
-- **Four kinds of trusted item.** An `extern` declaration's contract and an `@assume`, both allowed only in `@trusted` modules; an obligation accepted with `--allow-unproved`; and each `unsafe f x` call site, the required spelling for a call to a foreign function declared without a contract. The certificate also flags a module as `@trusted`.
+- **Lemmas proved in Lean are a third status** ([ADR 0061](adr/0061-lean-proved-facts.md)): neither proved by Z3 nor trusted. Each is listed with the SHA-256 of its Lean statement and the definitions it uses, the theorem that proves it, the Lean toolchain and the axioms of its proof. Importing a module with Lean facts needs no `trusting`. A Lean proof by `native_decide` trusts Lean's compiler, so it is also a trusted item, `native_decide`, allowed only in a `@trusted` module.
+- **Five kinds of trusted item.** An `extern` declaration's contract and an `@assume`, both allowed only in `@trusted` modules; an obligation accepted with `--allow-unproved`; each `unsafe f x` call site, the required spelling for a call to a foreign function declared without a contract; and a `lowering`, a function whose `@lower` MLIR replaced its proved body, recorded with the function, the ops its MLIR uses and the SHA-256 of the spliced text ([ADR 0065](adr/0065-lowerings-written-in-pia.md); a `schedule` joins it with `@schedule`). The certificate also flags a module as `@trusted`.
 - **`--allow-unproved` goals are trusted items.** An obligation accepted with `--allow-unproved` ([verifier.md](verifier.md)) is recorded the same way as an `@assume`, so "this library has unproved goals" is visible to anyone who loads it.
 - **Fixed-size hashes in the certificate, short ones in symbols.** The certificate holds full 32-byte SHA-256 hashes. Witness symbols use the first 128 bits, base32-encoded, which keeps symbol names short while leaving accidental collisions out of reach.
 
@@ -252,7 +257,7 @@ An importer records, per type, the weakest hash it actually used. A library can 
 
 A tagged pointer keeps extra information in pointer bits that are always zero for valid addresses. Pia allows it under these rules, each checked by the compiler:
 
-1. **Low bits only.** A pointer may carry `k` tag bits only in bits `0 .. k-1`, and only if every pointer of that type is proved to be aligned to at least `2^k`. The proof comes from the pointer's provenance. `Pia.Mem.alloc` guarantees alignment of at least `max 16 (align_of t)` in its `ensures` (ADR 0026, [PR #65](https://github.com/deanberris/pia-lang/pull/65)), so any pointer from `Pia.Mem` has at least 4 free low bits. Static data gets the alignment codegen gives it. A pointer from an `extern` call has only the alignment its contract states.
+1. **Low bits only.** A pointer may carry `k` tag bits only in bits `0 .. k-1`, and only if every pointer of that type is proved to be aligned to at least `2^k`. The proof comes from the pointer's provenance. `Pia.Mem.alloc` guarantees alignment of at least `max 16 (align_of t)` in its `ensures` (ADR 0026, [PR #65](https://github.com/pia-language/pia-lang/pull/65)), so any pointer from `Pia.Mem` has at least 4 free low bits. Static data gets the alignment codegen gives it. A pointer from an `extern` call has only the alignment its contract states.
 2. **Never the high bits.** On Apple Silicon the top bits belong to pointer authentication (arm64e), memory tagging (MTE) and top-byte-ignore, and which of these apply varies by process and OS release. Pia does not tag there.
 3. **More tag bits mean more alignment.** A layout that wants `k > 4` tag bits raises the pointee's alignment to `2^k`. That alignment is part of the pointee's shape, so it changes the shape hash and is visible to every importer.
 4. **The tag encoding belongs to the containing type.** Which bits are used and what each value means is in the descriptor of the type that holds the pointer, so changing it changes that type's layout hash.
@@ -261,7 +266,7 @@ A tagged pointer keeps extra information in pointer bits that are always zero fo
 
 ### Free-list reuse
 
-Free lists are where a layout disagreement does the most damage, so they get explicit rules. `Pia.Mem` ([ADR 0026](https://github.com/deanberris/pia-lang/pull/65)) keeps its free lists as side metadata keyed by size class, so the allocator itself only ever sees sizes and alignments, never layouts.
+Free lists are where a layout disagreement does the most damage, so they get explicit rules. `Pia.Mem` ([ADR 0026](https://github.com/pia-language/pia-lang/pull/65)) keeps its free lists as side metadata keyed by size class, so the allocator itself only ever sees sizes and alignments, never layouts.
 
 - **Both sides of a free use the same size.** Allocation sizes come from `size_of t`, folded at codegen. If `libA` allocates a `t` and `B` frees it, both must agree on `size_of t`, or the block goes back into the wrong size class and a later allocation overlaps a live object. Both bind the same shape or layout witness for `t`, so dyld refuses the program before that can happen.
 - **Typed pools compose.** `pool<t>` slabs are sized by `t`'s layout, and `pool<t>`'s own layout hash includes `t`'s. Code that shares a pool across a boundary binds one witness for both.
@@ -297,7 +302,7 @@ What a valid certificate tells you depends on what you trust. The design is expl
 | The signer's compiler, plus the trusted items in the report | The program as a whole meets its top-level contracts, by assume-guarantee over every image |
 | Only `pia-cert audit` and your own Z3 | Interface hashes, refinements and (with a bundle) the obligations re-checked independently. The compiler that generated obligations and machine code is still trusted |
 
-What the certificate does **not** protect against: a malicious producer who signs a library whose code does not match its certificate. Hashes cannot catch that, only a re-check of the machine code can. Pia's position is the same as OCaml's and Rust's: certificates make honest-but-buggy builds safe to combine, and code signing decides whose builds you accept. Reproducible builds let anyone rebuild a library from source and compare it with the shipped one, which is the practical way to stop trusting a specific signer.
+What the certificate does **not** protect against: a malicious producer who signs a library whose code does not match its certificate. Hashes cannot catch that, only a re-check of the machine code can. Pia's position is the same as OCaml's and Rust's: certificates make honest-but-buggy builds safe to combine, and code signing decides whose builds you accept. Reproducible builds let anyone rebuild a library from source and compare it with the shipped one, which is the practical way to stop trusting a specific signer. [Signed provenance](provenance.md) ([ADR 0111](adr/0111-signed-provenance-for-modules.md), accepted, not built yet) designs how a module says, in a form another piac checks, who vouches for it and which measured compiler built it.
 
 ## Platforms
 
@@ -311,23 +316,23 @@ The standard library ([docs/stdlib.md](stdlib.md) and [ADR 0023](adr/0023-minima
 
 ## Implementation plan
 
-Each step is a GitHub issue, tracked from M8 ([#9](https://github.com/deanberris/pia-lang/issues/9)) and the follow-up milestones.
+Each step is a GitHub issue, tracked from M8 ([#9](https://github.com/pia-language/pia-lang/issues/9)) and the follow-up milestones.
 
-1. Canonical interface serialisation and the interface and inline surface hashes ([#40](https://github.com/deanberris/pia-lang/issues/40)).
-2. The certificate format: a small C++ reader and writer, and `pia-cert dump` ([#41](https://github.com/deanberris/pia-lang/issues/41)). Format 1 is implemented in `src/cert`, with a text body that holds the module, provides and requires; the other fields come later.
-3. Emit `__pia_cert` and `__pia_iface` in objects and merge them into image certificates at link ([#42](https://github.com/deanberris/pia-lang/issues/42)).
-4. Witness symbols: export them from libraries and reference them from importers ([#43](https://github.com/deanberris/pia-lang/issues/43)). Implemented for objects: the hash is over the whole `.piai` text until the inline surface gets its own hash, and the module path is spelled with `$`, as in `pia$w$Image$Pixels$Ops$<hash>`.
-5. The link checker for objects and `.dylib` inputs, including `--trust-report` ([#44](https://github.com/deanberris/pia-lang/issues/44)). `pia-cert check` checks objects, and `pia_library` runs it as a validation action; `.dylib` inputs and the trust report come later.
-6. Pia images without static initializers, the runtime's launch check, and `Pia.Dl.open` ([#46](https://github.com/deanberris/pia-lang/issues/46)).
-7. ABI baselines and refinement proofs ([#49](https://github.com/deanberris/pia-lang/issues/49)).
-8. `pia-cert audit`: recompute, re-prove refinements, replay proof bundles ([#51](https://github.com/deanberris/pia-lang/issues/51)).
-9. The ELF port ([#53](https://github.com/deanberris/pia-lang/issues/53)).
-10. Layout descriptors, shape and layout hashes, `__pia_layout` ([#89](https://github.com/deanberris/pia-lang/issues/89)).
-11. Layout-independent verification and relink without re-proof ([#90](https://github.com/deanberris/pia-lang/issues/90)).
-12. The `@layout(auto)` optimiser and the `c`, `packed` and `frozen` policies ([#91](https://github.com/deanberris/pia-lang/issues/91)).
-13. Verified pointer tagging ([#92](https://github.com/deanberris/pia-lang/issues/92)).
-14. Layout witnesses and the relink failure path ([#93](https://github.com/deanberris/pia-lang/issues/93)).
-15. Free-list reuse across a library boundary ([#94](https://github.com/deanberris/pia-lang/issues/94)).
+1. Canonical interface serialisation and the interface and inline surface hashes ([#40](https://github.com/pia-language/pia-lang/issues/40)).
+2. The certificate format: a small C++ reader and writer, and `pia-cert dump` ([#41](https://github.com/pia-language/pia-lang/issues/41)). Format 1 is implemented in `src/cert`, with a text body that holds the module, provides and requires. Format 2 adds `trusted` lines, so far only for lowerings (`trusted lowering matmul <hash> linalg.matmul,memref.expand_shape`), and `trusted native_decide <lemma> <hash> <axioms>` for a Lean proof that trusts Lean's compiler. Format 3 adds the lemmas proved in Lean, `proved lean sum_nonneg <hash> Proofs.sum_nonneg leanprover/lean4:v4.36.0 propext` ([ADR 0061](adr/0061-lean-proved-facts.md)). piac writes the oldest format that holds what an object lists, so most objects stay format 1; `pia-cert dump` prints every line. The other fields, and the other kinds of trusted item, come later.
+3. Emit `__pia_cert` and `__pia_iface` in objects and merge them into image certificates at link ([#42](https://github.com/pia-language/pia-lang/issues/42)).
+4. Witness symbols: export them from libraries and reference them from importers ([#43](https://github.com/pia-language/pia-lang/issues/43)). Implemented for objects: the hash is over the whole `.piai` text until the inline surface gets its own hash, and the module path is spelled with `$`, as in `pia$w$Image$Pixels$Ops$<hash>`.
+5. The link checker for objects and `.dylib` inputs, including `--trust-report` ([#44](https://github.com/pia-language/pia-lang/issues/44)). `pia-cert check` checks objects, and `pia_library` runs it as a validation action; `.dylib` inputs and the trust report come later.
+6. Pia images without static initializers, the runtime's launch check, and `Pia.Dl.open` ([#46](https://github.com/pia-language/pia-lang/issues/46)).
+7. ABI baselines and refinement proofs ([#49](https://github.com/pia-language/pia-lang/issues/49)).
+8. `pia-cert audit`: recompute, re-prove refinements, replay proof bundles ([#51](https://github.com/pia-language/pia-lang/issues/51)).
+9. The ELF port ([#53](https://github.com/pia-language/pia-lang/issues/53)).
+10. Layout descriptors, shape and layout hashes, `__pia_layout` ([#89](https://github.com/pia-language/pia-lang/issues/89)).
+11. Layout-independent verification and relink without re-proof ([#90](https://github.com/pia-language/pia-lang/issues/90)).
+12. The `@layout(auto)` optimiser and the `c`, `packed` and `frozen` policies ([#91](https://github.com/pia-language/pia-lang/issues/91)).
+13. Verified pointer tagging ([#92](https://github.com/pia-language/pia-lang/issues/92)).
+14. Layout witnesses and the relink failure path ([#93](https://github.com/pia-language/pia-lang/issues/93)).
+15. Free-list reuse across a library boundary ([#94](https://github.com/pia-language/pia-lang/issues/94)).
 
 ## References
 

@@ -1,6 +1,6 @@
 # Metaprograms
 
-Status: implemented in M7 ([#8](https://github.com/deanberris/pia-lang/issues/8)). Decisions: [ADR 0007](adr/0007-metaprogramming-fixed-point-expansion.md) and [ADR 0008](adr/0008-operators-via-metaprograms.md).
+Status: implemented in M7 ([#8](https://github.com/pia-language/pia-lang/issues/8)). Decisions: [ADR 0007](adr/0007-metaprogramming-fixed-point-expansion.md) and [ADR 0008](adr/0008-operators-via-metaprograms.md).
 
 A metaprogram is a `let meta` function that runs at compile time. It takes and returns values, and syntax is one kind of value. `src/meta` holds the engine: a tree-walking interpreter (`Interpreter.cpp`) and the expansion loop (`Expand.cpp`). Expansion runs after parsing and before Sema, so everything a metaprogram produces is type checked and proved like hand-written code.
 
@@ -45,7 +45,7 @@ Expansion replaces each binary node with the operator's result, innermost first.
 
 ## The interpreter
 
-Values are integers (128-bit, so every bound of every Pia integer type fits, `u64`'s included; arithmetic that leaves that range is an error, not a wrap), bools, strings, syntax, lists, functions and unit. A metaprogram can use literals, names, application (curried, with partial application), `let ... in` (a local function may recurse), lambdas, `if`, `;`, list literals, quotes, and `+ - * / % mod < > <= >= = <> && ||` on its own values. Inside a metaprogram these operators act on its values directly. They are not expanded.
+Values are integers (128-bit, so every bound of every Pia integer type fits, `u64`'s included; arithmetic that leaves that range is an error, not a wrap), bools, strings, syntax, lists, functions and unit. A metaprogram can use literals, names, application (curried, with partial application), `let ... in` (a local function may recurse), lambdas, `if`, `;`, list literals, quotes, and `+ - * / % mod < > <= >= = <> && ||` on its own values. Inside a metaprogram these operators act on its values directly. They are not expanded. `=` and `<>` compare two pieces of syntax as code, so two trees are equal when they have the same kinds, names and literals, wherever they were written.
 
 | Builtin | Meaning |
 | --- | --- |
@@ -53,7 +53,7 @@ Values are integers (128-bit, so every bound of every Pia integer type fits, `u6
 | `fold f init xs` | `f (... (f init x0) ...) xn` |
 | `length xs` | the number of elements |
 | `fields t` | the field names of the record type item `t`, or of the record type it names, as strings |
-| `name t` | the name of an item or a name, as a string |
+| `name t` | the name of an item or a name, as a string; also of a theory, a model, a concept, a sort, a parameter, an arrow type's named domain, an axiom and a concept's member |
 | `concat a b` | two strings joined (an integer counts as its digits), or two lists |
 | `param name type` | a parameter `(name : type)`, for a quote's parameter list; `type` is a type's name or its syntax |
 | `nth xs i` | the element at index `i`, counting from 0; outside the list is an error |
@@ -65,9 +65,24 @@ Values are integers (128-bit, so every bound of every Pia integer type fits, `u6
 
 Each expansion has a fuel budget of a million steps. Running out is an error.
 
+### What metaprograms cost
+
+`piac --meta-stats` prints what each metaprogram spent during expansion to stderr ([ADR 0097](adr/0097-metaprograms-call-proved-library-code.md), section 7), first a line of totals and then a line per metaprogram, the one with the most steps first:
+
+```
+meta-stats: metaprograms=3 runs=4 steps=135 max_run_steps=90 interp_ms=0.143 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000 compiled_functions=0 cached=0
+meta-stats-meta: count runs=1 calls=12 steps=114 max_run_steps=44 ms=0.103 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: twice runs=1 calls=1 steps=7 max_run_steps=89 ms=0.051 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+meta-stats-meta: konst runs=2 calls=2 steps=2 max_run_steps=90 ms=0.032 compiled_calls=0 compiled_ms=0.000 compile_ms=0.000
+```
+
+That is `tests/meta/meta_stats.pia`, where `count` recurses, `twice` calls it twice and `konst` makes an item of the result.
+
+`runs` counts the expansions a metaprogram started (a derive, a top-level call, a theory builder, a lowering or a tactic), and `calls` every time it was applied, from an expansion or from another metaprogram. `steps` are those of its own body, not of the metaprograms it called, and `max_run_steps` is the most steps its expansion had taken when one of its runs ended, every metaprogram and argument in it included: how close it came to the budget of a million. A metaprogram only ever called by others shows 0 there. `ms` is the time from entering it to leaving it, counted once however deeply it recurses. The totals line's `interp_ms` is the time of all runs. A step takes about half a microsecond, so a run that uses the whole budget takes about half a second. Lists are the only collection, so membership is a linear `fold`: removing duplicates from `range 600` that way takes 908,115 steps, most of the budget. The `compiled_` and `compile_` fields count the calls a metaprogram makes of proved functions ([Compile-time calls](#compile-time-calls)), and the totals line's `compiled_functions` and `cached` the functions compiled for them and how many of those the compiled-code cache had. The lines are printed even when expansion fails, so a metaprogram that ran out of steps shows `max_run_steps=1000001`. `tests/meta/meta_stats.pia` checks the counts.
+
 ## Type-level metaprograms
 
-A `let meta` whose parameters are all types and that returns a `type` or a `bool` is type-level ([ADR 0035](adr/0035-substitution-failure-and-total-constraints.md)). It stays in the program after expansion, because types and `where` predicates call it while the compiler checks types ([irgen.md](irgen.md#functions)):
+A `let meta` whose parameters are types, or types and `usize` values, and that returns a `type`, a `bool` or a `usize` is type-level ([ADR 0035](adr/0035-substitution-failure-and-total-constraints.md)). It stays in the program after expansion, because types and `where` predicates call it while the compiler checks types ([irgen.md](irgen.md#functions)):
 
 ```ocaml
 let meta widen (t : type) : type =
@@ -83,12 +98,14 @@ There, types are values. A type's name, such as `u8` or `pixel`, denotes the typ
 
 | Builtin | Meaning |
 | --- | --- |
-| `size_of t` | the bytes a value of `t` takes: an integer the smallest of 1, 2, 4 or 8 that holds its range, a bool 1, an array its elements', a record the sum of its fields'; a slice has no fixed size, which is an error |
-| `type_kind t` | `"int"`, `"bool"`, `"unit"`, `"array"`, `"slice"`, `"record"` or `"variant"` |
+| `size_of t` | the bytes a value of `t` takes: an integer the smallest of 1, 2, 4 or 8 that holds its range, a float its width (4 or 8), a bool 1, an array its elements', a record the sum of its fields'; a slice has no fixed size, which is an error |
+| `type_kind t` | `"int"`, `"float"`, `"bool"`, `"unit"`, `"array"`, `"slice"`, `"record"` or `"variant"` |
 | `element t` | an array's or a slice's element type |
 | `field_types t` | a record's field types, or a variant's payload types, as a list |
 | `type_args t` | a generic instance's type arguments, as a list (empty for any other type) |
+| `type_named s` | the type named `s`, as `Pia.Text.Json.Derive`'s `json_errors` names the error type a derive defined |
 | `eq ne lt gt le ge add sub mul div rem and or implies iff` | the core builtins that a `where` predicate's operators expand to |
+| `target_value s` | what the model of the target being compiled for gives the `Target` spec named `s`, such as `target_value "vector_bits"`: 128 on arm64, 256 on x86-64-v3 ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md), [ADR 0049](adr/0049-targets-are-theories.md)); in a metaprogram, a type or a constraint of a program piac compiles or the REPL runs (there the target is the host), and an error in the language server, which has no target |
 
 `match` takes a type too, which reads better than a cascade of `if`s:
 
@@ -112,6 +129,21 @@ let meta small (t : type) : bool =
 - Types are an open set, so a match on a type must end with a catch-all.
 - An arm's `requires` is not a guard: if a type reaches the arm and it does not hold, that is an error (or, during overload resolution, the candidate's reason). An arm's `ensures` is checked of the arm's value, `result`, when the arm is taken.
 - The same arm contracts work on a value `match` in ordinary code, where they are proof goals ([irgen.md](irgen.md#variants)).
+
+A type-level metaprogram that returns a `usize` gives a type its value argument, and one that returns a `bool` may constrain a generic type's arguments in its `where`. That constraint is checked where an instance of the type is formed, for the target being compiled for, and the prover never sees it. So the width of a block of native vector lanes depends on the target, and a block wider than the target's vectors is a type error where it is used. A metaprogram that writes code may read the target the same way while it expands, as `tiled_matmul_simd` sizes its tile by `target_value "vector_bits" / 32` ([tests/codegen/target_meta.pia](../tests/codegen/target_meta.pia)); what it writes is then code for that target only.
+
+<!-- untested: its result depends on the target; tests/verify/target_queries.pia proves it on arm64 and x86, and tests/irgen/target_query_errors.pia has the errors -->
+```ocaml
+let meta bits (t : type) : usize = 8 * size_of t
+let meta lanes (t : type) : usize = target_value "vector_bits" / bits t
+let meta fits (t : type) (k : usize) : bool =
+  k > 0 && k * bits t <= target_value "vector_bits"
+
+let block = let (t : type) (k : usize) => type { cells : [t; k] } where fits t k
+
+(* 4 cells on arm64, 8 on x86. *)
+let last (b : block f32 (lanes f32)) : f32 = b.cells.[len b.cells - 1]
+```
 
 A metaprogram that runs during expansion has no type values: a type's name there is an unknown name, as before.
 
@@ -138,9 +170,9 @@ Running out of steps in such a metaprogram is an internal compiler error.
 
 - `$x` splices the value of `x`. Syntax is copied in. A string becomes a name, or a type name in a type position such as `(a : $t)`. A type item in a type position becomes its name. An integer becomes a literal, and a bool becomes `true` or `false`.
 - `$(e)` splices the value of the expression `e`.
-- `$x` in a binder or field position (`let $n`, `a.$f`) splices a string, or the name of an item, as that name.
+- `$x` in a binder or field position (`let $n`, `a.$f`, a quantifier's `exists ($n : t)`) splices a string, or the name of an item, as that name.
 - `$ps` alone in a parameter list, as in `let lemma $n $ps : unit = ()`, splices a list of parameters made by `param`, so a metaprogram can make a function with as many parameters as it needs. The prelude's `litmus` uses it for a test's registers.
-- `[ $xs ]` splices a list's elements into a list literal, `{ $fs }` a list of `[name; value]` pairs into a record literal's fields, `type { $fs }` a list of `[name; type]` pairs into a record type's, `| $c of t` a string as a constructor's name, and `| $c x -> ...` one as the constructor a pattern matches, so a derive can write bytes it computed, build a value of the type it was given, declare the records it needs, and name and match its own constructors (`tests/meta/list_splices.pia`). A nullary constructor in a quoted pattern is written `$!None`, since a bare name there is a variable that hygiene renames.
+- `[ $xs ]` splices a list's elements into a list literal, `{ $fs }` a list of `[name; value]` pairs into a record literal's fields, `type { $fs }` a list of `[name; type]` pairs into a record type's, `| $c of t` a string as a constructor's name, `type | $cs` a list of names and `[name; type]` pairs as a variant's constructors, and `| $c x -> ...` one as the constructor a pattern matches, so a derive can write bytes it computed, build a value of the type it was given, declare the records it needs, make an error set with one constructor per field it found, and name and match its own constructors (`tests/meta/list_splices.pia`). A nullary constructor in a quoted pattern is written `$!None`, since a bare name there is a variable that hygiene renames. `with $f` after a quoted function's contracts reveals the opaque spec function a metaprogram named, so a derive can keep the spec functions it writes opaque and reveal each only where it is proved (`tests/meta/reveal_splice.pia`).
 
 The code a quote builds takes the location of the expansion site: the operator, the `@derive` attribute, or the top-level call. Spliced code keeps its own locations.
 
@@ -184,6 +216,10 @@ The prelude's `machine` builds a state machine's theory and its model from a tab
 
 The prelude's `litmus` is a top-level call that builds a lemma from a litmus test, a small concurrent program given as data: threads of `write`, `read`, `store`, `load`, `swap`, `fetch_add` and `barrier` events, and an outcome of `is` and `final` conditions ([theories.md](theories.md#the-memory-model-rc11)). It writes the test's RC11 consistency as boolean matrices over its events, so the lemma is a finite query.
 
+## Lowerings
+
+`@lower(gen args)` on a function runs the metaprogram `gen`, which returns a string of MLIR, and the string becomes the function's lowering, as if `@lower("...")` were written ([ADR 0065](adr/0065-lowerings-written-in-pia.md), [codegen.md](codegen.md#lowerings-written-in-pia)). Among the arguments, the function's parameters stand for themselves, as names, so `concat "$" (name a)` splices the parameter `a`. There are no type values during expansion, so a shape or an element type is passed as an integer or a string (tests/codegen/lower_meta.pia).
+
 ## Tactics
 
 `@by(t args)` on a lemma runs the metaprogram `t`, a tactic, on the lemma's goal ([ADR 0036](adr/0036-library-theories.md), step 6). The tactic gets the goal first, then the arguments. Among the arguments, the lemma's parameters stand for themselves, as names. It returns a list of proof steps, which go before the lemma's body, and the verifier proves them like any others ([verifier.md](verifier.md#solver-strategies-and-tactics)). So a tactic can make a proof possible, or faster, but not wrong.
@@ -212,7 +248,7 @@ The goal is the lemma, as written, before its operators expand:
 | --- | --- |
 | `hypotheses g` | the goal's `requires` clauses, as a list of syntax |
 | `conclusion g` | its `ensures` clauses, joined by `&&` (`true` when there are none) |
-| `params g` | its parameters' names, as strings |
+| `params g` | its parameters' names, as strings; of a concept, its type parameters |
 | `name g` | the lemma's name |
 | `children x` | the parts of the syntax `x`, as a list: an operator's two operands, a call's function and arguments, an `if`'s condition and branches |
 | `op x` | an operator's spelling (`"&&"`), the name a call applies, a name's text, or `""` |
@@ -248,9 +284,10 @@ Comments are syntax ([ADR 0029](adr/0029-comments-as-syntax-and-literate-pia.md)
 | `text c` | a comment's text (also a string literal's value) |
 | `style c` | `"line"`, `"block"`, `"doc"` or `"prose"` |
 | `place c` | `"leading"`, `"trailing"` or `"detached"` |
-| `kind x` | the kind of a syntax value, such as `"LetItem"`, `"Apply"` or `"Comment"`, or `"Unit"` for unit, as `variants` gives for a constructor with no payload |
+| `kind x` | the kind of a syntax value, such as `"LetItem"`, `"Apply"` or `"Comment"`, or `"Unit"` for unit, as `variants` gives for a constructor with no payload; of any other value, `"int"`, `"bool"`, `"string"`, `"list"`, `"bytes"`, `"type"` or `"function"` |
 | `with_doc s x` | a copy of the syntax `x` (or the first of a list of items) with a leading doc comment `s` |
 | `fail s` | stop with the error `s`, reported at the expansion site |
+| `note at s` | print the note `s` and go on, at the syntax `at` (or, given `()`, at the expansion site), as a generator reports a comparison its cases never decide both ways |
 
 In the REPL, metaprograms can also change definitions that already exist, through `Pia.Live` ([ADR 0031](adr/0031-verified-repl-and-live-environment.md)). `listing ()` there lists the whole environment.
 
@@ -269,11 +306,11 @@ Comments survive everything expansion does:
 
 A comment can be read but not spliced into code. To document generated code, use `with_doc`, as the prelude's `derive_eq` does, so `eq_pixel` reads "Field-by-field equality for pixel, made by @derive(eq)." on hover.
 
-`tests/meta/doc_lint.pia` walks `listing ()` and fails on an undocumented function, and `tests/meta/literate.pia.md` is a literate program that `piac --verify` proves. Rendering listings to LaTeX, HTML, SVG and DOT ([#63](https://github.com/deanberris/pia-lang/issues/63)) and a Jupyter kernel ([#64](https://github.com/deanberris/pia-lang/issues/64)) build on these.
+`tests/meta/doc_lint.pia` walks `listing ()` and fails on an undocumented function, and `tests/meta/literate.pia.md` is a literate program that `piac --verify` proves. Rendering listings to LaTeX, HTML, SVG and DOT ([#63](https://github.com/pia-language/pia-lang/issues/63)) and a Jupyter kernel ([#64](https://github.com/pia-language/pia-lang/issues/64)) build on these.
 
 ## Derives
 
-`@derive(x)` on a type item calls the metaprogram `derive_x` with the item and adds the items it returns after the type. The prelude defines `derive_eq`. For `let pixel = type { r : u8; g : u8 } @derive(eq)` it makes:
+`@derive(x)` on a type item calls the metaprogram `derive_x` with the item and adds the items it returns after the type. The prelude defines `derive_eq`, and for a distinct type `derive_ord`, `derive_add`, `derive_scale` and `derive_bounds` (ADR 0064, section 4), which make `lt_<t>`, `add_<t>`, `mul_<t>` and the rest that `<`, `+` and `*` on the type call. For `let pixel = type { r : u8; g : u8 } @derive(eq)` it makes:
 
 ```ocaml
 let eq_pixel (a : pixel) (b : pixel) : bool
@@ -283,12 +320,12 @@ let eq_pixel (a : pixel) (b : pixel) : bool
 
 `=` on two values of a record type calls `eq_<name>`, and `<>` is its negation. Without the derive, comparing records in code is an error that suggests `@derive(eq)`; in a contract they compare as values ([irgen.md](irgen.md#records)). Because `eq_pixel` has a postcondition, callers can prove facts about `p = q`, such as `ensures result ==> p.r = q.r`.
 
-The prelude also defines `derive_json` ([ADR 0045](adr/0045-json-derived-codecs-and-conforming-dom.md), steps 4 and 5). For a record of integers, range types, `bool` and `option`s of them (`Pia.Core.Option`), it makes:
+`Pia.Text.Json.Derive` exports `derive_json` ([ADR 0045](adr/0045-json-derived-codecs-and-conforming-dom.md), steps 4 and 5): `@derive(x)` finds `derive_x` among the program's own metaprograms, or among those its imported interfaces export, and two imported ones of one name are an error that names both. For a record of integers, range types, `bool`, and `option`s (`Pia.Core.Option`) or fixed arrays `[t; n]` of them, it makes:
 
 - `write_json_<t> (dst) (pos) (v : t) : usize`, which writes `v` as a JSON object with `Pia.Text.Json.Write`, one function per member, into room its precondition states as a constant;
 - `read_json_<t> (s) (pos) : result <t>_json_read <t>_json_error`, which reads one with `Pia.Text.Json.Read`. It finds a member by a decision tree built at compile time, on the name's length, then on the first byte where the names left differ, then one full compare. It keeps a flag per field, so a member given twice is `Duplicate_<t>` and one never given is `Missing_<t>`, and it checks each integer's range as its digits are read (`Range_<t>`). An unknown member is `Unknown_<t>`, and anything else `Syntax_<t>`, each with its position. The error type has exactly the constructors its type can raise: no `Range_<t>` without an integer field. The value is built only once every field has been read, so it is fully initialised.
 
-An `option` field writes `null` for None, and reads `null`, or a missing member, as None (`tests/std/json_derive_option.pia`, `tests/std/Inputs/json_option_run.pia`). A member's name is its field's, or `@json(name = "...")` on the field, in printable ASCII with no quote or backslash. The generated code calls the JSON modules by their full paths, so a program that derives `json` imports the interfaces of `Pia.Text.Json.Spec`, `Lex`, `Read` and `Write`. The derive is in the prelude until interfaces can export metaprograms ([ADR 0039](adr/0039-module-and-interface-syntax.md), step 3), when it moves to `Pia.Text.Json.Derive`. `tests/std/json_derive.pia` proves the code it makes, and `tests/std/Inputs/json_derive_run.pia` runs it.
+A fixed-array field is a JSON array of exactly n values: too few or too many is `Length_<t>`, at the `]` or at the value past the last, and the error type has that constructor only when there is an array field (`tests/std/json_derive_array.pia`, `tests/std/Inputs/json_array_run.pia`). An `option` field writes `null` for None, and reads `null`, or a missing member, as None (`tests/std/json_derive_option.pia`, `tests/std/Inputs/json_option_run.pia`). A member's name is its field's, or `@json(name = "...")` on the field, in printable ASCII with no quote or backslash. The generated code calls the JSON modules by their full paths, so a program that derives `json` imports the interfaces of `Pia.Text.Json.Spec`, `Lex`, `Read`, `Write` and `Derive`. Each derived type also gets `read_json`, the instance of the concept `Json`, so `Json.read<point> text` reads the whole text as a `point`, with only whitespace after it (anything else is `Syntax_point` where the value ends), and `Json.json_errors point`, a type-level metaprogram, is its error type, `point_json_error`; the error constructors still carry the type's name, since constructors are names of the module. `tests/std/json_derive.pia` proves the code it makes, and `tests/std/Inputs/json_derive_run.pia` runs it.
 
 On a variant, `derive_json` follows ADR 0045, section 2. Untagged, the default, each constructor must be told apart from every other by its JSON: a record payload is an object, a number or `bool` payload is that, and a constructor with no payload is `null`; two objects are apart when one requires a member the other cannot have, and two numbers when their ranges do not meet. Any other pair is an error that names the two and suggests a tag. The reader scans an object's members into slots for every object constructor's members, by position, in a function of its own, then picks the one constructor they fit and reads each value with that payload's field readers, so a member whose type differs between constructors is read only once the constructor is known. `@json(tag = "kind")` on the type writes `"kind": "<name>"` first and accepts it anywhere among the members; each payload must then be a record, or none. A constructor's name is its own, or `@json(name = "...")` on it. A record payload, in place or named, derives json too, and the variant's codec calls it (`tests/std/json_derive_variant.pia`, `tests/std/Inputs/json_variant_run.pia`).
 
@@ -304,6 +341,7 @@ A derive reads the type it is given with these builtins, besides `fields`, `cons
 | `field_attrs t f` | the attributes on the field `f` of the record `t` |
 | `ctor_attrs t c` | the attributes on the constructor `c` of the variant `t` |
 | `bytes s` | the UTF-8 bytes of the string `s`, as integers |
+| `value x` | the value of a literal's syntax, such as an array type's length: an integer, a bool or a string |
 
 An attribute is `[name; args]`, and each argument `[key; value]`, with `""` as the key of a positional one. A literal argument is its value and a name its spelling as a string, so `@json(name = "x", ignore_unknown)` is `["json"; [["name"; "x"]; [""; "ignore_unknown"]]]`; any other argument is syntax.
 
@@ -316,6 +354,7 @@ A generator is a metaprogram that reads a function's signature and contract and 
 | Builtin | Meaning |
 | --- | --- |
 | `param_types f` | the type of each parameter of the function `f`, as written, as a list of syntax |
+| `symbol f` | `f`'s name, with its parameters' types when the name is overloaded (`bit_floor_u16`), for naming what a generator writes for each overload |
 | `return_type f` | `f`'s return type, as written; a function without one is an error |
 | `range_of t` | the bounds `[lo; hi]` of an integer type: `u8`, `u64`, `i16`, a range `int{-2..2}`, or a type value |
 | `constructors t` | the constructor names of the variant type `t` (an item, or its name), as strings |
@@ -355,9 +394,200 @@ let meta cases (f : syntax) : list =
 cases clamp
 ```
 
+### Tests from contracts
+
+`Pia.Test.Gen` ([ADR 0056](adr/0056-tests-generated-from-contracts-and-theories.md), step 2) packages a generator like the one above. `G.cases f`, after `import Pia.Test.Gen.Gen as G`, writes cases for `f` from its signature and contract, and the verifier decides each one where it lands:
+
+- **Domains.** `edges f` gives each parameter's boundary values: `lo`, `lo + 1`, `0`, `hi - 1` and `hi` of its integer type, `c - 1`, `c` and `c + 1` for each constant `c` its `requires` compares it with, and `false` and `true` for a `bool`.
+- **Rows.** `combine doms budget` is their product, or, when the product has more than `budget` rows, a pairwise covering array: every pair of values of every two parameters appears in some row. `cases` uses a budget of 64. A row whose constants make `f`'s `requires` false is dropped. One the constants do not decide keeps the `requires` as a hypothesis.
+- **Two lemmas per row.** `f_spec_k`, the **specification check**, says that some value of `f`'s result type meets its `ensures` at the row's inputs. `f_case_k`, the **oracle**, is the `ensures` with the call in place of `result`. Each takes `f`'s parameters with their own types, and its `requires` pins them to the row, so a failed case prints its inputs as the counterexample.
+
+Both lemmas are contracts, so they are read over unbounded integers, as every contract is. `result + 1 = d` on a result of type `int{-3..1}` at `d = 2` is `1 + 1 = 2`, true, where the same expression run as code would overflow. What `cases dec` writes for that row is, by hand:
+
+```ocaml
+let dec (d : int{-2..2}) : int{-3..1}
+  ensures result + 1 = d
+= d - 1
+
+let lemma dec_spec_5 (d : int{-2..2}) : unit @case(spec, dec, 5)
+  requires d = 2
+  ensures (exists (dec_result : int{-3..1}). dec_result + 1 = d)
+= ()
+
+let lemma dec_case_5 (d : int{-2..2}) : unit @case(oracle, dec, 5)
+  requires d = 2
+  ensures dec d + 1 = d
+= ()
+```
+
+`@case(spec, f, k)` and `@case(oracle, f, k)` name what a lemma checks, so the report says `case 5: some result can meet the ensures of 'dec'` and `case 5: 'dec' meets its ensures` rather than "the postcondition holds".
+
+**A specification failure** is a contract that no result can meet. `ensures result = a + b` on a `u8` result cannot hold at `a = b = 255`, whatever the body does. For a function with a body, the body's own goals fail too, but for an `extern` nothing else would notice: every proof that assumes its `ensures` there follows from a contradiction, and so does its oracle. So the specification check comes first, and when it fails its goal carries the hint `specification failure: no value of 'f''s result type satisfies its ensures at these inputs`, with the inputs as the counterexample (`tests/std/Inputs/test_gen_spec.pia`). The fix is in the contract: correct the `ensures`, widen the result type, or add a `requires`. An `extern`'s oracle can be decided only by running it, so it gets a run case instead (below). `tests/std/test_gen.pia` proves the cases of a function with a precondition, a range-typed result, a `bool` parameter, an `extern` and a pairwise array.
+
+### Run cases
+
+Some cases can only be decided by running code ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md), sections 1 and 5). For each row whose `requires` the row's constants decide to be true, `cases` writes a **run case**, `f_run_k`: a lemma that takes `f`'s parameters, pinned to the row, and `f`'s result as its last parameter, with `f`'s `ensures` of that result. Its `@case` says which kind it is:
+
+| Kind | Written for | Run by |
+| --- | --- | --- |
+| `@case(run, f, k)` | an `extern`, which nothing proves, and an imported function, whose module proved it | `piac --test` |
+| `@case(compiled, f, k)` | a function proved in this file, to check what codegen made of it | `piac --test --run-proved` |
+| `@case(example, f, k)` | a row of `examples f rows` | `piac --test` |
+
+An imported function gets only run cases. Its module's proof of its body already witnesses its specification check, and its oracle would only restate its contract. A run case is never proved, and `piac --verify` drops it.
+
+`examples f [[inputs...; expected]; ...]` checks values a contract allows but need not imply, as `bit_floor 1000 = 512`: each row is `f`'s inputs and then the result expected there. A call whose argument names an overloaded function, as `Pia.Core.Bit.bit_floor` names one for each width, runs once for each overload. The lemmas are named after `symbol f` (`bit_floor_u16`), and each overload takes the example rows its types hold. `examples_at [u32] f rows` gives the rows to the overload whose parameters are those types, for a value whose answer depends on the width.
+
+`piac --test` proves the file as `--verify` does. It then compiles the file with a caller for each run case, `pia_test_case_i`, which calls `f` at the case's parameters under the case's `requires`. Calling through Pia this way picks the overload, the module's symbol and the calling convention, so an extern, an imported function and a local one are called alike. A C harness calls each caller at the row's inputs and checks the `ensures`, one clause at a time, on what it returned. The check is evaluated over 128-bit integers, with each `+`, `-`, `*` and `<<` checked for overflow, so it means what the contract means over unbounded integers: `ensures result + 1 = d` on an `int{-3..1}` result passes at `d = 2`. piac builds the harness with `$CC`, the file's object and the files given by `--test-link=` (objects of the modules the file imports, and C sources or objects that define its externs), runs it, and reports each case:
+
+```console
+$ piac --test --test-link=Inputs/test_gen_run.c --test-link=gen.o --iface-path=. test_gen_run.pia
+...
+test_gen_run.pia:29:1: passed: case 15: 'max_c' meets its ensures at run time [returned 255 at a = 255, b = 254]
+test_gen_run.pia:30:1: passed: case 5: 'dec_c' meets its ensures at run time [returned 1 at d = 2]
+test_gen_run.pia:31:7: failed: case 3: 'bad_max' returned 0 at a = 0, b = 254, which breaks its ensures
+...
+37 run cases: 31 passed, 6 failed, 0 not decided
+```
+
+On an imported module, with an example:
+
+```ocaml
+import Pia.Core.Bit.Bits
+import Pia.Test.Gen.Gen as G
+
+@test G.cases Pia.Core.Bit.bit_floor
+@test G.examples Pia.Core.Bit.bit_floor [[1000; 512]]
+@test G.examples_at [u32] Pia.Core.Bit.countl_one [[4294967295; 32]]
+```
+
+```console
+$ piac --test --test-link=bit.o --test-link=gen.o --iface-path=. bit_cases.pia
+...
+bit_cases.pia:4:7: passed: case 3: 'Pia.Core.Bit.bit_floor' (u16) meets its ensures at run time [returned 32768 at x = 65534]
+...
+bit_cases.pia:5:7: passed: example 1: 'Pia.Core.Bit.bit_floor' (u16) returns what it expects at run time [returned 512 at x = 1000]
+...
+bit_cases.pia:6:7: passed: example 1: 'Pia.Core.Bit.countl_one' returns what it expects at run time [returned 32 at x = 4294967295]
+20 run cases: 20 passed, 0 failed, 0 not decided
+```
+
+A clause the harness cannot evaluate, such as a quantifier, a `real` or a call of another function (`gcd`'s `result = euclid a b`), is left out of the check, and the report says so; a case with no clause left is not run. A clause whose check leaves 128 bits, as `a * b` does for two `u64`s near the top, decides nothing, and a case whose every clause overflowed is reported as not decided rather than as a pass or a fail. Run cases pass and return only integers and `bool`s so far: a case of a function that takes or returns a record is not run.
+
+`--harness=h.c --test-object=t.o` writes the harness and the file's object and stops, for a build system to link and run: each line the harness prints is `i pass|fail|overflow|pass-overflow result f case|example k`, and it exits 1 when a case failed. The `pia_test` Bazel rule (`tools/piac/pia.bzl`) does this for a test file and its `deps`, linking their objects and any C `srcs`, with `run_proved = True` for `--run-proved`. `tests/std:bit_cases` and `tests/std:int_cases` run every case and example of `Pia.Core.Bit` and `Pia.Core.Int` this way, on both targets. `--dump-cases` lists every run case with its inputs.
+
+`@test` before an item, such as `@test G.cases bad_max`, keeps it only in `piac --test`: every other build drops it before metaprograms run, so its cases add nothing to an ordinary build's proofs.
+
+### Theories and concepts
+
+A generator over a theory ([theories.md](theories.md)) or a concept reads it through four more builtins ([ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md), step 4). A theory's or a concept's name, as a top-level call's argument, stands for it, as a function's name does.
+
+| Builtin | Meaning |
+| --- | --- |
+| `members T` | the sorts, spec functions, axioms and lemmas of the theory `T`, or the requirements and laws of a concept with those of the concepts it includes, as items, in order |
+| `member_kind m` | `"sort"`, `"spec"`, `"axiom"`, `"lemma"` (a theory's) or `"law"` (a concept's) |
+| `signature s` | `[[types]; result]`: the parameter types and result type of a spec function, a concept's requirement or an arrow type, through its curried arrows; an axiom's, a lemma's or a law's result is `unit` |
+| `models T` | `[model; [[sort; carrier]; ...]; status]` for each model of `T` in scope, with each sort's carrier type and a status of `"proved"` (in Pia, or `by lean`), `"foreign"` (its spec functions are `extern`) or `"trusted"` (in a `@trusted` file). An imported theory's model is sealed, so it is one entry with no name and no carriers and the status its interface records; a theory with no model is `"trusted"` |
+
+```ocaml
+let theory Gauge = sig
+  let sort reading
+  let spec value : (r : reading) -> u8
+  let axiom value_small (r : reading) ensures value r <= 100
+end
+
+let level = type { v : u8 where v <= 100 }
+
+let model levels : Gauge = struct
+  let sort reading = level
+  let spec value (r : level) : u8 = r.v
+end
+
+(* One item per member, named after what it is: Gauge_sort_reading,
+   Gauge_spec_value and Gauge_axiom_value_small. *)
+let meta reflect (t : syntax) : list =
+  map (let (m) => let n = concat (concat (name t) "_")
+                                 (concat (concat (member_kind m) "_") (name m)) in
+                  `( let $n () : bool = true ))
+      (members t)
+
+reflect Gauge
+```
+
+`G.terms` and `G.laws` in `Pia.Test.Gen` are built on these: they test a theory's axioms over the terms its constructors build ([theories.md](theories.md#testing-a-theory)). `tests/meta/generators.pia` reads `Gauge`'s signatures and its model `levels` (`reading` is `level`, proved), and the concept `Ord`, whose members include `Same`'s.
+
+### Options, concept laws and atom coverage
+
+Step 6 of [ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md) adds the rest of `Pia.Test.Gen`'s surface:
+
+- **`G.cases_with f opts`** is `G.cases` with options. `G.over "p" dom` gives the parameter `p` the values `dom` in place of its edges. When `dom` is a theory's terms, `G.terms T depth doms`, `p` gets the closed terms of the sort its type names, so a function over a sort is tested on the values the theory builds. `G.budget n` keeps `n` rows instead of 64. `G.cases f` is `G.cases_with f []`.
+- **`G.laws_at C t`** proves each law of the concept `C` at the type `t`, over `t`'s edges. The concept's requirements resolve to `t`'s functions where each lemma lands. `G.laws_at_with C t doms budget` sets the domains and rows.
+- **Atom coverage.** Each comparison in `f`'s `requires` and `ensures` that the rows' constants decide should be true in some row and false in another. When a pairwise covering array kept only some rows of a product of at most 512, a comparison left one way gets a row of the product that makes it the other way. A comparison no row decides both ways is reported with `note`, at the comparison: `note: no case of 'bump' makes this comparison false`.
+
+A law's lemma is tagged `@case(law, C.law, k)` and reports as `case k: 'Same.reflexive' holds of these values` (`tests/std/test_gen_over.pia`).
+
+### Strength and sampling
+
+Step 3 of [ADR 0093](adr/0093-theory-case-spaces-covering-arrays-and-sampling.md) adds covering arrays of any strength up to 4, and rows sampled from a seed. The work is done by ordinary proved functions in `Pia.Test.Gen`, `cover`, `sample` and `draws`, which the metaprograms call at expansion time (see [Compile-time calls](#compile-time-calls)), so it runs compiled, within the step budget its cost bounds are charged to.
+
+- **`G.strength t`** asks for every combination of values of every `t` parameters in some row, for `t` of 2, 3 or 4. Strength 2 without sampling is step 2's pairwise array, unchanged. Above it, a row starts from the first combination no row covers yet, and each other parameter takes, in turn, the value that covers the most new combinations (the density method of Bryce and Colbourn). The rows come most new combinations first, so a budget too small for the whole array keeps the best of it, and a note says how much it covers: `note: the cases of mix3 cover 240 of the 640 triples of values; a larger budget covers more`. A strength above 2 needs at most 16 parameters of at most 16 values each; past that, the cases cover pairs, and a note says so.
+- **The budget is spent in order**: the two corner rows (every parameter at its first value, then at its last), then the covering array, then, with `G.fill_sampled`, rows sampled from the product until the budget is full. A sampled row the constants rule out is dropped, and so is one already kept; at most ten times the rows wanted are drawn.
+- **The seed.** Sampled rows come from a PCG32 generator. Its seed is a hash of the function's symbol and its options, so every build draws the same rows and adding a function to the file changes no other function's. `piac --verify --seed=N` (or `--test --seed=N`) mixes `N` into every seed, to explore other rows on purpose, and `G.seed n` sets one function's seed outright. Each sampled case carries its seed, `@case(spec, f, k, seed)`, and reports with it: `case 18 (seed 42): 'pick' meets its ensures`. A note gives the seed of each function's samples.
+- **`G.ints lo hi n`** is a domain for `G.over`: `lo`, `hi` and `n` values drawn between them, for a parameter whose range is too large to list. Its seed is a hash of its arguments, mixed with `--seed`.
+
+```ocaml
+import Pia.Test.Gen.Gen as G
+
+let mix (a : u8) (b : u8) (c : u8) (d : u8) (e : u8) : u8
+  ensures result <= a
+= a / 2
+
+let pick (a : u8) (b : u8) (c : u8) (d : u8) : u8
+  ensures result <= d
+= d
+
+G.cases_with mix [G.strength 3]
+G.cases_with pick [G.fill_sampled; G.budget 30; G.seed 42]
+```
+
+`mix`'s five parameters have four edges each, 640 triples of values, and its 64 rows cover them all. `tests/std/test_gen_strength.pia` has these, a budget that covers only part of the triples, a default seed changed by `--seed`, and `G.ints`.
+
 ## Top-level calls
 
-An item that is a call of a metaprogram, such as `make_byte ()` in column 1, runs it. The items it returns replace the call. A metaprogram may return a list of items, which all replace the call. A metaprogram may also return a call of another metaprogram, which runs in the next pass.
+An item that is a call of a metaprogram, such as `make_byte ()` in column 1, runs it. The items it returns replace the call. A metaprogram may return a list of items, which all replace the call. A metaprogram may also return a call of another metaprogram, which runs in the next pass. An argument may be a lambda, which the metaprogram applies to syntax: `tiled_matmul` in [tests/codegen/tiled_matmul.pia](../tests/codegen/tiled_matmul.pia) takes `(let (v) (x) (y) => `( $v + fast $x * fast $y ))` as the step of its accumulators, and returns three items per instance, a record of the tile's accumulators and two functions, from tile sizes given as integers. `tiled_matmul_simd` in [tests/codegen/tiled_matmul_simd.pia](../tests/codegen/tiled_matmul_simd.pia) is the same kernel on `Pia.Simd`'s vector registers, with the lane count as one more integer.
+
+A module exports a metaprogram by listing it in an interface with its result type, as `let meta define : item` ([ADR 0039](adr/0039-module-and-interface-syntax.md)). The interface artifact carries its definition, and an importer runs it by its qualified name, as `R.define "milli" (R.si "milli")`. The names its quotes use are the defining module's: an importer's own `ratio` does not capture `Pia.Core.Ratio.ratio`. The module must define every metaprogram its interfaces list (tests/modules/metaprograms.pia). An exported metaprogram names another module's items in full, as `Pia.Core.Ratio.num` in `Pia.Time`: an alias is the defining module's own, and its importers need not share it. They do import that module's interface. `Pia.Core.Ratio` is built this way.
+
+## Compile-time calls
+
+A metaprogram may call an ordinary function of the program, a `let` with parameters that is not `let meta` ([ADR 0097](adr/0097-metaprograms-call-proved-library-code.md)). The name of such a function is its item, as syntax, as it always was for a generator that reads `params f`; applied to arguments, it runs compiled. The first call of a function takes the items it reaches from the program as the pass sees it, without the top-level calls, expands and generates them on their own, proves every goal, and compiles them for the host into an ORC JIT engine, the engine the REPL runs cells in (`src/comptime/Jit.cpp`). Later calls in the same expansion reuse it. `src/comptime/Comptime.cpp` is the host; the interpreter only sees `ComptimeHost`, so the meta engine keeps no LLVM dependency.
+
+The function is refused, with the reason, unless:
+
+- everything it reaches has a body to compile: no `extern`, and of imported code only what its interface shows the body of, such as `Pia.Mem.Vec`'s generic functions, or carries for compile-time calls (below). An imported function its interface shows only the signature of would be linked from the library's objects, which is not built yet;
+- nothing it reaches uses `assume`, and every goal of what it reaches proves. A lowering is never used: the proved Pia body runs, as with `--lower=off`;
+- its parameters and result cross, as the C entry point takes them ([codegen.md](codegen.md)):
+
+| Pia | From a metaprogram | Back |
+| --- | --- | --- |
+| an integer, `bool` | an integer, a bool | the same |
+| `[t]`, `[t; n]` of integers or `bool` | a list, or a string as its bytes | `[t; n]` as a list; a slice not yet |
+| a record of those | a list of its fields, in order | a list of its fields |
+| `borrowed mutable [t]`, `inout mutable [t]` | `arena` only | |
+
+A mutable slice is memory the function may write, so a metaprogram passes `arena`: memory mapped fresh for that call and unmapped after it, `--meta-memory` MiB (default 256) long, so `len` is that size over the element's. The pages are reserved, not committed, so only what the call touches costs memory. That is what lets library code that allocates run, `Pia.Mem`'s bump allocator over the arena and the `vec`s it lends. A variant, `option` or `result`, does not cross yet.
+
+**Across modules.** A module's exported metaprogram may call the module's own ordinary functions. The interface lists the ones it calls, with their contracts, as any function is listed, and the interface artifact then carries their definitions, and those of the module's functions they call, as `@comptime` items. An importer compiles those definitions to run the call, and does not prove them again: the module's build proved them, as it proves every body an importer links against. `Pia.Test.Gen` calls `cover` and `sample` this way (`tests/meta/comptime_modules.pia`). The meta builtin `test_seed ()` is `piac --seed=N`'s `N`, or 0.
+
+At each call, before anything runs:
+
+1. Each argument must lie in its parameter's type: `square 70000` for a `u16` is an error.
+2. Each `requires` is evaluated at the arguments, over mathematical integers in 128 bits (`src/meta/Pure.cpp`). It may call ordinary functions, which run compiled too; a quantifier, a spec function or anything else with no value is an error that says so.
+3. The call is charged `1 + iterations + calls` steps, its `costs iterations` and `costs calls` bounds at the arguments. A function whose code loops needs `costs iterations`, one that recurses needs `costs calls`, and one that loops and calls needs both; with neither loops nor recursion, the charge is 1 plus the calls its body makes, counted along every path. The bounds are proved, so the charge is an upper bound on the work, and a call that would exceed the budget fails at the call with the bound, before it runs.
+
+`--meta-stats` counts compile-time calls, the time spent running them (`compiled_ms`) and compiling them (`compile_ms`), on the metaprogram that made them, or `(top level)` for an argument of a top-level call.
+
+With `--proof-cache=<dir>`, the object code compiled for a compile-time call is cached too, in `<dir>/compiled`, keyed by a SHA-256 of the function's code as generated, its embeds, the compiler (a `dev` piac by its own file's size and time, since it carries no commit) and the host's triple and CPU. A later run still expands, generates and proves the function, its proofs from the proof cache, and then loads the object instead of optimising and compiling it again, which is most of the time: the six calls of `tests/meta/comptime_buffers.pia` compile in about 0.3 s instead of 0.9 s, and a call that reaches `Pia.Mem.Vec` in 0.7 s instead of 1.9 s. `compiled_functions` and `cached` say how many it compiled and loaded. A build without MLIR (`-DPIA_NO_MLIR`, as the language server is built) has no host, and a compile-time call is an error there that says it needs piac built with MLIR.
 
 ## The expansion loop
 
@@ -373,7 +603,7 @@ A metaprogram sees a type only once it is defined. `fields t` on a record whose 
 
 ```ocaml
 let wide = type { v : byte; w : u8 } @derive(eq)
-let meta make_byte () : item = `( let byte = type u8 )
+let meta make_byte () : item = `( let byte = u8 )
 make_byte ()
 ```
 
@@ -390,10 +620,12 @@ The loop stops when a pass changes nothing. A metaprogram still waiting then is 
 | `errors.pia` | undeclared operators, unknown derives, failing metaprograms, operators for a type |
 | `waiting.pia` | a derive waiting for a type that is never defined |
 | `cycles.pia` | `--meta-cycles` and its default |
+| `meta_stats.pia` | `--meta-stats`: runs, calls and steps per metaprogram, and a run that ran out of steps |
+| `comptime.pia`, `comptime_buffers.pia`, `comptime_cache.pia`, `comptime_errors.pia`, `comptime_modules.pia` | compile-time calls of proved functions: loops and recursion with cost bounds, a `requires` that calls a function, strings, lists, records and `arena`, the compiled-code cache, what is refused, and a module's metaprogram calling the module's functions, with an array result and `test_seed` |
 | `shadowing.pia`, `builtin_name.pia` | the no-shadowing rule, and that quote binders never trip it |
 | `comments.pia` | where comments attach, and that quotes, splices, derives and operators keep them |
 | `doc_lint.pia` | a metaprogram that walks `listing ()` and insists on doc comments |
-| `generators.pia`, `generator_errors.pia` | the list and signature builtins, a generator that writes one proved case per combination of bounds, and their errors |
+| `generators.pia`, `generator_errors.pia` | the list and signature builtins, a generator that writes one proved case per combination of bounds, and their errors; `tests/std/test_gen.pia` proves what `Pia.Test.Gen` writes |
 | `tactic_errors.pia` | `@by` on something other than a lemma, tactics that are not total or pure, and tactics that return something other than proof steps; `tests/verify/tactics.pia` proves what tactics write |
 | `literate.pia.md`, `literate_errors.pia.md`, `literate_unclosed.pia.md` | a literate program, proved, and its errors |
 

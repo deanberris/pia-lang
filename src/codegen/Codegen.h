@@ -18,6 +18,7 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
+#include "syntax/Embeds.h"
 
 namespace llvm {
 class LLVMContext;
@@ -35,6 +36,11 @@ inline constexpr const char *kAppleSiliconCpu = "apple-m1";
 inline constexpr const char *kLinuxX86Triple = "x86_64-unknown-linux-gnu";
 inline constexpr const char *kLinuxX86Cpu = "x86-64-v3";
 
+// The CPU piac is running on, as LLVM names it ("apple-m3", "znver4"), for
+// the default build: one for the machine it runs on (Dean, 2026-11-30).
+// The target's oldest supported CPU when LLVM cannot tell.
+std::string hostCpu();
+
 struct Options {
 #if defined(__x86_64__) && defined(__linux__)
   std::string triple = kLinuxX86Triple;
@@ -43,15 +49,31 @@ struct Options {
   std::string triple = kAppleSiliconTriple;
   std::string cpu = kAppleSiliconCpu;
 #endif
-  unsigned optLevel = 2;
+  // LLVM's full -O3 pipeline, vectorisers included, by default (Dean,
+  // 2026-11-30): Pia is held to C's speed.
+  unsigned optLevel = 3;
+  // `piac -g`: DWARF line tables (#658, step 1). Debug info must not change
+  // the code, so it is added after the MLIR passes and LLVM's see the same
+  // instructions either way.
+  bool debugInfo = false;
+  // `piac --optimise-from=trusted` (ADR 0098): codegen also uses facts
+  // whose proofs may rest on a trusted item, and the trust report lists
+  // each one. By default only proved facts reach LLVM.
+  bool trustedFacts = false;
   // Witness symbols (docs/abi.md, Layer 1): one byte each, defined for
   // every interface the module provides and referenced for every interface
   // it imports, so a link or load against a module whose interface hash
   // differs fails with an undefined `pia$w$...` symbol.
   std::vector<std::string> providedWitnesses, requiredWitnesses;
+  // With --emit=obj, also write the module's unoptimised LLVM bitcode here,
+  // for `piac --link` (ADR 0076, step 6). Empty writes none.
+  std::string bitcode;
   // The object's certificate (src/cert/Certificate.h), encoded, put in the
   // target's certificate section. Empty writes none.
   std::string certificate;
+  // Raw binary blobs resolved from `@embed` bindings (ADR 0070), emitted
+  // directly as LLVM ConstantDataArrays.
+  std::vector<syntax::EmbeddedBlob> embeds;
 };
 
 // The witness symbol of interface `iface` of `module`, whose canonical
@@ -75,22 +97,71 @@ mlir::LogicalResult lowerToCore(mlir::ModuleOp module);
 // "C ABI"). With `exportsOnly`, as when piac compiles a module, only the
 // functions a module exports get entry points (ADR 0039): with their C
 // name from an `@abi(c)` interface, or mangled with the module's path,
-// `pia$Pixels$blend`. Every other function stays internal.
-mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module,
-                                bool exportsOnly = false);
+// `pia$Pixels$blend`. Every other function stays internal. Above
+// `optLevel` 0, the MLIR passes fold, hoist and unroll first.
+//
+// `vectorBits`, the target's vector width (its `Target` model's
+// `vector_bits`), lets a lowering's linalg ops be vectorised in MLIR
+// (src/codegen/Vectorize.h); 0 leaves them to become loops. `maskedBits`,
+// the model's `masked_bits`, lets a remainder narrower than a vector be
+// one masked vector. With `debugInfo`, every function gets a DWARF
+// subprogram and each op's Pia location becomes its line
+// (src/codegen/DebugInfo.h).
+mlir::LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly = false,
+                                unsigned optLevel = 3, unsigned vectorBits = 0,
+                                unsigned maskedBits = 0,
+                                bool debugInfo = false);
 
-// Translates to LLVM IR for the target and optimises it. Returns null and
-// sets `error` on failure.
-std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
-                                        llvm::LLVMContext &llvmCtx,
-                                        const Options &options,
-                                        std::string &error);
+// Translates to LLVM IR for the target and, with `optimise`, optimises
+// it. Returns null and sets `error` on failure.
+std::unique_ptr<llvm::Module>
+translate(mlir::ModuleOp module, llvm::LLVMContext &llvmCtx,
+          const Options &options, std::string &error, bool optimise = true);
+
+// Writes the module's LLVM bitcode to `path`, for linkBitcode. Returns
+// false and sets `error` on failure.
+bool writeBitcode(const llvm::Module &module, const std::string &path,
+                  std::string &error);
+
+// Writes the module as ThinLTO bitcode to `out` (#490): LLVM's ThinLTO
+// pre-link pipeline at `options.optLevel`, then the bitcode with its
+// module summary, as `clang -flto=thin -c` writes it, so a C program
+// linked with `-flto=thin` imports and inlines the Pia functions it
+// calls. The certificate and the witness symbols are kept (`llvm.used`).
+// Returns false and sets `error` on failure.
+bool writeThinLTOBitcode(llvm::Module &module, const Options &options,
+                         llvm::raw_ostream &out, std::string &error);
+
+// Links the bitcode of a program's Pia modules into one module and
+// optimises it as one unit (ADR 0076, step 6): LLVM inlines and vectorises
+// across module boundaries. A Pia link symbol (`__pia$...`) is internal to
+// the unit, since only Pia modules call it and all of them are here; a C
+// entry point and a witness symbol stay external. Returns null and sets
+// `error` on failure.
+std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
+                                          llvm::LLVMContext &llvmCtx,
+                                          const Options &options,
+                                          std::string &error);
 
 // Writes an object file, or assembly. Returns false and sets `error` on
 // failure.
 bool emitObject(llvm::Module &module, const Options &options,
                 llvm::raw_pwrite_stream &os, std::string &error,
                 bool assembly = false);
+
+// Decides, after verification and before contracts are erased, which
+// facts codegen may give LLVM (ADR 0098): those whose goals were all
+// proved, and, when `trusted` (`--optimise-from=trusted`), those whose
+// proofs may rest on a trusted item too. A kept `nowrap` op gets
+// `pia.fact`; a `pia.apart` not kept is removed. Every fact, kept or not,
+// is listed in the module's `pia.resolved_facts`, for the trust report
+// and debug info (#658): its kind, class (proved, trusted or unproved),
+// whether it was kept, the trusted items it rests on, goal ids
+// ("function/index"), location, function and, for a parameter, its index
+// and source name. Classes come from the verifier's `pia.goal`,
+// `pia.proved` and `pia.trusted` (classifyTrust), so a module that was not
+// verified keeps only facts that rest on no goal.
+void resolveFacts(mlir::ModuleOp module, bool trusted = false);
 
 }  // namespace pia::codegen
 

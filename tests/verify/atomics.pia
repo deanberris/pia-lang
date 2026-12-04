@@ -26,7 +26,7 @@ let claim (owner : borrowed atomic u32) (me : u32) : bool
 let mix (a : u8) (b : u8) : u8 = @wrap (a + b)
 
 (* A refined cell: at most 64 free slots. A value read is in range. *)
-let slots = type int{0..64}
+let slots = int{0..64}
 
 let free (c : borrowed atomic slots) : bool
   ensures result
@@ -86,18 +86,18 @@ let give_back (c : borrowed atomic slots) : slots
 // CHECK: atomics.pia:69:63: proved: '-' does not overflow u8 [generic]
 // CHECK: atomics.pia:69:35: proved: the measure of 'update_from[type#standin#atomic_update#f#type]' decreases [generic]
 // CHECK: atomics.pia:12:3: failed: the postcondition holds
-// CHECK: atomics.pia:32:3: proved: the postcondition holds [smt]
-// CHECK: atomics.pia:37:42: proved: the value fits in int{0..64} [smt]
+// CHECK: atomics.pia:32:3: proved: the postcondition holds [presburger]
+// CHECK: atomics.pia:37:42: proved: the value fits in int{0..64} [presburger]
 // CHECK: atomics.pia:40:26: failed: the value fits in int{0..64}
 // CHECK-NEXT: counterexample: n = {{-?[0-9]+}}, value = {{-?[0-9]+}}
 // CHECK: atomics.pia:46:11: proved: '+' does not overflow int{0..64} [intervals]
 // CHECK: atomics.pia:49:11: failed: '+' does not overflow int{0..64}
 // CHECK-NEXT: counterexample: result = {{-?[0-9]+}}
-// CHECK: atomics.pia:76:58: proved: '-' does not overflow int{0..64} [smt]
-// CHECK: atomics.pia:80:48: proved: '+' does not overflow int{0..64} [smt]
-// CHECK: atomics.pia:69:63: proved: '-' does not overflow u8 [smt]
-// CHECK: atomics.pia:69:35: proved: the measure of 'update_from[lambda@atomics.pia:76:31]' decreases [smt]
-// CHECK: atomics.pia:69:63: proved: '-' does not overflow u8 [smt]
-// CHECK: atomics.pia:69:35: proved: the measure of 'update_from[lambda@atomics.pia:80:20]' decreases [smt]
+// CHECK: atomics.pia:76:58: proved: '-' does not overflow int{0..64} [presburger]
+// CHECK: atomics.pia:80:48: proved: '+' does not overflow int{0..64} [presburger]
+// CHECK: atomics.pia:69:63: proved: '-' does not overflow u8 [presburger]
+// CHECK: atomics.pia:69:35: proved: the measure of 'update_from[lambda@atomics.pia:76:31]' decreases [presburger]
+// CHECK: atomics.pia:69:63: proved: '-' does not overflow u8 [presburger]
+// CHECK: atomics.pia:69:35: proved: the measure of 'update_from[lambda@atomics.pia:80:20]' decreases [presburger]
 // CHECK: 14 proved, 3 failed, 0 skipped
 *)

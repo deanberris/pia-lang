@@ -1,0 +1,132 @@
+(* Plain loop nests through MLIR's affine path (#675). A nest whose loops
+   have step 1, whose bounds and subscripts are affine in its loop
+   variables and in values fixed for the function, and which writes only
+   buffers proved apart (#644), becomes an affine.for nest. The innermost
+   loop that is parallel and reads and writes contiguously is vectorised
+   by MLIR's super-vectoriser: whole vectors first, then the iterations
+   left over as a scalar loop marked not to be vectorised again. When that
+   loop holds a loop of its own, as a matrix product's sum, the loop around
+   it is unrolled and jammed four ways, so four rows share each read of the
+   other matrix. Each lane computes one iteration in its own order, so
+   floats round as written. A loop that carries a value from one iteration
+   to the next, such as `carry`, stays scalar, and `rows`, whose subscript
+   multiplies a loop variable by a length, is not affine and stays a loop
+   for LLVM. Two nests over one range, where the second reads what the
+   first wrote at the same iteration, are fused, as in `pair`.
+   affine_loops_test.c runs every function against C, bit for
+   bit.
+// RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
+// RUN: piac --emit=llvm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
+// RUN: piac -O0 --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=SCALAR
+*)
+module AffineLoops : Kernels
+
+(* What affine_loops_test.c calls, by its C names. *)
+interface Kernels @abi(c) = sig
+  let blur : (xs : [f32]) -> (dst : out mutable [f32]) -> unit
+    requires len xs = len dst + 2
+  let matmul16 : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> unit
+    requires len a = 256 && len b = 256 && len c = 256
+  let stack : (src : [u8]) -> (dst : out mutable [u8]) -> unit
+    requires len src = 21 * 37 && len dst = 20 * 37
+  let carry : (xs : [i32]) -> (dst : inout mutable [i32]) -> unit
+    requires len xs = len dst
+  let rows : (src : [i32]) -> (n : usize) -> (dst : out mutable [i32]) -> unit
+    requires n > 0 && len src = len dst && len dst % n = 0
+  let pair : (xs : [f32]) -> (sums : out mutable [f32]) -> (prods : out mutable [f32]) -> unit
+    requires len xs = len sums + 2 && len prods = len sums
+end
+
+(* A three-point stencil over a length known at run time: whole vectors,
+   then a scalar remainder. *)
+let blur (xs : [f32]) (dst : out mutable [f32]) : unit
+= for i in 0 .. len dst do
+    dst.[i] <- (xs.[i] + xs.[i + 1]) + xs.[i + 2]
+  done
+
+(* Strict IEEE: each lane is one column, summed in the order written. *)
+let matmul16 (a : [f32]) (b : [f32]) (c : out mutable [f32]) : unit
+= for i in 0 .. 16 do
+    for j in 0 .. 16 do
+      let s : mutable f32 = 0.0 in
+      for p in 0 .. 16 do
+        s <- s + a.[i * 16 + p] * b.[p * 16 + j]
+      done;
+      c.[i * 16 + j] <- s
+    done
+  done
+
+(* Rows of 37 bytes, so each row is two whole vectors of 16 and a rest of
+   5, added to the row below with saturation. *)
+let stack (src : [u8]) (dst : out mutable [u8]) : unit
+= for r in 0 .. 20 do
+    for c in 0 .. 37 do
+      dst.[r * 37 + c] <- src.[r * 37 + c] +| src.[(r + 1) * 37 + c]
+    done
+  done
+
+(* Each iteration reads what the one before wrote: not parallel. *)
+let carry (xs : [i32]) (dst : inout mutable [i32]) : unit @overflow(wrap)
+= for i in 1 .. len xs do
+    dst.[i] <- dst.[i - 1] + xs.[i]
+  done
+
+(* `r * n` is a loop variable times a run-time value, not affine. *)
+let rows (src : [i32]) (n : usize) (dst : out mutable [i32]) : unit @overflow(wrap)
+= for r in 0 .. len dst / n do
+    for c in 0 .. n do
+      dst.[r * n + c] <- src.[r * n + c] * 3
+    done
+  done
+
+(* Two nests over one range, the second reading what the first wrote at
+   the same index: fused into one loop, so each sum is used while it is
+   still in a register. *)
+let pair (xs : [f32]) (sums : out mutable [f32]) (prods : out mutable [f32]) : unit
+= for i in 0 .. len sums do
+    sums.[i] <- xs.[i] + xs.[i + 1]
+  done;
+  for i in 0 .. len sums do
+    prods.[i] <- sums.[i] * (xs.[i + 1] - xs.[i + 2])
+  done
+
+(*
+// The super-vectoriser's loads are plain; LLVM's loop vectoriser names its
+// own `wide.load`, so a nest MLIR vectorised has none.
+// NEON-LABEL: define void @"__pia$AffineLoops$blur"(
+// NEON-NOT: wide.load
+// NEON: fadd <4 x float>
+// NEON: !llvm.loop
+// NEON-LABEL: define void @"__pia$AffineLoops$matmul16"(
+// NEON-NOT: wide.load
+// NEON-NOT: fmuladd
+// NEON: fmul <4 x float>
+// NEON: fadd <4 x float>
+// NEON-LABEL: define void @"__pia$AffineLoops$stack"(
+// NEON-NOT: wide.load
+// NEON: @llvm.uadd.sat.v16i8
+// NEON-LABEL: define void @"__pia$AffineLoops$carry"(
+// NEON-NOT: x i32>
+// NEON-LABEL: define void @"__pia$AffineLoops$rows"(
+// NEON: wide.load
+// The two loops of `pair` are one: the sum feeds the product in a
+// register, with no branch between them.
+// NEON-LABEL: define void @"__pia$AffineLoops$pair"(
+// NEON: fadd <4 x float>
+// NEON-NOT: br
+// NEON: fmul <4 x float>
+// NEON: !{!"llvm.loop.vectorize.disable"}
+
+// AVX-LABEL: define void @"__pia$AffineLoops$blur"(
+// AVX-NOT: wide.load
+// AVX: fadd <8 x float>
+// AVX-LABEL: define void @"__pia$AffineLoops$matmul16"(
+// AVX-NOT: wide.load
+// AVX: fmul <8 x float>
+// AVX-LABEL: define void @"__pia$AffineLoops$stack"(
+// AVX: @llvm.uadd.sat.v32i8
+
+// SCALAR-LABEL: define void @"__pia$AffineLoops$blur"(
+// SCALAR-NOT: x float>
+// SCALAR: ret void
+*)

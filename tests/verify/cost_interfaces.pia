@@ -1,0 +1,80 @@
+(* Cost clauses in interfaces and concepts (ADR 0062, step 3). An
+   interface's `costs c <= e` is a promise like its ensures: a definition
+   that states no contract takes it (ADR 0077), and one that states its own
+   bound proves it is within the interface's, at the interface. A concept's
+   requirement may promise a bound too, which each instance's function
+   proves of its own body, and a generic relies on it.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+module Costed : Search
+
+interface Search = sig
+  let find : (xs : [u32]) -> (v : u32) -> usize
+    ensures result <= len xs
+    costs iterations <= len xs
+  let leaf : (x : u8) -> u8
+    costs calls <= 0
+  let twice : (x : u8) -> u8
+    costs calls <= 2
+  let loose : (xs : [u32]) -> (v : u32) -> usize
+    ensures result <= len xs
+    costs iterations <= len xs
+end
+
+(* Inherited: the body is proved against the interface's bound. *)
+let find (xs : [u32]) (v : u32) : usize
+= let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> v
+    invariant i <= len xs && spent iterations <= i
+    decreases len xs - i
+  do i <- i + 1 done;
+  i
+
+let leaf (x : u8) : u8 = x
+let twice (x : u8) : u8 = leaf (leaf x)
+
+(* Wrong: its own bound is one more than the interface promises. *)
+let loose (xs : [u32]) (v : u32) : usize
+  ensures result <= len xs
+  costs iterations <= len xs + 1
+= let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> v
+    invariant i <= len xs && spent iterations <= i + 1
+    decreases len xs - i
+  do i <- i + 1 done;
+  i
+
+(* A concept whose requirement promises to call nothing. *)
+let meta Cheap (t : type) : concept = sig
+  let less : (a : t) -> (b : t) -> bool
+    costs calls <= 0
+end
+
+(* One call of `less` per element. *)
+let count_below (t : type where Cheap t) (xs : [t]) (v : t) : usize
+  ensures result <= len xs
+  costs less <= len xs
+= let n : mutable usize = 0 in
+  for i in 0 .. len xs invariant n <= i && spent less <= i do
+    if less xs.[i] v then n <- n + 1
+  done;
+  n
+
+let less (a : u32) (b : u32) : bool = a < b
+
+let small (xs : [u32]) : usize
+  costs less <= len xs
+= count_below xs 10
+
+(* Wrong: this `less` calls a helper, which Cheap's bound forbids. *)
+let helper (a : u8) : u8 = a
+let less (a : u8) (b : u8) : bool = helper a < b
+let small8 (xs : [u8]) : usize = count_below xs 10
+
+(*
+// CHECK-DAG: cost_interfaces.pia:14:5: proved: the cost on iterations is within its bound
+// CHECK-DAG: cost_interfaces.pia:18:5: proved: the cost on calls is within its bound
+// CHECK-DAG: cost_interfaces.pia:21:5: failed: the cost on iterations is within its bound
+// CHECK-DAG: cost_interfaces.pia:50:5: failed: the cost on calls is within its bound
+// CHECK: 31 proved, 2 failed, 0 skipped
+*)

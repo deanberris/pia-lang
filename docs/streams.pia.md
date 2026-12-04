@@ -8,10 +8,10 @@ enough to be a stream, and which outlet each cell drains to (its watershed).
 It is Pia's flagship demo
 ([ADR 0016](adr/0016-stream-delineation-flagship-demo.md)), and its second
 half moves sediment down those streams, with the total mass proved to stay
-the same exactly ([section 5](#5-sediment-transport)).
+the same exactly ([sediment.pia.md](sediment.pia.md)).
 
 This page is the program. It is a literate Pia file,
-[`docs/streams.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/streams.pia.md):
+[`docs/streams.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/streams.pia.md):
 the prose is Markdown, the fenced `pia` blocks are the code, and `piac`
 reads the whole file, attaching each paragraph to the function after it
 ([ADR 0029](adr/0029-comments-as-syntax-and-literate-pia.md)). The build
@@ -35,6 +35,21 @@ writes the map as PNG, or GIF if the name ends in `.gif`. Use a 16-bit heightmap
 where you can: an 8-bit one has only 256 levels, so its terraces become
 flats, and filling slopes each flat gently towards its outlet, which the
 map shows as lake.
+
+Or run it on real terrain, an SRTM tile (see [Reading an SRTM
+tile](#reading-an-srtm-tile)):
+
+```console
+$ examples/streams/fetch_srtm.sh /tmp/srtm
+$ bazel run //examples/streams:srtm -- /tmp/srtm/N46E008.hgt ~/Desktop/alps.png
+$ bazel run //examples/streams -- ~/Desktop/alps-quarter.png ~/Desktop/alps-map.png
+```
+
+The first command downloads the 1″ tile N46E008, in the Swiss Alps, and
+checks it. The second runs the pipeline on all 13 million cells, timing
+each stage. It writes the map, and a quarter-size view of the heights,
+which the third command turns into the animation of the evolving
+landscape.
 
 ## The pipeline
 
@@ -69,7 +84,9 @@ What the verifier proves, function by function, is summed up
 [at the end](#what-is-proved). The headline results are three theorems
 about the whole grid, each a postcondition with a `forall`:
 
-- filling never lowers the ground: `fill.[k] >= dem.[k]` for every cell;
+- filling never lowers the ground, `fill.[k] >= dem.[k]` for every cell,
+  and every cell that is not an outlet has a neighbour that is lower, or
+  as high and closer to an outlet;
 - every flow direction points strictly downhill, or nowhere;
 - no cell's accumulation exceeds the number of cells, and every watershed
   label is an outlet;
@@ -92,11 +109,11 @@ eight neighbours of an interior cell are in bounds.
 
 The program never multiplies. A module that multiplies is encoded with much
 wider bit-vectors, and loop proofs then time out
-([issue #45](https://github.com/deanberris/pia-lang/issues/45)), so it adds
+([issue #45](https://github.com/pia-language/pia-lang/issues/45)), so it adds
 instead: row offsets grow by `w`, and `3 * i` is `i + i + i`.
 
 The file is one module, `Streams` ([ADR 0039](adr/0039-module-and-interface-syntax.md)).
-Its interface lists the seven functions the C program calls, with the
+Its interface lists the nine functions the C program calls, with the
 preconditions a caller must keep; everything else on this page is private
 to the module:
 
@@ -104,16 +121,21 @@ to the module:
 module Streams : Delineation
 
 interface Delineation @abi(c) = sig
-  let fill_sinks : (dem : [u16]) -> (w : usize) -> (limit : u32)
-      -> (fill : out mutable [u16]) -> u32
-    requires len fill = len dem && w >= 3 && w + w + w <= len dem
+  let load_hgt : (raw : [u8]) -> (dem : out mutable [u16]) -> usize
+    requires len dem + len dem = len raw
+  let fill_sinks : (dem : [u16]) -> (w : usize) -> (fill : out mutable [u16])
+      -> (parent : out mutable [usize]) -> (rank : out mutable [usize])
+      -> (next : out mutable [usize]) -> (head : out mutable [usize]) -> usize
+    requires len fill = len dem && len parent = len dem && len rank = len dem
+    requires len next = len dem && len head = 65536
+    requires w >= 3 && w + w + w <= len dem && len dem < max u32
   let directions : (fill : [u16]) -> (w : usize)
       -> (down : out mutable [usize]) -> unit
     requires len down = len fill && w >= 3 && w + w + w <= len fill
   let accumulate : (fill : [u16]) -> (down : [usize])
       -> (acc : out mutable [u32]) -> (basin : out mutable [usize]) -> unit
     requires len down = len fill && len acc = len fill && len basin = len fill
-    requires len fill < 4294967295
+    requires len fill < max u32
     requires forall (k in 0..len down).
                down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
   let render : (dem : [u16]) -> (fill : [u16]) -> (acc : [u32])
@@ -121,23 +143,24 @@ interface Delineation @abi(c) = sig
       -> usize
     requires len fill = len dem && len acc = len dem && len basin = len dem
     requires len rgb = len dem + len dem + len dem
-  let delineate : (dem : [u16]) -> (w : usize) -> (limit : u32)
-      -> (threshold : u32) -> (fill : out mutable [u16])
+  let delineate : (dem : [u16]) -> (w : usize) -> (threshold : u32)
+      -> (fill : out mutable [u16]) -> (parent : out mutable [usize])
+      -> (rank : out mutable [usize]) -> (next : out mutable [usize])
+      -> (head : out mutable [usize])
       -> (down : out mutable [usize]) -> (acc : out mutable [u32])
       -> (basin : out mutable [usize]) -> (rgb : out mutable [u8]) -> usize
-    requires w >= 3 && w + w + w <= len dem && len dem < 4294967295
+    requires w >= 3 && w + w + w <= len dem && len dem < max u32
     requires len fill = len dem && len down = len dem && len acc = len dem
     requires len basin = len dem && len rgb = len dem + len dem + len dem
-  let sediment : (fill : [u16]) -> (down : [usize]) -> (acc : [u32])
-      -> (order : [usize]) -> (n : u32) -> (bed : inout mutable [u32])
-      -> (load : out mutable [u32]) -> (inflow : out mutable [u32])
-      -> (flux : out mutable [u32]) -> u64
-    requires len down = len fill && len order = len fill && len acc = len fill
-    requires len bed = len fill && len load = len fill && len inflow = len fill
-    requires len flux = len fill && len fill < 4294967295
-    requires forall (k in 0..len down).
-               down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
-    requires forall (q in 0..len order). order.[q] < len fill
+    requires len parent = len dem && len rank = len dem && len next = len dem
+    requires len head = 65536
+  let palette : (pal : out mutable [u8]) -> unit
+    requires len pal = 768
+  let render_load_index : (dem : [u16]) -> (fill : [u16]) -> (acc : [u32])
+      -> (basin : [usize]) -> (flux : [u32]) -> (threshold : u32)
+      -> (idx : out mutable [u8]) -> unit
+    requires len fill = len dem && len acc = len dem && len basin = len dem
+    requires len flux = len dem && len idx = len dem
   let render_load : (dem : [u16]) -> (fill : [u16]) -> (acc : [u32])
       -> (basin : [usize]) -> (flux : [u32]) -> (threshold : u32)
       -> (rgb : out mutable [u8]) -> usize
@@ -146,41 +169,13 @@ interface Delineation @abi(c) = sig
 end
 ```
 
-Heights are compared through two small helpers whose postconditions say
-exactly what they return, so callers can reason about the result:
-
-```pia
-let lower (a : u16) (b : u16) : u16
-  ensures result <= a && result <= b && (result = a || result = b)
-= if a < b then a else b
-```
-
-`higher` is its mirror image.
+Heights are compared through a small helper whose postcondition says
+exactly what it returns, so callers can reason about the result:
 
 ```pia
 let higher (a : u16) (b : u16) : u16
   ensures result >= a && result >= b && (result = a || result = b)
 = if a > b then a else b
-```
-
-The lowest of the eight neighbours of cell `m`, which is in the interior
-of the row that starts at `r`. Every function that looks at a cell's
-neighbours takes this precondition, *row form*: `r` is an interior row
-(`w <= r` and another row fits below it) and `m` is neither its first
-cell nor its last. It is exactly what a loop over the row knows, and it
-gives the bounds of all eight reads.
-
-```pia
-let lowest_around (fill : [u16]) (w : usize) (r : usize) (m : usize) : u16
-  requires w <= r && r + w + w <= len fill && r < m && m + 1 < r + w
-=
-  assert w < m && m + w + 1 < len fill;
-  let a = m - w in
-  let b = m + w in
-  let above = lower (lower (fill.[a - 1]) (fill.[a])) (fill.[a + 1]) in
-  let beside = lower (fill.[m - 1]) (fill.[m + 1]) in
-  let below = lower (lower (fill.[b - 1]) (fill.[b])) (fill.[b + 1]) in
-  lower (lower above beside) below
 ```
 
 The offset of the last interior row: the last row that has a row after it.
@@ -202,202 +197,514 @@ let last_row (n : usize) (w : usize) : usize
   r
 ```
 
+## Reading an SRTM tile
+
+The heights can come from the Shuttle Radar Topography Mission. An SRTM
+tile, a `.hgt` file, covers one degree of latitude and longitude. It holds
+nothing but its heights, in metres, as big-endian `i16`, row by row from
+the north-west corner. A 1″ tile is 3601 × 3601 cells, a 3″ tile 1201 ×
+1201, and the size follows from the length of the file. Cells the radar
+did not see hold -32768, a *void*.
+
+Two bytes make one height. The high byte comes first, and a value of
+32768 or more is negative.
+
+```pia
+let sample (hi : u8) (lo : u8) : i32
+  ensures result >= min i16 && result <= max i16
+= let h : i32 = hi in
+  let l : i32 = lo in
+  let u : i32 = ((h << 8) | l) in
+  if u >= 32768 then u - 65536 else u
+```
+
+The width of a tile from its length in bytes: 3601 or 1201, or 256 for the
+256 × 256 crops the tests use. Anything else is not a tile, and the result
+is 0.
+
+```pia
+let hgt_side (bytes : usize) : usize
+  ensures result = 0 || result = 256 || result = 1201 || result = 3601
+=
+  if bytes = 25'934'402 then 3601
+  else if bytes = 2'884'802 then 1201
+  else if bytes = 131'072 then 256
+  else 0
+```
+
+`load_hgt` turns a tile into the `u16` heights the rest of the page uses,
+and returns its width, or 0 if the bytes are not a tile. It shifts every
+height up by the lowest one in the tile, so the lowest becomes 0. A tile
+spans at most 65535 metres, so every height fits. A void becomes 0 as well,
+a pit as deep as the lowest ground, and filling raises it to the level
+where it spills. So a void ends up filled from its neighbours, by the
+stage that fills every other pit, and the loader needs no rule of its
+own.
+
+The postcondition is what the next stage requires, whenever the result is
+not 0: at least three rows of at least three cells. The `if d < 0` cannot
+happen once `base` is the lowest height. The loop does not prove that, so
+the clamp keeps the narrowing to `u16` safe without it.
+
+```pia
+let load_hgt (raw : [u8]) (dem : out mutable [u16]) : usize
+  requires len dem + len dem = len raw
+  ensures result = 0 || (result >= 3 && result + result + result <= len dem)
+=
+  let w = hgt_side (len raw) in
+  let lowest : mutable i32 = max i16 in
+  let b : mutable usize = 0 in
+  for i in 0 .. len dem
+    invariant b = i + i
+    invariant lowest >= min i16 && lowest <= max i16
+  do
+    let v = sample (raw.[b]) (raw.[b + 1]) in
+    if v <> min i16 && v < lowest then lowest <- v else ();
+    b <- b + 2
+  done;
+  let base = lowest in
+  b <- 0;
+  for i in 0 .. len dem
+    invariant b = i + i
+  do
+    let v = sample (raw.[b]) (raw.[b + 1]) in
+    let d : i32 = if v = min i16 then 0 else v - base in
+    dem.[i] <- if d < 0 then 0 else d;
+    b <- b + 2
+  done;
+  w
+```
+
 ## 1. Filling sinks
 
-The method is Planchon and Darboux's
-([2001](https://doi.org/10.1016/S0341-8162(01)00164-3)). Start from a
-surface `fill` that equals the terrain on the border and is as high as
-possible everywhere else, as if the map were flooded. Then let the water
-drain: each interior cell is lowered to
+The method is *priority-flood* (Barnes, Lehman and Mulla,
+[2014](https://doi.org/10.1016/j.cageo.2013.04.024)). Water enters the map
+at the border, which is the edge of the world: every border cell is an
+*outlet*, at its own height. The flood then grows inwards, always from the
+lowest cell it has reached so far. Each cell it reaches for the first time
+takes the height
 
 ```text
-higher (dem.[m]) (lowest_around fill w r m + 1)
+higher (dem.[nb]) (fill.[c] +| 1)
 ```
 
-that is, to the ground if the ground already sits above a neighbour, and
-otherwise to just one unit above its lowest neighbour. Repeat until nothing
-changes. A pit ends up level with the point where it spills, plus one unit
-per cell back from that point, so even a filled lake slopes gently towards
-its outlet and the next stage always finds a way down. The `+ 1` saturates
-(`+|`) at 65535, so heights near the top of the range cannot overflow; a
-cell there may simply find no lower neighbour, which the later stages
-handle.
+where `c` is the cell it came from. That is the ground if the ground
+already sits above `c`. Otherwise it is one unit above `c`, so a pit fills
+up to the point where it spills, plus one unit per cell back from that
+point. Even a filled lake slopes gently towards its outlet, and the next
+stage always finds a way down. The `+ 1` saturates at `max u16`, so heights
+near the top of the range cannot overflow. A cell there may find no lower
+neighbour, which the later stages handle.
 
-`settle` lowers one cell and says whether it changed. Its contract carries
-the first theorem through the whole stage: if no cell of `fill` is below the
-ground before, none is after. That holds because the new value is the lower
-of the old value and a value above the ground, and `lower` returns one of
-its arguments.
+Because the flood always grows from its lowest cell, the heights it gives
+are the lowest that drain: the same surface as Planchon and Darboux's
+iteration ([2001](https://doi.org/10.1016/S0341-8162(01)00164-3)), which
+this page used before. That method sweeps the map until nothing changes,
+which takes a few sweeps on a small map and hundreds on a real one.
+Priority-flood visits each cell once. The C tests check the two against
+each other.
+
+The theorem is about the cell each cell was reached from, its `parent`,
+and the order cells were reached in, their `rank`. Rank 0 means not
+reached yet. A cell that is its own parent is an outlet. For every other
+cell that has been reached:
+
+- its parent is one of its eight neighbours;
+- its parent was reached earlier, so it has a lower rank;
+- its parent's height is at most its own.
+
+Every cell also sits at or above the ground. So every cell that is not an
+outlet has a neighbour that is lower, or as high and closer to an outlet.
+Following parents from any cell, the rank falls at every step, so the
+path ends, and it ends at an outlet. That is the invariant
+[the design](design.md#stress-test-stream-delineation) asks of this
+stage. With the `+ 1`, the parent is in fact strictly lower, until heights
+reach `max u16`.
+
+A neighbour is one of eight offsets away. The check is in `usize`, with no
+overflow: `a` comes before `b` in the grid, one cell or about one row
+apart.
 
 ```pia
-let settle (dem : [u16]) (w : usize) (r : usize) (m : usize)
-    (fill : inout mutable [u16]) : bool
-  requires len fill = len dem
-  requires w <= r && r + w + w <= len fill && r < m && m + 1 < r + w
-  requires forall (k in 0..len fill). fill.[k] >= dem.[k]
-  ensures forall (k in 0..len fill). fill.[k] >= dem.[k]
-=
-  let here = fill.[m] in
-  let spill = higher (dem.[m]) (lowest_around fill w r m +| 1) in
-  fill.[m] <- lower spill here;
-  spill < here
+let spec step_of (w : usize) (a : usize) (b : usize) : bool
+  requires w >= 1 && w < max usize
+= if a < b then (b - a = 1 || b - a = w - 1 || b - a = w || b - a = w + 1) else false
+
+let spec adjacent (w : usize) (k : usize) (p : usize) : bool
+  requires w >= 1 && w < max usize
+= step_of w p k || step_of w k p
 ```
 
-Settles the interior of the row that starts at `r`, left to right. Each
-cell sees the new values of the cells before it, which is why the method
-converges in few sweeps (a Gauss-Seidel iteration), and also why this loop
-cannot be vectorised: each cell depends on the one just written. The loop
-runs over the cell offsets `m` themselves, so its bounds are `settle`'s
-row-form precondition. The call comes before `||`, so it runs even once
-`changed` is true.
+`drained` is the theorem, as four `forall`s. Each one is kept separate,
+because Z3 instantiates small quantifiers more readily than one large one.
 
 ```pia
-let settle_row (dem : [u16]) (w : usize) (r : usize)
-    (fill : inout mutable [u16]) : bool
-  requires len fill = len dem && w >= 3 && w <= r && r + w + w <= len fill
-  requires forall (k in 0..len fill). fill.[k] >= dem.[k]
-  ensures forall (k in 0..len fill). fill.[k] >= dem.[k]
+let spec drained (dem : [u16]) (fill : [u16]) (parent : [usize]) (rank : [usize]) (w : usize) : bool
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires w >= 1 && w < max usize
+= (forall (k in 0 .. len dem). rank.[k] > 0 ==> fill.[k] >= dem.[k] && parent.[k] < len dem)
+  && (forall (k in 0 .. len dem). rank.[k] > 0 && parent.[k] <> k ==> adjacent w k (parent.[k]))
+  && (forall (k in 0 .. len dem). rank.[k] > 0 && parent.[k] <> k ==> rank.[parent.[k]] > 0 && rank.[parent.[k]] < rank.[k])
+  && (forall (k in 0 .. len dem). rank.[k] > 0 && parent.[k] <> k ==> fill.[parent.[k]] <= fill.[k])
+```
+
+The flood's queue is a *bucket queue*: one list of cells for each of the
+65536 heights, so taking the lowest cell is a walk up the buckets, and the
+flood is linear in the number of cells. `head.[h]` is the first cell of
+height `h`'s list and `next.[k]` the cell after `k`, with `len dem`
+meaning the end of a list. `queued` says every link is a cell or the end,
+which is all the indexing needs.
+
+```pia
+let spec queued (next : [usize]) (head : [usize]) : bool
+  requires len head = 65536
+= (forall (k in 0 .. len next). next.[k] <= len next)
+  && (forall (j in 0 .. 65536). head.[j] <= len next)
+```
+
+Reaches `nb` from `c`: its height, its parent and its rank. The ensures
+keeps the theorem. Every other cell keeps its rank, which the callers need
+to know that `c` is still reached afterwards.
+
+```pia
+let settle_cell (dem : [u16]) (w : usize) (c : usize) (nb : usize) (r : usize)
+    (fill : inout mutable [u16]) (parent : inout mutable [usize])
+    (rank : inout mutable [usize]) : u16
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires w >= 1 && w < max usize
+  requires c < len dem && nb < len dem && rank.[c] > 0 && rank.[nb] = 0
+  requires adjacent w nb c && rank.[c] < r
+  requires drained dem fill parent rank w
+  ensures drained dem fill parent rank w
+  ensures forall (k in 0 .. len dem). k = nb || rank.[k] = old (rank.[k])
+  ensures rank.[nb] = r && result = fill.[nb]
 =
-  let changed : mutable bool = false in
-  for m in r + 1..r + w - 1
-    invariant forall (k in 0..len fill). fill.[k] >= dem.[k]
+  let v = higher (dem.[nb]) (fill.[c] +| 1) in
+  fill.[nb] <- v;
+  parent.[nb] <- c;
+  rank.[nb] <- r;
+  v
+```
+
+Puts `nb` at the front of the list for height `v`.
+
+```pia
+let push (nb : usize) (v : u16) (next : inout mutable [usize]) (head : inout mutable [usize]) : unit
+  requires nb < len next && len head = 65536
+  requires queued next head
+  ensures queued next head
+=
+  next.[nb] <- head.[v];
+  head.[v] <- nb
+```
+
+Looks at `nb` from `c`. A cell not reached yet is reached and queued. Every
+rank is below `count`, which grows by one each time, so a new cell's rank
+is above its parent's. If `count` ever reached `max usize`, which would
+take more cells than any machine has memory for, the cell would be left
+for the last pass to make an outlet.
+
+```pia
+let visit (dem : [u16]) (w : usize) (c : usize) (nb : usize)
+    (fill : inout mutable [u16]) (parent : inout mutable [usize])
+    (rank : inout mutable [usize]) (next : inout mutable [usize])
+    (head : inout mutable [usize]) (count : inout mutable usize) : unit
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 1 && w < max usize
+  requires c < len dem && nb < len dem && rank.[c] > 0 && adjacent w nb c
+  requires forall (k in 0 .. len dem). rank.[k] < count
+  requires drained dem fill parent rank w && queued next head
+  ensures forall (k in 0 .. len dem). rank.[k] < count
+  ensures drained dem fill parent rank w && queued next head
+  ensures rank.[c] > 0 && count >= old count
+=
+  if rank.[nb] = 0 && count < max usize then (
+    let v = settle_cell dem w c nb count fill parent rank in
+    push nb v next head;
+    count <- count + 1
+  ) else ()
+```
+
+The neighbour `d` cells before or after `c`, or `n` if that is off the
+slice. The `assert`s name the step for the solver, which then proves the
+postcondition at once.
+
+```pia
+let before (n : usize) (w : usize) (c : usize) (d : usize) : usize
+  requires w >= 3 && w < max usize && c < n && (d = 1 || d = w - 1 || d = w || d = w + 1)
+  ensures result = n || (result < n && adjacent w result c)
+= if c >= d then (
+    let nb = c - d in
+    assert c - nb = d;
+    assert step_of w nb c;
+    nb
+  ) else n
+
+let after (n : usize) (w : usize) (c : usize) (d : usize) : usize
+  requires w >= 3 && w < max usize && c < n && (d = 1 || d = w - 1 || d = w || d = w + 1)
+  ensures result = n || (result < n && adjacent w result c)
+= if d < n - c then (
+    let nb = c + d in
+    assert nb - c = d;
+    assert step_of w c nb;
+    nb
+  ) else n
+```
+
+The eight neighbours, numbered in row order. A border cell's offsets can
+wrap around to the other side of the map. Those cells are on the border
+too, and every border cell is an outlet before the flood starts, so the
+flood never reaches one through a wrap.
+
+```pia
+let neighbour (n : usize) (w : usize) (c : usize) (d : int{0..7}) : usize
+  requires w >= 3 && w < max usize && c < n
+  ensures result = n || (result < n && adjacent w result c)
+=
+  if d = 0 then before n w c (w + 1)
+  else if d = 1 then before n w c w
+  else if d = 2 then before n w c (w - 1)
+  else if d = 3 then before n w c 1
+  else if d = 4 then after n w c 1
+  else if d = 5 then after n w c (w - 1)
+  else if d = 6 then after n w c w
+  else after n w c (w + 1)
+```
+
+Looks at all eight neighbours of `c`.
+
+```pia
+let expand (dem : [u16]) (w : usize) (c : usize)
+    (fill : inout mutable [u16]) (parent : inout mutable [usize])
+    (rank : inout mutable [usize]) (next : inout mutable [usize])
+    (head : inout mutable [usize]) (count : inout mutable usize) : unit
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 3 && w < max usize
+  requires c < len dem && rank.[c] > 0
+  requires forall (k in 0 .. len dem). rank.[k] < count
+  requires drained dem fill parent rank w && queued next head
+  ensures forall (k in 0 .. len dem). rank.[k] < count
+  ensures drained dem fill parent rank w && queued next head
+  ensures count >= old count
+=
+  for d in 0 .. 8
+    invariant forall (k in 0 .. len dem). rank.[k] < count
+    invariant drained dem fill parent rank w && queued next head
+    invariant rank.[c] > 0 && count >= old count
   do
-    changed <- settle dem w r m fill || changed
-  done;
-  changed
-```
-
-The same, right to left. Water can only travel against the direction of a
-sweep one cell per sweep, so sweeps alternate direction.
-
-```pia
-let settle_row_back (dem : [u16]) (w : usize) (r : usize)
-    (fill : inout mutable [u16]) : bool
-  requires len fill = len dem && w >= 3 && w <= r && r + w + w <= len fill
-  requires forall (k in 0..len fill). fill.[k] >= dem.[k]
-  ensures forall (k in 0..len fill). fill.[k] >= dem.[k]
-=
-  let changed : mutable bool = false in
-  for i in 0..w - 2
-    invariant forall (k in 0..len fill). fill.[k] >= dem.[k]
-  do
-    changed <- settle dem w r (r + w - 2 - i) fill || changed
-  done;
-  changed
-```
-
-One sweep over the interior rows, top to bottom. This loop is the edge
-detector's: the condition says another row fits below this one, and the
-measure is the distance to the end.
-
-```pia
-let sweep_down (dem : [u16]) (w : usize) (fill : inout mutable [u16]) : bool
-  requires len fill = len dem && w >= 3 && w + w + w <= len fill
-  requires forall (k in 0..len fill). fill.[k] >= dem.[k]
-  ensures forall (k in 0..len fill). fill.[k] >= dem.[k]
-=
-  let changed : mutable bool = false in
-  let r : mutable usize = w in
-  while w <= len fill - (r + w)
-    invariant w <= r && r + w <= len fill
-    invariant forall (k in 0..len fill). fill.[k] >= dem.[k]
-    decreases len fill - r
-  do
-    changed <- settle_row_back dem w r fill || changed;
-    r <- r + w
-  done;
-  changed
-```
-
-One sweep bottom to top, from the last interior row. `next` is the offset
-of the row after the one being settled, so the loop stops after row `w`
-without `r` ever going below it.
-
-```pia
-let sweep_up (dem : [u16]) (w : usize) (last : usize)
-    (fill : inout mutable [u16]) : bool
-  requires len fill = len dem && w >= 3 && w <= last && last + w + w <= len fill
-  requires forall (k in 0..len fill). fill.[k] >= dem.[k]
-  ensures forall (k in 0..len fill). fill.[k] >= dem.[k]
-=
-  let changed : mutable bool = false in
-  let next : mutable usize = last + w in
-  while next >= w + w
-    invariant next + w <= len fill
-    invariant forall (k in 0..len fill). fill.[k] >= dem.[k]
-    decreases next
-  do
-    changed <- settle_row dem w (next - w) fill || changed;
-    next <- next - w
-  done;
-  changed
-```
-
-Floods the interior of the row that starts at `r`: the starting surface.
-The flood level is written `higher (dem.[m]) 65535`, which is always
-65535, because the verifier does not yet know that a `u16` read from a
-slice inside a `forall` is at most 65535
-([issue #96](https://github.com/deanberris/pia-lang/issues/96)).
-`higher`'s postcondition says it is not below the ground.
-
-```pia
-let flood_row (dem : [u16]) (w : usize) (r : usize)
-    (fill : inout mutable [u16]) : unit
-  requires len fill = len dem && w >= 3 && w <= r && r + w + w <= len fill
-  requires forall (k in 0..len fill). fill.[k] >= dem.[k]
-  ensures forall (k in 0..len fill). fill.[k] >= dem.[k]
-=
-  for m in r + 1..r + w - 1
-    invariant forall (k in 0..len fill). fill.[k] >= dem.[k]
-  do
-    fill.[m] <- higher (dem.[m]) 65535
+    let nb = neighbour (len dem) w c d in
+    if nb < len dem then visit dem w c nb fill parent rank next head count else ()
   done
 ```
 
-The whole stage. It copies the terrain, floods the interior, then sweeps
-down and up until a pair of sweeps changes nothing, or `limit` pairs have
-run. It returns the number of pairs. The loop's measure is the number of
-pairs left, so it ends even on a terrain that would take longer to settle;
-when the result is `limit`, the surface may not have settled, and the later
-stages are still correct on it, only less useful. The `ensures` is the
-first theorem: the filled surface is nowhere below the ground. The copy
-loop is a straight copy, which LLVM turns into NEON loads and stores.
+Makes `k` an outlet at its own height, rank 1, and queues it, unless it
+has been reached already. The result says whether it was new.
 
 ```pia
-let fill_sinks (dem : [u16]) (w : usize) (limit : u32)
-    (fill : out mutable [u16]) : u32
-  requires len fill = len dem && w >= 3 && w + w + w <= len dem
-  ensures forall (k in 0..len fill). fill.[k] >= dem.[k]
-  ensures result <= limit
+let seed (dem : [u16]) (w : usize) (k : usize)
+    (fill : inout mutable [u16]) (parent : inout mutable [usize])
+    (rank : inout mutable [usize]) (next : inout mutable [usize])
+    (head : inout mutable [usize]) (count : usize) : bool
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 3 && w < max usize && k < len dem && count >= 2
+  requires forall (j in 0 .. len dem). rank.[j] < count
+  requires drained dem fill parent rank w && queued next head
+  ensures forall (j in 0 .. len dem). rank.[j] < count
+  ensures drained dem fill parent rank w && queued next head
+  ensures rank.[k] > 0
+  ensures forall (j in 0 .. len dem). j = k || rank.[j] = old (rank.[j])
 =
-  for i in 0..len dem
-    invariant forall (k in 0..i). fill.[k] >= dem.[k]
+  if rank.[k] = 0 then (
+    fill.[k] <- dem.[k];
+    parent.[k] <- k;
+    rank.[k] <- 1;
+    push k (dem.[k]) next head;
+    true
+  ) else false
+```
+
+Takes the first cell off the list for `level`, or returns `len next` if
+the list is empty.
+
+```pia
+let pop (level : u16) (next : [usize]) (head : inout mutable [usize]) : usize
+  requires len head = 65536 && queued next head
+  ensures queued next head && result <= len next
+=
+  let c = head.[level] in
+  if c < len next then (head.[level] <- next.[c]; c) else len next
+```
+
+The start: every cell unreached, every list empty. With no cell reached,
+`drained` holds trivially.
+
+```pia
+let clear_flood (dem : [u16]) (w : usize)
+    (fill : out mutable [u16]) (parent : out mutable [usize])
+    (rank : out mutable [usize]) (next : out mutable [usize])
+    (head : out mutable [usize]) : unit
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 3 && w < max usize
+  ensures forall (k in 0 .. len dem). rank.[k] = 0
+  ensures queued next head
+  ensures drained dem fill parent rank w
+=
+  let n = len dem in
+  for k in 0 .. n
+    invariant forall (j in 0 .. k). rank.[j] = 0 && next.[j] <= n
   do
-    fill.[i] <- dem.[i]
+    fill.[k] <- dem.[k];
+    parent.[k] <- k;
+    rank.[k] <- 0;
+    next.[k] <- n
+  done;
+  for j in 0 .. 65536
+    invariant forall (i in 0 .. j). head.[i] <= n
+  do
+    head.[j] <- n
+  done
+```
+
+The border's outlets: the first and last rows, then both ends of every row
+between.
+
+```pia
+let seed_border (dem : [u16]) (w : usize)
+    (fill : inout mutable [u16]) (parent : inout mutable [usize])
+    (rank : inout mutable [usize]) (next : inout mutable [usize])
+    (head : inout mutable [usize]) (count : usize) : unit
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 3 && w + w + w <= len dem && count >= 2
+  requires forall (j in 0 .. len dem). rank.[j] < count
+  requires drained dem fill parent rank w && queued next head
+  ensures forall (j in 0 .. len dem). rank.[j] < count
+  ensures drained dem fill parent rank w && queued next head
+=
+  let n = len dem in
+  for k in 0 .. w
+    invariant forall (j in 0 .. n). rank.[j] < count
+    invariant drained dem fill parent rank w && queued next head
+  do
+    let s0 = seed dem w k fill parent rank next head count in ()
+  done;
+  for k in n - w .. n
+    invariant forall (j in 0 .. n). rank.[j] < count
+    invariant drained dem fill parent rank w && queued next head
+  do
+    let s1 = seed dem w k fill parent rank next head count in ()
   done;
   let r : mutable usize = w in
-  while w <= len fill - (r + w)
-    invariant w <= r && r + w <= len fill
-    invariant forall (k in 0..len fill). fill.[k] >= dem.[k]
-    decreases len fill - r
+  while r < n - w
+    invariant w <= r
+    invariant forall (j in 0 .. n). rank.[j] < count
+    invariant drained dem fill parent rank w && queued next head
+    decreases n - r
   do
-    flood_row dem w r fill;
+    let s2 = seed dem w r fill parent rank next head count in
+    let s3 = seed dem w (r + w - 1) fill parent rank next head count in
     r <- r + w
-  done;
-  let last = last_row (len fill) w in
-  let passes : mutable u32 = 0 in
-  let changed : mutable bool = true in
-  while changed && passes < limit
-    invariant passes <= limit
-    invariant forall (k in 0..len fill). fill.[k] >= dem.[k]
-    decreases limit - passes
+  done
+```
+
+Empties the bucket for one height. A cell reached from this level lands
+in a higher bucket, or in this one at `max u16`. The measure counts the
+cells taken, at most `len dem` per level. A list could only be longer if it
+had a cycle, which it cannot, but the loop does not need to know that.
+
+```pia
+let drain_level (dem : [u16]) (w : usize) (level : u16)
+    (fill : inout mutable [u16]) (parent : inout mutable [usize])
+    (rank : inout mutable [usize]) (next : inout mutable [usize])
+    (head : inout mutable [usize]) (count : inout mutable usize) : unit
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 3 && w < max usize
+  requires forall (j in 0 .. len dem). rank.[j] < count
+  requires drained dem fill parent rank w && queued next head
+  ensures forall (j in 0 .. len dem). rank.[j] < count
+  ensures drained dem fill parent rank w && queued next head
+  ensures count >= old count
+=
+  let n = len dem in
+  let pops : mutable usize = 0 in
+  let more : mutable bool = true in
+  while more && pops < n
+    invariant pops <= n && count >= old count
+    invariant forall (j in 0 .. n). rank.[j] < count
+    invariant drained dem fill parent rank w && queued next head
+    decreases n - pops
   do
-    let downwards = sweep_down dem w fill in
-    let upwards = sweep_up dem w last fill in
-    changed <- downwards || upwards;
-    passes <- passes + 1
+    let c = pop level next head in
+    pops <- pops + 1;
+    if c = n then more <- false
+    else if rank.[c] > 0 then expand dem w c fill parent rank next head count
+    else ()
+  done
+```
+
+After the flood, any cell still unreached becomes an outlet of its own.
+On a grid every cell is reached from the border, so this finds none. The
+result counts them, and the tests check that it is 0. This last pass is
+what lets the postcondition say that *every* cell has been reached, with
+no proof that the flood itself gets everywhere.
+
+```pia
+let finish (dem : [u16]) (w : usize)
+    (fill : inout mutable [u16]) (parent : inout mutable [usize])
+    (rank : inout mutable [usize]) (next : inout mutable [usize])
+    (head : inout mutable [usize]) (count : usize) : usize
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 3 && w < max usize && count >= 2
+  requires forall (j in 0 .. len dem). rank.[j] < count
+  requires drained dem fill parent rank w && queued next head
+  ensures drained dem fill parent rank w
+  ensures forall (k in 0 .. len dem). rank.[k] > 0
+  ensures result <= len dem
+=
+  let extra : mutable usize = 0 in
+  for k in 0 .. len dem
+    invariant extra <= k
+    invariant forall (j in 0 .. k). rank.[j] > 0
+    invariant forall (j in 0 .. len dem). rank.[j] < count
+    invariant drained dem fill parent rank w && queued next head
+  do
+    if seed dem w k fill parent rank next head count then extra <- extra + 1 else ()
   done;
-  passes
+  extra
+```
+
+The whole stage. The caller passes the scratch buffers, since Pia cannot
+allocate yet. The `ensures` is the theorem for every cell of the map.
+
+```pia
+let fill_sinks (dem : [u16]) (w : usize)
+    (fill : out mutable [u16]) (parent : out mutable [usize])
+    (rank : out mutable [usize]) (next : out mutable [usize])
+    (head : out mutable [usize]) : usize
+  requires len fill = len dem && len parent = len dem && len rank = len dem
+  requires len next = len dem && len head = 65536
+  requires w >= 3 && w + w + w <= len dem && len dem < max u32
+  ensures drained dem fill parent rank w
+  ensures forall (k in 0 .. len dem). rank.[k] > 0
+  ensures result <= len dem
+=
+  clear_flood dem w fill parent rank next head;
+  let count : mutable usize = 2 in
+  seed_border dem w fill parent rank next head count;
+  for level in 0 .. 65536
+    invariant count >= 2
+    invariant forall (j in 0 .. len dem). rank.[j] < count
+    invariant drained dem fill parent rank w && queued next head
+  do
+    drain_level dem w level fill parent rank next head count
+  done;
+  finish dem w fill parent rank next head count
 ```
 
 ## 2. D8 flow directions
@@ -449,13 +756,13 @@ route still points at `m` itself or strictly downhill: the precondition
 says so of `best`, and the postcondition of the result.
 
 ```pia
-let consider (fill : [u16]) (m : usize) (n : usize) (diagonal : bool)
+let consider (fill : [u16]) (w : usize) (m : usize) (n : usize) (diagonal : bool)
     (best : route) : route
-  requires m < len fill && n < len fill
+  requires m < len fill && n < len fill && w >= 3 && w < max usize && adjacent w m n
   requires best.target = m
-           || (best.target < len fill && fill.[best.target] < fill.[m])
+           || (best.target < len fill && fill.[best.target] < fill.[m] && adjacent w m best.target)
   ensures result.target = m
-          || (result.target < len fill && fill.[result.target] < fill.[m])
+          || (result.target < len fill && fill.[result.target] < fill.[m] && adjacent w m result.target)
 =
   if fill.[n] < fill.[m] then
     (let d : u16 = fill.[m] - fill.[n] in
@@ -468,21 +775,21 @@ The D8 direction of interior cell `m`: the eight neighbours, row by row.
 
 ```pia
 let steepest (fill : [u16]) (w : usize) (r : usize) (m : usize) : usize
-  requires w <= r && r + w + w <= len fill && r < m && m + 1 < r + w
-  ensures result = m || (result < len fill && fill.[result] < fill.[m])
+  requires w >= 3 && w <= r && r + w + w <= len fill && r < m && m + 1 < r + w
+  ensures result = m || (result < len fill && fill.[result] < fill.[m] && adjacent w m result)
 =
   assert w < m && m + w + 1 < len fill;
   let a = m - w in
   let b = m + w in
   let none : route = { target = m; drop = 0 } in
-  let r1 = consider fill m (a - 1) true none in
-  let r2 = consider fill m a false r1 in
-  let r3 = consider fill m (a + 1) true r2 in
-  let r4 = consider fill m (m - 1) false r3 in
-  let r5 = consider fill m (m + 1) false r4 in
-  let r6 = consider fill m (b - 1) true r5 in
-  let r7 = consider fill m b false r6 in
-  let r8 = consider fill m (b + 1) true r7 in
+  let r1 = consider fill w m (a - 1) true none in
+  let r2 = consider fill w m a false r1 in
+  let r3 = consider fill w m (a + 1) true r2 in
+  let r4 = consider fill w m (m - 1) false r3 in
+  let r5 = consider fill w m (m + 1) false r4 in
+  let r6 = consider fill w m (b - 1) true r5 in
+  let r7 = consider fill w m b false r6 in
+  let r8 = consider fill w m (b + 1) true r7 in
   r8.target
 ```
 
@@ -495,13 +802,13 @@ let directions_row (fill : [u16]) (w : usize) (r : usize)
     (down : inout mutable [usize]) : unit
   requires len down = len fill && w >= 3 && w <= r && r + w + w <= len fill
   requires forall (k in 0..len down).
-             down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
+             down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k] && adjacent w k (down.[k]))
   ensures forall (k in 0..len down).
-            down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
+            down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k] && adjacent w k (down.[k]))
 =
   for m in r + 1..r + w - 1
     invariant forall (k in 0..len down).
-                down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
+                down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k] && adjacent w k (down.[k]))
   do
     down.[m] <- steepest fill w r m
   done
@@ -513,18 +820,18 @@ gets its directions. The row loop counts up to the last interior row
 rather than testing for room below, as the others do: with the downhill
 `forall` in its invariant, the solver could not see the subtraction in that
 test was safe within its timeout
-([issue #96](https://github.com/deanberris/pia-lang/issues/96)), and
+([issue #96](https://github.com/pia-language/pia-lang/issues/96)), and
 comparisons with `last` need no subtraction. The postcondition is the second theorem. Unlike
 filling, each cell's direction depends only on `fill`, so the rows are
 independent; once `spread` is compiled
-([M12](https://github.com/deanberris/pia-lang/issues/13)) they can run in
+([M12](https://github.com/pia-language/pia-lang/issues/13)) they can run in
 parallel.
 
 ```pia
 let directions (fill : [u16]) (w : usize) (down : out mutable [usize]) : unit
   requires len down = len fill && w >= 3 && w + w + w <= len fill
   ensures forall (k in 0..len down).
-            down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
+            down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k] && adjacent w k (down.[k]))
 =
   for i in 0..len down
     invariant forall (k in 0..i). down.[k] = k
@@ -536,7 +843,7 @@ let directions (fill : [u16]) (w : usize) (down : out mutable [usize]) : unit
   while r <= last
     invariant w <= r && r <= last + w && last + w + w <= len fill
     invariant forall (k in 0..len down).
-                down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
+                down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k] && adjacent w k (down.[k]))
     decreases last + w - r
   do
     directions_row fill w r down;
@@ -572,7 +879,7 @@ the `+ 1` cannot overflow, with no saturation and no run-time check.
 let walk (fill : [u16]) (down : [usize]) (start : usize) (bound : u32)
     (acc : inout mutable [u32]) : usize
   requires len down = len fill && len acc = len fill && start < len fill
-  requires bound < 4294967295
+  requires bound < max u32
   requires forall (k in 0..len down).
              down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
   requires forall (k in 0..len acc). acc.[k] <= bound
@@ -604,13 +911,13 @@ contract of the one before, not its code.
 The cost is the total length of all the paths, which is fine for maps of a
 few million cells. A faster method visits each cell once in topological
 order, but needs a queue the size of the map, and Pia cannot allocate one
-yet ([issue #86](https://github.com/deanberris/pia-lang/issues/86)).
+yet ([issue #86](https://github.com/pia-language/pia-lang/issues/86)).
 
 ```pia
 let accumulate (fill : [u16]) (down : [usize]) (acc : out mutable [u32])
     (basin : out mutable [usize]) : unit
   requires len down = len fill && len acc = len fill && len basin = len fill
-  requires len fill < 4294967295
+  requires len fill < max u32
   requires forall (k in 0..len down).
              down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
   ensures forall (k in 0..len acc). acc.[k] <= len fill
@@ -669,7 +976,7 @@ let major (a : u32) (threshold : u32) : bool =
 ```
 
 The colour of one cell: its height `h` before and `f` after filling, its
-flow `a`, and its watershed. A height is 0 to 65535, so `h / 256` is a
+flow `a`, and its watershed. A height is 0 to `max u16`, so `h / 256` is a
 byte, and the average of a byte and a byte is a byte: the verifier proves
 both narrowings.
 
@@ -722,16 +1029,20 @@ the downhill theorem, which only `directions` provides. Swap the two calls
 and the program no longer compiles.
 
 ```pia
-let delineate (dem : [u16]) (w : usize) (limit : u32) (threshold : u32)
-    (fill : out mutable [u16]) (down : out mutable [usize])
+let delineate (dem : [u16]) (w : usize) (threshold : u32)
+    (fill : out mutable [u16]) (parent : out mutable [usize])
+    (rank : out mutable [usize]) (next : out mutable [usize])
+    (head : out mutable [usize]) (down : out mutable [usize])
     (acc : out mutable [u32]) (basin : out mutable [usize])
     (rgb : out mutable [u8]) : usize
-  requires w >= 3 && w + w + w <= len dem && len dem < 4294967295
+  requires w >= 3 && w + w + w <= len dem && len dem < max u32
   requires len fill = len dem && len down = len dem && len acc = len dem
   requires len basin = len dem && len rgb = len dem + len dem + len dem
+  requires len parent = len dem && len rank = len dem && len next = len dem
+  requires len head = 65536
   ensures result <= len dem
 =
-  let passes = fill_sinks dem w limit fill in
+  let outlets = fill_sinks dem w fill parent rank next head in
   directions fill w down;
   accumulate fill down acc basin;
   render dem fill acc basin threshold rgb
@@ -739,407 +1050,23 @@ let delineate (dem : [u16]) (w : usize) (limit : u32) (threshold : u32)
 
 ## 5. Sediment transport
 
-The second half of the demo moves sediment over the landscape the first
-half delineated ([ADR
-0055](adr/0055-sediment-transport-in-fixed-point.md)). Sediment is counted
-in whole units of mass, a `u32` per cell, in three buffers: `bed`, the
-erodible sediment resting in each cell; `load`, what the water leaving a
-cell carries; and `inflow`, what drains into it. One more number, `gone`,
-counts what has left the map through outlets.
-
-Each cell's water has a **capacity**, how much it can carry. Where it
-carries less, it erodes the bed, at most the whole bed; where it carries
-more, it deposits the excess. A step visits the cells from highest to
-lowest, so every cell is visited after the cells that drain into it, and
-each cell's load moves on to the cell below, or off the map.
-
-The theorem is that the total never changes:
-
-```text
-sum bed + sum load + sum inflow + gone = old (the same)
-```
-
-exactly, in whole units, with no tolerance. It is the postcondition of
-every function below, from a single write to `n` time steps over the whole
-map, and it bounds every cell, so nothing overflows.
-
-```pia
-let spec elt (xs : [u32]) (i : usize) : u32
-  requires i < len xs
-= xs.[i]
-```
-
-`sum xs n` is the sum of `xs.[0 .. n]`, a `u64`. An element is read through
-`elt`, whose `u32` result type tells the solver the element's range each
-time `sum` unfolds. The bound in the `ensures` keeps the `u64` from
-overflowing; it is the one product in this stage, and it widens the
-encoding only for the functions that use `sum` (docs/verifier.md,
-"Encoding").
-
-```pia
-let spec sum (xs : [u32]) (n : usize) : u64
-  requires n <= len xs && n <= 4294967296
-  ensures result <= 4294967296 * n
-  decreases n
-= if n = 0 then 0 else sum xs (n - 1) + elt xs (n - 1)
-```
-
-The lemmas about `sum` are proved by induction. Each inductive step goes
-through one of three small lemmas with no quantifier in sight: with a
-`forall` among the facts, the solver does not find the one-step unfolding
-by itself.
-
-```pia
-let lemma step (xs : [u32]) (ys : [u32]) (n : usize) : unit
-  requires 0 < n && n <= len xs && n <= len ys && n <= 4294967296
-  requires sum ys (n - 1) = sum xs (n - 1) && ys.[n - 1] = xs.[n - 1]
-  ensures sum ys n = sum xs n
-= ()
-```
-
-```pia
-let lemma step_after (xs : [u32]) (ys : [u32]) (i : usize) (n : usize) : unit
-  requires i < n - 1 && n <= len xs && n <= len ys && n <= 4294967296
-  requires sum ys (n - 1) + xs.[i] = sum xs (n - 1) + ys.[i] && ys.[n - 1] = xs.[n - 1]
-  ensures sum ys n + xs.[i] = sum xs n + ys.[i]
-= ()
-```
-
-```pia
-let lemma step_at (xs : [u32]) (ys : [u32]) (i : usize) : unit
-  requires i < len xs && i < len ys && i < 4294967296
-  requires sum ys i = sum xs i
-  ensures sum ys (i + 1) + xs.[i] = sum xs (i + 1) + ys.[i]
-= ()
-```
-
-If `ys` is `xs` except at `i`, the prefixes before `i` have the same sum.
-
-```pia
-let lemma frame (xs : [u32]) (ys : [u32]) (i : usize) (n : usize) : unit
-  requires len xs = len ys && n <= i && i < len xs && len xs <= 4294967296
-  requires forall (k in 0 .. len xs). k <> i ==> ys.[k] = xs.[k]
-  ensures sum ys n = sum xs n
-  decreases n
-= if n > 0 then (frame xs ys i (n - 1); assert ys.[n - 1] = xs.[n - 1]; step xs ys n)
-```
-
-The **point update**: writing `ys.[i]` in place of `xs.[i]` changes the sum
-of every prefix that holds `i` by `ys.[i] - xs.[i]`. Every move of sediment
-is a pair of such writes.
-
-```pia
-let lemma update (xs : [u32]) (ys : [u32]) (i : usize) (n : usize) : unit
-  requires len xs = len ys && i < n && n <= len xs && len xs <= 4294967296
-  requires forall (k in 0 .. len xs). k <> i ==> ys.[k] = xs.[k]
-  ensures sum ys n + xs.[i] = sum xs n + ys.[i]
-  decreases n
-= if n > i + 1 then (update xs ys i (n - 1); assert ys.[n - 1] = xs.[n - 1]; step_after xs ys i n)
-  else (frame xs ys i i; step_at xs ys i; assert n = i + 1)
-```
-
-```pia
-let lemma at_le (xs : [u32]) (i : usize) : unit
-  requires i < len xs && i < 4294967296
-  ensures xs.[i] <= sum xs (i + 1)
-= ()
-```
-
-A longer prefix has a larger sum.
-
-```pia
-let lemma mono (xs : [u32]) (m : usize) (n : usize) : unit
-  requires m <= n && n <= len xs && n <= 4294967296
-  ensures sum xs m <= sum xs n
-  decreases n
-= if n > m then mono xs m (n - 1)
-```
-
-Each element is at most the sum, so a bound on the total bounds every cell.
-This is what proves that no cell overflows when mass arrives.
-
-```pia
-let lemma elt_le (xs : [u32]) (i : usize) (n : usize) : unit
-  requires i < n && n <= len xs && n <= 4294967296
-  ensures xs.[i] <= sum xs n
-= at_le xs i; mono xs (i + 1) n
-```
-
-An all-zero prefix sums to zero.
-
-```pia
-let lemma zero (xs : [u32]) (n : usize) : unit
-  requires n <= len xs && n <= 4294967296
-  requires forall (k in 0 .. n). xs.[k] = 0
-  ensures sum xs n = 0
-  decreases n
-= if n > 0 then (zero xs (n - 1); assert xs.[n - 1] = 0)
-```
-
-`set` is a write whose contract is the point update for the whole buffer.
-The element is loaded before it is overwritten: the load is what tells the
-solver that `old (xs.[i])` is a `u32`.
-
-```pia
-let set (xs : borrowed inout mutable [u32]) (i : usize) (v : u32) : unit
-  requires i < len xs && len xs <= 4294967296
-  ensures xs.[i] = v
-  ensures forall (k in 0 .. len xs). k <> i ==> xs.[k] = old (xs.[k])
-  ensures sum xs (len xs) + old (xs.[i]) = sum (old xs) (len xs) + v
-= let w = xs.[i] in
-  xs.[i] <- v;
-  update (old xs) xs i (len xs);
-  assert w = old (xs.[i])
-```
-
-```pia
-let cell = type { bed : u32; load : u32 }
-```
-
-The water erodes when it carries less than its capacity, at most the whole
-bed, and deposits the excess otherwise. Mass moves between bed and load and
-none is created.
-
-```pia
-let erode_or_deposit (inflow : u32) (capacity : u32) (bed : u32) : cell
-  requires bed + inflow <= 4294967295
-  ensures result.bed + result.load = bed + inflow
-  ensures inflow < capacity ==> result.bed <= bed && inflow <= result.load && result.load <= capacity
-  ensures capacity <= inflow ==> bed <= result.bed && result.load = capacity
-= if inflow < capacity then
-    (let room = capacity - inflow in
-     let e = if room < bed then room else bed in
-     { bed = bed - e; load = inflow + e })
-  else { bed = bed + (inflow - capacity); load = capacity }
-```
-
-`push` moves the load of cell `a` into the inflow of cell `b`, downhill.
-
-```pia
-let push (load : borrowed inout mutable [u32]) (inflow : borrowed inout mutable [u32]) (a : usize) (b : usize) : unit
-  requires a < len load && b < len inflow && len load <= 4294967296 && len inflow <= 4294967296
-  requires sum load (len load) + sum inflow (len inflow) <= 4294967295
-  ensures load.[a] = 0
-  ensures forall (k in 0 .. len load). k <> a ==> load.[k] = old (load.[k])
-  ensures sum load (len load) + sum inflow (len inflow) = sum (old load) (len load) + sum (old inflow) (len inflow)
-= let m = load.[a] in
-  let w = inflow.[b] in
-  elt_le load a (len load);
-  elt_le inflow b (len inflow);
-  set load a 0;
-  set inflow b (w + m)
-```
-
-`drain`: the load of an outlet leaves the map.
-
-```pia
-let drain (load : borrowed inout mutable [u32]) (a : usize) (gone : u64) : u64
-  requires a < len load && len load <= 4294967296
-  requires sum load (len load) + gone <= 4294967295
-  ensures load.[a] = 0
-  ensures forall (k in 0 .. len load). k <> a ==> load.[k] = old (load.[k])
-  ensures sum load (len load) + result = sum (old load) (len load) + gone
-= let m = load.[a] in
-  elt_le load a (len load);
-  set load a 0;
-  gone + m
-```
-
-The arithmetic that adds `erode_cell`'s three writes up. On its own it is a
-small goal; inline, the solver times out on it among the sums.
-
-```pia
-let lemma balance (a : u64) (b : u64) (c : u64) (a0 : u64) (b0 : u64) (c0 : u64) (d : u32) (i : u32) (rb : u32) (rl : u32) : unit
-  requires a + d = a0 + rb && b = b0 + rl && c + i = c0 && rb + rl = d + i
-  ensures a + b + c = a0 + b0 + c0
-= ()
-```
-
-`erode_cell`: a cell takes its inflow and erodes or deposits. Its bed and
-load are rewritten and its inflow is spent.
-
-```pia
-let erode_cell (bed : borrowed inout mutable [u32]) (load : borrowed inout mutable [u32]) (inflow : borrowed inout mutable [u32]) (c : usize) (capacity : u32) : unit
-  requires c < len bed && c < len load && c < len inflow
-  requires len bed <= 4294967296 && len load <= 4294967296 && len inflow <= 4294967296
-  requires sum bed (len bed) + sum inflow (len inflow) <= 4294967295
-  requires load.[c] = 0
-  ensures inflow.[c] = 0
-  ensures forall (k in 0 .. len load). k <> c ==> load.[k] = old (load.[k])
-  ensures sum bed (len bed) + sum load (len load) + sum inflow (len inflow) =
-    sum (old bed) (len bed) + sum (old load) (len load) + sum (old inflow) (len inflow)
-= let i = inflow.[c] in
-  let d = bed.[c] in
-  elt_le bed c (len bed);
-  elt_le inflow c (len inflow);
-  let r = erode_or_deposit i capacity d in
-  set bed c r.bed;
-  assert sum bed (len bed) + d = sum (old bed) (len bed) + r.bed;
-  set load c r.load;
-  assert sum load (len load) = sum (old load) (len load) + r.load;
-  set inflow c 0;
-  assert sum inflow (len inflow) + i = sum (old inflow) (len inflow);
-  balance (sum bed (len bed)) (sum load (len load)) (sum inflow (len inflow))
-    (sum (old bed) (len bed)) (sum (old load) (len load)) (sum (old inflow) (len inflow))
-    d i r.bed r.load
-```
-
-One transfer of a step: the load of cell a goes to the cell it drains into,
-b, or out of the map at an outlet. The total is conserved, which is the
-loop invariant of the step to come (ADR 0055, step 4).
-
-```pia
-let transfer (bed : [u32]) (load : borrowed inout mutable [u32]) (inflow : borrowed inout mutable [u32]) (a : usize) (b : usize) (outlet : bool) (gone : u64) : u64
-  requires a < len load && b < len inflow
-  requires len bed <= 4294967296 && len load <= 4294967296 && len inflow <= 4294967296
-  requires sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + gone <= 4294967295
-  ensures load.[a] = 0
-  ensures forall (k in 0 .. len load). k <> a ==> load.[k] = old (load.[k])
-  ensures sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + result =
-    sum bed (len bed) + sum (old load) (len load) + sum (old inflow) (len inflow) + gone
-= if outlet then drain load a gone
-  else (push load inflow a b; gone)
-```
-
-The bound before `transfer`, from the totals around `erode_cell`.
-
-```pia
-let lemma chain (b : u64) (l : u64) (i : u64) (g : u64) (b1 : u64) (l1 : u64) (i1 : u64) : unit
-  requires b + l + i + g <= 4294967295 && b1 + l1 + i1 = b + l + i
-  ensures b1 + l1 + i1 + g <= 4294967295
-= ()
-```
-
-The transport capacity of the water leaving a cell: its flow plus the drop
-to the cell below, at most 1024 units.
-
-```pia
-let capacity_of (a : u32) (drop : u16) : u32 =
-  let c : u64 = a + drop in
-  if c < 1024 then c else 1024
-```
-
-One cell of a step: erode or deposit, record the load leaving the cell in
-flux for the picture, and carry it on.
-
-```pia
-let visit (bed : borrowed inout mutable [u32]) (load : borrowed inout mutable [u32]) (inflow : borrowed inout mutable [u32]) (flux : borrowed inout mutable [u32]) (c : usize) (d : usize) (capacity : u32) (gone : u64) : u64
-  requires c < len bed && c < len load && c < len inflow && d < len inflow && c < len flux
-  requires len bed <= 4294967296 && len load <= 4294967296 && len inflow <= 4294967296
-  requires load.[c] = 0
-  requires sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + gone <= 4294967295
-  ensures load.[c] = 0
-  ensures forall (k in 0 .. len load). k <> c ==> load.[k] = old (load.[k])
-  ensures sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + result =
-    sum (old bed) (len bed) + sum (old load) (len load) + sum (old inflow) (len inflow) + gone
-= erode_cell bed load inflow c capacity;
-  chain (sum (old bed) (len bed)) (sum (old load) (len load)) (sum (old inflow) (len inflow)) gone
-    (sum bed (len bed)) (sum load (len load)) (sum inflow (len inflow));
-  flux.[c] <- load.[c];
-  let r = transfer bed load inflow c d (d = c) gone in
-  r
-```
-
-One time step over the map, highest cells first.
-
-```pia
-let transport (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) (bed : borrowed inout mutable [u32]) (load : borrowed inout mutable [u32]) (inflow : borrowed inout mutable [u32]) (flux : borrowed inout mutable [u32]) (gone : u64) : u64
-  requires len down = len fill && len order = len fill && len acc = len fill
-  requires len bed = len fill && len load = len fill && len inflow = len fill && len flux = len fill
-  requires len fill <= 4294967296
-  requires forall (k in 0 .. len down).
-             down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
-  requires forall (q in 0 .. len order). order.[q] < len fill
-  requires forall (k in 0 .. len load). load.[k] = 0
-  requires sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + gone <= 4294967295
-  ensures forall (k in 0 .. len load). load.[k] = 0
-  ensures sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + result =
-    sum (old bed) (len bed) + sum (old load) (len load) + sum (old inflow) (len inflow) + gone
-=
-  let g : mutable u64 = gone in
-  for p in 0 .. len order
-    invariant forall (k in 0 .. len load). load.[k] = 0
-    invariant sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + g =
-      sum (old bed) (len bed) + sum (old load) (len load) + sum (old inflow) (len inflow) + gone
-  do
-    let c = order.[p] in
-    let d = down.[c] in
-    let drop : u16 = if d = c then 0 else fill.[c] - fill.[d] in
-    g <- visit bed load inflow flux c d (capacity_of acc.[c] drop) g
-  done;
-  g
-```
-
-The sum of a buffer, computed: what the precondition of the steps states,
-checked at run time.
-
-```pia
-let total (xs : [u32]) : u64
-  requires len xs <= 4294967296
-  ensures result = sum xs (len xs)
-=
-  let t : mutable u64 = 0 in
-  for i in 0 .. len xs
-    invariant t = sum xs i
-  do
-    t <- t + xs.[i]
-  done;
-  t
-```
-
-n time steps of sediment transport, from the sediment in bed with no load
-and no inflow. The result is the mass that left the map, and the total is
-conserved exactly; if the total does not fit in a u32 nothing moves and the
-result is 2^64 - 1.
-
-```pia
-let sediment (fill : [u16]) (down : [usize]) (acc : [u32]) (order : [usize]) (n : u32)
-    (bed : inout mutable [u32]) (load : out mutable [u32]) (inflow : out mutable [u32])
-    (flux : out mutable [u32]) : u64
-  requires len down = len fill && len order = len fill && len acc = len fill
-  requires len bed = len fill && len load = len fill && len inflow = len fill && len flux = len fill
-  requires len fill < 4294967295
-  requires forall (k in 0 .. len down).
-             down.[k] = k || (down.[k] < len fill && fill.[down.[k]] < fill.[k])
-  requires forall (q in 0 .. len order). order.[q] < len fill
-  ensures result = 18446744073709551615 ||
-    sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + result = sum (old bed) (len bed)
-=
-  for i in 0 .. len fill
-    invariant forall (k in 0 .. i). load.[k] = 0 && inflow.[k] = 0 && flux.[k] = 0
-  do
-    load.[i] <- 0;
-    inflow.[i] <- 0;
-    flux.[i] <- 0
-  done;
-  zero load (len load);
-  zero inflow (len inflow);
-  let t = total bed in
-  if t > 4294967295 then 18446744073709551615
-  else
-    (let g : mutable u64 = 0 in
-     for s in 0 .. n
-       invariant forall (k in 0 .. len load). load.[k] = 0
-       invariant sum bed (len bed) + sum load (len load) + sum inflow (len inflow) + g = sum (old bed) (len bed)
-     do
-       g <- transport fill down acc order bed load inflow flux g
-     done;
-     g)
-```
+The second half of the demo moves sediment down the streams, and is its
+own page and module, [sediment.pia.md](sediment.pia.md), so the two prove
+in parallel. Its entry point takes the filled heights, the directions and
+the accumulation from this page, and returns `flux`, the load leaving each
+cell. This page draws it.
 
 The colour of a stream cell by the load leaving it: a ramp over the binary
-logarithm of the load, from blue for a trickle to yellow for 2^15 units or
-more. `clz` counts the leading zeros, so 32 - clz f is the number of bits
-in f, with no logarithm and no multiplication.
+logarithm of the load, from blue for 63 units or fewer to orange for 8192
+or more, in eight steps. `clz` counts the leading zeros, so 32 - clz f is
+the number of bits in f, with no logarithm and no multiplication.
 
 ```pia
 let load_colour (f : u32) : colour =
-  if f = 0 then { red = 20; green = 70; blue = 190 }
-  else
-    (let lz : u32 = clz f in
-     let l : u32 = 32 - lz in
-     let m : u32 = if l > 15 then 15 else l in
-     { red = m << 4; green = 120 + (m << 3); blue = 240 - (m << 4) })
+  let lz : u32 = clz f in
+  let l : u32 = 32 - lz in
+  let m : u32 = if l < 6 then 0 else if l > 13 then 7 else l - 6 in
+  { red = 31 + (m << 5); green = 60 + (m << 4); blue = 230 - (m << 5) }
 ```
 
 The picture after transport: stream cells coloured by their load, every
@@ -1165,6 +1092,86 @@ let render_load (dem : [u16]) (fill : [u16]) (acc : [u32]) (basin : [usize])
     streams <- streams + (if acc.[i] >= threshold then 1 else 0)
   done;
   streams
+```
+
+## 6. The animation's palette
+
+An animated GIF has one palette for all its frames, so for the evolution's
+animation each cell becomes an index into one fixed palette rather than a
+colour. `load_step` is the step of the load ramp, as in `load_colour`.
+
+```pia
+let load_step (f : u32) : int{0..7} =
+  let lz : u32 = clz f in
+  let l : u32 = 32 - lz in
+  if l < 6 then 0 else if l > 13 then 7 else l - 6
+```
+
+The palette index of one cell: the eight steps of the load ramp for
+streams, then the lake colour, then the six watershed tints in 32 shades of
+height each, 201 colours in all. `outlet mod 6` and `h >> 11` are both
+small, so the index is proved to be below 201 by its type.
+
+```pia
+let index_of (h : u16) (f : u16) (a : u32) (outlet : usize) (flux : u32)
+    (threshold : u32) : int{0..200} =
+  if a >= threshold then load_step flux
+  else if f > h then 8
+  else
+    (let k : int{0..5} = outlet mod 6 in
+     let s : int{0..31} = h >> 11 in
+     9 + (k << 5) + s)
+```
+
+The colour of each index: the ramp and the lake as above, and a watershed
+shade as `paint` mixes it, with the height taken at the middle of its
+shade. Indices from 201 up are unused and black.
+
+```pia
+let index_colour (i : u8) : colour =
+  if i < 8 then
+    (let m : u8 = i in
+     { red = 31 + (m << 5); green = 60 + (m << 4); blue = 230 - (m << 5) })
+  else if i = 8 then { red = 150; green = 205; blue = 235 }
+  else if i < 201 then
+    (let j : u8 = i - 9 in
+     let t = tint (j >> 5) in
+     let shade : u16 = ((j & 31) << 3) + 4 in
+     let r : u16 = t.red + shade in
+     let g : u16 = t.green + shade in
+     let b : u16 = t.blue + shade in
+     { red = r / 2; green = g / 2; blue = b / 2 })
+  else { red = 0; green = 0; blue = 0 }
+```
+
+The shared palette: 256 colours, three bytes each.
+
+```pia
+let palette (pal : out mutable [u8]) : unit
+= for i in 0..256 do
+    let c = index_colour i in
+    let j = i + i + i in
+    pal.[j] <- c.red;
+    pal.[j + 1] <- c.green;
+    pal.[j + 2] <- c.blue
+  done
+```
+
+One frame of the animation: every cell's palette index, each proved to
+name one of the 201 colours `palette` fills.
+
+```pia
+let render_load_index (dem : [u16]) (fill : [u16]) (acc : [u32]) (basin : [usize])
+    (flux : [u32]) (threshold : u32) (idx : out mutable [u8]) : unit
+  requires len fill = len dem && len acc = len dem && len basin = len dem
+  requires len flux = len dem && len idx = len dem
+  ensures forall (k in 0..len idx). idx.[k] < 201
+=
+  for i in 0..len dem
+    invariant forall (k in 0..i). idx.[k] < 201
+  do
+    idx.[i] <- index_of (dem.[i]) (fill.[i]) (acc.[i]) (basin.[i]) (flux.[i]) threshold
+  done
 ```
 
 ## Why the order matters
@@ -1208,61 +1215,49 @@ Every goal in this file is proved, by interval analysis or by Z3, before
 | Every slice index is in bounds | every function |
 | No arithmetic overflows, and every narrowing fits | every function; `walk`'s `+ 1` by its invariant |
 | Every loop ends | `for` loops always; `while` loops by `decreases`; `walk` by the height of the drop |
-| Filling never lowers the ground | `settle` up to `fill_sinks` |
+| An SRTM tile's heights fit in `u16`, and a tile is at least 3 × 3 | `sample`, `load_hgt` |
+| Filling never lowers the ground | `settle_cell` up to `fill_sinks` |
+| Every cell drains: its parent is a neighbour, reached earlier, and no higher | `settle_cell` up to `fill_sinks` (`drained`) |
 | Every direction points strictly downhill or nowhere | `consider` up to `directions` |
 | Accumulation never exceeds the number of cells | `walk`, `accumulate` |
 | Every watershed label is an outlet | `walk`, `accumulate` |
 | The number of stream cells is at most the number of cells | `render`, `render_load` |
-| A write changes a sum by the new value less the old | `update`, `set` |
-| Erosion and deposition create no mass, and erosion takes at most the bed | `erode_or_deposit` |
-| Sediment transport conserves the total mass exactly | `push` and `drain` up to `transport` and `sediment` |
-| No sediment buffer overflows | the total is at most 2^32 - 1, and `elt_le` bounds each cell by it |
+| Every animation frame's index names one of the palette's 201 colours | `index_of`, `render_load_index` |
 
-What is *not* proved yet: that filling reaches a fixed point within
-`limit` sweeps (the result says whether it did), that a fixed point leaves
-no interior pits, and that the D8 choice is the steepest, rather than just
-downhill. None of these affect safety or termination.
+What is *not* proved yet: that the flood reaches every cell from the
+border, so that `fill_sinks` returns 0 (the tests check that it does), that
+its surface is the lowest that drains, and that the D8 choice is the
+steepest, rather than just downhill. None of these affect safety or termination.
 
 ## What is missing
 
 The demo works around parts of Pia that are not built yet:
 
-- **Image I/O.** Pia has no I/O, so [`main.c`](https://github.com/deanberris/pia-lang/blob/main/examples/streams/main.c)
+- **Image I/O.** Pia has no I/O, so [`main.c`](https://github.com/pia-language/pia-lang/blob/main/examples/streams/main.c)
   reads and writes images with macOS's ImageIO and hands Pia the heights.
   PNG and GIF codecs written in Pia are
-  [M13](https://github.com/deanberris/pia-lang/issues/14), on top of the
+  [M13](https://github.com/pia-language/pia-lang/issues/14), on top of the
   minimal core ([ADR 0023](adr/0023-minimal-core-self-hosted-stdlib.md)).
 - **Allocation.** The caller passes every buffer. With the memory module
-  ([issue #86](https://github.com/deanberris/pia-lang/issues/86)),
+  ([issue #86](https://github.com/pia-language/pia-lang/issues/86)),
   `delineate` could allocate its own and use a queue for a linear-time
   accumulation.
 - **Multiplication in loops** makes proofs time out
-  ([issue #45](https://github.com/deanberris/pia-lang/issues/45)), so the
+  ([issue #45](https://github.com/pia-language/pia-lang/issues/45)), so the
   code adds instead, and the slope weights are `tenfold` and `sevenfold`.
-- **Floats** ([M11](https://github.com/deanberris/pia-lang/issues/12))
+- **Floats** ([M11](https://github.com/pia-language/pia-lang/issues/12))
   would give true slopes in place of the 10:7 weights.
 - **Vectorisation and parallelism.** Today LLVM vectorises only the
-  simple loops: the copy in `fill_sinks` and `down.[i] <- i` in
+  simple loops: the copies in `clear_flood` and `down.[i] <- i` in
   `directions` become NEON loads, stores and adds. The stencil kernels
   (`settle`, `steepest`) and the walks are scalar. `steepest` and `paint`
   are branch-free enough to vectorise once proved facts drive it
-  ([M10](https://github.com/deanberris/pia-lang/issues/11)), and
+  ([M10](https://github.com/pia-language/pia-lang/issues/11)), and
   `directions` and `render` are independent per row and per cell, so
-  `spread` ([M12](https://github.com/deanberris/pia-lang/issues/13)) can
-  run them across cores. Gauss-Seidel filling stays sequential by design.
+  `spread` ([M12](https://github.com/pia-language/pia-lang/issues/13)) can
+  run them across cores. Priority-flood fills in height order, so it stays
+  sequential.
 - **Solver robustness.** Goals beside a `forall` are slow for the solver,
   and some slices' element ranges are lost inside quantifiers
-  ([issue #96](https://github.com/deanberris/pia-lang/issues/96)); the
+  ([issue #96](https://github.com/pia-language/pia-lang/issues/96)); the
   code is shaped around both, as noted where it matters.
-- **The height order.** `sediment` takes `order`, the cells from highest
-  to lowest, from the caller; `main.c` sorts them with `qsort`. A proved
-  sort of the cell indices by height, with the inverse permutation as its
-  proof, is in `tests/verify/sediment_order.pia`, but it is a selection
-  sort, O(n^2), and the linear counting sort over the 65536 heights does
-  not prove yet. Conservation does not depend on the order, only on its
-  naming cells of the map; the order is what carries sediment to an outlet
-  in one step.
-- **Terrain that evolves.** The landscape is fixed while sediment moves.
-  Changing the heights by erosion and deposition, under rainfall that
-  changes from step to step, and an animated picture, are the next steps
-  of ADR 0055.

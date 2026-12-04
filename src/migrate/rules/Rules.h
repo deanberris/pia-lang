@@ -1,0 +1,31 @@
+// The migration rules, one function per rule (src/migrate/Migrate.h). A
+// change that breaks source adds its rule here and to `rules()` in
+// Migrate.cpp, with a test in tests/migrate.
+
+#ifndef PIA_MIGRATE_RULES_RULES_H
+#define PIA_MIGRATE_RULES_RULES_H
+
+#include "migrate/Migrate.h"
+
+namespace pia::migrate {
+
+// ADR 0064: `let n = type e` made an alias of `e` and now makes a new type.
+Rule typeMakesDistinct();
+
+// ADR 0046, a box's state: every contract states the state of each box over
+// a concept in its signature.
+Rule boxStates();
+
+// ADR 0103: a write to a lender ends its loans unless the parameter is
+// `@keeps`.
+Rule keepsLoans();
+
+// ADR 0103, section 4: a map's `insert m k v` gives k's spot, not a bool.
+Rule insertGivesSpot();
+
+// ADR 0112: a record pattern names every field, or ends with `; _`.
+Rule recordPatternRest();
+
+} // namespace pia::migrate
+
+#endif // PIA_MIGRATE_RULES_RULES_H

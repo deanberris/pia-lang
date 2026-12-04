@@ -1,0 +1,1558 @@
+(* Pia.Text.Json.Shape: what @derive(json) builds a type's conformance
+   on (ADR 0045, section 6, step 7). A document conforms to a type when
+   it has the type's shape, and then reads as a value of it with no
+   failure path. These are the pieces for each kind of field, proved
+   once here, so a derived type's conforms, check and from_dom only
+   combine them.
+
+   - `key_is s sp name`: the key's span is the name in quotes, byte for
+     byte. A field's name is printable ASCII with no quote or backslash,
+     so a key that matches it has no escapes.
+   - `int_in s v lo hi`: v is a number with only digits after an optional
+     minus, whose value is from lo to hi, both ends checked. A fraction or an exponent is
+     out of every integer type's range, as for the streaming reader.
+     `int_value` is that value, and `read_int` reads it, or says the
+     number does not conform, from the same digit loop.
+   - `is_bool v` and `bool_value v`.
+   - `find s items name`: the member called name, or that there is none.
+   - `written_nat`, `written_neg`, `written_key` and `written_str`: what
+     Pia.Text.Json.Write writes, digits worth a value by Spec.magnitude
+     and names between quotes, is these integers and keys, the first step
+     of proving that a derived to_dom never fails.
+   - `put_int` and `put_bool`, which write one member and state what they
+     wrote as framed values (nrun, dval, alldig, kbytes) that the members
+     after it keep, and `int_member`, `bool_member` and `key_unlike`, which
+     make them keys and numbers once the text is done: a derived to_dom of
+     integers and bools builds its document from them, with no parse.
+
+   key_is, int_in, int_value and is_bool are opaque (ADR 0063): a derived
+   type's goals combine them without their bodies, which only the
+   functions here, that decide them, reveal. Unfolded in every member's
+   goals, they made a derived check's proof time out.
+
+   The digits are stated by `digits_fit` and `digits_int`, which follow
+   the reader's loop digit by digit, so the loop's invariant is the spec
+   itself, and nothing is proved by induction. *)
+module Pia.Text.Json.Shape : Shapes
+
+import Pia.Text.Json.Spec.Grammar as Spec
+import Pia.Text.Json.Lex.Lexer
+import Pia.Mem.Alloc.Allocators
+import Pia.Text.Json.Dom.Document as Dom
+import Pia.Text.Json.Write.Writer
+
+interface Shapes = sig
+  (** A document that does not have the shape asked for. *)
+  let nonconforming = type | Nonconforming
+  (** Why to_dom made no document: the text had no room for the value,
+      or the document read back from it did not parse or conform, which
+      would be a fault of the writer. *)
+  let to_dom_error = type | NoRoom | Unparsed of Pia.Text.Json.Dom.dom_error | Unconforming
+  (** The span sp of s is name, in quotes. *)
+  let spec key_is : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (name : [u8]) -> bool @opaque
+  (** The digits of s from k to j, after a value of acc, stay at most max. *)
+  let spec digits_fit : (acc : u64) -> (s : [u8]) -> (k : usize) -> (j : usize) -> (max : u64) -> bool @opaque
+  (** The value of the digits of s from k to j, after a value of acc. *)
+  let spec digits_int : (acc : u64) -> (s : [u8]) -> (k : usize) -> (j : usize) -> (max : u64) -> u64 @opaque
+  (** The magnitude a negative integer from lo may have. *)
+  let spec neg_limit : (lo : i64) -> u64
+  (** v is an integer from lo to hi, digits after an optional minus. *)
+  let spec int_in : (s : [u8]) -> (v : Pia.Text.Json.Dom.json) -> (lo : i64) -> (hi : i64) -> bool @opaque
+  (** The integer v is, when int_in holds. *)
+  let spec int_value : (s : [u8]) -> (v : Pia.Text.Json.Dom.json) -> (lo : i64) -> (hi : i64) -> i64 @opaque
+  (** v is true or false. *)
+  let spec is_bool : (v : Pia.Text.Json.Dom.json) -> bool @opaque
+  (** v is null. *)
+  let spec is_null : (v : Pia.Text.Json.Dom.json) -> bool @opaque
+  (** The integer v is, from lo to hi, or that it is not one. *)
+  let read_int : (s : [u8]) -> (v : Pia.Text.Json.Dom.json) -> (lo : i64) -> (hi : i64) -> result i64 nonconforming
+    requires lo <= hi
+    ensures (match result with
+      | Ok x -> lo <= x && x <= hi && int_in s v lo hi && x = int_value s v lo hi
+      | Err _ -> int_in s v lo hi = false)
+  (** The bool v is. *)
+  let bool_value : (v : Pia.Text.Json.Dom.json) -> bool
+    requires is_bool v
+    ensures result = (v = Pia.Text.Json.Dom.Bool true)
+  (** Whether v is a bool. *)
+  let check_bool : (v : Pia.Text.Json.Dom.json) -> bool
+    ensures result = is_bool v
+  (** Whether v is null. *)
+  let check_null : (v : Pia.Text.Json.Dom.json) -> bool
+    ensures result = is_null v
+  (** Whether the span sp of s is name, in quotes. *)
+  let key_matches : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (name : [u8]) -> bool
+    ensures result = key_is s sp name
+  (** No member but the one at i is called name. *)
+  let only : (s : [u8]) -> (items : [Pia.Text.Json.Dom.member]) -> (name : [u8]) -> (i : usize) -> bool
+    ensures result = (forall (j in 0 .. len items). key_is s items.[j].key name ==> j = i)
+  (** v is a string whose span is name, in quotes. *)
+  let spec str_is : (s : [u8]) -> (v : Pia.Text.Json.Dom.json) -> (name : [u8]) -> bool @opaque
+  (** Whether v is a string whose span is name, in quotes. *)
+  let check_str : (s : [u8]) -> (v : Pia.Text.Json.Dom.json) -> (name : [u8]) -> bool
+    ensures result = str_is s v name
+  (** Exactly one member is called tag, and its value is the string name:
+      a tagged variant's constructor. *)
+  let spec tag_is : (s : [u8]) -> (items : [Pia.Text.Json.Dom.member]) -> (tag : [u8]) -> (name : [u8]) -> bool @opaque
+  (** Whether tag_is holds. *)
+  let check_tag : (s : [u8]) -> (items : [Pia.Text.Json.Dom.member]) -> (tag : [u8]) -> (name : [u8]) -> bool
+    ensures result = tag_is s items tag name
+  (** What Pia.Text.Json.Write writes reads back here: an integer v from
+      lo to hi, its digits from sp.start, is the number v. *)
+  let lemma written_nat : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (lo : i64) -> (hi : i64) -> (v : i64) -> unit
+    requires sp.start < sp.stop && sp.stop <= len s
+    requires forall (m in sp.start .. sp.stop). Pia.Text.Json.Spec.is_digit s.[m]
+    requires 0 <= v && lo <= v && v <= hi
+    requires Pia.Text.Json.Spec.digits_value 0 s sp.start sp.stop = v
+    ensures int_in s (Pia.Text.Json.Dom.Num sp) lo hi && int_value s (Pia.Text.Json.Dom.Num sp) lo hi = v
+  (** A negative one, a minus and then the digits of 0 - v. *)
+  let lemma written_neg : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (lo : i64) -> (hi : i64) -> (v : i64) -> unit
+    requires sp.start + 1 < sp.stop && sp.stop <= len s && s.[sp.start] = 0x2D
+    requires forall (m in sp.start + 1 .. sp.stop). Pia.Text.Json.Spec.is_digit s.[m]
+    requires v < 0 && lo <= v && v <= hi
+    requires Pia.Text.Json.Spec.digits_value 0 s (sp.start + 1) sp.stop = 0 - v
+    ensures int_in s (Pia.Text.Json.Dom.Num sp) lo hi && int_value s (Pia.Text.Json.Dom.Num sp) lo hi = v
+  (** A key written as name in quotes is name. *)
+  let lemma written_key : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (name : [u8]) -> unit
+    requires sp.start < sp.stop && sp.stop <= len s && sp.stop - sp.start = len name + 2
+    requires s.[sp.start] = 0x22 && s.[sp.stop - 1] = 0x22
+    requires forall (i in 0 .. len name). s.[sp.start + 1 + i] = name.[i]
+    ensures key_is s sp name
+  (** And so is a string value. *)
+  let lemma written_str : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (name : [u8]) -> unit
+    requires sp.start < sp.stop && sp.stop <= len s && sp.stop - sp.start = len name + 2
+    requires s.[sp.start] = 0x22 && s.[sp.stop - 1] = 0x22
+    requires forall (i in 0 .. len name). s.[sp.start + 1 + i] = name.[i]
+    ensures str_is s (Pia.Text.Json.Dom.Str sp) name
+  (** Spec's num_run and digits_value, with their bytes as their
+      footprint, so that a write past them keeps them. *)
+  let spec nrun : (s : [u8]) -> (i : usize) -> (j : usize) -> int{0..9}
+    requires i <= j && j <= len s
+    reads s.[i .. j]
+  let spec dval : (acc : u64) -> (s : [u8]) -> (i : usize) -> (j : usize) -> u64
+    requires i <= j && j <= len s
+    reads s.[i .. j]
+  (** Name's bytes from the k-th, at at, and digits from i to j. *)
+  let spec kbytes : (s : [u8]) -> (at : usize) -> (name : [u8]) -> (k : usize) -> bool
+    requires k <= len name && at <= len s && len name <= len s - at
+    reads s.[at + k .. at + len name]
+  let spec alldig : (s : [u8]) -> (i : usize) -> (j : usize) -> bool
+    requires i <= j && j <= len s
+    reads s.[i .. j]
+  (** A number just written from i to j, a minus first when neg, stated so. *)
+  let lemma framed_number : (s : [u8]) -> (i : usize) -> (j : usize) -> (neg : bool) -> unit
+    requires i < j && j <= len s
+    requires forall (m in i .. j). (m = i && neg) || Pia.Text.Json.Spec.is_digit s.[m]
+    ensures nrun s i j = Pia.Text.Json.Spec.num_run s i j
+    ensures dval 0 s i j = Pia.Text.Json.Spec.digits_value 0 s i j
+    ensures dval 0 s (i + 1) j = Pia.Text.Json.Spec.digits_value 0 s (i + 1) j
+    ensures neg = false ==> alldig s i j
+    ensures alldig s (i + 1) j
+  (** A key just written as name, stated so. *)
+  let lemma framed_key : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (name : [u8]) -> unit
+    requires sp.start < sp.stop && sp.stop <= len s && sp.stop - sp.start = len name + 2
+    requires forall (i in 0 .. len name). s.[sp.start + 1 + i] = name.[i]
+    ensures kbytes s (sp.start + 1) name 0
+  (** A written number, then a comma or a closing brace, is a number
+      token and the integer v. *)
+  let lemma written_int : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (lo : i64) -> (hi : i64) -> (v : i64) -> unit
+    requires sp.start < sp.stop && sp.stop < len s
+    requires s.[sp.stop] = 0x2C || s.[sp.stop] = 0x7D
+    requires Pia.Text.Json.Spec.num_accepting (nrun s sp.start sp.stop)
+    requires v >= 0 ==> alldig s sp.start sp.stop
+    requires sp.start + 1 <= sp.stop && alldig s (sp.start + 1) sp.stop
+    requires lo <= v && v <= hi
+    requires v >= 0 ==> dval 0 s sp.start sp.stop = v
+    requires v < 0 ==> sp.start + 1 < sp.stop && s.[sp.start] = 0x2D && dval 0 s (sp.start + 1) sp.stop = 0 - v
+    ensures Pia.Text.Json.Spec.token_at s Pia.Text.Json.Spec.Number sp.start sp.stop
+    ensures int_in s (Pia.Text.Json.Dom.Num sp) lo hi && int_value s (Pia.Text.Json.Dom.Num sp) lo hi = v
+  (** A key written as name, which needs no escape, is name and a key. *)
+  let lemma written_name : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (name : [u8]) -> unit
+    requires sp.start < sp.stop && sp.stop <= len s && sp.stop - sp.start = len name + 2
+    requires s.[sp.start] = 0x22 && s.[sp.stop - 1] = 0x22
+    requires kbytes s (sp.start + 1) name 0
+    requires forall (m in 0 .. len name). 0x20 <= name.[m] && name.[m] <= 0x7E && name.[m] <> 0x22 && name.[m] <> 0x5C
+    ensures key_is s sp name && Pia.Text.Json.Dom.key_ok s sp
+  (** A key that is a is not b, which differs in length or at d. *)
+  let lemma key_unlike : (s : [u8]) -> (sp : Pia.Text.Json.Dom.span) -> (a : [u8]) -> (b : [u8]) -> (d : usize) -> unit
+    requires key_is s sp a
+    requires len a <> len b || (d < len a && d < len b && a.[d] <> b.[d])
+    ensures key_is s sp b = false
+  (** One member, `"name":v` and then a comma, or a closing brace when it
+      is the last, stated as framed values and bytes that later members keep. *)
+  let put_int : (text : borrowed inout mutable [u8]) -> (pos : usize) -> (name : [u8]) -> (v : i64) -> (last : bool) -> usize
+    requires len name <= 1000000 && pos <= len text && len text - pos >= len name + 24
+    requires forall (m in 0 .. len name). 0x20 <= name.[m] && name.[m] <= 0x7E && name.[m] <> 0x22 && name.[m] <> 0x5C
+    ensures pos + len name + 4 < result && result <= pos + len name + 24
+    ensures text.[pos] = 0x22 && text.[pos + len name + 1] = 0x22 && kbytes text (pos + 1) name 0
+    ensures Pia.Text.Json.Spec.num_accepting (nrun text (pos + len name + 3) (result - 1))
+    ensures v >= 0 ==> alldig text (pos + len name + 3) (result - 1) && dval 0 text (pos + len name + 3) (result - 1) = v
+    ensures alldig text (pos + len name + 4) (result - 1)
+    ensures v < 0 ==> pos + len name + 4 < result - 1 && text.[pos + len name + 3] = 0x2D && dval 0 text (pos + len name + 4) (result - 1) = 0 - v
+    ensures text.[result - 1] = (if last then 0x7D else 0x2C)
+    ensures forall (k in 0 .. len text). k < pos || result <= k ==> text.[k] = old (text.[k])
+  let put_bool : (text : borrowed inout mutable [u8]) -> (pos : usize) -> (name : [u8]) -> (v : bool) -> (last : bool) -> usize
+    requires len name <= 1000000 && pos <= len text && len text - pos >= len name + 9
+    requires forall (m in 0 .. len name). 0x20 <= name.[m] && name.[m] <= 0x7E && name.[m] <> 0x22 && name.[m] <> 0x5C
+    ensures pos + len name + 4 < result && result <= pos + len name + 9
+    ensures text.[pos] = 0x22 && text.[pos + len name + 1] = 0x22 && kbytes text (pos + 1) name 0
+    ensures forall (k in 0 .. len text). k < pos || result <= k ==> text.[k] = old (text.[k])
+  (** What put_int and put_bool wrote, once the text is done: the key is
+      name and a key, and an integer's value is the number token v. *)
+  let lemma int_member : (s : [u8]) -> (pos : usize) -> (name : [u8]) -> (lo : i64) -> (hi : i64) -> (v : i64) -> (fin : usize) -> unit
+    requires len name <= 1000000 && pos + len name + 4 < fin && fin <= len s
+    requires forall (m in 0 .. len name). 0x20 <= name.[m] && name.[m] <= 0x7E && name.[m] <> 0x22 && name.[m] <> 0x5C
+    requires s.[pos] = 0x22 && s.[pos + len name + 1] = 0x22 && kbytes s (pos + 1) name 0
+    requires Pia.Text.Json.Spec.num_accepting (nrun s (pos + len name + 3) (fin - 1))
+    requires v >= 0 ==> alldig s (pos + len name + 3) (fin - 1) && dval 0 s (pos + len name + 3) (fin - 1) = v
+    requires alldig s (pos + len name + 4) (fin - 1)
+    requires v < 0 ==> pos + len name + 4 < fin - 1 && s.[pos + len name + 3] = 0x2D && dval 0 s (pos + len name + 4) (fin - 1) = 0 - v
+    requires s.[fin - 1] = 0x2C || s.[fin - 1] = 0x7D
+    requires lo <= v && v <= hi
+    ensures key_is s { start = pos; stop = pos + len name + 2 } name && Pia.Text.Json.Dom.key_ok s { start = pos; stop = pos + len name + 2 }
+    ensures Pia.Text.Json.Spec.token_at s Pia.Text.Json.Spec.Number (pos + len name + 3) (fin - 1)
+    ensures int_in s (Pia.Text.Json.Dom.Num { start = pos + len name + 3; stop = fin - 1 }) lo hi
+    ensures int_value s (Pia.Text.Json.Dom.Num { start = pos + len name + 3; stop = fin - 1 }) lo hi = v
+  let lemma bool_member : (s : [u8]) -> (pos : usize) -> (name : [u8]) -> unit
+    requires len name <= 1000000 && pos + len name + 2 <= len s
+    requires forall (m in 0 .. len name). 0x20 <= name.[m] && name.[m] <= 0x7E && name.[m] <> 0x22 && name.[m] <> 0x5C
+    requires s.[pos] = 0x22 && s.[pos + len name + 1] = 0x22 && kbytes s (pos + 1) name 0
+    ensures key_is s { start = pos; stop = pos + len name + 2 } name && Pia.Text.Json.Dom.key_ok s { start = pos; stop = pos + len name + 2 }
+  (** A bool is a bool. *)
+  let lemma written_bool : (b : bool) -> unit
+    ensures is_bool (Pia.Text.Json.Dom.Bool b)
+  (** Spaces from from to the end, the bytes before it kept. *)
+  let fill_ws : (s : borrowed inout mutable [u8]) -> (from : usize) -> unit
+    requires from <= len s
+    ensures forall (k in 0 .. len s). k < from ==> s.[k] = old (s.[k])
+    ensures forall (k in from .. len s). s.[k] = 0x20
+  (** @derive(json_dom): a record's or a variant's conforms, check,
+      from_dom and to_dom. *)
+  let meta derive_json_dom : list
+  (** derive_json_dom for a record. *)
+  let meta json_dom_record : list
+  (** derive_json_dom for a variant. *)
+  let meta json_dom_variant : list
+  (** How deep a document of the record named rn nests. *)
+  let meta json_depth_of : int
+  (** The position of the member called name, or that none is. *)
+  let find : (s : [u8]) -> (items : [Pia.Text.Json.Dom.member]) -> (name : [u8]) -> result usize nonconforming
+    ensures (match result with
+      | Ok i -> i < len items && key_is s items.[i].key name
+      | Err _ -> forall (i in 0 .. len items). key_is s items.[i].key name = false)
+end
+
+let nonconforming = type | Nonconforming
+
+let to_dom_error = type | NoRoom | Unparsed of Pia.Text.Json.Dom.dom_error | Unconforming
+
+let spec key_is (s : [u8]) (sp : Pia.Text.Json.Dom.span) (name : [u8]) : bool @opaque =
+  if sp.start < sp.stop && sp.stop <= len s then
+    (if len name < sp.stop - sp.start then
+       sp.stop - sp.start - len name = 2
+       && s.[sp.start] = 0x22 && s.[sp.stop - 1] = 0x22
+       && (forall (k in 0 .. len name). s.[sp.start + 1 + k] = name.[k])
+     else false)
+  else false
+
+(* Both are opaque (ADR 0063): `step` unfolds them one digit at a time,
+   which is all the digit loop's invariant needs. *)
+let rec spec digits_fit (acc : u64) (s : [u8]) (k : usize) (j : usize) (max : u64) : bool @opaque
+  decreases j - k
+= if k < j && j <= len s then
+    (if 0x30 <= s.[k] && s.[k] <= 0x39 then
+       (let d : u64 = s.[k] - 0x30 in
+        if acc < max / 10 || (acc = max / 10 && d <= max % 10) then digits_fit (acc * 10 + d) s (k + 1) j max
+        else false)
+     else false)
+  else true
+
+let rec spec digits_int (acc : u64) (s : [u8]) (k : usize) (j : usize) (max : u64) : u64 @opaque
+  decreases j - k
+= if k < j && j <= len s then
+    (if 0x30 <= s.[k] && s.[k] <= 0x39 then
+       (let d : u64 = s.[k] - 0x30 in
+        if acc < max / 10 || (acc = max / 10 && d <= max % 10) then digits_int (acc * 10 + d) s (k + 1) j max
+        else acc)
+     else acc)
+  else acc
+
+(* One digit more of each: the digit at k, which keeps the value within max. *)
+let lemma advance (acc : u64) (s : [u8]) (k : usize) (j : usize) (max : u64) : unit
+  requires k < j && j <= len s && 0x30 <= s.[k] && s.[k] <= 0x39
+  requires acc < max / 10 || (acc = max / 10 && s.[k] - 0x30 <= max % 10)
+  ensures digits_fit acc s k j max = digits_fit (acc * 10 + (s.[k] - 0x30)) s (k + 1) j max
+  ensures digits_int acc s k j max = digits_int (acc * 10 + (s.[k] - 0x30)) s (k + 1) j max
+  with digits_fit, digits_int
+= ()
+
+(* A byte that is not a digit, or a digit that passes max, fails. *)
+let lemma fails (acc : u64) (s : [u8]) (k : usize) (j : usize) (max : u64) : unit
+  requires k < j && j <= len s
+  requires s.[k] < 0x30 || s.[k] > 0x39
+           || (acc < max / 10 || (acc = max / 10 && s.[k] - 0x30 <= max % 10)) = false
+  ensures digits_fit acc s k j max = false
+  with digits_fit
+= ()
+
+(* A digit more stays within max = q * 10 + r when acc is below q, or is
+   q and the digit at most r (as Pia.Text.Json.Read has it). *)
+let lemma fits (acc : u64) (d : u64) (max : u64) : unit
+  requires d <= 9 && (acc < max / 10 || (acc = max / 10 && d <= max % 10))
+  ensures acc * 10 + d <= max
+= let q = max / 10 in
+  let r = max % 10 in
+  assert max = q * 10 + r
+
+(* The end of each. *)
+let lemma stop (acc : u64) (s : [u8]) (k : usize) (max : u64) : unit
+  ensures digits_fit acc s k k max && digits_int acc s k k max = acc
+  with digits_fit, digits_int
+= ()
+
+(* ---- What the writer writes is what these read ----
+   Pia.Text.Json.Write states a written integer as its digits and
+   Spec.magnitude, the grammar's value; these say that such digits are
+   Shape's integer, so a derived to_dom can state its numbers conform. *)
+
+(* A digit step never makes the value smaller. *)
+let lemma written_grows (acc : u64) (s : [u8]) (k : usize) (j : usize) : unit
+  requires k <= j && j <= len s
+  ensures acc <= Spec.digits_value acc s k j
+  decreases j - k
+= if k < j then written_grows (Spec.digit_step acc s.[k]) s (k + 1) j
+
+(* A digit step that stays within max is the reader's. *)
+let lemma written_step (acc : u64) (b : u8) (max : u64) : unit
+  requires Spec.is_digit b && max <= 9223372036854775808
+  requires Spec.digit_step acc b <= max
+  ensures acc < max / 10 || (acc = max / 10 && b - 0x30 <= max % 10)
+  ensures Spec.digit_step acc b = acc * 10 + (b - 0x30)
+= ()
+
+(* Digits whose grammar value is within max fit, and are worth it. *)
+let lemma written_digits (acc : u64) (s : [u8]) (k : usize) (j : usize) (max : u64) : unit
+  requires k <= j && j <= len s && max <= 9223372036854775808
+  requires forall (m in k .. j). Spec.is_digit s.[m]
+  requires Spec.digits_value acc s k j <= max
+  ensures digits_fit acc s k j max
+  ensures digits_int acc s k j max = Spec.digits_value acc s k j
+  decreases j - k
+= if k < j then (
+    let next = Spec.digit_step acc s.[k] in
+    assert Spec.digits_value acc s k j = Spec.digits_value next s (k + 1) j;
+    written_grows next s (k + 1) j;
+    written_step acc s.[k] max;
+    advance acc s k j max;
+    written_digits next s (k + 1) j max)
+  else stop acc s k max
+
+(* The magnitude a negative integer from lo may have. *)
+let spec neg_limit (lo : i64) : u64 = if lo < 0 then 0 - lo else 0
+
+let spec int_in (s : [u8]) (v : Pia.Text.Json.Dom.json) (lo : i64) (hi : i64) : bool @opaque =
+  match v with
+  | Num sp ->
+    if sp.start < sp.stop && sp.stop <= len s then
+      (if s.[sp.start] = 0x2D then
+         (if lo <= 0 && sp.start + 1 < sp.stop then
+            digits_fit 0 s (sp.start + 1) sp.stop (neg_limit lo)
+            && (if hi < 0 then neg_limit hi <= digits_int 0 s (sp.start + 1) sp.stop (neg_limit lo)
+                else true)
+          else false)
+       else if 0 <= hi then
+         digits_fit 0 s sp.start sp.stop hi
+         && lo <= digits_int 0 s sp.start sp.stop hi
+       else false)
+    else false
+  | _ -> false
+
+let spec int_value (s : [u8]) (v : Pia.Text.Json.Dom.json) (lo : i64) (hi : i64) : i64 @opaque =
+  match v with
+  | Num sp ->
+    if sp.start < sp.stop && sp.stop <= len s then
+      (if s.[sp.start] = 0x2D then
+         (let m = digits_int 0 s (sp.start + 1) sp.stop (neg_limit lo) in
+          if m <= neg_limit lo && lo <= 0 then 0 - m else 0)
+       else if 0 <= hi then
+         (let m = digits_int 0 s sp.start sp.stop hi in
+          if m <= hi then m else 0)
+       else 0)
+    else 0
+  | _ -> 0
+
+(* A written integer v from lo to hi, its digits from sp.start, is Shape's. *)
+let lemma written_nat (s : [u8]) (sp : Pia.Text.Json.Dom.span) (lo : i64) (hi : i64) (v : i64) : unit
+  requires sp.start < sp.stop && sp.stop <= len s
+  requires forall (m in sp.start .. sp.stop). Spec.is_digit s.[m]
+  requires 0 <= v && lo <= v && v <= hi
+  requires Spec.digits_value 0 s sp.start sp.stop = v
+  ensures int_in s (Pia.Text.Json.Dom.Num sp) lo hi && int_value s (Pia.Text.Json.Dom.Num sp) lo hi = v
+  with int_in, int_value
+= written_digits 0 s sp.start sp.stop hi
+
+(* And with a minus first, the digits after it worth 0 - v. *)
+let lemma written_neg (s : [u8]) (sp : Pia.Text.Json.Dom.span) (lo : i64) (hi : i64) (v : i64) : unit
+  requires sp.start + 1 < sp.stop && sp.stop <= len s && s.[sp.start] = 0x2D
+  requires forall (m in sp.start + 1 .. sp.stop). Spec.is_digit s.[m]
+  requires v < 0 && lo <= v && v <= hi
+  requires Spec.digits_value 0 s (sp.start + 1) sp.stop = 0 - v
+  ensures int_in s (Pia.Text.Json.Dom.Num sp) lo hi && int_value s (Pia.Text.Json.Dom.Num sp) lo hi = v
+  with int_in, int_value
+= written_digits 0 s (sp.start + 1) sp.stop (neg_limit lo)
+
+let spec is_bool (v : Pia.Text.Json.Dom.json) : bool @opaque =
+  match v with
+  | Bool _ -> true
+  | _ -> false
+
+let spec is_null (v : Pia.Text.Json.Dom.json) : bool @opaque =
+  match v with
+  | JNull -> true
+  | _ -> false
+
+(* The digits from i to j, each a digit and the value at most max, or Err
+   at the first that is not or that would pass max. *)
+let digits (s : [u8]) (i : usize) (j : usize) (max : u64) : result u64 nonconforming
+  requires i <= j && j <= len s
+  ensures (match result with
+    | Ok m -> m <= max && digits_fit 0 s i j max && m = digits_int 0 s i j max
+    | Err _ -> digits_fit 0 s i j max = false)
+= let acc : mutable u64 = 0 in
+  let k : mutable usize = i in
+  let bad : mutable bool = false in
+  while k < j && bad = false
+    invariant i <= k && k <= j && acc <= max
+    invariant bad = false ==> digits_fit acc s k j max = digits_fit 0 s i j max
+    invariant bad = false ==> digits_int acc s k j max = digits_int 0 s i j max
+    invariant bad ==> digits_fit 0 s i j max = false
+    decreases j - k + (if bad then 0 else 1)
+  do
+    let b = s.[k] in
+    if b < 0x30 || b > 0x39 then (fails acc s k j max; bad <- true)
+    else
+      (let d : u64 = b - 0x30 in
+       if (acc < max / 10 || (acc = max / 10 && d <= max % 10)) = false then
+         (fails acc s k j max; bad <- true)
+       else
+         (fits acc d max;
+          advance acc s k j max;
+          acc <- acc * 10 + d;
+          k <- k + 1))
+  done;
+  stop acc s k max;
+  if bad then Err Nonconforming else Ok acc
+
+let read_int (s : [u8]) (v : Pia.Text.Json.Dom.json) (lo : i64) (hi : i64) : result i64 nonconforming
+  with int_in, int_value
+= match v with
+  | Num sp ->
+    if sp.start < sp.stop && sp.stop <= len s then
+      (if s.[sp.start] = 0x2D then
+         (if lo > 0 || sp.start + 1 >= sp.stop then Err Nonconforming
+          else
+            (let limit : u64 = 0 - lo in
+             assert limit = neg_limit lo;
+             let m = digits s (sp.start + 1) sp.stop limit? in
+             let neg : i64 = 0 - m in
+             let hl : u64 = if hi < 0 then 0 - hi else 0 in
+             assert hl = neg_limit hi;
+             if hi < 0 && m < hl then Err Nonconforming
+             else
+             (assert int_in s v lo hi;
+             assert neg = int_value s v lo hi;
+             Ok neg)))
+       else if hi < 0 then Err Nonconforming
+       else
+         (let m = digits s sp.start sp.stop hi? in
+          if m < lo then Err Nonconforming
+          else
+            (assert int_in s v lo hi;
+             assert m = int_value s v lo hi;
+             Ok m)))
+    else Err Nonconforming
+  | _ -> Err Nonconforming
+
+let bool_value (v : Pia.Text.Json.Dom.json) : bool
+  with is_bool
+= match v with
+  | Bool b -> b
+  | _ -> false
+
+let check_bool (v : Pia.Text.Json.Dom.json) : bool
+  with is_bool
+= match v with
+  | Bool _ -> true
+  | _ -> false
+
+let check_null (v : Pia.Text.Json.Dom.json) : bool
+  with is_null
+= match v with
+  | JNull -> true
+  | _ -> false
+
+(* Whether the key's span is name in quotes, compared byte by byte. *)
+let key_matches (s : [u8]) (sp : Pia.Text.Json.Dom.span) (name : [u8]) : bool
+  with key_is
+= if sp.start < sp.stop && sp.stop <= len s && len name < sp.stop - sp.start
+     && sp.stop - sp.start - len name = 2 then
+    (if s.[sp.start] = 0x22 && s.[sp.stop - 1] = 0x22 then
+       (let same : mutable bool = true in
+        for k in 0 .. len name
+          invariant same = (forall (q in 0 .. k). s.[sp.start + 1 + q] = name.[q])
+        do
+          if s.[sp.start + 1 + k] <> name.[k] then same <- false
+        done;
+        same)
+     else false)
+  else false
+
+let find (s : [u8]) (items : [Pia.Text.Json.Dom.member]) (name : [u8]) : result usize nonconforming
+= let at : mutable usize = 0 in
+  let found : mutable bool = false in
+  while at < len items && found = false
+    invariant at <= len items
+    invariant found ==> (at < len items && key_is s items.[at].key name)
+    invariant found = false ==> (forall (i in 0 .. at). key_is s items.[i].key name = false)
+    decreases len items - at + (if found then 0 else 1)
+  do
+    if key_matches s items.[at].key name then found <- true
+    else at <- at + 1
+  done;
+  if found then Ok at else Err Nonconforming
+
+let only (s : [u8]) (items : [Pia.Text.Json.Dom.member]) (name : [u8]) (i : usize) : bool
+= let ok : mutable bool = true in
+  for j in 0 .. len items
+    invariant ok = (forall (q in 0 .. j). key_is s items.[q].key name ==> q = i)
+  do
+    if j <> i && key_matches s items.[j].key name then ok <- false
+  done;
+  ok
+
+(* A key written as name between quotes, byte for byte, is name. *)
+let lemma written_key (s : [u8]) (sp : Pia.Text.Json.Dom.span) (name : [u8]) : unit
+  requires sp.start < sp.stop && sp.stop <= len s && sp.stop - sp.start = len name + 2
+  requires s.[sp.start] = 0x22 && s.[sp.stop - 1] = 0x22
+  requires forall (i in 0 .. len name). s.[sp.start + 1 + i] = name.[i]
+  ensures key_is s sp name
+  with key_is
+= ()
+
+let spec str_is (s : [u8]) (v : Pia.Text.Json.Dom.json) (name : [u8]) : bool @opaque =
+  match v with
+  | Str sp -> key_is s sp name
+  | _ -> false
+
+(* And so is a string value written so. *)
+let lemma written_str (s : [u8]) (sp : Pia.Text.Json.Dom.span) (name : [u8]) : unit
+  requires sp.start < sp.stop && sp.stop <= len s && sp.stop - sp.start = len name + 2
+  requires s.[sp.start] = 0x22 && s.[sp.stop - 1] = 0x22
+  requires forall (i in 0 .. len name). s.[sp.start + 1 + i] = name.[i]
+  ensures str_is s (Pia.Text.Json.Dom.Str sp) name
+  with str_is
+= written_key s sp name
+
+(* ---- A document built from the text it was written to ----
+   A derived to_dom writes each token and builds its member from the
+   spans it wrote, with no parse. What a write said must still hold when
+   the text is done, after the writes that follow it. A byte's value
+   does, by each writer's frame; a recursive spec function's value over
+   the old text does not, so the number automaton and the digits' value
+   are stated by nrun and dval, Spec's num_run and digits_value with
+   their bytes as their footprint (ADR 0060, section 3), which a later
+   write past them keeps. *)
+
+let spec nrun (s : [u8]) (i : usize) (j : usize) : int{0..9}
+  requires i <= j && j <= len s
+  reads s.[i .. j]
+  decreases j - i
+= if i < j then Pia.Text.Json.Spec.num_step (nrun s i (j - 1)) s.[j - 1] else 0
+
+let lemma nrun_is (s : [u8]) (i : usize) (j : usize) : unit
+  requires i <= j && j <= len s
+  ensures nrun s i j = Spec.num_run s i j
+  decreases j - i
+= if i < j then nrun_is s i (j - 1)
+
+let spec dval (acc : u64) (s : [u8]) (i : usize) (j : usize) : u64
+  requires i <= j && j <= len s
+  reads s.[i .. j]
+  decreases j - i
+= if i < j then dval (Pia.Text.Json.Spec.digit_step acc s.[i]) s (i + 1) j else acc
+
+let lemma dval_is (acc : u64) (s : [u8]) (i : usize) (j : usize) : unit
+  requires i <= j && j <= len s
+  ensures dval acc s i j = Spec.digits_value acc s i j
+  decreases j - i
+= if i < j then dval_is (Spec.digit_step acc s.[i]) s (i + 1) j
+
+(* Name's bytes from the k-th, at at, and digits from i to j: what the
+   writer's quantified facts say, as framed values that later writes keep
+   cheaply, where a quantified fact must be carried through each of
+   them. *)
+let spec kbytes (s : [u8]) (at : usize) (name : [u8]) (k : usize) : bool
+  requires k <= len name && at <= len s && len name <= len s - at
+  reads s.[at + k .. at + len name]
+  decreases len name - k
+= if k < len name then s.[at + k] = name.[k] && kbytes s at name (k + 1) else true
+
+let lemma kbytes_of (s : [u8]) (at : usize) (name : [u8]) (k : usize) : unit
+  requires k <= len name && at <= len s && len name <= len s - at
+  requires forall (m in k .. len name). s.[at + m] = name.[m]
+  ensures kbytes s at name k
+  decreases len name - k
+= if k < len name then kbytes_of s at name (k + 1)
+
+let lemma kbytes_all (s : [u8]) (at : usize) (name : [u8]) (k : usize) : unit
+  requires k <= len name && at <= len s && len name <= len s - at
+  requires kbytes s at name k
+  ensures forall (m in k .. len name). s.[at + m] = name.[m]
+  decreases len name - k
+= if k < len name then kbytes_all s at name (k + 1)
+
+let spec alldig (s : [u8]) (i : usize) (j : usize) : bool
+  requires i <= j && j <= len s
+  reads s.[i .. j]
+  decreases j - i
+= if i < j then Pia.Text.Json.Spec.is_digit s.[i] && alldig s (i + 1) j else true
+
+let lemma alldig_of (s : [u8]) (i : usize) (j : usize) : unit
+  requires i <= j && j <= len s
+  requires forall (m in i .. j). Spec.is_digit s.[m]
+  ensures alldig s i j
+  decreases j - i
+= if i < j then alldig_of s (i + 1) j
+
+let lemma alldig_all (s : [u8]) (i : usize) (j : usize) : unit
+  requires i <= j && j <= len s
+  requires alldig s i j
+  ensures forall (m in i .. j). Spec.is_digit s.[m]
+  decreases j - i
+= if i < j then alldig_all s (i + 1) j
+
+(* The bytes from i to j, as the writer just wrote a number there, with
+   a minus first when neg. *)
+let lemma framed_number (s : [u8]) (i : usize) (j : usize) (neg : bool) : unit
+  requires i < j && j <= len s
+  requires forall (m in i .. j). (m = i && neg) || Spec.is_digit s.[m]
+  ensures nrun s i j = Spec.num_run s i j
+  ensures dval 0 s i j = Spec.digits_value 0 s i j
+  ensures dval 0 s (i + 1) j = Spec.digits_value 0 s (i + 1) j
+  ensures neg = false ==> alldig s i j
+  ensures alldig s (i + 1) j
+= nrun_is s i j; dval_is 0 s i j; dval_is 0 s (i + 1) j;
+  alldig_of s (i + 1) j;
+  if neg = false then alldig_of s i j
+
+(* A key the writer just wrote as name. *)
+let lemma framed_key (s : [u8]) (sp : Pia.Text.Json.Dom.span) (name : [u8]) : unit
+= kbytes_of s (sp.start + 1) name 0
+
+(* A number the writer wrote, followed by a comma or a closing brace, is
+   a number token, and the integer v. *)
+let lemma written_int (s : [u8]) (sp : Pia.Text.Json.Dom.span) (lo : i64) (hi : i64) (v : i64) : unit
+= nrun_is s sp.start sp.stop;
+  if v < 0 then (dval_is 0 s (sp.start + 1) sp.stop; alldig_all s (sp.start + 1) sp.stop; written_neg s sp lo hi v)
+  else (dval_is 0 s sp.start sp.stop; alldig_all s sp.start sp.stop; written_nat s sp lo hi v)
+
+(* Bytes that are name's, from at, are characters, from the k-th. *)
+let lemma plain_name (s : [u8]) (at : usize) (name : [u8]) (k : usize) : unit
+  requires k <= len name && at <= len s && len name <= len s - at
+  requires forall (m in 0 .. len name). s.[at + m] = name.[m]
+  requires forall (m in 0 .. len name). 0x20 <= name.[m] && name.[m] <= 0x7E && name.[m] <> 0x22 && name.[m] <> 0x5C
+  ensures Spec.chars s (at + k) (at + len name)
+  decreases len name - k
+= if k < len name then plain_name s at name (k + 1)
+
+(* A key written as name, which needs no escape, is name and a key. *)
+let lemma written_name (s : [u8]) (sp : Pia.Text.Json.Dom.span) (name : [u8]) : unit
+= kbytes_all s (sp.start + 1) name 0;
+  written_key s sp name;
+  plain_name s (sp.start + 1) name 0;
+  Pia.Text.Json.Dom.key_token s sp
+
+(* A key that is a is not b, which is shorter or longer or differs at d. *)
+let lemma key_unlike (s : [u8]) (sp : Pia.Text.Json.Dom.span) (a : [u8]) (b : [u8]) (d : usize) : unit
+  with key_is
+= ()
+
+(* A comma after a member, or a closing brace after the last: one call,
+   so that the facts before it are kept by one frame, not merged from two
+   branches. *)
+let close_member (text : borrowed inout mutable [u8]) (pos : usize) (last : bool) : usize
+  requires pos < len text
+  ensures result = pos + 1 && text.[pos] = (if last then 0x7D else 0x2C)
+  ensures forall (k in 0 .. len text). k <> pos ==> text.[k] = old (text.[k])
+= text.[pos] <- (if last then 0x7D else 0x2C);
+  pos + 1
+
+(* One member, `"name":v` and then a comma, or a closing brace when it
+   is the last: what it wrote, stated as framed values and bytes that the
+   members written after it keep. *)
+let put_int (text : borrowed inout mutable [u8]) (pos : usize) (name : [u8]) (v : i64) (last : bool) : usize
+= let a = Pia.Text.Json.Write.write_key text pos name in
+  framed_key text { start = pos; stop = a } name;
+  let b = Pia.Text.Json.Write.write_colon text a in
+  assert text.[pos] = 0x22 && text.[a - 1] = 0x22 && kbytes text (pos + 1) name 0;
+  let e = Pia.Text.Json.Write.write_i64 text b v in
+  assert text.[pos] = 0x22 && text.[a - 1] = 0x22 && kbytes text (pos + 1) name 0;
+  framed_number text b e (v < 0);
+  close_member text e last
+
+let put_bool (text : borrowed inout mutable [u8]) (pos : usize) (name : [u8]) (v : bool) (last : bool) : usize
+= let a = Pia.Text.Json.Write.write_key text pos name in
+  framed_key text { start = pos; stop = a } name;
+  let b = Pia.Text.Json.Write.write_colon text a in
+  let e = Pia.Text.Json.Write.write_bool text b v in
+  close_member text e last
+
+(* What put_int wrote, once the text is done: its key is name and a key,
+   and its value the number token v. *)
+let lemma int_member (s : [u8]) (pos : usize) (name : [u8]) (lo : i64) (hi : i64) (v : i64) (fin : usize) : unit
+= written_name s { start = pos; stop = pos + len name + 2 } name;
+  written_int s { start = pos + len name + 3; stop = fin - 1 } lo hi v
+
+let lemma bool_member (s : [u8]) (pos : usize) (name : [u8]) : unit
+= written_name s { start = pos; stop = pos + len name + 2 } name
+
+(* A bool is a bool. *)
+let lemma written_bool (b : bool) : unit
+  with is_bool
+= ()
+
+(* Spaces from from to the end, and the bytes before it kept. *)
+let fill_ws (s : borrowed inout mutable [u8]) (from : usize) : unit
+= for k in from .. len s
+    invariant forall (m in 0 .. len s). m < from ==> s.[m] = old (s.[m])
+    invariant forall (m in from .. k). s.[m] = 0x20
+  do
+    s.[k] <- 0x20
+  done
+
+let check_str (s : [u8]) (v : Pia.Text.Json.Dom.json) (name : [u8]) : bool
+  with str_is
+= match v with
+  | Str sp -> key_matches s sp name
+  | _ -> false
+
+let spec tag_is (s : [u8]) (items : [Pia.Text.Json.Dom.member]) (tag : [u8]) (name : [u8]) : bool @opaque =
+  exists (j in 0 .. len items).
+    key_is s items.[j].key tag && str_is s items.[j].value name
+    && (forall (q in 0 .. len items). key_is s items.[q].key tag ==> q = j)
+
+let check_tag (s : [u8]) (items : [Pia.Text.Json.Dom.member]) (tag : [u8]) (name : [u8]) : bool
+  with tag_is
+= match find s items tag with
+  | Err _ -> false
+  | Ok i -> only s items tag i && check_str s items.[i].value name
+
+(* @derive(json_dom) (ADR 0045, section 6, step 7): for a record of
+   integers, range types and bools, and options and fixed arrays of them, with @derive(json)'s member names
+   (@json(name = "...") or the field's own):
+
+   - `conforms_json_<t> s v`, a spec function: v is an object with
+     exactly one member for each field, each called its name, each value
+     a number in its field's range or a bool as its field is, and no
+     other member.
+   - `check_json_<t> s v`, which decides it.
+   - `from_dom_json_<t> s v`, which, given that v conforms, is the
+     record it denotes, with no failure path: each field is its member's
+     value.
+   - `to_dom_json_<t> x text values members`, the document of x over
+     text, which @derive(json)'s writer writes: valid and conforming.
+
+   A program that uses it imports Pia.Text.Json.Dom's and Shape's
+   interfaces and Pia.Text.Json.Write's, writes @derive(json, json_dom),
+   since to_dom uses @derive(json)'s writer, and Spec's, Lex's and Pia.Mem.Alloc's, which theirs name.
+   An `option t` field's member may be missing or null, both None, as
+   for @derive(json)'s reader; then each member must be called one of
+   the names, which `json_known_<t>` says.
+   A `[t; n]` field's member is an array of exactly n values of t.
+   A field of another record type with @derive(json, json_dom) is a
+   nested object, which that record's own conforms, check and from_dom
+   take; `json_is_<t> s v x` says x holds what each member says. An
+   option of such a record is that record, null, or missing.
+   A variant is one of its constructors' JSON (json_dom_variant), or,
+   tagged, an object whose tag member names the constructor.
+   Not yet: an array of records. *)
+(* How deep a document of the record named rn nests: the object, and
+   inside it an array field's array or a nested record's own depth. *)
+let meta json_depth_of (rn : string) : int =
+  let ints = [ "u8"; "u16"; "u32"; "u64"; "usize"; "i8"; "i16"; "i32"; "i64"; "isize" ] in
+  let inner = fold (let (acc) (f) =>
+      let ft = field_type rn f in
+      (* An option of a record nests as deep as the record. *)
+      let ft = if eq (kind ft) "TypeApp" then nth (children ft) 1 else ft in
+      let d =
+        if eq (kind ft) "ArrayType" then 1
+        else if eq (kind ft) "TypeName" then
+          (if or (eq (name ft) "bool") (fold (let (h) (n) => or h (eq n (name ft))) false ints) then 0
+           else json_depth_of (name ft))
+        else 0 in
+      if gt d acc then d else acc)
+    0 (fields rn) in
+  add 1 inner
+
+let meta derive_json_dom (t : type_decl) : list =
+  if eq (kind (nth (children (nth (children t) 3)) 0)) "Variants" then json_dom_variant t
+  else json_dom_record t
+
+(* A variant, untagged (ADR 0045, section 2): a document conforms when it
+   has one constructor's JSON, null for one with no payload, a bool, an
+   integer in its payload's range, or an object that conforms to its
+   record payload, which derives json_dom too. @derive(json) has proved
+   at derive time that no two constructors share a JSON shape, so
+   from_dom takes the first that fits, and `json_is_<t> s v x` says x is
+   that constructor with that payload. With @json(tag = "..."), the
+   document is an object: its tag member's string names the
+   constructor, and the rest are that constructor's payload's members,
+   as the record's own json_ok_<r>_<f> say. *)
+let meta json_dom_variant (t : type_decl) : list =
+  let tn = name t in
+  let shape = let (f) => concat "Pia.Text.Json.Shape." f in
+  let ints = [ "u8"; "u16"; "u32"; "u64"; "usize"; "i8"; "i16"; "i32"; "i64"; "isize" ] in
+  let is_int_type = let (ty) =>
+    if eq (kind ty) "RangeType" then true
+    else if eq (kind ty) "TypeName" then fold (let (h) (n) => or h (eq n (name ty))) false ints
+    else false in
+  let is_bool_type = let (ty) => if eq (kind ty) "TypeName" then eq (name ty) "bool" else false in
+  let tag = fold (let (acc) (a) =>
+      if eq (nth a 0) "json" then
+        fold (let (acc2) (arg) => if eq (nth arg 0) "tag" then nth arg 1 else acc2) acc (nth a 1)
+      else acc) "" (attrs t) in
+  let tagged = ne tag "" in
+  let vs = variants t in
+  let cidx = range (length vs) in
+  let cname = let (i) => nth (nth vs i) 0 in
+  let payload = let (i) => nth (nth vs i) 1 in
+  let sort = let (i) =>
+    let p = payload i in
+    if eq (kind p) "Unit" then "null"
+    else if tagged then "object"
+    else if is_bool_type p then "bool"
+    else if is_int_type p then "number"
+    else if eq (kind p) "TypeName" then "object"
+    else fail (concat "@derive(json_dom): the payload of '" (concat (cname i) "' has a type that @derive(json_dom) cannot read yet")) in
+  let bounds = let (i) =>
+    let b = range_of (payload i) in
+    if gt (nth b 1) 9223372036854775807 then
+      fail (concat "@derive(json_dom): the payload of '" (concat (cname i) "' may be above the largest i64, which a document's conformance cannot state yet"))
+    else b in
+  (* ---- With a tag (ADR 0045, section 2) ----
+     The document is an object with exactly one member called the tag,
+     whose value is the constructor's name, its own or @json(name = ...)
+     on it; the payload record's members, each as that record's own
+     json_ok_<r>_<f> says; and no other member. With no option field the
+     count says the last, as for a record. *)
+  let rn = let (i) => name (payload i) in
+  let rfs = let (i) => if eq (kind (payload i)) "Unit" then [] else fields (rn i) in
+  let ckey = let (i) =>
+    fold (let (acc) (a) =>
+            if eq (nth a 0) "json" then
+              fold (let (acc2) (arg) => if eq (nth arg 0) "name" then nth arg 1 else acc2) acc (nth a 1)
+            else acc)
+         (cname i) (ctor_attrs t (cname i)) in
+  let rkey = let (i) (f) =>
+    fold (let (acc) (a) =>
+            if eq (nth a 0) "json" then
+              fold (let (acc2) (arg) => if eq (nth arg 0) "name" then nth arg 1 else acc2) acc (nth a 1)
+            else acc)
+         f (field_attrs (rn i) f) in
+  let clash = if eq tagged false then [] else map (let (i) =>
+      map (let (f) =>
+          if eq (rkey i f) tag then
+            fail (concat "@derive(json_dom): the tag '" (concat tag (concat "' is also a member of '" (concat (rn i) "'"))))
+          else true) (rfs i)) cidx in
+  let r_opt = let (i) (f) =>
+    let ft = field_type (rn i) f in
+    if eq (kind ft) "TypeApp" then
+      (let h = name (nth (children ft) 0) in or (eq h "option") (eq h "Pia.Core.Option.option"))
+    else false in
+  let any_opt_c = let (i) => fold (let (h) (f) => or h (r_opt i f)) false (rfs i) in
+  let per = let (pre) (i) (f) => concat (concat (concat pre (rn i)) "_") f in
+  let tagc = concat "json_tag_" tn in
+  let ckc = let (i) => concat (concat (concat "json_ckey_" tn) "_") (cname i) in
+  let tag_consts =
+    if tagged then
+      (let tb = bytes tag in
+       let tl = length tb in
+       concat [ `( let $tagc : [u8; $tl] = [ $tb ] ) ]
+         (map (let (i) =>
+             let kc = ckc i in
+             let kb = bytes (ckey i) in
+             let kl = length kb in
+             `( let $kc : [u8; $kl] = [ $kb ] )) cidx))
+    else [] in
+  let tkn = let (i) => concat (concat (concat "json_tknown_" tn) "_") (cname i) in
+  let tkc = let (i) => concat (concat (concat "json_check_tknown_" tn) "_") (cname i) in
+  let tnamed = let (i) (e) =>
+    fold (let (acc) (f) => let kn = per "json_name_" i f in `( $acc || $(shape "key_is") $!s $e $kn ))
+      `( $(shape "key_is") $!s $e $tagc ) (rfs i) in
+  let tnamed_check = let (i) (e) =>
+    fold (let (acc) (f) => let kn = per "json_name_" i f in `( $acc || $(shape "key_matches") $!s $e $kn ))
+      `( $(shape "key_matches") $!s $e $tagc ) (rfs i) in
+  let known_fns = let (i) =>
+    if any_opt_c i then
+      (let kn = tkn i in
+       let kc = tkc i in
+       [ `( let spec $kn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+              forall (json_dom_j in 0 .. len $!items). (let $!kj = $!items.[json_dom_j].key in $(tnamed i `( $!kj ))) );
+         `( let $kc ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+              ensures $!result = $kn $!s $!items
+            = (let $!ok : mutable bool = true in
+               for $!k in 0 .. len $!items
+                 invariant $!ok = (forall (json_dom_j in 0 .. $!k). (let $!kj = $!items.[json_dom_j].key in $(tnamed i `( $!kj ))))
+               do
+                 if $(tnamed_check i `( $!items.[$!k].key )) = false then $!ok <- false
+               done;
+               $!ok) ) ])
+    else [] in
+  let tagged_fns = if tagged then fold (let (acc) (i) => concat acc (known_fns i)) [] cidx else [] in
+  let nmem = let (i) => add (length (rfs i)) 1 in
+  let tok = let (i) =>
+    let kc = ckc i in
+    let known = if any_opt_c i then (let kn = tkn i in `( $kn $!s $!o.items )) else (let n = nmem i in `( len $!o.items = $n )) in
+    fold (let (acc) (f) => let okn = per "json_ok_" i f in `( $acc && $okn $!s $!o.items ))
+      `( $(shape "tag_is") $!s $!o.items $tagc $kc && $known ) (rfs i) in
+  let tcheck = let (i) =>
+    let kc = ckc i in
+    let known = if any_opt_c i then (let kc2 = tkc i in `( $kc2 $!s $!o.items )) else (let n = nmem i in `( len $!o.items = $n )) in
+    fold (let (acc) (f) => let chn = per "json_check_" i f in `( $acc && $chn $!s $!o.items ))
+      `( $(shape "check_tag") $!s $!o.items $tagc $kc && $known ) (rfs i) in
+  let tval = let (i) =>
+    let c = cname i in
+    if eq (kind (payload i)) "Unit" then `( $c )
+    else
+      (let lit = map (let (f) => let vn = per "json_value_" i f in [ f; `( $vn $!s $!o.items ) ]) (rfs i) in
+       let dn = concat "json_default_" (rn i) in
+       `( match $!v with
+          | Obj $!o -> $c { $lit }
+          | _ -> $c $dn )) in
+  (* Constructor i's JSON, of the document e. *)
+  let ok = let (i) (e) =>
+    let k = sort i in
+    if tagged then `( match $e with | Obj $!o -> $(tok i) | _ -> false )
+    else if eq k "null" then `( $(shape "is_null") $e )
+    else if eq k "bool" then `( $(shape "is_bool") $e )
+    else if eq k "number" then (let l = nth (bounds i) 0 in let h = nth (bounds i) 1 in `( $(shape "int_in") $!s $e $l $h ))
+    else (let cn = concat "conforms_json_" (name (payload i)) in `( $cn $!s $e )) in
+  (* Deciding it. *)
+  let chk = let (i) =>
+    let k = sort i in
+    if tagged then `( (match $!v with | Obj $!o -> $(tcheck i) | _ -> false) )
+    else if eq k "null" then `( $(shape "check_null") $!v )
+    else if eq k "bool" then `( $(shape "check_bool") $!v )
+    else if eq k "number" then
+      (let l = nth (bounds i) 0 in let h = nth (bounds i) 1 in
+       `( (match $(shape "read_int") $!s $!v $l $h with | Ok _ -> true | Err _ -> false) ))
+    else (let ch = concat "check_json_" (name (payload i)) in `( $ch $!s $!v )) in
+  (* The value, given that it holds. *)
+  let val = let (i) =>
+    let c = cname i in
+    let k = sort i in
+    if tagged then tval i
+    else if eq k "null" then `( $c )
+    else if eq k "bool" then `( $c ($(shape "bool_value") $!v) )
+    else if eq k "number" then
+      (let l = nth (bounds i) 0 in let h = nth (bounds i) 1 in
+       let pt = payload i in
+       `( (match $(shape "read_int") $!s $!v $l $h with
+           | Ok $!x -> (let $!y : $pt = $!x in $c $!y)
+           | Err _ -> (let $!z : $pt = $l in $c $!z)) ))
+    else (let fr = concat "from_dom_json_" (name (payload i)) in `( $c ($fr $!s $!v) )) in
+  (* What x being constructor i says of the document, else acc. *)
+  let is_arm = let (acc) (i) =>
+    let c = cname i in
+    let k = sort i in
+    if and tagged (eq (kind (payload i)) "Unit") then `( match $!x with | $c -> $(ok i `( $!v )) | _ -> $acc )
+    else if eq k "null" then `( match $!x with | $c -> $(ok i `( $!v )) | _ -> $acc )
+    else if eq k "bool" then
+      `( match $!x with | $c $!p -> $(ok i `( $!v )) && $!p = ($!v = Pia.Text.Json.Dom.Bool true) | _ -> $acc )
+    else if eq k "number" then
+      (let l = nth (bounds i) 0 in let h = nth (bounds i) 1 in
+       `( match $!x with | $c $!p -> $(ok i `( $!v )) && $!p = $(shape "int_value") $!s $!v $l $h | _ -> $acc ))
+    else (let ri = concat "json_is_" (name (payload i)) in
+          `( match $!x with | $c $!p -> $(ok i `( $!v )) && $ri $!s $!v $!p | _ -> $acc )) in
+  let cname_fn = concat "conforms_json_" tn in
+  let any_ok = fold (let (acc) (i) => `( $acc || $(ok i `( $!v )) )) `( false ) cidx in
+  let conforms_fn =
+    `( let spec $cname_fn ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : bool = $any_ok ) in
+  let chname = concat "check_json_" tn in
+  let any_check = fold (let (acc) (i) => `( $acc || $(chk i) )) `( false ) cidx in
+  let check_fn =
+    `( let $chname ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : bool
+         ensures $!result = $cname_fn $!s $!v
+       = $any_check ) in
+  let isname = concat "json_is_" tn in
+  let is_fn =
+    `( let spec $isname ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) ($!x : $t) : bool =
+         $(fold is_arm `( false ) (reverse cidx)) ) in
+  let last = sub (length vs) 1 in
+  let pick = fold (let (acc) (i) => `( if $(chk i) then $(val i) else $acc )) (val last) (reverse (range last)) in
+  let fname = concat "from_dom_json_" tn in
+  let from_fn =
+    `( let $fname ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : $t
+         requires $cname_fn $!s $!v
+         ensures $isname $!s $!v $!result
+       = $pick ) in
+  (* to_dom, as for a record: @derive(json)'s writer, then parse and
+     check. A record payload nests as deep as the record. *)
+  let room = concat "json_room_" tn in
+  let depth = fold (let (acc) (i) =>
+      if eq (sort i) "object" then (let d = json_depth_of (name (payload i)) in if gt d acc then d else acc) else acc) 1 cidx in
+  let wname = concat "write_json_" tn in
+  let tname = concat "to_dom_json_" tn in
+  let to_fn =
+    `( let $tname ($!x : $t) ($!text : borrowed inout mutable [u8]) ($!values : inout mutable Pia.Mem.Alloc.bump Pia.Text.Json.Dom.json) ($!members : inout mutable Pia.Mem.Alloc.bump Pia.Text.Json.Dom.member) : result Pia.Text.Json.Dom.json Pia.Text.Json.Shape.to_dom_error
+         ensures (match $!result with
+           | Ok $!d -> Pia.Text.Json.Dom.valid_dom $!text $!d && $cname_fn $!text $!d
+           | Err _ -> true)
+       = if len $!text < $room then Err NoRoom
+         else
+           (let $!n = $wname $!text 0 $!x in
+            for $!k in $!n .. len $!text do $!text.[$!k] <- 0x20 done;
+            match Pia.Text.Json.Dom.parse $!text $depth $!values $!members with
+            | Err $!e -> Err (Unparsed $!e)
+            | Ok $!d -> if $chname $!text $!d then Ok $!d else Err Unconforming) ) in
+  concat (concat tag_consts tagged_fns) [ conforms_fn; check_fn; is_fn; from_fn; to_fn ]
+
+let meta json_dom_record (t : type_decl) : list =
+  let tn = name t in
+  let shape = let (f) => concat "Pia.Text.Json.Shape." f in
+  let fs = fields t in
+  let nf = length fs in
+  let idx = range nf in
+  let key_of = let (f) =>
+    fold (let (acc) (a) =>
+            if eq (nth a 0) "json" then
+              fold (let (acc2) (arg) => if eq (nth arg 0) "name" then nth arg 1 else acc2) acc (nth a 1)
+            else acc)
+         f (field_attrs t f) in
+  let plain = let (k) =>
+    fold (let (ok) (b) => and ok (and (ge b 32) (and (le b 126) (and (ne b 34) (ne b 92))))) (gt (length (bytes k)) 0) (bytes k) in
+  let keys = map (let (f) =>
+      let k = key_of f in
+      if plain k then k
+      else fail (concat "@derive(json_dom): the member name '" (concat k "' needs printable ASCII with no quote or backslash")))
+    fs in
+  let ints = [ "u8"; "u16"; "u32"; "u64"; "usize"; "i8"; "i16"; "i32"; "i64"; "isize" ] in
+  (* An `option t` field is t, null, or missing: both of the last are
+     None, as for @derive(json)'s reader. *)
+  let is_opt = let (f) =>
+    let ft = field_type t f in
+    if eq (kind ft) "TypeApp" then
+      (let h = name (nth (children ft) 0) in or (eq h "option") (eq h "Pia.Core.Option.option"))
+    else false in
+  (* A fixed array field, `[t; n]`, is a JSON array of exactly n values
+     of t, as for @derive(json). *)
+  let is_arr = let (f) => eq (kind (field_type t f)) "ArrayType" in
+  let arr_len = let (f) => value (nth (children (field_type t f)) 1) in
+  let base = let (f) =>
+    if is_opt f then nth (children (field_type t f)) 1
+    else if is_arr f then nth (children (field_type t f)) 0
+    else field_type t f in
+  let any_opt = fold (let (h) (f) => or h (is_opt f)) false fs in
+  let bool_field = let (f) =>
+    let ft = base f in if eq (kind ft) "TypeName" then eq (name ft) "bool" else false in
+  (* A field of another record type is a nested object, which that
+     type's own @derive(json, json_dom) reads and checks. *)
+  let is_rec = let (f) =>
+    let ft = base f in
+    if eq (kind ft) "TypeName" then
+      (if eq (name ft) "bool" then false else eq (fold (let (h) (n) => or h (eq n (name ft))) false ints) false)
+    else false in
+  let bounds = map (let (f) =>
+      let ft = base f in
+      if bool_field f then [ 0; 0 ]
+      else if is_rec f then
+        (if is_arr f then
+           fail (concat "@derive(json_dom): the field '" (concat f "' is an array of records, which @derive(json_dom) cannot read yet"))
+         else [ 0; 0 ])
+      else if or (eq (kind ft) "RangeType")
+                 (and (eq (kind ft) "TypeName") (fold (let (h) (n) => or h (eq n (name ft))) false ints)) then
+        (let b = range_of ft in
+         if gt (nth b 1) 9223372036854775807 then
+           fail (concat "@derive(json_dom): the field '" (concat f "' may be above the largest i64, which a document's conformance cannot state yet"))
+         else b)
+      else fail (concat "@derive(json_dom): the field '" (concat f "' has a type that @derive(json_dom) cannot read yet; it takes integers, range types, bool, records, and an option or a fixed array of one")))
+    fs in
+  let lo = let (i) => nth (nth bounds i) 0 in
+  let hi = let (i) => nth (nth bounds i) 1 in
+  let kname = let (i) => concat (concat (concat "json_name_" tn) "_") (nth fs i) in
+  (* Each member name as a constant, for the spec and the code alike. *)
+  let key_consts = map (let (i) =>
+      let kn = kname i in
+      let kb = bytes (nth keys i) in
+      let n = length kb in
+      `( let $kn : [u8; $n] = [ $kb ] ))
+    idx in
+  (* Per field: `json_ok_<t>_<f> s items`, a spec function, that
+     exactly one member is called its name and its value conforms;
+     `json_check_<t>_<f>`, which decides it; and `json_value_<t>_<f>`,
+     the field's value given that it holds. Each is one small proof, and
+     the type's own functions only combine them. *)
+  let ok_name = let (i) => concat (concat (concat "json_ok_" tn) "_") (nth fs i) in
+  let check_name = let (i) => concat (concat (concat "json_check_" tn) "_") (nth fs i) in
+  let value_name = let (i) => concat (concat (concat "json_value_" tn) "_") (nth fs i) in
+  let field_fns = let (i) =>
+    let kn = kname i in
+    let okn = ok_name i in
+    let chn = check_name i in
+    let vn = value_name i in
+    let f = nth fs i in
+    let ft = field_type t f in
+    let bt = base f in
+    if and (is_opt f) (is_rec f) then
+      (let inner = name bt in
+       let icn = concat "conforms_json_" inner in
+       let ich = concat "check_json_" inner in
+       let ifr = concat "from_dom_json_" inner in
+       let iis = concat "json_is_" inner in
+       let sn = concat (concat (concat "json_some_" tn) "_") f in
+       [ `( let spec $sn ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) ($!r : $ft) : bool @opaque =
+              match $!r with
+              | $!None -> $(shape "is_null") $!v
+              | Some $!y -> $(shape "is_null") $!v = false && $iis $!s $!v $!y );
+         `( let spec $okn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+              forall (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                ==> (($(shape "is_null") $!items.[json_dom_j].value || $icn $!s $!items.[json_dom_j].value)
+                     && (forall (json_dom_q in 0 .. len $!items).
+                           $(shape "key_is") $!s $!items.[json_dom_q].key $kn ==> json_dom_q = json_dom_j)) );
+         `( let $chn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+              ensures $!result = $okn $!s $!items
+            = match $(shape "find") $!s $!items $kn with
+              | Err _ -> true
+              | Ok $!i ->
+                $(shape "only") $!s $!items $kn $!i
+                && ($(shape "check_null") $!items.[$!i].value || $ich $!s $!items.[$!i].value) );
+         `( let $vn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : $ft
+              requires $okn $!s $!items
+              ensures (forall (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                ==> $sn $!s $!items.[json_dom_j].value $!result)
+              ensures (forall (json_dom_j in 0 .. len $!items). $(shape "key_is") $!s $!items.[json_dom_j].key $kn = false)
+                ==> (match $!result with | $!None -> true | Some _ -> false)
+              with $sn
+            = match $(shape "find") $!s $!items $kn with
+              | Err _ -> None
+              | Ok $!i -> if $(shape "check_null") $!items.[$!i].value then None else Some ($ifr $!s $!items.[$!i].value) ) ])
+    else if is_rec f then
+      (let inner = name bt in
+       let icn = concat "conforms_json_" inner in
+       let ich = concat "check_json_" inner in
+       let ifr = concat "from_dom_json_" inner in
+       let iis = concat "json_is_" inner in
+       let idf = concat "json_default_" inner in
+       [ `( let spec $okn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+              exists (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                && $icn $!s $!items.[json_dom_j].value
+                && (forall (json_dom_q in 0 .. len $!items).
+                      $(shape "key_is") $!s $!items.[json_dom_q].key $kn ==> json_dom_q = json_dom_j) );
+         `( let $chn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+              ensures $!result = $okn $!s $!items
+            = match $(shape "find") $!s $!items $kn with
+              | Err _ -> false
+              | Ok $!i -> $(shape "only") $!s $!items $kn $!i && $ich $!s $!items.[$!i].value );
+         `( let $vn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : $ft
+              requires $okn $!s $!items
+              ensures (forall (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                ==> $iis $!s $!items.[json_dom_j].value $!result)
+            = match $(shape "find") $!s $!items $kn with
+              | Ok $!i -> $ifr $!s $!items.[$!i].value
+              | Err _ -> $idf ) ])
+    else if is_arr f then
+      (let l = lo i in let h = hi i in
+       let n = arr_len f in
+       let en = concat (concat (concat "json_elems_" tn) "_") f in
+       let ecn = concat (concat (concat "json_check_elems_" tn) "_") f in
+       let evn = concat (concat (concat "json_values_" tn) "_") f in
+       let elem_ok = let (e) => if bool_field f then `( $(shape "is_bool") $e ) else `( $(shape "int_in") $!s $e $l $h ) in
+       let elem_val = let (e) => if bool_field f then `( ($e = Pia.Text.Json.Dom.Bool true) ) else `( $(shape "int_value") $!s $e $l $h ) in
+       let elem_check =
+         if bool_field f then `( $(shape "check_bool") $!a.items.[$!k] )
+         else `( (match $(shape "read_int") $!s $!a.items.[$!k] $l $h with | Ok _ -> true | Err _ -> false) ) in
+       let elem_read =
+         if bool_field f then `( $!r.[$!k] <- $(shape "bool_value") $!a.items.[$!k] )
+         else `( (match $(shape "read_int") $!s $!a.items.[$!k] $l $h with
+                  | Ok $!x -> (let $!y : $bt = $!x in $!r.[$!k] <- $!y)
+                  | Err _ -> $!r.[$!k] <- $l) ) in
+       let one = if bool_field f then `( false ) else `( $l ) in
+       let inits = map (let (k) => one) (range n) in
+       [ `( let spec $evn ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) ($!r : $ft) : bool =
+              match $!v with
+              | Arr $!a -> forall (json_dom_k in 0 .. len $!a.items). json_dom_k < $n ==> (let $!ek = $!a.items.[json_dom_k] in $!r.[json_dom_k] = $(elem_val `( $!ek )))
+              | _ -> true );
+         `( let spec $en ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : bool =
+              match $!v with
+              | Arr $!a ->
+                len $!a.items = $n
+                && (forall (json_dom_k in 0 .. len $!a.items). (let $!ek = $!a.items.[json_dom_k] in $(elem_ok `( $!ek ))))
+              | _ -> false );
+         `( let $ecn ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : bool
+              ensures $!result = $en $!s $!v
+            = match $!v with
+              | Arr $!a ->
+                if len $!a.items <> $n then false
+                else
+                  (let $!ok : mutable bool = true in
+                   for $!k in 0 .. len $!a.items
+                     invariant $!ok = (forall (json_dom_k in 0 .. $!k). (let $!ek = $!a.items.[json_dom_k] in $(elem_ok `( $!ek ))))
+                   do
+                     if $elem_check = false then $!ok <- false
+                   done;
+                   $!ok)
+              | _ -> false );
+         `( let spec $okn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+              exists (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                && $en $!s $!items.[json_dom_j].value
+                && (forall (json_dom_q in 0 .. len $!items).
+                      $(shape "key_is") $!s $!items.[json_dom_q].key $kn ==> json_dom_q = json_dom_j) );
+         `( let $chn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+              ensures $!result = $okn $!s $!items
+            = match $(shape "find") $!s $!items $kn with
+              | Err _ -> false
+              | Ok $!i -> $(shape "only") $!s $!items $kn $!i && $ecn $!s $!items.[$!i].value );
+         `( let $vn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : $ft
+              requires $okn $!s $!items
+              ensures (forall (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                ==> $evn $!s $!items.[json_dom_j].value $!result)
+            = (let $!r : mutable $ft = [ $inits ] in
+               match $(shape "find") $!s $!items $kn with
+               | Err _ -> $!r
+               | Ok $!i ->
+                 (match $!items.[$!i].value with
+                  | Arr $!a ->
+                    (for $!k in 0 .. $n
+                       invariant forall (json_dom_k in 0 .. $!k). (let $!ek = $!a.items.[json_dom_k] in $!r.[json_dom_k] = $(elem_val `( $!ek )))
+                     do
+                       $elem_read
+                     done;
+                     $!r)
+                  | _ -> $!r)) ) ])
+    else if is_opt f then
+      (let l = lo i in let h = hi i in
+       let inner_ok = let (e) => if bool_field f then `( $(shape "is_bool") $e ) else `( $(shape "int_in") $!s $e $l $h ) in
+       let inner_val = let (e) => if bool_field f then `( Some ($e = Pia.Text.Json.Dom.Bool true) ) else `( Some ($(shape "int_value") $!s $e $l $h) ) in
+       let inner_check =
+         if bool_field f then `( $(shape "check_bool") $!items.[$!i].value )
+         else `( (match $(shape "read_int") $!s $!items.[$!i].value $l $h with | Ok _ -> true | Err _ -> false) ) in
+       let inner_read =
+         if bool_field f then `( Some ($(shape "bool_value") $!items.[$!i].value) )
+         else `( (match $(shape "read_int") $!s $!items.[$!i].value $l $h with
+                  | Ok $!x -> (let $!y : $bt = $!x in Some $!y)
+                  | Err _ -> None) ) in
+       [ `( let spec $okn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+              forall (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                ==> (($(shape "is_null") $!items.[json_dom_j].value || (let $!vj = $!items.[json_dom_j].value in $(inner_ok `( $!vj ))))
+                     && (forall (json_dom_q in 0 .. len $!items).
+                           $(shape "key_is") $!s $!items.[json_dom_q].key $kn ==> json_dom_q = json_dom_j)) );
+         `( let $chn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+              ensures $!result = $okn $!s $!items
+            = match $(shape "find") $!s $!items $kn with
+              | Err _ -> true
+              | Ok $!i ->
+                $(shape "only") $!s $!items $kn $!i
+                && ($(shape "check_null") $!items.[$!i].value || $inner_check) );
+         `( let $vn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : $ft
+              requires $okn $!s $!items
+              ensures forall (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                ==> $!result = (if $(shape "is_null") $!items.[json_dom_j].value then None
+                                else (let $!vj = $!items.[json_dom_j].value in $(inner_val `( $!vj ))))
+              ensures (forall (json_dom_j in 0 .. len $!items). $(shape "key_is") $!s $!items.[json_dom_j].key $kn = false)
+                ==> $!result = None
+            = match $(shape "find") $!s $!items $kn with
+              | Err _ -> None
+              | Ok $!i -> if $(shape "check_null") $!items.[$!i].value then None else $inner_read ) ])
+    else if bool_field f then
+      [ `( let spec $okn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+             exists (json_dom_j in 0 .. len $!items).
+               $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+               && $(shape "is_bool") $!items.[json_dom_j].value
+               && (forall (json_dom_q in 0 .. len $!items).
+                     $(shape "key_is") $!s $!items.[json_dom_q].key $kn ==> json_dom_q = json_dom_j) );
+        `( let $chn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+             ensures $!result = $okn $!s $!items
+           = match $(shape "find") $!s $!items $kn with
+             | Err _ -> false
+             | Ok $!i -> $(shape "only") $!s $!items $kn $!i && $(shape "check_bool") $!items.[$!i].value );
+        `( let $vn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+             requires $okn $!s $!items
+             ensures forall (json_dom_j in 0 .. len $!items).
+               $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+               ==> $!result = ($!items.[json_dom_j].value = Pia.Text.Json.Dom.Bool true)
+           = match $(shape "find") $!s $!items $kn with
+             | Ok $!i -> $(shape "bool_value") $!items.[$!i].value
+             | Err _ -> false ) ]
+    else
+      (let l = lo i in let h = hi i in
+       [ `( let spec $okn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+              exists (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                && $(shape "int_in") $!s $!items.[json_dom_j].value $l $h
+                && (forall (json_dom_q in 0 .. len $!items).
+                      $(shape "key_is") $!s $!items.[json_dom_q].key $kn ==> json_dom_q = json_dom_j) );
+         `( let $chn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+              ensures $!result = $okn $!s $!items
+             = match $(shape "find") $!s $!items $kn with
+              | Err _ -> false
+              | Ok $!i ->
+                $(shape "only") $!s $!items $kn $!i
+                && (match $(shape "read_int") $!s $!items.[$!i].value $l $h with
+                    | Ok _ -> true
+                    | Err _ -> false) );
+         `( let $vn ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : $ft
+              requires $okn $!s $!items
+              ensures forall (json_dom_j in 0 .. len $!items).
+                $(shape "key_is") $!s $!items.[json_dom_j].key $kn
+                ==> $!result = $(shape "int_value") $!s $!items.[json_dom_j].value $l $h
+             = match $(shape "find") $!s $!items $kn with
+              | Ok $!i ->
+                (match $(shape "read_int") $!s $!items.[$!i].value $l $h with
+                 | Ok $!x -> (let $!y : $ft = $!x in $!y)
+                 | Err _ -> (let $!z : $ft = $l in $!z))
+              | Err _ -> (let $!z : $ft = $l in $!z) ) ]) in
+  (* With no option field, exactly one member per field leaves no room
+     for another, so counting the members says it. A missing option
+     member breaks the count, so then each member must be called one of
+     the names. *)
+  let knname = concat "json_known_" tn in
+  let kncheck = concat "json_check_known_" tn in
+  let named = let (e) => fold (let (acc) (i) => let kn = kname i in `( $acc || $(shape "key_is") $!s $e $kn )) `( false ) idx in
+  let named_check = let (e) => fold (let (acc) (i) => let kn = kname i in `( $acc || $(shape "key_matches") $!s $e $kn )) `( false ) idx in
+  let known_fns =
+    if any_opt then
+      [ `( let spec $knname ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool =
+             forall (json_dom_j in 0 .. len $!items). (let $!kj = $!items.[json_dom_j].key in $(named `( $!kj ))) );
+        `( let $kncheck ($!s : [u8]) ($!items : [Pia.Text.Json.Dom.member]) : bool
+             ensures $!result = $knname $!s $!items
+           = (let $!ok : mutable bool = true in
+              for $!k in 0 .. len $!items
+                invariant $!ok = (forall (json_dom_j in 0 .. $!k). (let $!kj = $!items.[json_dom_j].key in $(named `( $!kj ))))
+              do
+                if $(named_check `( $!items.[$!k].key )) = false then $!ok <- false
+              done;
+              $!ok) ) ]
+    else [] in
+  let all_ok = fold (let (acc) (i) => let okn = ok_name i in `( $acc && $okn $!s $!o.items ))
+    (if any_opt then `( $knname $!s $!o.items ) else `( len $!o.items = $nf )) idx in
+  let cname = concat "conforms_json_" tn in
+  let conforms_fn =
+    `( let spec $cname ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : bool =
+         match $!v with
+         | Obj $!o -> $all_ok
+         | _ -> false ) in
+  let all_check = fold (let (acc) (i) => let chn = check_name i in `( $acc && $chn $!s $!o.items ))
+    (if any_opt then `( $kncheck $!s $!o.items ) else `( len $!o.items = $nf )) idx in
+  let chname = concat "check_json_" tn in
+  let check_fn =
+    `( let $chname ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : bool
+         ensures $!result = $cname $!s $!v
+       = match $!v with
+         | Obj $!o -> $all_check
+         | _ -> false ) in
+  let lowest = let (i) =>
+    let f = nth fs i in
+    let ft = field_type t f in
+    if is_opt f then `( None )
+    else if is_rec f then (let idf = concat "json_default_" (name (base f)) in `( $idf ))
+    else if is_arr f then
+      (let one = if bool_field f then `( false ) else (let l = lo i in `( $l )) in
+       let inits = map (let (k) => one) (range (arr_len f)) in `( [ $inits ] ))
+    else if bool_field f then `( false ) else (let l = lo i in `( (let $!z : $ft = $l in $!z) )) in
+  let from_member = let (i) => let vn = value_name i in `( $vn $!s $!o.items ) in
+  let record_of = let (val) => (let lit = map (let (i) => [ nth fs i; val i ]) idx in `( { $lit } )) in
+  let field_post = let (i) =>
+    let kn = kname i in
+    let f = nth fs i in
+    if and (is_opt f) (is_rec f) then
+      (let sn = concat (concat (concat "json_some_" tn) "_") f in
+       `( (forall (json_dom_j in 0 .. len $!o.items).
+             $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn
+             ==> $sn $!s $!o.items.[json_dom_j].value $!x.$f)
+          && ((forall (json_dom_j in 0 .. len $!o.items). $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn = false)
+              ==> (match $!x.$f with | $!None -> true | Some _ -> false)) ))
+    else if is_rec f then
+      (let iis = concat "json_is_" (name (base f)) in
+       `( (forall (json_dom_j in 0 .. len $!o.items).
+             $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn
+             ==> $iis $!s $!o.items.[json_dom_j].value $!x.$f) ))
+    else if is_arr f then
+      (let l = lo i in let h = hi i in
+       let n = arr_len f in
+       let elem_val = let (e) => if bool_field f then `( ($e = Pia.Text.Json.Dom.Bool true) ) else `( $(shape "int_value") $!s $e $l $h ) in
+       let evn = concat (concat (concat "json_values_" tn) "_") f in
+       `( (forall (json_dom_j in 0 .. len $!o.items).
+             $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn
+             ==> $evn $!s $!o.items.[json_dom_j].value $!x.$f) ))
+    else if is_opt f then
+      (let l = lo i in let h = hi i in
+       let inner_val = let (e) => if bool_field f then `( Some ($e = Pia.Text.Json.Dom.Bool true) ) else `( Some ($(shape "int_value") $!s $e $l $h) ) in
+       `( (forall (json_dom_j in 0 .. len $!o.items).
+             $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn
+             ==> $!x.$f = (if $(shape "is_null") $!o.items.[json_dom_j].value then None
+                                else (let $!vj = $!o.items.[json_dom_j].value in $(inner_val `( $!vj )))))
+          && ((forall (json_dom_j in 0 .. len $!o.items). $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn = false)
+              ==> $!x.$f = None) ))
+    else if bool_field f then
+      `( (forall (json_dom_j in 0 .. len $!o.items).
+            $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn
+            ==> $!x.$f = ($!o.items.[json_dom_j].value = Pia.Text.Json.Dom.Bool true)) )
+    else
+      (let l = lo i in let h = hi i in
+       `( (forall (json_dom_j in 0 .. len $!o.items).
+             $(shape "key_is") $!s $!o.items.[json_dom_j].key $kn
+             ==> $!x.$f = $(shape "int_value") $!s $!o.items.[json_dom_j].value $l $h) )) in
+  let all_post = fold (let (acc) (i) => `( $acc && $(field_post i) )) `( true ) idx in
+  (* `json_is_<t> s v x`: x is the value v denotes, field by field, which
+     from_dom ensures and a type that nests this one states its field
+     with. *)
+  let isname = concat "json_is_" tn in
+  let is_fn =
+    `( let spec $isname ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) ($!x : $t) : bool =
+         match $!v with
+         | Obj $!o -> $all_post
+         | _ -> true ) in
+  let fname = concat "from_dom_json_" tn in
+  let from_fn =
+    `( let $fname ($!s : [u8]) ($!v : Pia.Text.Json.Dom.json) : $t
+         requires $cname $!s $!v
+         ensures $isname $!s $!v $!result
+       = match $!v with
+         | Obj $!o -> $(record_of from_member)
+         | _ -> $(record_of lowest) ) in
+  (* to_dom. A record of integers and bools is written member by member
+     with Shape's put_int and put_bool, and its document is built from the
+     spans they wrote, with no parse: it is proved valid, conforming, and
+     x's, and it fails only for want of room or memory. The writer states
+     what each member wrote as framed values and bytes, which the members
+     after it keep, and once the text is done int_member and bool_member
+     make them its key and its number, and key_unlike tells the keys
+     apart. Any other record is written by @derive(json)'s writer, then
+     parsed back and checked: valid and conforming when it succeeds. *)
+  let flat = fold (let (acc) (f) => and acc (eq (or (is_opt f) (or (is_arr f) (is_rec f))) false)) true fs in
+  let room = concat "json_room_" tn in
+  (* The object, and what nests inside it: an array field's array, a
+     nested record's own depth. *)
+  let depth = json_depth_of tn in
+  let wname = concat "write_json_" tn in
+  let tname = concat "to_dom_json_" tn in
+  let to_parse =
+    `( let $tname ($!x : $t) ($!text : borrowed inout mutable [u8]) ($!values : inout mutable Pia.Mem.Alloc.bump Pia.Text.Json.Dom.json) ($!members : inout mutable Pia.Mem.Alloc.bump Pia.Text.Json.Dom.member) : result Pia.Text.Json.Dom.json Pia.Text.Json.Shape.to_dom_error
+         ensures (match $!result with
+           | Ok $!v -> Pia.Text.Json.Dom.valid_dom $!text $!v && $cname $!text $!v
+           | Err _ -> true)
+       = if len $!text < $room then Err NoRoom
+         else
+           (let $!n = $wname $!text 0 $!x in
+            for $!k in $!n .. len $!text do $!text.[$!k] <- 0x20 done;
+            match Pia.Text.Json.Dom.parse $!text $depth $!values $!members with
+            | Err $!e -> Err (Unparsed $!e)
+            | Ok $!v -> if $chname $!text $!v then Ok $!v else Err Unconforming) ) in
+  let pos_of = let (i) => if eq i 0 then "json_dom_at" else concat "json_dom_after_" (nth fs (sub i 1)) in
+  let kb = let (i) => bytes (nth keys i) in
+  let klen = let (i) => length (kb i) in
+  (* The room: the braces, and each member's name, quotes and colon, and
+     its value with the comma after it, at most 20 bytes for an integer. *)
+  let flat_room = fold (let (acc) (i) => add acc (add (klen i) (if bool_field (nth fs i) then 9 else 24))) 2 idx in
+  (* Where the names of members i and j first differ, or 0 when their
+     lengths do. *)
+  let differ = let (i) (j) =>
+    if ne (klen i) (klen j) then 0
+    else fold (let (acc) (k) => if lt acc (klen i) then acc else (if ne (nth (kb i) k) (nth (kb j) k) then k else acc))
+           (klen i) (range (klen i)) in
+  (* Member i's key and value, from the positions r where each member
+     starts and the last ends. *)
+  let kspan = let (r) (i) => let l = klen i in `( { start = $r.[$i]; stop = $r.[$i] + $l + 2 } ) in
+  let vspan = let (r) (i) => let l = klen i in let j = add i 1 in
+    `( { start = $r.[$i] + $l + 3; stop = $r.[$j] - 1 } ) in
+  let last = sub nf 1 in
+  (* json_write_dom_<t>: the text, member by member, and what it says once
+     done, stated at each member's positions. A function of its own, so
+     that to_dom's goals see these facts and not the writes'. *)
+  let wdname = concat "json_write_dom_" tn in
+  let pos_names = map pos_of (range (add nf 1)) in
+  let nposs = add nf 1 in
+  let order = fold (let (acc) (i) =>
+      let l = klen i in let j = add i 1 in
+      `( $acc && $!result.[$i] < $!result.[$j] && $!result.[$j] - $!result.[$i] > $l + 4 )) `( $!result.[$nf] <= len $!text ) idx in
+  let field_ens = let (i) =>
+    let f = nth fs i in
+    let kn = kname i in
+    let k = kspan `( $!result ) i in
+    let keyf = `( $(shape "key_is") $!text $k $kn && Pia.Text.Json.Dom.key_ok $!text $k ) in
+    let others = fold (let (acc) (j) =>
+        if eq i j then acc else (let kj = kname j in `( $acc && $(shape "key_is") $!text $k $kj = false ))) `( true ) idx in
+    if bool_field f then `( $keyf && $others )
+    else
+      (let l = lo i in let h = hi i in
+       let lk = klen i in let j = add i 1 in
+       let v = vspan `( $!result ) i in
+       `( $keyf && $others
+          && Pia.Text.Json.Spec.token_at $!text Pia.Text.Json.Spec.Number ($!result.[$i] + $lk + 3) ($!result.[$j] - 1)
+          && $(shape "int_in") $!text (Pia.Text.Json.Dom.Num $v) $l $h
+          && $(shape "int_value") $!text (Pia.Text.Json.Dom.Num $v) $l $h = $!x.$f )) in
+  let all_ens = fold (let (acc) (i) => `( $acc && $(field_ens i) )) order idx in
+  let puts = map (let (i) =>
+      let f = nth fs i in
+      let kn = kname i in
+      let p = pos_of i in
+      let q = pos_of (add i 1) in
+      let lst = if eq i last then `( true ) else `( false ) in
+      let put = if bool_field f then shape "put_bool" else shape "put_int" in
+      [ q; `( $put $!text $p $kn $!x.$f $lst ) ]) idx in
+  let facts = map (let (i) =>
+      let f = nth fs i in
+      let kn = kname i in
+      let p = pos_of i in
+      let q = pos_of (add i 1) in
+      if bool_field f then `( $(shape "bool_member") $!text $p $kn )
+      else (let l = lo i in let h = hi i in `( $(shape "int_member") $!text $p $kn $l $h $!x.$f $q ))) idx in
+  let unlike = fold (let (acc) (i) => concat acc (fold (let (acc2) (j) =>
+      if eq i j then acc2
+      else (let ki = kname i in let kj = kname j in let d = differ i j in
+            let p = pos_of i in let l = klen i in
+            concat acc2 [ `( $(shape "key_unlike") $!text { start = $p; stop = $p + $l + 2 } $ki $kj $d ) ])) [] idx)) [] idx in
+  let wstmts = concat facts unlike in
+  let wdone = fold (let (acc) (st) => `( $st; $acc )) `( [ $pos_names ] ) (reverse wstmts) in
+  let wfilled = `( $(shape "fill_ws") $!text $(pos_of nf); $wdone ) in
+  let wbody = fold (let (acc) (b) => let q = nth b 0 in let e = nth b 1 in `( let $q = $e in $acc )) wfilled (reverse puts) in
+  let at0 = pos_of 0 in
+  let wd_fn =
+    `( let $wdname ($!x : $t) ($!text : borrowed inout mutable [u8]) : [usize; $nposs]
+         requires len $!text >= $flat_room
+         ensures $all_ens
+       = (let $at0 = Pia.Text.Json.Write.write_lbrace $!text 0 in
+          $wbody) ) in
+  let stores = map (let (i) =>
+      let f = nth fs i in
+      let v = if bool_field f then `( Pia.Text.Json.Dom.leaf $!text (Pia.Text.Json.Dom.Bool $!x.$f) )
+              else `( Pia.Text.Json.Dom.num $!text $(vspan `( $!q ) i) ) in
+      `( $!cells.[$i] <- { key = $(kspan `( $!q ) i); value = $v } )) idx in
+  let bools = fold (let (acc) (i) => let f = nth fs i in
+      if bool_field f then concat acc [ `( $(shape "written_bool") $!x.$f ) ] else acc) [] idx in
+  let tstmts = concat bools stores in
+  let tdone = fold (let (acc) (st) => `( $st; $acc )) `( Ok (Pia.Text.Json.Dom.obj $!text $!cells) ) (reverse tstmts) in
+  let to_flat =
+    `( let $tname ($!x : $t) ($!text : borrowed inout mutable [u8]) ($!values : inout mutable Pia.Mem.Alloc.bump Pia.Text.Json.Dom.json) ($!members : inout mutable Pia.Mem.Alloc.bump Pia.Text.Json.Dom.member) : result Pia.Text.Json.Dom.json Pia.Text.Json.Shape.to_dom_error
+         ensures (match $!result with
+           | Ok $!v -> Pia.Text.Json.Dom.valid_dom $!text $!v && $cname $!text $!v && $isname $!text $!v $!x
+           | Err $!e -> $!e = NoRoom || $!e = Unparsed Pia.Text.Json.Dom.NoMemory)
+       = if len $!text < $flat_room then Err NoRoom
+         else
+           (match Pia.Mem.Alloc.alloc $!members $nf with
+            | Err _ -> Err (Unparsed Pia.Text.Json.Dom.NoMemory)
+            | Ok $!cells ->
+              (let $!q = $wdname $!x $!text in
+               $tdone)) ) in
+  let to_fns = if and flat (gt nf 0) then [ wd_fn; to_flat ] else [ to_parse ] in
+  concat (concat (concat key_consts (fold (let (acc) (i) => concat acc (field_fns i)) [] idx)) known_fns)
+    (concat [ conforms_fn; check_fn; is_fn; from_fn ] to_fns)
+

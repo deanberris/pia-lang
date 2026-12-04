@@ -69,7 +69,6 @@ let luma (r : u8) (g : u8) (b : u8) : u8 =
   y / 4
 
 let gray (rgb : [u8]) (dst : out mutable [u8]) : unit
-  requires len rgb = len dst + len dst + len dst
 =
   for i in 0..len dst do
     let j = i + i + i in
@@ -104,7 +103,6 @@ let blur_row (src : [u8]) (w : usize) (r : usize) (dst : inout mutable [u8])
 (* A 3x3 box blur, which smooths out noise. Border pixels are copied
    unchanged. *)
 let blur (src : [u8]) (w : usize) (dst : out mutable [u8]) : unit
-  requires len dst = len src && w >= 3 && w + w + w <= len src
 =
   for i in 0..len src do dst.[i] <- src.[i] done;
   let r : mutable usize = w in
@@ -154,7 +152,6 @@ let sobel_row (src : [u8]) (w : usize) (r : usize) (dst : inout mutable [u8])
 
 (* The edge strength of every pixel. Border pixels are 0. *)
 let sobel (src : [u8]) (w : usize) (dst : out mutable [u8]) : unit
-  requires len dst = len src && w >= 3 && w + w + w <= len src
 =
   for i in 0..len src do dst.[i] <- 0 done;
   let r : mutable usize = w in
@@ -170,8 +167,6 @@ let sobel (src : [u8]) (w : usize) (dst : out mutable [u8]) : unit
    images. *)
 let edges (rgb : [u8]) (w : usize) (luma_buf : out mutable [u8])
     (smooth : out mutable [u8]) (dst : out mutable [u8]) : unit
-  requires len rgb = len dst + len dst + len dst && len luma_buf = len dst
-  requires len smooth = len dst && w >= 3 && w + w + w <= len dst
 =
   gray rgb luma_buf;
   blur luma_buf w smooth;
@@ -238,73 +233,73 @@ let mean_at (src : [u8]) (w : usize) (m : usize) : u8
 
 ```console
 $ piac --verify edges_buggy.pia
-edges_buggy.pia:10:13: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:11:13: proved: '+' does not overflow usize [smt]
-edges_buggy.pia:13:12: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:13:5: proved: the index is within bounds [smt]
-edges_buggy.pia:13:19: proved: the index is within bounds [smt]
+edges_buggy.pia:10:13: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:11:13: proved: '+' does not overflow usize [presburger]
+edges_buggy.pia:13:12: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:13:5: proved: the index is within bounds [presburger]
+edges_buggy.pia:13:19: proved: the index is within bounds [presburger]
 edges_buggy.pia:13:17: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:13:36: proved: '+' does not overflow usize [smt]
+edges_buggy.pia:13:36: proved: '+' does not overflow usize [presburger]
 edges_buggy.pia:13:29: failed: the index is within bounds
-  counterexample: len src = 2311472508747907072, w = 0, m = 2311472508747907071, index = 2311472508747907072, length = 2311472508747907072
+  counterexample: len src = 5764607523034234880, w = 0, m = 5764607523034234879, index = 5764607523034234880, length = 5764607523034234880
 edges_buggy.pia:13:27: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:14:14: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:14:7: proved: the index is within bounds [smt]
+edges_buggy.pia:14:14: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:14:7: proved: the index is within bounds [presburger]
 edges_buggy.pia:14:5: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:14:21: proved: the index is within bounds [smt]
+edges_buggy.pia:14:21: proved: the index is within bounds [presburger]
 edges_buggy.pia:14:19: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:14:38: proved: '+' does not overflow usize [smt]
-edges_buggy.pia:14:31: proved: the index is within bounds [smt]
+edges_buggy.pia:14:38: proved: '+' does not overflow usize [presburger]
+edges_buggy.pia:14:31: proved: the index is within bounds [presburger]
 edges_buggy.pia:14:29: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:15:14: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:15:7: proved: the index is within bounds [smt]
+edges_buggy.pia:15:14: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:15:7: proved: the index is within bounds [presburger]
 edges_buggy.pia:15:5: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:15:21: proved: the index is within bounds [smt]
+edges_buggy.pia:15:21: proved: the index is within bounds [presburger]
 edges_buggy.pia:15:19: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:15:38: proved: '+' does not overflow usize [smt]
+edges_buggy.pia:15:38: proved: '+' does not overflow usize [presburger]
 edges_buggy.pia:15:31: failed: the index is within bounds
-  counterexample: len src = 17329207052307791873, w = 8255452159714263041, m = 9073754892593528831, index = 17329207052307791873, length = 17329207052307791873
+  counterexample: len src = 16861477004875137024, w = 3746994889972252672, m = 13114482114902884351, index = 16861477004875137024, length = 16861477004875137024
 edges_buggy.pia:15:29: proved: '+' does not overflow u16 [intervals]
 edges_buggy.pia:17:5: proved: the divisor is not zero [intervals]
 edges_buggy.pia:17:5: proved: '/' does not overflow u16 [intervals]
-edges_buggy.pia:10:3: proved: the value fits in u8 [smt]
+edges_buggy.pia:10:3: proved: the value fits in u8 [presburger]
 26 proved, 2 failed, 0 skipped
 ```
 
-Each counterexample is a call that satisfies the precondition and reads past the end; the solver is free to pick enormous sizes, since nothing in the precondition bounds them. In the first, `w` is 0, so the precondition allows `m` to be the last pixel (`m = len src - 1`), and its right neighbour `m + 1` is `len src`, one past the end. In the second, `m + w` is 17329207052307791872, the last pixel again, so `b` is in bounds but `b + 1` is not. In C this compiles and reads whatever is in memory after the buffer. In Pia it does not compile at all:
+Each counterexample is a call that satisfies the precondition and reads past the end; the solver is free to pick enormous sizes, since nothing in the precondition bounds them. In the first, `w` is 0, so the precondition allows `m` to be the last pixel (`m = len src - 1`), and its right neighbour `m + 1` is `len src`, one past the end. In the second, `m + w` is 16861477004875137023, the last pixel again, so `b` is in bounds but `b + 1` is not. In C this compiles and reads whatever is in memory after the buffer. In Pia it does not compile at all:
 
 ```console
 $ piac --emit=obj -o edges_buggy.o edges_buggy.pia
-edges_buggy.pia:10:13: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:11:13: proved: '+' does not overflow usize [smt]
-edges_buggy.pia:13:12: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:13:5: proved: the index is within bounds [smt]
-edges_buggy.pia:13:19: proved: the index is within bounds [smt]
+edges_buggy.pia:10:13: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:11:13: proved: '+' does not overflow usize [presburger]
+edges_buggy.pia:13:12: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:13:5: proved: the index is within bounds [presburger]
+edges_buggy.pia:13:19: proved: the index is within bounds [presburger]
 edges_buggy.pia:13:17: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:13:36: proved: '+' does not overflow usize [smt]
+edges_buggy.pia:13:36: proved: '+' does not overflow usize [presburger]
 edges_buggy.pia:13:29: failed: the index is within bounds
-  counterexample: len src = 2311472508747907072, w = 0, m = 2311472508747907071, index = 2311472508747907072, length = 2311472508747907072
+  counterexample: len src = 5764607523034234880, w = 0, m = 5764607523034234879, index = 5764607523034234880, length = 5764607523034234880
 edges_buggy.pia:13:27: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:14:14: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:14:7: proved: the index is within bounds [smt]
+edges_buggy.pia:14:14: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:14:7: proved: the index is within bounds [presburger]
 edges_buggy.pia:14:5: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:14:21: proved: the index is within bounds [smt]
+edges_buggy.pia:14:21: proved: the index is within bounds [presburger]
 edges_buggy.pia:14:19: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:14:38: proved: '+' does not overflow usize [smt]
-edges_buggy.pia:14:31: proved: the index is within bounds [smt]
+edges_buggy.pia:14:38: proved: '+' does not overflow usize [presburger]
+edges_buggy.pia:14:31: proved: the index is within bounds [presburger]
 edges_buggy.pia:14:29: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:15:14: proved: '-' does not overflow usize [smt]
-edges_buggy.pia:15:7: proved: the index is within bounds [smt]
+edges_buggy.pia:15:14: proved: '-' does not overflow usize [presburger]
+edges_buggy.pia:15:7: proved: the index is within bounds [presburger]
 edges_buggy.pia:15:5: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:15:21: proved: the index is within bounds [smt]
+edges_buggy.pia:15:21: proved: the index is within bounds [presburger]
 edges_buggy.pia:15:19: proved: '+' does not overflow u16 [intervals]
-edges_buggy.pia:15:38: proved: '+' does not overflow usize [smt]
+edges_buggy.pia:15:38: proved: '+' does not overflow usize [presburger]
 edges_buggy.pia:15:31: failed: the index is within bounds
-  counterexample: len src = 17329207052307791873, w = 8255452159714263041, m = 9073754892593528831, index = 17329207052307791873, length = 17329207052307791873
+  counterexample: len src = 16861477004875137024, w = 3746994889972252672, m = 13114482114902884351, index = 16861477004875137024, length = 16861477004875137024
 edges_buggy.pia:15:29: proved: '+' does not overflow u16 [intervals]
 edges_buggy.pia:17:5: proved: the divisor is not zero [intervals]
 edges_buggy.pia:17:5: proved: '/' does not overflow u16 [intervals]
-edges_buggy.pia:10:3: proved: the value fits in u8 [smt]
+edges_buggy.pia:10:3: proved: the value fits in u8 [presburger]
 26 proved, 2 failed, 0 skipped
 ```
 

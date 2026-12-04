@@ -13,7 +13,7 @@ Pia is developed on Apple silicon Macs, and builds, proves, compiles and runs on
 ## Build
 
 ```sh
-git clone https://github.com/deanberris/pia-lang.git
+git clone https://github.com/pia-language/pia-lang.git
 cd pia-lang
 bazel build //tools/piac //tools/pia-lsp
 ```
@@ -32,6 +32,16 @@ Run the tests with:
 bazel test //...
 ```
 
+### In a Claude Code cloud session
+
+A cloud session's container has 4 cores, too few to build LLVM in a session, so it builds the way CI's Linux job does: every action runs on [BuildBuddy](https://www.buildbuddy.io)'s executors, and its cache holds what CI already built. The environment's setup script runs
+
+```sh
+sh pia-lang/tools/cloud/setup.sh
+```
+
+which installs Bazelisk as `bazel` and adds `--config=cloud` (in `.bazelrc`) to the ignored `user.bazelrc`. The BuildBuddy API key is the environment's `BUILDBUDDY_API_KEY` variable, which `tools/cloud/buildbuddy-credential-helper` hands to Bazel at build time, so it is never written to a file. The session's network proxy refuses GitHub source archives of repositories outside the session, so BuildBuddy also downloads external archives for these builds. After that, `bazel build` and `bazel test` work as above.
+
 ## Prove a program
 
 Save this as `clamp.pia`:
@@ -49,8 +59,8 @@ let clamp (lo : i32) (hi : i32) (x : i32) : i32
 
 ```console
 $ piac --verify clamp.pia
-clamp.pia:3:3: proved: the postcondition holds [smt]
-clamp.pia:4:3: proved: the postcondition holds [smt]
+clamp.pia:3:3: proved: the postcondition holds [presburger]
+clamp.pia:4:3: proved: the postcondition holds [presburger]
 2 proved, 0 failed, 0 skipped
 ```
 
@@ -118,6 +128,37 @@ cc main.c clamp.o -o main
 
 The [C ABI](codegen.md#c-abi) section of the codegen notes says how slices, arrays and records are passed. Other outputs stop earlier in the pipeline: `--emit=mlir` prints the Pia dialects, `--emit=core` the core MLIR dialects, `--emit=llvm` the LLVM IR and `--emit=asm` the assembly.
 
+## Contracts written once
+
+When a definition's contract is the same as its interface's, leave it off the definition. A function an interface lists, defined with no `requires`, `ensures`, `costs` or `reads`, takes the interface's contract, with the parameters renamed to the definition's ([ADR 0077](adr/0077-definitions-inherit-interface-contracts.md)). The body is proved against it, and callers in the module use it, so here `five` proves from what `count_to` inherited, even though `count_to`'s loop hides its result from the verifier:
+
+```ocaml
+module Counting : Counter
+
+interface Counter = sig
+  let count_to : (n : u32) -> u32
+    requires n < 1000
+    ensures result = n
+end
+
+let count_to (m : u32) : u32
+=
+  let i : mutable u32 = 0 in
+  while i < m
+    invariant i <= m
+    decreases m - i
+  do
+    i <- i + 1
+  done;
+  i
+
+let five (k : u32) : u32
+  ensures result = 5
+= count_to 5
+```
+
+It is all or nothing: a definition that states any of those clauses states its whole contract, which may be stronger than the interface's, as `clamp`'s is above. A `decreases` measure alone does not count. A goal an inherited clause raises points at the interface's line, where the clause is written. The `repeated_contract` lint flags a definition that states exactly its interface's contract, with a fix that deletes it, and `pia-lsp` shows an inherited contract when you hover over the function. Similarly, a transparent type definition shown in a claimed interface (`let t = type ...`) is brought into the module automatically and need not be repeated in the module body; an abstract type (`let t : type`) still requires a concrete definition in the module.
+
 ## Use another module
 
 Another file reaches `clamp` by importing the interface that lists it. The importer is built against the interface alone, as an *interface artifact*, which `piac --emit=interface` writes, one file per interface (here `Clamp.Clamping.piai`):
@@ -141,8 +182,8 @@ let fit (lo : i32) (hi : i32) (x : i32) : i32
 
 ```console
 $ piac --verify --iface-path=. fit.pia
-fit.pia:6:3: proved: the precondition of 'Clamp.clamp' holds [smt]
-fit.pia:5:3: proved: the postcondition holds [smt]
+fit.pia:6:3: proved: the precondition of 'Clamp.clamp' holds [presburger]
+fit.pia:5:3: proved: the postcondition holds [presburger]
 2 proved, 0 failed, 0 skipped
 ```
 
@@ -155,22 +196,30 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --verify f.pia` | prove every goal and print a report |
 | `piac --emit=obj -o f.o f.pia` | prove, then compile to an object file |
 | `piac --emit=asm f.pia` | prove, then print assembly (also `llvm`, `core`) |
+| `piac --emit=obj --optimise-from=trusted -o f.o f.pia` | also optimise from facts whose proofs rest on a trusted item, such as an `extern`'s contract; by default (`proved`) only facts that rest on proofs alone reach LLVM ([codegen](codegen.md#arithmetic)) |
+| `piac --emit=obj --report=f.goals -o f.o f.pia` | the same, also writing the goal report `--verify` prints to `f.goals`; `pia_library` keeps it as `<name>.goals`, so a test can check what the build proved without proving it again |
+| `piac --emit=obj --bitcode=f.bc -o f.o f.pia` | the same, also writing the module's unoptimised LLVM bitcode, for `--link` |
+| `piac --link -o prog.o a.bc b.bc` | link a program's modules' bitcode and optimise it as one unit, so calls inline across modules ([codegen](codegen.md#stages)) |
+| `piac --emit=bc -o f.bc f.pia` | ThinLTO bitcode with its summary, for a C or C++ link with `-flto=thin` that inlines Pia functions into their C callers ([codegen](codegen.md#stages)) |
 | `piac --emit=interface -o dir f.pia` | write the module's interface artifacts to `dir` |
 | `piac --verify --iface-path=dir f.pia` | prove a program that imports interfaces found in `dir` |
 | `piac --emit=mlir f.pia` | print the program in Pia's MLIR dialects |
 | `piac --verify --emit=mlir f.pia` | both, with each proved op marked `pia.proved` |
 | `piac --dump-smt f.pia` | print each SMT query sent to Z3 |
+| `piac --dump-tokens f.pia` | print the token stream |
 | `piac --dump-ast f.pia` | print the syntax tree |
 | `piac --dump-expanded f.pia` | print the syntax tree after metaprograms run |
+| `piac --test --test-link=f.c f.pia` | `--verify` with the file's `@test` items, then compile the file with a caller for each run case `Pia.Test.Gen` wrote (an `extern`'s rows, an imported function's rows, each example) and run them in a C harness built with `$CC`, the file's object and the `--test-link` files, checking each `ensures` at run time ([meta.md](meta.md#run-cases)); `--run-proved` also runs the rows of the file's proved functions, `--harness=h.c --test-object=t.o` only writes the harness and the object (the `pia_test` Bazel rule links and runs them), `--dump-cases` lists the cases and their inputs, and `--seed=N` (with `--verify` too) mixes `N` into the seed of every sampled case ([meta.md](meta.md#strength-and-sampling)) |
 | `piac --check f.pia` | parse only |
+| `piac --check --fragment=contracts f.pia` | parse a file of contract clauses alone |
 
-`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the host), and `-O0` to `-O3` the optimisation level (default `-O2`). `--meta-cycles=N` caps metaprogram expansion (default 32).
+`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the machine piac runs on, its CPU included), and `-O0` to `-O3` the optimisation level (default `-O3`, LLVM's full pipeline with its vectorisers). `-g` writes DWARF line tables and variables, so gdb and lldb stop at lines of the Pia file and show its parameters and locals ([codegen.md](codegen.md#debug-info)). `--meta-cycles=N` caps metaprogram expansion (default 32), `--meta-stats` prints each metaprogram's runs, steps and time to stderr ([meta.md](meta.md#what-metaprograms-cost)), and `--meta-memory=MiB` sizes the `arena` a compile-time call gets (default 256, [meta.md](meta.md#compile-time-calls)). `--stats=<file>` writes what the whole run cost as JSON: each phase's wall time, the MLIR ops IRGen made and lowering left, the goals and Z3's cost, the LLVM instructions, the object's size and peak memory ([performance.md](performance.md#the-compilers-own-cost)).
 
 The exit status is 0 on success, 1 when the program has an error or a goal fails, and 2 for a usage error.
 
 ## VS Code
 
-The VS Code extension in [`editors/vscode`](https://github.com/deanberris/pia-lang/tree/main/editors/vscode) runs `pia-lsp`, Pia's language server. It shows failed goals with their counterexamples as errors in the editor, the proofs of each expression on hover, syntax errors as you type, go to definition, an outline and completion.
+The VS Code extension in [`editors/vscode`](https://github.com/pia-language/pia-lang/tree/main/editors/vscode) runs `pia-lsp`, Pia's language server. It shows failed goals with their counterexamples as errors in the editor, the proofs of each expression on hover, syntax errors as you type, go to definition, an outline and completion.
 
 ```sh
 bazel build //tools/pia-lsp
@@ -186,7 +235,7 @@ Then point the extension at the server in VS Code's settings:
 "pia.server.path": "/path/to/pia-lang/bazel-bin/tools/pia-lsp/pia-lsp"
 ```
 
-By default it verifies when you save. Set `"pia.verify.on": "change"` to verify as you type. The [extension's README](https://github.com/deanberris/pia-lang/blob/main/editors/vscode/README.md) lists the settings and how to use `pia-lsp` from Neovim, Helix, Emacs, Zed or Sublime Text.
+By default it verifies when you save. Set `"pia.verify.on": "change"` to verify as you type. The [extension's README](https://github.com/pia-language/pia-lang/blob/main/editors/vscode/README.md) lists the settings and how to use `pia-lsp` from Neovim, Helix, Emacs, Zed or Sublime Text.
 
 ## Next
 

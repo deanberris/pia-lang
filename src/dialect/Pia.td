@@ -29,11 +29,30 @@ def Pia_Dialect : Dialect {
       return ::llvm::StringLiteral("pia.modifiers");
     }
 
+    /// The unit attribute on spec state (ADR 0058): the `pia.region` of a
+    /// `let spec` local, and a spec parameter's argument. Code writes it
+    /// and only contracts read it, so codegen erases it, every op that
+    /// uses it, and the arguments calls pass for a spec parameter.
+    static constexpr ::llvm::StringLiteral getSpecStateAttrName() {
+      return ::llvm::StringLiteral("pia.spec_state");
+    }
+
     /// The argument attribute on a field buffer of a slice of records
     /// naming the argument whose length it shares: `{pia.length_of = 0}`
     /// (docs/irgen.md, "Records").
     static constexpr ::llvm::StringLiteral getLengthOfAttrName() {
       return ::llvm::StringLiteral("pia.length_of");
+    }
+
+    /// Where a parameter or result holds a variant of two constructors
+    /// whose one payload is a function reference, `option op`: pairs of
+    /// the tag's leaf, in scalarized order, and the tag of the constructor
+    /// with the payload, `{pia.one_address = array<i64: 0, 1>}`. Once
+    /// records are scalarized, each such tag's leaf has the tag itself,
+    /// `{pia.one_address = 1 : i64}`, and the reference's leaf follows. The C entry point passes the pair as one address,
+    /// zero for the other constructor (ADR 0071, amendment of 2026-11-28).
+    static constexpr ::llvm::StringLiteral getOneAddressAttrName() {
+      return ::llvm::StringLiteral("pia.one_address");
     }
 
     /// The unit attribute on a field buffer's load, store or slice after
@@ -192,13 +211,40 @@ def Pia_RecordType : Pia_Type<"Record", "record"> {
   }];
   let parameters = (ins StringRefParameter<"the record's name">:$name,
                         ArrayRefParameter<"::mlir::StringAttr", "field names">:$fieldNames,
-                        ArrayRefParameter<"::mlir::Type", "field types">:$fieldTypes);
+                        ArrayRefParameter<"::mlir::Type", "field types">:$fieldTypes,
+                        OptionalArrayRefParameter<"unsigned", "the positions of its spec fields (ADR 0058), in order">:$specFields);
+  let builders = [
+    TypeBuilder<(ins "::llvm::StringRef":$name,
+                     "::llvm::ArrayRef<::mlir::StringAttr>":$fieldNames,
+                     "::llvm::ArrayRef<::mlir::Type>":$fieldTypes), [{
+      return $_get($_ctxt, name, fieldNames, fieldTypes,
+                   ::llvm::ArrayRef<unsigned>{});
+    }]>
+  ];
   let hasCustomAssemblyFormat = 1;
   let genVerifyDecl = 1;
   let extraClassDeclaration = [{
     /// The position of the field called `name`, if there is one.
     std::optional<unsigned> fieldIndex(::llvm::StringRef name) const;
+    /// Whether field `i` is a spec field (ADR 0058): spec state, which code
+    /// writes, only specification reads, and codegen erases.
+    bool isSpecField(unsigned i) const {
+      return ::llvm::is_contained(getSpecFields(), i);
+    }
   }];
+}
+
+def Pia_RecType : Pia_Type<"Rec", "rec"> {
+  let summary = "a value of a recursive type, named by its datatype";
+  let description = [{
+    `!pia.rec<"tree">` is a value of `let rec tree = type | Leaf | Node of
+    ...` (ADR 0047). It is a leaf: its constructors and their payloads are
+    in the module's `pia.datatype @tree`, so a payload may hold the type
+    itself, inside a box or vec, without the type containing itself.
+    Records stay structural; only recursive variants are named like this.
+  }];
+  let parameters = (ins StringRefParameter<"the datatype's name">:$name);
+  let assemblyFormat = "`<` $name `>`";
 }
 
 def Pia_DynType : Pia_Type<"Dyn", "dyn"> {
@@ -230,6 +276,8 @@ def Pia_Buffer : Type<CPred<"::llvm::isa<::pia::ArrayType, ::pia::SliceType>($_s
                       "Pia array or slice">;
 def Pia_Record : Type<CPred<"::llvm::isa<::pia::RecordType>($_self)">,
                        "Pia record", "::pia::RecordType">;
+def Pia_Rec : Type<CPred<"::llvm::isa<::pia::RecType>($_self)">,
+                    "Pia recursive value", "::pia::RecType">;
 def Pia_Exact : Type<CPred<"::llvm::isa<::pia::UnboundedIntType, ::pia::RealType>($_self)">,
                      "Pia spec-only int or real">;
 def Pia_Comparable : Type<CPred<"::llvm::isa<::pia::UnboundedIntType, ::pia::RealType, ::pia::SortType>($_self)">,
@@ -466,6 +514,41 @@ def Pia_ConvertOp : Pia_Op<"convert", [Pure]> {
   }];
 }
 
+// Floats and integers (M11). A float is a builtin `f32` or `f64`, and its
+// arithmetic is the `arith` dialect's; these ops cross to and from range
+// integers, which only codegen knows the storage of.
+def Pia_IntToFloatOp : Pia_Op<"int_to_float", [Pure]> {
+  let summary = "an integer as the nearest float, ties to even";
+  let arguments = (ins Pia_AnyInt:$input);
+  let results = (outs AnyFloat:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
+def Pia_FloatToIntOp : Pia_Op<"float_to_int", [Pure]> {
+  let summary = "a float truncated toward zero";
+  let description = [{
+    A proof obligation: the float is not NaN, and truncated toward zero it
+    lies in the result's range.
+  }];
+  let arguments = (ins AnyFloat:$input);
+  let results = (outs Pia_AnyInt:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
+def Pia_ToBitsOp : Pia_Op<"to_bits", [Pure]> {
+  let summary = "a float's IEEE 754 encoding, as an unsigned integer";
+  let arguments = (ins AnyFloat:$input);
+  let results = (outs Pia_AnyInt:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
+def Pia_FromBitsOp : Pia_Op<"from_bits", [Pure]> {
+  let summary = "the float an unsigned integer encodes";
+  let arguments = (ins Pia_AnyInt:$input);
+  let results = (outs AnyFloat:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
 def Pia_LenOp : Pia_Op<"len", [Pure]> {
   let summary = "the length of an array or slice";
   let arguments = (ins Pia_Buffer:$buffer);
@@ -510,6 +593,33 @@ def Pia_ConstArrayOp : Pia_Op<"const_array", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Pia_ArrayOfOp : Pia_Op<"array_of", [Pure]> {
+  let summary = "a specification's array of computed elements";
+  let description = [{
+    `[a.[i] + 1 for i < 4]` in a specification (ADR 0088, section 5): the
+    array whose element i is the i-th operand. Only specifications make
+    one, so codegen never sees it; the verifier stores each element into
+    an array of zeros.
+  }];
+  let arguments = (ins Variadic<AnyType>:$elements);
+  let results = (outs Pia_ArrayType:$result);
+  let assemblyFormat = "$elements attr-dict `:` type($elements) `->` type($result)";
+}
+
+def Pia_EmbedOp : Pia_Op<"embed", [Pure]> {
+  let summary = "a fixed read-only byte slice backed by an embedded binary blob";
+  let description = [{
+    `let blob : [u8] @embed(file = "...")` (ADR 0070): a read-only `[u8]` slice
+    of exact length `length` backed by static binary data emitted directly as an
+    LLVM `ConstantDataArray` under `symbol`. The verifier sees an opaque,
+    deterministic byte array of exact length `length` with no per-byte axioms.
+  }];
+  let arguments = (ins StrAttr:$symbol, I64Attr:$length);
+  let results = (outs Pia_SliceType:$result);
+  let assemblyFormat = "$symbol `len` $length attr-dict `:` type($result)";
+  let hasVerifier = 1;
+}
+
 def Pia_SliceOp : Pia_Op<"slice", [Pure]> {
   let summary = "a view of elements [lo, hi) of a buffer";
   let description = [{
@@ -546,6 +656,18 @@ def Pia_RegionOp : Pia_Op<"region"> {
   }];
   let results = (outs Pia_ArrayType:$result);
   let assemblyFormat = "attr-dict `:` type($result)";
+}
+
+def Pia_CopyOp : Pia_Op<"copy", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "copy every element of one array into another of its type";
+  let description = [{
+    Arrays are values: binding one to a `mutable` local copies it into
+    storage of its own, so a write through the local reaches nothing else.
+    The verifier sees `dst` become `src`'s elements.
+  }];
+  let arguments = (ins Pia_ArrayType:$src, Pia_ArrayType:$dst);
+  let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `,` type($dst)";
+  let hasVerifier = 1;
 }
 
 def Pia_ViewOp : Pia_Op<"view"> {
@@ -587,6 +709,246 @@ def Pia_AtAddressOp : Pia_Op<"at_address", [Pure]> {
   let results = (outs Pia_SliceType:$result);
   let assemblyFormat = [{
     $address `,` $length attr-dict `:` type($result)
+  }];
+}
+
+def Pia_ClosureEnvOp : Pia_Op<"closure_env"> {
+  let summary = "a closure's address, for a borrowed reference to it";
+  let description = [{
+    A borrowed reference to a lambda that captures is two words, its
+    code and the closure's address (ADR 0071, section 4). The operands
+    are the closure, the result that address: codegen stores the closure
+    in a slot of the function's frame, which lives as long as the call
+    the reference is passed to. The verifier knows nothing of the result.
+  }];
+  let arguments = (ins Variadic<AnyType>:$closure);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    `(` $closure `)` attr-dict `:` functional-type($closure, $result)
+  }];
+}
+
+def Pia_ClosureUnpackOp : Pia_Op<"closure_unpack"> {
+  let summary = "the closure at an address `closure_env` gave";
+  let description = [{
+    The body of the function a borrowed reference's code calls to read
+    its closure (ADR 0071, section 4): the operand is the address, the
+    results the closure's fields, loaded as `closure_env` stored them. The
+    verifier never looks inside: the function is a proxy. It is not pure,
+    since a lambda that writes what it captures stores its closure back.
+  }];
+  let arguments = (ins AnyType:$env);
+  let results = (outs Variadic<AnyType>:$closure);
+  let assemblyFormat = [{
+    `(` $env `)` attr-dict `:` functional-type($env, $closure)
+  }];
+}
+
+def Pia_ReferenceEnvOp : Pia_Op<"reference_env"> {
+  let summary = "a stored function reference as a borrowed one's word";
+  let description = [{
+    A stored function reference passed for a borrowed one (ADR 0071,
+    section 4): the operand is the reference, the result its address as
+    the borrowed reference's second word, which `pia.env_reference` turns
+    back into the reference. The verifier knows nothing of the result.
+  }];
+  let arguments = (ins AnyType:$reference);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    `(` $reference `)` attr-dict `:` functional-type($reference, $result)
+  }];
+}
+
+def Pia_EnvReferenceOp : Pia_Op<"env_reference"> {
+  let summary = "the stored function reference `reference_env` gave";
+  let description = [{
+    In the code of a borrowed reference made from a stored one: the
+    operand is the word `pia.reference_env` made, the result the stored
+    reference, which the code calls through.
+  }];
+  let arguments = (ins AnyType:$env);
+  let results = (outs AnyType:$reference);
+  let assemblyFormat = [{
+    `(` $env `)` attr-dict `:` functional-type($env, $reference)
+  }];
+}
+
+def Pia_ToOneAddressOp : Pia_Op<"to_one_address", [Pure]> {
+  let summary = "an `option` of a function reference as one address";
+  let description = [{
+    An `option` of a function reference passed to C (ADR 0071, amendment
+    of 2026-11-28): the operands are its tag and its reference, the result
+    the reference when the tag is `some`, and C's `NULL` otherwise.
+  }];
+  let arguments = (ins AnyType:$tag, AnyType:$reference, I64Attr:$some);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    $tag `,` $reference `some` $some attr-dict `:` type($tag) `,`
+    type($reference) `->` type($result)
+  }];
+}
+
+def Pia_FromOneAddressOp : Pia_Op<"from_one_address", [Pure]> {
+  let summary = "an `option` of a function reference C gave, as its tag";
+  let description = [{
+    An `option` of a function reference C returned: the operand is the
+    address, the result the tag, `none` for `NULL` and `some` otherwise;
+    the reference is the address itself.
+  }];
+  let arguments = (ins AnyType:$reference, I64Attr:$some, I64Attr:$none);
+  let results = (outs AnyType:$tag);
+  let assemblyFormat = [{
+    $reference `some` $some `none` $none attr-dict `:` type($reference) `->`
+    type($tag)
+  }];
+}
+
+def Pia_ClosureStoreOp : Pia_Op<"closure_store"> {
+  let summary = "a closure stored back at an address `closure_env` gave";
+  let description = [{
+    The body of the function a borrowed reference's code calls after a
+    lambda that writes what it captures (ADR 0071, section 4): the
+    closure's fields are stored at the address in the words
+    `closure_env` used, so its maker reads the writes back after the call.
+  }];
+  let arguments = (ins AnyType:$env, Variadic<AnyType>:$closure);
+  let assemblyFormat = [{
+    `(` $env `,` $closure `)` attr-dict `:` type($env) `,` type($closure)
+  }];
+}
+
+def Pia_BoxPackOp : Pia_Op<"box_pack", [Pure]> {
+  let summary = "put an object in a box over a concept's inline storage";
+  let description = [{
+    The body of the function a `widen` into `box c` calls (ADR 0046, the
+    cache-line amendment). The operands are the object, the result is the
+    box: one word holding the address of `descriptor`, the constant
+    describing the object's type, and the object in its C layout in the
+    words after it. `thunks` names, in the concept's order, the Pia
+    function that calls each requirement on a value of the type; codegen
+    makes the descriptor from them. `drop`, for a type with a drop, names
+    the Pia function that drops a value of it, the descriptor's drop entry;
+    without it the entry does nothing. With `lease`, the box is made
+    through that lease's table (ADR 0046, the 2026-11-30 amendment): the
+    first operand is the block `pia.box_give` returned, which holds an
+    object too large for the line, and the box keeps the block's address
+    and the lease. The verifier never looks inside: the function is a
+    proxy, and the box's contents are abstract.
+  }];
+  let arguments = (ins StrAttr:$descriptor, ArrayAttr:$thunks,
+                       OptionalAttr<StrAttr>:$drop,
+                       OptionalAttr<StrAttr>:$lease,
+                       Variadic<AnyType>:$object);
+  let results = (outs Variadic<AnyType>:$box);
+  let assemblyFormat = [{
+    $descriptor $thunks (`drop` $drop^)? (`lease` $lease^)? `(` $object `)`
+    attr-dict `:` functional-type($object, $box)
+  }];
+}
+
+def Pia_BoxGiveOp : Pia_Op<"box_give"> {
+  let summary = "a block for a box's object, from a lease";
+  let description = [{
+    The body of the function `make` calls first (ADR 0046, the 2026-11-30
+    amendment): the operands are the object, read only for its layout.
+    When the object fits a box's line, the result is 1 and nothing is
+    allocated; otherwise it is the address of a block of the object's size
+    and alignment from the lease's `give`, `lease` naming its table, or 0
+    when the allocator has no room. The verifier never looks inside.
+  }];
+  let arguments = (ins StrAttr:$lease, Variadic<AnyType>:$object);
+  let results = (outs AnyType:$block);
+  let assemblyFormat = [{
+    $lease `(` $object `)` attr-dict `:` functional-type($object, $block)
+  }];
+}
+
+def Pia_BoxCallOp : Pia_Op<"box_call"> {
+  let summary = "call a requirement through a box over a concept";
+  let description = [{
+    The body of a requirement's call through a `box c` (ADR 0046): the
+    first `words` operands are the box, the rest the requirement's other
+    arguments. Codegen loads the requirement's entry, number `entry`, from
+    the descriptor the box's first word points to, and calls it with the
+    address of the object in the box. The verifier never looks inside: the
+    function is a proxy with the requirement's contract.
+  }];
+  let arguments = (ins I64Attr:$entry, I64Attr:$words, Variadic<AnyType>:$args);
+  let results = (outs Variadic<AnyType>:$results);
+  let assemblyFormat = [{
+    $entry $words `(` $args `)` attr-dict `:` functional-type($args, $results)
+  }];
+}
+
+def Pia_BoxHoldsOp : Pia_Op<"box_holds", [Pure]> {
+  let summary = "whether a box over a concept holds a given type";
+  let description = [{
+    The body of the function `take` asks before it unpacks (ADR 0046, the
+    cache-line amendment): true when the box's first word is the address
+    of `descriptor`, the constant describing one type under the concept.
+    Descriptors are link-once, so every module that boxes the type agrees
+    on the address. The verifier never looks inside: the function is a
+    proxy, and its result is an uninterpreted function of the box. With
+    `entries`, the descriptor is the concept's empty control block, which
+    has that many entries (`is_full` asks for it).
+  }];
+  let arguments = (ins StrAttr:$descriptor, OptionalAttr<I64Attr>:$entries,
+                       Variadic<AnyType>:$box);
+  let results = (outs I1:$result);
+  let assemblyFormat = [{
+    $descriptor (`entries` $entries^)? `(` $box `)` attr-dict `:`
+    functional-type($box, $result)
+  }];
+}
+
+def Pia_BoxUnpackOp : Pia_Op<"box_unpack"> {
+  let summary = "copy the object out of a box over a concept";
+  let description = [{
+    The body of the function `take` calls once it knows the type the box
+    holds (ADR 0046): the operands are the box's words, the results the
+    object's fields, loaded from their offsets in its C layout after the
+    descriptor's word, as `box_pack` stored them, or from the block an
+    object too large for the line is in, which it then gives back through
+    the box's lease, since the box is emptied next. Its precondition, that
+    the box holds that type, is the verifier's to prove.
+  }];
+  let arguments = (ins Variadic<AnyType>:$box);
+  let results = (outs Variadic<AnyType>:$object);
+  let assemblyFormat = [{
+    `(` $box `)` attr-dict `:` functional-type($box, $object)
+  }];
+}
+
+def Pia_BoxEmptyOp : Pia_Op<"box_empty", [Pure]> {
+  let summary = "the empty box over a concept";
+  let description = [{
+    The box `take` and `consume` leave behind (ADR 0046, the cache-line
+    amendment): its first word is the address of `descriptor`, the
+    concept's one static control block, whose size is 0 and whose entries
+    are null, and its other words are 0. The operands, the box it
+    replaces, are not read. The compiler treats the box as moved from, so
+    nothing calls through it until it is refilled.
+  }];
+  let arguments = (ins StrAttr:$descriptor, I64Attr:$entries,
+                       Variadic<AnyType>:$box);
+  let results = (outs Variadic<AnyType>:$empty);
+  let assemblyFormat = [{
+    $descriptor $entries `(` $box `)` attr-dict `:` functional-type($box, $empty)
+  }];
+}
+
+def Pia_BoxDropOp : Pia_Op<"box_drop"> {
+  let summary = "drop a box over a concept and the object it holds";
+  let description = [{
+    The body of a box's drop (ADR 0046, the cache-line amendment): the
+    operands are the box's words. Codegen calls the drop entry of the
+    descriptor the box's first word points to with the address of the
+    object, which drops it; for a type with no drop, and for the empty
+    box's control block, the entry does nothing.
+  }];
+  let arguments = (ins Variadic<AnyType>:$box);
+  let assemblyFormat = [{
+    `(` $box `)` attr-dict `:` type($box)
   }];
 }
 
@@ -653,6 +1015,99 @@ def Pia_RecordOp : Pia_Op<"record", [Pure]> {
     `(` ($fields^ `:` type($fields))? `)` attr-dict `:` type($result)
   }];
   let hasVerifier = 1;
+}
+
+def Pia_DatatypeOp : Pia_Op<"datatype"> {
+  let summary = "the constructors of a recursive type";
+  let description = [{
+    `pia.datatype @tree ctors ["Leaf", "Node"] payloads [none, !pia.record<...>]`
+    declares the constructors of `!pia.rec<"tree">`, in tag order, and each
+    one's payload type (`none` for a constructor without one). Payloads
+    keep their record types after ScalarizeRecords, which flattens only
+    the values: the verifier and codegen read the datatype from here.
+  }];
+  let arguments = (ins SymbolNameAttr:$sym_name, StrArrayAttr:$ctors,
+                       TypeArrayAttr:$payloads);
+  let assemblyFormat = [{
+    $sym_name `ctors` $ctors `payloads` $payloads attr-dict
+  }];
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    /// The tag of the constructor called `name`, if there is one.
+    std::optional<unsigned> tagOf(::llvm::StringRef name);
+    /// The payload type of a constructor, null for none.
+    ::mlir::Type payloadOf(unsigned tag);
+  }];
+}
+
+def Pia_RecMakeOp : Pia_Op<"rec_make", [Pure]> {
+  let summary = "build a value of a recursive type with one constructor";
+  let description = [{
+    `%t = pia.rec_make "Node"(%p : !pia.record<"tree_Node", ...>) : !pia.rec<"tree">`.
+    A constructor without a payload takes no operands. After
+    ScalarizeRecords a record payload is passed as its fields, in order.
+  }];
+  let arguments = (ins StrAttr:$ctor, Variadic<AnyType>:$payload);
+  let results = (outs Pia_Rec:$result);
+  let assemblyFormat = [{
+    $ctor (`(` $payload^ `:` type($payload) `)`)? attr-dict `:` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
+def Pia_RecTagOp : Pia_Op<"rec_tag", [Pure]> {
+  let summary = "the constructor a recursive value was built with";
+  let description = [{
+    `%k = pia.rec_tag %t : !pia.rec<"tree"> -> !pia.int<0, 1>`: the
+    constructor's position in its datatype.
+  }];
+  let arguments = (ins Pia_Rec:$input);
+  let results = (outs Pia_AnyInt:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Pia_RecPayloadOp : Pia_Op<"rec_payload", [NoMemoryEffect]> {
+  let summary = "the payload of a recursive value built with `ctor`";
+  let description = [{
+    `%p = pia.rec_payload %t, "Node" : !pia.rec<"tree"> -> (!pia.record<...>)`.
+    Only `match` makes it, under a test of the tag, so the value was built
+    with `ctor`. After ScalarizeRecords a record payload is its fields.
+  }];
+  let arguments = (ins Pia_Rec:$input, StrAttr:$ctor);
+  let results = (outs Variadic<AnyType>:$results);
+  let assemblyFormat = [{
+    $input `,` $ctor attr-dict `:` type($input) `->` `(` type($results) `)`
+  }];
+  let hasVerifier = 1;
+}
+
+def Pia_RecMeasureOp : Pia_Op<"rec_measure", [Pure]> {
+  let summary = "the depth or size of a recursive value, spec-only";
+  let description = [{
+    `%d = pia.rec_measure "depth" %t : !pia.rec<"tree">` is `depth t`, and
+    `"size"` is `size t` (ADR 0047, section 3): an `int`, for `decreases`
+    and other contracts. The verifier knows only that each is at least 0
+    (size at least 1) and that a component's is smaller than its
+    holder's, which is what a measure needs.
+  }];
+  let arguments = (ins StrAttr:$kind, Pia_Rec:$input);
+  let results = (outs Pia_UnboundedIntType:$result);
+  let assemblyFormat = "$kind $input attr-dict `:` type($input)";
+  let hasVerifier = 1;
+}
+
+def Pia_RecEqOp : Pia_Op<"rec_eq", [Pure, AllTypesMatch<["lhs", "rhs"]>]> {
+  let summary = "whether two recursive values are equal, in a contract";
+  let description = [{
+    `%e = pia.rec_eq %a, %b : !pia.rec<"tree">` is `a = b` in a contract
+    (ADR 0047): the same constructor and equal payloads, a buffer by its
+    contents. Codegen never sees it; equality in code comes with
+    `@derive(eq)` on recursive types (step 4).
+  }];
+  let arguments = (ins Pia_Rec:$lhs, Pia_Rec:$rhs);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs)";
 }
 
 def Pia_FieldOp : Pia_Op<"field", [Pure]> {
@@ -742,12 +1197,14 @@ def Pia_ExactCmpOp : Pia_Op<"exact.cmp", [Pure, SameTypeOperands]> {
 }
 
 def Pia_ExactConvertOp : Pia_Op<"exact.convert", [Pure]> {
-  let summary = "an integer as an int or a real, exactly";
+  let summary = "an integer as an int or a real, or a float as a real, exactly";
   let description = [{
-    A range-typed integer to `int` or `real`, or an `int` to `real`. Every
-    such conversion is exact, so it raises no goal.
+    A range-typed integer to `int` or `real`, an `int` to `real`, or an
+    `f32` or `f64` to `real` (`to_real`, ADR 0038), which is the float's
+    value when it is finite and an unknown real otherwise. Every such
+    conversion is exact, so it raises no goal.
   }];
-  let arguments = (ins Pia_IntOrExact:$input);
+  let arguments = (ins AnyTypeOf<[Pia_IntOrExact, AnyFloat]>:$input);
   let results = (outs Pia_Exact:$result);
   let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
   let hasVerifier = 1;

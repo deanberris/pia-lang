@@ -1,0 +1,20 @@
+(* The theory reflection builtins (ADR 0093, step 4) say what they need.
+// RUN: not piac --dump-expanded %s 2>&1 | FileCheck %s
+*)
+
+let point = type { x : u8 }
+
+(* CHECK: theory_reflection_errors.pia:[[@LINE+3]]:1: error: the metaprogram 'not_theory' failed: 'members' needs a theory or a concept, found LetItem
+*)
+let meta not_theory () : list = map (let (m) => m) (members point)
+not_theory ()
+
+(* CHECK: theory_reflection_errors.pia:[[@LINE+3]]:1: error: the metaprogram 'not_member' failed: 'member_kind' needs a member of a theory or a concept, found LetItem 'point'
+*)
+let meta not_member () : list = [ `( let k : $(member_kind point) = 1 ) ]
+not_member ()
+
+(* CHECK: theory_reflection_errors.pia:[[@LINE+3]]:1: error: the metaprogram 'no_models' failed: 'models' needs a theory or a concept, and 'nothing' is neither
+*)
+let meta no_models () : list = map (let (m) => m) (models "nothing")
+no_models ()

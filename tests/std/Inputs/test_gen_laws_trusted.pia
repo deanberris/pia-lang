@@ -1,0 +1,15 @@
+(* A trusted theory's laws are not proved: they are meant to run against
+   the implementation, which is not built yet (#766), so laws refuses it.
+// TRUSTED: test_gen_laws_trusted.pia:[[@LINE+12]]:1: error: the metaprogram 'Pia.Test.Gen.laws' failed: laws: the theory 'Clock' has a trusted or foreign model
+*)
+@trusted
+
+import Pia.Test.Gen.Gen as G
+
+let theory Clock = sig
+  let sort tick
+  let spec count : (t : tick) -> u32
+  let axiom count_small (t : tick) ensures count t <= 9
+end
+
+G.laws Clock

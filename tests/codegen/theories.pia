@@ -4,11 +4,11 @@
 *)
 
 (*
-// CHECK-NOT: T.
+// CHECK-NOT: @T.
 // CHECK-LABEL: func.func @clamp
 // CHECK-NOT: call
 // CHECK: return
-// CHECK-NOT: T.
+// CHECK-NOT: @T.
 *)
 @trusted
 

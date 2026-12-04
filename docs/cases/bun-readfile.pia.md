@@ -18,7 +18,7 @@ the check, the same cast would have handed a garbage byte count to the
 code that reads the buffer.
 
 This page is a literate Pia file,
-[`docs/cases/bun-readfile.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/bun-readfile.pia.md).
+[`docs/cases/bun-readfile.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/bun-readfile.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -110,8 +110,8 @@ Every goal on this page is proved:
 
 ```console
 $ piac --verify bun-readfile.pia.md
-bun-readfile.pia.md:106:34: proved: the value fits in usize [smt]
-bun-readfile.pia.md:103:3: proved: the postcondition holds [smt]
+bun-readfile.pia.md:106:34: proved: the value fits in usize [presburger]
+bun-readfile.pia.md:103:3: proved: the postcondition holds [presburger]
 2 proved, 0 failed, 0 skipped
 ```
 

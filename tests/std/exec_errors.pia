@@ -1,0 +1,27 @@
+(* A receiver of Pia.Exec (ADR 0106, section 2) is @linear and each of
+   its completions takes it moved, so a sender completes it exactly once:
+   twice, or on only some paths, is refused before anything is proved.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Exec.pia
+// RUN: not piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Exec.Protocol
+
+let oom = type | OutOfMemory
+let into = type { tag : u8 } @linear
+
+let set_value (rc : moved into) (x : u32) : unit @allow(generic_candidate) = match rc with | { tag } -> ()
+let set_error (rc : moved into) (x : oom) : unit @allow(generic_candidate) = match rc with | { tag } -> ()
+let set_stopped (rc : moved into) : unit = match rc with | { tag } -> ()
+
+(* Completed twice.
+// CHECK: exec_errors.pia:[[@LINE+4]]:13: error: 'rc' was moved to 'set_value' at [[@LINE+3]]:13, so it can no longer be used here
+*)
+let twice (rc : moved into) (x : u32) : unit =
+  set_value rc x;
+  set_value rc x
+
+(* Completed on only one path.
+// CHECK: exec_errors.pia:[[@LINE+2]]:12: error: 'rc' has the @linear type into, so it must be consumed on every path out of its scope
+*)
+let never (rc : moved into) (x : u32) : unit =
+  if x = 0 then () else set_value rc x

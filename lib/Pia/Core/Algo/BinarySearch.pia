@@ -17,6 +17,7 @@ module Pia.Core.Algo.BinarySearch : BinarySearch
 
 import Pia.Core.Order.Ops
 import Pia.Fn.Laws
+import Pia.Math.Log.Bits
 
 interface BinarySearch = sig
   (** The positions first .. last of equal_range. *)
@@ -33,6 +34,14 @@ interface BinarySearch = sig
   let upper_bound : (t : type where Pia.Core.Order.Ord t) -> (xs : [t]) -> (v : t) -> usize
   let equal_range : (t : type where Pia.Core.Order.Ord t) -> (xs : [t]) -> (v : t) -> span
   let binary_search : (t : type where Pia.Core.Order.Ord t) -> (xs : [t]) -> (v : t) -> bool
+  (** One step of a search, for its cost bound: the generic searches are
+      exported with their definitions, which call it. *)
+  let lemma halved : (s : usize) -> (r : usize) -> (r0 : usize) -> (n : usize) -> unit
+    requires r0 >= 1
+    requires r <= r0 >> 1
+    requires s >= 1
+    requires s - 1 + Pia.Math.Log.bits r0 <= Pia.Math.Log.bits n
+    ensures s + Pia.Math.Log.bits r <= Pia.Math.Log.bits n
 end
 
 let span = type { first : usize; last : usize }
@@ -48,6 +57,16 @@ let spec below (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool)
 let spec above (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool) : bool =
   forall (i in 0 .. len xs) (j in 0 .. len xs). i < j && less v xs.[i] ==> less v xs.[j]
 
+(* Each step of a search calls `less` once and keeps at most half of
+   the range, which has one binary digit fewer: so a search costs at most
+   bits (len xs) calls, C++'s log2(n) + 1 comparisons (ADR 0062). The
+   lemma is called after the step, on the new range r, so its ensures is
+   the loop invariant's own term and the solver never unfolds `bits`.
+   Its contract is the interface's (ADR 0077). *)
+let lemma halved (s : usize) (r : usize) (r0 : usize) (n : usize) : unit
+= Pia.Math.Log.bits_half r0;
+  Pia.Math.Log.bits_mono r (r0 >> 1)
+
 (** C++: std::lower_bound with a comparator: the first position whose
     element is not less than v. *)
 let lower_bound (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool) : usize
@@ -55,17 +74,21 @@ let lower_bound (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool
   ensures result <= len xs
   ensures forall (k in 0 .. result). less xs.[k] v
   ensures forall (k in result .. len xs). less xs.[k] v = false
+  costs less <= Pia.Math.Log.bits (len xs)
 = let lo : mutable usize = 0 in
   let hi : mutable usize = len xs in
   while lo < hi
     invariant lo <= hi && hi <= len xs
     invariant forall (k in 0 .. lo). less xs.[k] v
     invariant forall (k in hi .. len xs). less xs.[k] v = false
+    invariant spent less + Pia.Math.Log.bits (hi - lo) <= Pia.Math.Log.bits (len xs)
     decreases hi - lo
   do
-    let mid = lo + ((hi - lo) >> 1) in
+    let r0 = hi - lo in
+    let mid = lo + (r0 >> 1) in
     assert lo <= mid && mid < hi;
-    if less xs.[mid] v then lo <- mid + 1 else hi <- mid
+    if less xs.[mid] v then lo <- mid + 1 else hi <- mid;
+    halved (spent less) (hi - lo) r0 (len xs)
   done;
   lo
 
@@ -76,17 +99,21 @@ let upper_bound (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool
   ensures result <= len xs
   ensures forall (k in 0 .. result). less v xs.[k] = false
   ensures forall (k in result .. len xs). less v xs.[k]
+  costs less <= Pia.Math.Log.bits (len xs)
 = let lo : mutable usize = 0 in
   let hi : mutable usize = len xs in
   while lo < hi
     invariant lo <= hi && hi <= len xs
     invariant forall (k in 0 .. lo). less v xs.[k] = false
     invariant forall (k in hi .. len xs). less v xs.[k]
+    invariant spent less + Pia.Math.Log.bits (hi - lo) <= Pia.Math.Log.bits (len xs)
     decreases hi - lo
   do
-    let mid = lo + ((hi - lo) >> 1) in
+    let r0 = hi - lo in
+    let mid = lo + (r0 >> 1) in
     assert lo <= mid && mid < hi;
-    if less v xs.[mid] then hi <- mid else lo <- mid + 1
+    if less v xs.[mid] then hi <- mid else lo <- mid + 1;
+    halved (spent less) (hi - lo) r0 (len xs)
   done;
   lo
 
@@ -99,6 +126,7 @@ let equal_range (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool
   ensures forall (k in 0 .. result.first). less xs.[k] v
   ensures forall (k in result.first .. result.last). less xs.[k] v = false && less v xs.[k] = false
   ensures forall (k in result.last .. len xs). less v xs.[k]
+  costs less <= 2 * Pia.Math.Log.bits (len xs)
 = let lo = lower_bound xs v less in
   let up = upper_bound xs v less in
   { first = lo; last = up }
@@ -108,6 +136,7 @@ let equal_range (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool
 let binary_search (t : type) (xs : [t]) (v : t) (less : (a : t) -> (b : t) -> bool) : bool
   requires below xs v less && above xs v less
   ensures result <==> (exists (k in 0 .. len xs). less xs.[k] v = false && less v xs.[k] = false)
+  costs less <= Pia.Math.Log.bits (len xs) + 1
 = let i = lower_bound xs v less in
   i < len xs && less v xs.[i] = false
 
@@ -125,17 +154,21 @@ let lower_bound (t : type where Pia.Core.Order.Ord t) (xs : [t]) (v : t) : usize
   ensures result <= len xs
   ensures forall (k in 0 .. result). less xs.[k] v
   ensures forall (k in result .. len xs). less xs.[k] v = false
+  costs less <= Pia.Math.Log.bits (len xs)
 = let lo : mutable usize = 0 in
   let hi : mutable usize = len xs in
   while lo < hi
     invariant lo <= hi && hi <= len xs
     invariant forall (k in 0 .. lo). less xs.[k] v
     invariant forall (k in hi .. len xs). less xs.[k] v = false
+    invariant spent less + Pia.Math.Log.bits (hi - lo) <= Pia.Math.Log.bits (len xs)
     decreases hi - lo
   do
-    let mid = lo + ((hi - lo) >> 1) in
+    let r0 = hi - lo in
+    let mid = lo + (r0 >> 1) in
     assert lo <= mid && mid < hi;
-    if less xs.[mid] v then lo <- mid + 1 else hi <- mid
+    if less xs.[mid] v then lo <- mid + 1 else hi <- mid;
+    halved (spent less) (hi - lo) r0 (len xs)
   done;
   lo
 
@@ -145,17 +178,21 @@ let upper_bound (t : type where Pia.Core.Order.Ord t) (xs : [t]) (v : t) : usize
   ensures result <= len xs
   ensures forall (k in 0 .. result). less v xs.[k] = false
   ensures forall (k in result .. len xs). less v xs.[k]
+  costs less <= Pia.Math.Log.bits (len xs)
 = let lo : mutable usize = 0 in
   let hi : mutable usize = len xs in
   while lo < hi
     invariant lo <= hi && hi <= len xs
     invariant forall (k in 0 .. lo). less v xs.[k] = false
     invariant forall (k in hi .. len xs). less v xs.[k]
+    invariant spent less + Pia.Math.Log.bits (hi - lo) <= Pia.Math.Log.bits (len xs)
     decreases hi - lo
   do
-    let mid = lo + ((hi - lo) >> 1) in
+    let r0 = hi - lo in
+    let mid = lo + (r0 >> 1) in
     assert lo <= mid && mid < hi;
-    if less v xs.[mid] then hi <- mid else lo <- mid + 1
+    if less v xs.[mid] then hi <- mid else lo <- mid + 1;
+    halved (spent less) (hi - lo) r0 (len xs)
   done;
   lo
 
@@ -166,6 +203,7 @@ let equal_range (t : type where Pia.Core.Order.Ord t) (xs : [t]) (v : t) : span
   ensures forall (k in 0 .. result.first). less xs.[k] v
   ensures forall (k in result.first .. result.last). less xs.[k] v = false && less v xs.[k] = false
   ensures forall (k in result.last .. len xs). less v xs.[k]
+  costs less <= 2 * Pia.Math.Log.bits (len xs)
 = let lo = lower_bound xs v in
   let up = upper_bound xs v in
   { first = lo; last = up }
@@ -174,5 +212,6 @@ let equal_range (t : type where Pia.Core.Order.Ord t) (xs : [t]) (v : t) : span
 let binary_search (t : type where Pia.Core.Order.Ord t) (xs : [t]) (v : t) : bool
   requires below_ord xs v && above_ord xs v
   ensures result <==> (exists (k in 0 .. len xs). less xs.[k] v = false && less v xs.[k] = false)
+  costs less <= Pia.Math.Log.bits (len xs) + 1
 = let i = lower_bound xs v in
   i < len xs && less v xs.[i] = false

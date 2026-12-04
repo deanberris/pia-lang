@@ -1,0 +1,77 @@
+(* Every Pia.Simd op on four f32 lanes and two f64 lanes, and the
+   wrapping integer ops on four i32 lanes and sixteen u8 lanes, exported
+   to C by array, so tests/std/simd_test.c can run each against the scalar
+   loop bit for bit. `simd_arith` and `simd_fma` also state the lanes'
+   rounding bounds, proved from the ops' contracts alone. *)
+module SimdOps : Ops
+
+import Pia.Simd.Vectors as V
+
+interface Ops @abi(c) = sig
+  let simd_splat : (x : f32) -> (d : out mutable [f32; 4]) -> unit
+  let simd_lanes : (a : [f32; 4]) -> (x : f32) -> (d : out mutable [f32; 4]) -> f32
+  let simd_arith : (a : [f32; 4]) -> (b : [f32; 4]) -> (d : out mutable [f32; 16]) -> unit
+    ensures forall (j in 0 .. 4). finite a.[j] && finite b.[j] && finite d.[j] ==> V.rounded (to_real d.[j]) (to_real a.[j] + to_real b.[j]) (eps f32) (tiny f32)
+  let simd_fma : (a : [f32; 4]) -> (b : [f32; 4]) -> (c : [f32; 4]) -> (d : out mutable [f32; 4]) -> unit
+    ensures forall (j in 0 .. 4). finite a.[j] && finite b.[j] && finite c.[j] && finite (a.[j] * b.[j]) && finite d.[j] ==> V.fused (to_real d.[j]) (to_real a.[j] * to_real b.[j]) (to_real c.[j]) (eps f32) (tiny f32)
+  let simd_minmax : (a : [f32; 4]) -> (b : [f32; 4]) -> (d : out mutable [f32; 8]) -> unit
+  let simd_sum : (a : [f32; 4]) -> f32
+  let simd_arith64 : (a : [f64; 2]) -> (b : [f64; 2]) -> (d : out mutable [f64; 2]) -> f64
+  let simd_wrap32 : (a : [i32; 4]) -> (b : [i32; 4]) -> (d : out mutable [i32; 12]) -> unit
+  let simd_wrap8 : (a : [u8; 16]) -> (b : [u8; 16]) -> (d : out mutable [u8; 48]) -> unit
+end
+
+let simd_splat (x : f32) (d : out mutable [f32; 4]) : unit
+= let v : V.simd f32 4 = V.splat x in
+  V.store d 0 v
+
+let simd_lanes (a : [f32; 4]) (x : f32) (d : out mutable [f32; 4]) : f32
+= let v : V.simd f32 4 = V.load a 0 in
+  V.store d 0 (V.with_lane v 2 x);
+  V.lane v 3
+
+let simd_arith (a : [f32; 4]) (b : [f32; 4]) (d : out mutable [f32; 16]) : unit
+= let x : V.simd f32 4 = V.load a 0 in
+  let y : V.simd f32 4 = V.load b 0 in
+  V.store d 0 (V.plus x y);
+  V.store d 4 (V.minus x y);
+  V.store d 8 (V.times x y);
+  V.store d 12 (V.over x y)
+
+let simd_fma (a : [f32; 4]) (b : [f32; 4]) (c : [f32; 4]) (d : out mutable [f32; 4]) : unit
+= let x : V.simd f32 4 = V.load a 0 in
+  let y : V.simd f32 4 = V.load b 0 in
+  let z : V.simd f32 4 = V.load c 0 in
+  V.store d 0 (V.fma x y z)
+
+let simd_minmax (a : [f32; 4]) (b : [f32; 4]) (d : out mutable [f32; 8]) : unit
+= let x : V.simd f32 4 = V.load a 0 in
+  let y : V.simd f32 4 = V.load b 0 in
+  V.store d 0 (V.min x y);
+  V.store d 4 (V.max x y)
+
+let simd_sum (a : [f32; 4]) : f32
+= let x : V.simd f32 4 = V.load a 0 in
+  V.sum x
+
+let simd_arith64 (a : [f64; 2]) (b : [f64; 2]) (d : out mutable [f64; 2]) : f64
+= let x : V.simd f64 2 = V.load a 0 in
+  let y : V.simd f64 2 = V.load b 0 in
+  let p = V.plus x y in
+  V.store d 0 p;
+  V.sum (V.times p x)
+
+let simd_wrap32 (a : [i32; 4]) (b : [i32; 4]) (d : out mutable [i32; 12]) : unit
+= let x : V.simd i32 4 = V.load a 0 in
+  let y : V.simd i32 4 = V.load b 0 in
+  V.store d 0 (V.wrap_plus x y);
+  V.store d 4 (V.wrap_minus x y);
+  V.store d 8 (V.wrap_times x y)
+
+let simd_wrap8 (a : [u8; 16]) (b : [u8; 16]) (d : out mutable [u8; 48]) : unit
+  @allow(metaprogram_candidate)
+= let x : V.simd u8 16 = V.load a 0 in
+  let y : V.simd u8 16 = V.load b 0 in
+  V.store d 0 (V.wrap_plus x y);
+  V.store d 16 (V.wrap_minus x y);
+  V.store d 32 (V.wrap_times x y)

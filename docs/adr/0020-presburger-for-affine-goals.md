@@ -44,3 +44,15 @@ Dependence analysis for `spread` and the vectoriser uses the same relations. The
 - The verifier has two decision procedures, so it needs one shared lowering of affine terms. Both stages must also agree on goal semantics. Tests run selected affine goals through both stages and check that they agree.
 - FPL works over unbounded integers. Type ranges must therefore always be added as constraints, and `wrap` or `saturate` arithmetic is never sent to FPL.
 - No new external dependency is needed. FPL's API is less stable than SMT-LIB, so upgrading the pinned LLVM may require changes in the Presburger stage.
+
+## Implementation
+
+Step 1 ([#791](https://github.com/pia-language/pia-lang/issues/791), `src/verify/Presburger.{h,cpp}`) builds the stage as decided, with these choices:
+
+- FPL reads each goal's query in the `smt` dialect, before it is exported, so both stages see the same encoding: there is one lowering of affine terms, the encoder's, and nothing to keep in step. Bit-vector arithmetic is translated exactly (`t = e - 2^w k` where a term could wrap), so `wrap` arithmetic is safe to send.
+- Rather than refusing a goal with any non-affine term, the stage reads such a term as a free variable of its sort, which only weakens the query: an empty set still proves the goal. This lets bounds and aliasing goals in functions that also read buffer contents use FPL.
+- A goal FPL does not prove goes to Z3, which gives the counterexample; FPL's sample point is not used yet.
+- Integer emptiness (generalised basis reduction) is slow over 64-bit ranges, so the search cuts branches by rational emptiness and asks for integer emptiness only of small polyhedra with small coefficients.
+- `--presburger-check` solves every goal FPL proves with Z3 too and fails one Z3 refutes: the test that the stages agree.
+
+Dependence distances for `spread` and the vectoriser, and FPL witnesses for disjointness of concurrent tasks (#76), are later steps.

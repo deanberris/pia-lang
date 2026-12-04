@@ -203,6 +203,53 @@ class ReplTest(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         r = self.repl.run("make 3")
         self.assertEqual(kinds(r, "value")[0]["value"], "{ r = 3; g = 7 }")
+        # A one-field record comes back from codegen as its one scalar, in
+        # a register, not through a pointer.
+        self.repl.run("let wrap = type { a : u8 }")
+        r = self.repl.run("let five : wrap = { a = 5 }")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(kinds(r, "defined")[0]["value"], "{ a = 5 }")
+        self.repl.run("let deep = type { w : wrap }")
+        r = self.repl.run("let inner (v : u8) : deep = { w = { a = v } }\ninner 9")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(kinds(r, "value")[0]["value"], "{ w = { a = 9 } }")
+
+    def test_distinct_types(self):
+        # A distinct type shows as the conversion that makes it, and the
+        # conversions the expander writes, `length#of`, are not echoed.
+        r = self.repl.run("let length = type u32")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([e["name"] for e in kinds(r, "defined")], ["length"])
+        r = self.repl.run("let l : length = length 5")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(kinds(r, "defined")[0]["value"], "length 5")
+        # Each cell defines a distinct type with the one it wraps, since
+        # `pixels` adds an unwrapping overload to `size#of`.
+        r = self.repl.run("let temp = type i16")
+        self.assertTrue(r["ok"], r)
+        r = self.repl.run("let size = type u16\nlet pixels = type size")
+        self.assertTrue(r["ok"], r)
+        r = self.repl.run("temp (-3)\npixels (size 7)")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([v["value"] for v in kinds(r, "value")],
+                         ["temp (-3)", "pixels (size 7)"])
+
+    def test_floats(self):
+        # f32 and f64 values show as the shortest literal that reads back
+        # as the same value, without the suffix: the type says which.
+        r = self.repl.run("let third (x : f32) : f32 = x / 3.0")
+        self.assertTrue(r["ok"], r)
+        r = self.repl.run("third 1.0f32\n0.1 + 0.2f64\n-0.0f32\n1.0e30 * 1.0e10f32")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([(v["type"], v["value"]) for v in kinds(r, "value")],
+                         [("f32", "0.33333334"), ("f64", "0.30000000000000004"),
+                          ("f32", "-0.0"), ("f32", "inf")])
+        self.repl.run("let point = type { x : f32; y : f64 }")
+        r = self.repl.run("let make (s : f32) : point = { x = s; y = 2.0e-3 }")
+        self.assertTrue(r["ok"], r)
+        r = self.repl.run("make 0.5f32")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(kinds(r, "value")[0]["value"], "{ x = 0.5; y = 0.002 }")
 
     def test_metaprograms_extend_the_environment(self):
         self.repl.run("let pixel = type { r : u8; g : u8 } @derive(eq)")
@@ -399,6 +446,87 @@ HIT = "let hit () : unit = if hits < 8000000000 then hits <- hits + 1 else ()"
 RUN = ("let run (n : u64) : unit\n"
        "  requires n <= 8000000000\n"
        "= for i in 0 .. n do hit () done")
+
+
+BOXES = ("let oom = type | OutOfMemory\n"
+         "let heap = type | Heap\n"
+         "let box = let (@unsized t : type) (r : region) => "
+         "type { slot : borrowed(r) mutable [t]; state : int }\n"
+         "let meta Shape (t : type) : concept = sig\n"
+         "  let area : (s : t) -> u32 ensures result <= 10000\n"
+         "end\n"
+         "let square = type { side : u8 }\n"
+         "let area (s : square) : u32 ensures result <= 10000 =\n"
+         "  if s.side <= 100 then s.side * s.side else 10000\n"
+         "let perimeter (s : square) : u32 = 4 * s.side\n"
+         # A box of a square on each turn, and a call through its table.
+         "let spin (n : u64) : u64\n"
+         "  requires n <= 1000000000\n"
+         "= let s : mutable u64 = 0 in\n"
+         "  for i in 0 .. n\n"
+         "    invariant s <= 10000 * i\n"
+         "  do (let v : square = { side = 3 } in\n"
+         "      match make Heap v with\n"
+         "      | Ok b -> (let c : mutable box Shape = b in s <- s + area c)\n"
+         "      | Err _ -> ())\n"
+         "  done;\n"
+         "  s")
+SPINS = 200000000
+REFINED = (":redef let area (s : square) : u32 ensures result <= 10000 =\n"
+           "  if s.side <= 50 then s.side * s.side + 1 else 10000")
+WIDER = (":redef let meta Shape (t : type) : concept = sig\n"
+         "  let area : (s : t) -> u32 ensures result <= 10000\n"
+         "  let perimeter : (s : t) -> u32\n"
+         "end")
+
+
+class BoxTest(unittest.TestCase):
+    """Boxes over a concept, and their tables across redefinitions
+    (ADR 0071, section 6a)."""
+
+    def setUp(self):
+        self.repl = Repl()
+        r = self.repl.run(BOXES)
+        self.assertTrue(r["ok"], r)
+
+    def tearDown(self):
+        self.repl.close()
+
+    def value(self, code):
+        return self.repl.run(code)["events"][-1]["value"]
+
+    def test_a_table_calls_the_implementation_through_its_slot(self):
+        self.assertEqual(self.value("spin 10"), "90")
+        self.assertTrue(self.repl.run(REFINED)["ok"])
+        self.assertEqual(self.value("spin 10"), "100")
+
+    def test_an_implementation_that_breaks_the_concept_is_refused(self):
+        r = self.repl.run(":redef let area (s : square) : u32 = 20000")
+        self.assertFalse(r["ok"], r)
+        failed = [p for p in kinds(r, "proof") if p["status"] == "failed"]
+        self.assertTrue(any("Shape<square>" in p["name"] for p in failed), r)
+        self.assertEqual(self.value("spin 10"), "90")
+
+    def test_tables_while_a_task_holds_boxes(self):
+        r = self.repl.run(f":spawn spin {SPINS}")
+        [t] = kinds(r, "task")
+        # A new body proved against the old contract goes into the slot
+        # the table's entry calls, and the task's boxes carry on.
+        self.assertTrue(self.repl.run(REFINED)["ok"])
+        # A new requirement would change the tables the task indexes.
+        r = self.repl.run(WIDER)
+        self.assertFalse(r["ok"], r)
+        self.assertIn("'Shape' is a concept that running code uses",
+                      kinds(r, "error")[0]["text"])
+        r = self.repl.run(":wait " + t["name"])
+        value = int(kinds(r, "task")[0]["value"])
+        self.assertGreaterEqual(value, 9 * SPINS)
+        self.assertLessEqual(value, 10 * SPINS)
+        # With no task left, the concept changes and its tables are made
+        # again.
+        r = self.repl.run(WIDER)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.value("spin 10"), "100")
 
 
 class StateTest(unittest.TestCase):

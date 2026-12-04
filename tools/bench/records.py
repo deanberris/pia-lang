@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Benchmark records (ADR 0099, section 3): one measurement per record.
+
+A record is a dict with `suite`, `name`, `metric`, `value`, `unit`, `tier`,
+`host` and `commit`. Its id is `suite/name/metric`, where the name may hold
+slashes (`proof/lib/Pia/Time.pia/cost`, `codegen/nqueen/pia/instructions`).
+The tier comes from tools/bench/gates.toml: `gate` (a deterministic counter
+that can fail a PR), `trend` (a wall clock, recorded and watched), or
+`report` (shown, never gated).
+
+The benchmarks keep writing their own JSON reports; this module reads them,
+and their checked-in baselines, as records, so tools/bench/gate.py and
+tools/bench/goal.py treat every suite alike:
+
+    python3 tools/bench/records.py proof bench-1.json [bench-2.json ...]
+    python3 tools/bench/records.py codegen codegen-bench.json
+    python3 tools/bench/records.py compiler compiler-bench.json
+
+prints the records as JSON Lines.
+"""
+import json
+import os
+import subprocess
+import sys
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+GATES = os.path.join(ROOT, "tools", "bench", "gates.toml")
+
+UNITS = {"peak_rss_kib": "KiB", "bytes": "bytes", "object_bytes": "bytes",
+         "startup_instructions": "instructions", "cost": "rlimit", "goals": "count", "solved": "count",
+         "wall_ms_1": "ms", "wall_ms_n": "ms", "solve_ms_n": "ms",
+         "encode_ms_n": "ms", "instructions": "instructions", "wall_s": "s"}
+
+
+def load_gates(path=GATES):
+    """gates.toml as {suite: {metric: {tier, threshold, ...}}}."""
+    if tomllib is None:
+        sys.exit("records: Python 3.11 or later is needed to read %s" % path)
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def rule(gates, suite, metric):
+    """The gates.toml entry for a metric, or report tier when it has none."""
+    return gates.get(suite, {}).get(metric, {"tier": "report"})
+
+
+def split_id(ident):
+    """`suite/name/metric` into its three parts."""
+    parts = ident.split("/")
+    if len(parts) < 3:
+        raise ValueError("a metric id is suite/name/metric, not %r" % ident)
+    return parts[0], "/".join(parts[1:-1]), parts[-1]
+
+
+def record(gates, suite, name, metric, value, host, commit):
+    unit = UNITS.get(metric) or ("instructions" if metric.endswith("_instructions")
+                                 else "ms" if metric.endswith("_ms") else "count")
+    return {"suite": suite, "name": name, "metric": metric, "value": value,
+            "unit": unit,
+            "tier": rule(gates, suite, metric).get("tier", "report"),
+            "host": host, "commit": commit}
+
+
+def head_commit():
+    p = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                       capture_output=True, text=True, check=False)
+    return p.stdout.strip() or None
+
+
+PROOF_METRICS = ["cost", "goals", "solved", "wall_ms_1", "wall_ms_n",
+                 "solve_ms_n", "encode_ms_n"]
+
+
+def from_proof(data, gates, commit=None):
+    """Records from a proof_bench.py --out file, or from its baseline: both
+    hold `files: {path: {cost, goals, ...}}`."""
+    host = data.get("host")
+    out = []
+    for rel, row in sorted(data.get("files", {}).items()):
+        for m in PROOF_METRICS:
+            if m in row:
+                out.append(record(gates, "proof", rel, m, row[m], host, commit))
+    return out
+
+
+def from_codegen(data, gates, commit=None):
+    """Records from a codegen_bench.py --out report, or from its baseline
+    (bench/codegen/baseline.json), whose problems map programs straight to
+    their numbers."""
+    host = data.get("host")
+    out = []
+    for problem, entry in sorted(data.get("problems", {}).items()):
+        programs = entry.get("programs", entry)
+        for program, row in sorted(programs.items()):
+            if not isinstance(row, dict):
+                continue
+            for m in ("instructions", "wall_s"):
+                if row.get(m) is not None:
+                    out.append(record(gates, "codegen", "%s/%s" % (problem, program),
+                                      m, row[m], host, commit))
+    return out
+
+
+PHASES = ["parse", "expand", "irgen", "verify", "lower", "llvm", "emit", "total"]
+COUNTS = ["mlir_ops_irgen", "mlir_ops_core", "llvm_ir_instructions", "object_bytes",
+          "goals"]
+
+
+def from_compiler(data, gates, commit=None):
+    """Records from a compiler_bench.py --out report or its baseline
+    (bench/compiler/baseline.json): per input, each phase's instructions
+    (`irgen_instructions`), the IR counts, peak RSS and each phase's wall
+    time (`irgen_ms`); and piac's own size and startup, under the name
+    `piac`."""
+    host = data.get("host")
+    out = []
+    for name, row in sorted(data.get("inputs", {}).items()):
+        for phase, n in sorted(row.get("instructions", {}).items()):
+            out.append(record(gates, "compiler", name, phase + "_instructions", n,
+                              host, commit))
+        for m in COUNTS:
+            if m in row.get("counts", {}):
+                out.append(record(gates, "compiler", name, m, row["counts"][m],
+                                  host, commit))
+        if "peak_rss_kib" in row:
+            out.append(record(gates, "compiler", name, "peak_rss_kib",
+                              row["peak_rss_kib"], host, commit))
+        for phase, ms in sorted(row.get("phases_ms", {}).items()):
+            out.append(record(gates, "compiler", name, phase + "_ms", ms, host, commit))
+    for m, v in sorted(data.get("piac", {}).items()):
+        out.append(record(gates, "compiler", "piac", m, v, host, commit))
+    return out
+
+
+READERS = {"proof": from_proof, "codegen": from_codegen, "compiler": from_compiler}
+
+
+def read(suite, paths, gates, commit=None):
+    out = []
+    for path in paths:
+        with open(path) as f:
+            out += READERS[suite](json.load(f), gates, commit)
+    return out
+
+
+def by_id(records):
+    return {"%s/%s/%s" % (r["suite"], r["name"], r["metric"]): r for r in records}
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[1] not in READERS:
+        sys.exit("usage: records.py {%s} FILE..." % "|".join(READERS))
+    for r in read(sys.argv[1], sys.argv[2:], load_gates(), head_commit()):
+        print(json.dumps(r, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -14,11 +14,13 @@
 #ifndef PIA_SYNTAX_INTERFACES_H
 #define PIA_SYNTAX_INTERFACES_H
 
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "syntax/Diagnostics.h"
+#include "syntax/Embeds.h"
 #include "syntax/Syntax.h"
 
 namespace pia::syntax {
@@ -34,11 +36,24 @@ struct InterfaceArtifact {
 
 // The artifacts of the interfaces `program` declares, from the tokens of
 // `source`, which `program` was parsed from. A program with interfaces
-// needs a module header, which names them.
-std::vector<InterfaceArtifact> interfaceArtifacts(const Node &program,
-                                                  std::string_view source,
-                                                  bool literate,
-                                                  Diagnostics &diags);
+// needs a module header, which names them. `embeds` is consulted only when an
+// interface explicitly exports an `@embed` binding (ADR 0070, section 5).
+std::vector<InterfaceArtifact>
+interfaceArtifacts(const Node &program, std::string_view source, bool literate,
+                   Diagnostics &diags, const EmbedOptions *embeds = nullptr,
+                   const std::map<std::string, std::string> *trusted = nullptr);
+
+// The functions of `resolved`, a program after resolveImports, whose
+// contracts may rest on a trusted item, each with the first such item
+// (ADR 0098, section 5): an `assume`, an extern, a lowering, a generic's proof,
+// an axiom of a theory no model proved, or an imported function its interface
+// marks `@trusted`, in the function or in anything it uses, to a fixpoint. It
+// reads only the syntax tree, before proving, so it is conservative: the
+// verifier's classification of the module (classifyTrust) never finds a
+// function trusted that this leaves out, which piac checks when it compiles.
+// interfaceArtifacts marks each exported function listed here `@trusted`,
+// so importers know which callee `ensures` they may optimise from.
+std::map<std::string, std::string> trustedContracts(const Node &resolved);
 
 // Replaces each `import M.I` with the items of `M.I.piai`, found in the
 // first directory of `paths` that has it, and rewrites `M.f` in the
@@ -49,6 +64,50 @@ std::vector<InterfaceArtifact> interfaceArtifacts(const Node &program,
 void resolveImports(Node &program, const std::vector<std::string> &paths,
                     Diagnostics &diags,
                     std::vector<InterfaceArtifact> *loaded = nullptr);
+
+// The text of a definition an import brought in with its body, a generic
+// function, spec function or concept, by its qualified name `M.f`, as its
+// interface artifact has it, or empty. Its nodes in the program are placed
+// at the import, so a pass that reads a definition's tokens, as boxes over
+// a concept do (ADR 0046), reads them from here. It outlives the program.
+std::string importedDefinitionText(const std::string &qualified);
+
+// The definitions an imported module's artifact marks `@comptime`, by
+// module: the ordinary functions its exported metaprograms call, and what
+// they reach, named through the module (`M.f`). The importer's program
+// keeps only their declarations; compile-time calls compile these (ADR
+// 0097). Filled by resolveImports.
+std::map<std::string, std::vector<NodePtr>> &comptimeDefinitions();
+
+// A definition that takes its contract from an interface (ADR 0077):
+// `program.kids[item]`, which `entry`, an item of `iface`, lists. The
+// entry's clauses name the parameters as `rename` maps them, from the
+// interface's names to the definition's; a name it leaves out is the same.
+struct InheritedContract {
+  size_t item = 0;
+  const Node *iface = nullptr;
+  const Node *entry = nullptr;
+  std::map<std::string, std::string> rename;
+};
+
+// The definitions of `program` that state no contract and take one from an
+// interface of the file, reporting the ones that cannot take one.
+std::vector<InheritedContract> inheritedContracts(const Node &program,
+                                                  Diagnostics &diags);
+
+// Gives each function that an interface of this file lists, and whose
+// definition states no contract, that interface's contract, with its
+// parameters renamed to the definition's (ADR 0077). The definition is then
+// proved against it, and callers in the module use it, as if it had been
+// written there. A `decreases` measure alone is not a contract.
+void inheritInterfaceContracts(Node &program, Diagnostics &diags);
+
+// Brings every transparent ("shown") type definition (`let T = type ...`) from
+// the module's claimed interfaces into `program` when the module body does not
+// already define `T` (#602). Abstract types (`let T : type`) still require a
+// concrete definition in the module body. Returns true if any type was added.
+// Idempotent.
+bool inheritInterfaceTypes(Node &program, Diagnostics &diags);
 
 }  // namespace pia::syntax
 

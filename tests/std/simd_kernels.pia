@@ -1,0 +1,33 @@
+(* M10's kernels on Pia.Simd (ADR 0087, step 3): the dot product and
+   clamp-and-scale of tests/codegen/vectorise.pia and fp_licence.pia,
+   written with `simd f32 4` instead of left to LLVM's vectoriser.
+   tests/std/Inputs/simd_kernels.pia proves them, the dot's inner loop is
+   one `fmla.4s` (NEON) or `vfmadd` (AVX) on a register accumulator, and
+   tests/std/simd_kernels_test.c runs both against C bit for bit at every
+   remainder, lowered and with --lower=off.
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Simd.pia
+// RUN: piac --verify --trust-report --iface-path=%t %S/Inputs/simd_kernels.pia | FileCheck %s
+// RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --iface-path=%t %S/Inputs/simd_kernels.pia | FileCheck --check-prefix=NEON %s
+// RUN: piac --emit=asm -O2 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --iface-path=%t %S/Inputs/simd_kernels.pia | FileCheck --check-prefix=AVX %s
+
+// CHECK: trusted: the lowering of 'Pia.Simd.fma<f32, 4>' to MLIR
+// CHECK: 8 trusted items
+// CHECK: 0 failed, 0 skipped
+
+// NEON-LABEL: {{^}}_simd_dot:
+// NEON: ldr q{{[0-9]+}}, [x{{[0-9]+}}], #16
+// NEON-NEXT: ldr q{{[0-9]+}}, [x{{[0-9]+}}], #16
+// NEON-NEXT: fmla.4s v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+// NEON-LABEL: {{^}}_simd_clamp_scale:
+// NEON: fmax.4s
+// NEON-NEXT: fmin.4s
+// NEON-NEXT: fmul.4s
+
+// AVX-LABEL: {{^}}simd_dot:
+// AVX: vfmadd{{[0-9]+}}ps {{.*}}%xmm
+// AVX-LABEL: {{^}}simd_clamp_scale:
+// AVX: vmaxps
+// AVX: vminps
+// AVX: vmulps
+*)

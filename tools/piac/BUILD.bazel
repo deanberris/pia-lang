@@ -1,29 +1,40 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("//tools:copts.bzl", "PIA_MLIR_COPTS")
 load("//tools:link.bzl", "TOOL_LINKOPTS")
 
 cc_binary(
     name = "piac",
-    linkopts = TOOL_LINKOPTS,
-    srcs = ["piac.cpp"],
-    # MLIR's generated headers trip -Wunused-parameter.
-    copts = [
-        "-Wall",
-        "-Wextra",
-        "-Wno-unused-parameter",
+    srcs = [
+        "Refine.cpp",
+        "Refine.h",
+        "Stats.cpp",
+        "Stats.h",
+        "TestMode.cpp",
+        "TestMode.h",
+        "TestRun.cpp",
+        "TestRun.h",
+        "piac.cpp",
     ],
+    copts = PIA_MLIR_COPTS,
+    linkopts = TOOL_LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         "//src/cert",
         "//src/codegen",
+        "//src/comptime",
         "//src/dialect",
+        "//src/gpu",
         "//src/irgen",
         "//src/meta",
+        "//src/migrate",
         "//src/syntax",
         "//src/verify",
+        "//src/version",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
     ],
 )
 

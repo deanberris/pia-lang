@@ -17,6 +17,6 @@ let full (xs : [u8]) : bool
 
 (*
 // CHECK-NOT: error
-// CHECK: body_after_ensures.pia:15:3: proved: the postcondition holds [smt]
+// CHECK: body_after_ensures.pia:15:3: proved: the postcondition holds [presburger]
 // CHECK: 0 failed
 *)

@@ -2,6 +2,7 @@
 #define PIA_IRGEN_THEORIES_H
 
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +39,9 @@ struct TheoryInfo {
   std::map<std::string, std::pair<std::string, std::string>> obligations;
   std::map<std::string, std::string> modelOf;   // a model's item -> model
   std::map<std::string, std::string> modelled;  // theory -> its model
+  // A theory modelled in Lean (ADR 0061, section 2) -> its model, whose
+  // proof is the Lean lemma of that name: there is nothing of it in Pia.
+  std::map<std::string, std::string> leanModelled;
   // `m.witness.f` -> `f`: a client with the model's definitions in place
   // of the theory's, where a failed goal looks for a counterexample.
   std::map<std::string, std::string> witnesses;
@@ -46,6 +50,14 @@ struct TheoryInfo {
   // `@target(m)` functions -> m (ADR 0049): their proofs see the model's
   // values of `Target`'s functions, not only its axioms.
   std::map<std::string, std::string> targetOf;
+  // A box's theory over the box itself (ADR 0046), whose consistency
+  // follows from its one-byte shape's: its axioms speak of one box at a
+  // time and never of its words. The shape's is checked instead, since the
+  // check grows with every word of the box (#563).
+  std::set<std::string> boxModelled;
+  // Imported theories whose exporter proved a model (ADR 0088): their
+  // axioms are not trusted here either.
+  std::set<std::string> importModelled;
 };
 void flattenTheories(syntax::Node &program, syntax::Diagnostics &diags,
                      TheoryInfo *info = nullptr);

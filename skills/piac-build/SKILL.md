@@ -1,0 +1,158 @@
+---
+name: piac-build
+description: Build Pia beyond a single proof - compile to objects and assembly, build modules against interfaces, call Pia from C and C from Pia, use the Bazel rules, read the trust report and check proof certificates with pia-cert, and pick targets. Use when compiling, linking or packaging Pia code, auditing what a build trusts, or choosing piac flags.
+---
+
+# Building Pia with `piac`
+
+`piac` proves a file and then compiles it; it never generates code for a program with a failed goal. Proving and reading the report are in `piac-verify`, and making proofs fast is in `pia-fast-proofs`. This skill is everything after that.
+
+```sh
+bazel build //tools/piac //tools/pia //tools/pia-lsp //tools/pia-cert
+piac=bazel-bin/tools/piac/piac
+```
+
+## The pipeline, and where each flag stops it
+
+| Command | Stops after |
+| --- | --- |
+| `piac --check f.pia` | parsing and the lints |
+| `piac --dump-tokens`, `--dump-ast`, `--dump-expanded f.pia` | lexing, parsing, metaprogram expansion (`--comments` keeps comment nodes, `--meta-cycles=N` caps expansion) |
+| `piac --emit=mlir f.pia` | the Pia dialects; with `--verify`, proved ops are marked `pia.proved` |
+| `piac --verify f.pia` | the proof, with a report |
+| `piac --emit=msl f.pia` | the proof, then the Metal source of each `@place(gpu)` spread, with no Metal toolchain needed; a strict f32 `+` or `-` shows as `spvFAdd` or `spvFSub`, which the Metal compiler may not fuse with a product |
+| `piac --emit=core\|llvm\|asm f.pia` | the proof, then the core MLIR dialects, LLVM IR or assembly |
+| `piac --emit=obj -o f.o f.pia` | the proof, then an object file |
+| `piac --emit=interface -o DIR m.pia` | a module's interface artifacts (`.piai`), from the source and any `--iface-path` interfaces, with no proof |
+
+A `.pia.md` file is literate (only its ` ```pia ` blocks are code); `--literate` forces that for another name. `--fragment=contracts` parses a file of contract clauses alone.
+
+## Code generation
+
+- `--target=<triple>` and `--cpu=<name>`: arm64 macOS (`arm64-apple-macosx14.0.0`, `apple-m1`) and `x86_64-unknown-linux-gnu` (`x86-64-v3` at least) (ADR 0049). With neither, piac builds for the machine it runs on, its CPU included; name them to cross-compile or to build for older machines. Bazel always names both. The target is also a theory (`Pia.Target`), so code can prove facts that hold only on one target.
+- `-O0` to `-O3`; the default is `-O3`, LLVM's full pipeline with its vectorisers, after MLIR folds, hoists and unrolls short constant loops. From `-O1`, plain loops that are elementwise maps are raised to `linalg.generic`, loop nests with affine subscripts (`i * 16 + j`, not `i * n + j`) are fused where one feeds the next and vectorised by MLIR's affine super-vectoriser and unroll-and-jam, and a lowering's or a raised loop's integer and float `linalg` ops are vectorised in MLIR (float contractions fuse only under `@fp(contract)`) at the target's width before they become loops (docs/codegen.md); `-O0` keeps them scalar.
+- `-g`: DWARF line tables (#658), so `gdb -ex 'break f.pia:N'` or lldb stops at a Pia line; build with `-O0` to step line by line, and run `dsymutil` on a macOS program. Parameters, lets and loop indices are variables, named with their Pia types (`info locals`, `frame variable`): a record prints field by field, a variant as its tag and payload, a slice as `{ptr, len}` (`print s.ptr[1]`), a distinct type by its own name. 8-bit integers print with a character beside them, as C's do; `print/d` gives the number.
+- `--bitcode=m.bc` with `--emit=obj` also writes the module's unoptimised LLVM bitcode. `piac --link -o prog.o a.bc b.bc ...` links a program's modules' bitcode and optimises it as one unit (ADR 0076, step 6): calls into other modules inline, as within one module. It proves nothing again; certificates and witness symbols come along. Use it, through `pia_link`, for any program that must be fast. For C or C++ callers, `piac --emit=bc -o m.bc m.pia` writes ThinLTO bitcode with its summary (what `clang -flto=thin -c` writes): link it with `-flto=thin`, with an LLVM at least as new as piac's, and C calls into Pia inline; the certificate comes along.
+- `@lower("...")` on a function gives it an MLIR form, such as `linalg.matmul`, that codegen compiles in place of its Pia body (ADR 0065). The body is still proved. When every op has a meaning (integer `linalg` ops over whole buffers, generalised to `linalg.generic`, with integer `arith` in their bodies), piac also proves that the MLIR meets the function's `ensures`, reported at the attribute as `the lowering of 'f' meets its contract`, and `--trust-report` says `proved: the lowering of 'f' to MLIR meets its contract`; a reduction's fold is proved equal, by induction, to a spec function of the same parameter types that the contract names (tests/codegen/lower_proved.pia). Any other lowering is a trusted item that `--trust-report` lists, allowed only in a `@trusted` file: elsewhere it is a failed goal, as is a lowering of a function with no `ensures`. `--lower=off` compiles the Pia bodies instead, so a test can compare the two forms. `@lower(gen args)` takes the string a `let meta` computes, with the parameters passed as names; the MLIR is parsed, and checked to write only `out` and `inout` buffers, before anything is proved, so a bad lowering fails fast in `--verify` too. `@lower("memref<$s x $t>", data)` on a record type (ADR 0074) names its MLIR type, a view of the field holding its elements, and a lowering that splices a value of it, `$c` and `$c.type`, gets that view. A slice field is proved to hold the view's elements, and an `inout` value of the type is written through its loan, with the function returning unit. Static extents only so far; see tests/codegen/lower_type.pia. `@lower("tensor<$s x $t>", data)` makes it a tensor instead: a function returns one through its destination, a `moved mutable` parameter of the result's type (`(c : moved mutable tensor i32 [4; 4] r) : tensor i32 [4; 4] r`), its lowering gives `$result = linalg.matmul ins($a, $b : ...) outs($c : $c.type) -> $c.type`, and one-shot bufferisation writes it in place; a lowering that would need a buffer or copy of its own (writing an input, `tensor.empty`) is an error. See tests/codegen/lower_tensor.pia. In `--emit=core`, a call of a lowered function shows as `pia_lib.call @f(...)` (ADR 0078), whose rule is substituted at the call before LLVM (a call of the Pia body with `--lower=off`). A lowering of a function that returns a value can define `$result` (`$result = arith.subi $x, %one : i8`) instead of writing its own `return`; it may then write no buffer. Floats splice too, and `math` ops lower to LLVM intrinsics: `Pia.Math.sqrt` (lib/Pia/Math.pia) is `@lower("$result = math.sqrt $x : f32")` over a body proved correctly rounded. `@trusted` may come before a `module` header.
+- Each Pia function becomes a C function of the same name, and an `@abi(c)` interface keeps C names for a module's exports. Records and slices pass as documented in [docs/codegen.md](../../docs/codegen.md#c-abi): a slice is a pointer and a length. An `option` of a function reference, such as `option (u8 -> u8)`, is one function pointer, `NULL` for `None`, in an export and an `extern` alike (`let find_c (k : u8) : option step ensures true = extern "find_c"`). To hand a Pia function to C as a callback, or take one back, name its arrow as a distinct type (`let step = type (x : i32) -> i32`) and use it in the `extern` or `@abi(c)` signature; C sees a plain function pointer, integers narrower than 32 bits and `bool` travel widened to 32 bits, a fixed array parameter (`[i32; 1]`) is a pointer to its element, so `qsort` takes a Pia comparator, a slice parameter (`[u8]`) is a pointer and a `size_t` length, and the trust report lists each such boundary as `trusted:`, since piac cannot prove what C does with the pointer.
+
+C calling Pia makes the promises a Pia caller proves: the function's `requires` holds, and a buffer it writes overlaps no other it is passed. piac optimises from both (`noalias`, and `llvm.assume` for a `requires` conjunct about a parameter or a length, #682), so a C call outside the contract is undefined.
+
+To call C from Pia, give the C function a contract; its preconditions are proved at each call and its postconditions are trusted:
+
+<!-- example: ffi.pia -->
+```ocaml
+let clamp (x : i32) : i32
+  ensures result >= 0 && result <= 100
+= extern "clamp_c"
+
+let pct (x : i32) : i32
+  ensures result <= 100
+= clamp x
+```
+
+An `extern` with no contract can only be called as `unsafe f x`, and nothing is known about its result.
+
+Two attributes after the return type change how the call is made. `@variadic(n)` is a C variadic function with `n` named parameters, such as `open`. `@deref` is a C function that returns a pointer to the integer result, which the call reads, such as `__errno_location`. POSIX is already declared, per target, in `Pia.Sys.Posix` (`lib/Pia/Sys/Posix.pia`): import its interface rather than writing externs.
+
+## Modules
+
+One file is one module, with a `module M : I` header; only what an interface lists is visible outside. Build the dependency's interfaces first, then the importer against them:
+
+```sh
+piac --emit=interface -o ifaces dep.pia
+piac --verify --iface-path=ifaces main.pia
+```
+
+Importers are checked against the interfaces' contracts, never the bodies, so a change to a body or a private item leaves the `.piai` files byte-identical and rebuilds nothing downstream. An export whose contract may rest on a trusted item (an `assume`, an extern, an unmodelled theory's axiom, or a `@trusted` import) is marked `@trusted` in its `.piai`, and importers then use its `ensures` as an optimisation fact only with `--optimise-from=trusted`. Give `--emit=interface` the same `--iface-path` as the compile of that module (as `pia_library` does), since the mark follows the imported interfaces' marks. Never write `@trusted` on an interface entry yourself; piac records it.
+
+## Bazel rules
+
+`load("//tools/piac:pia.bzl", "pia_object", "pia_library", "pia_link", "pia_binary", "pia_test")`:
+
+| Rule | Builds | Notes |
+| --- | --- | --- |
+| `pia_object(name, src)` | `<name>.o` from one file with no imports | put it in a `cc_library`'s `srcs` to call it from C; `opt_level = 2` passes `-O2` (piac's default is `-O3`) |
+| `pia_library(name, src, deps)` | a module: its objects and `<name>.piai/` | `deps` are other `pia_library` targets; each `import` must be provided by a direct dep. Also checks the certificates link, and writes the goal report of its proof as `<name>.goals` (output group `report`). `lean_receipts` takes `pia_lean_proof` targets for its `by lean` lemmas and models (skill `pia-lean`) |
+| `pia_link(name, deps)` | one object for the closure of `deps` (pia_library targets), optimised as one unit | put it in a `cc_library`'s or `cc_binary`'s `srcs` in place of the `pia_library` targets, never beside them; calls inline across modules |
+| `pia_binary(name, src, deps)` | a program whose `main` is in `src` | a `pia_library`, a `pia_link` of it and a `cc_binary` |
+| `pia_test(name, src, deps, srcs, run_proved)` | a test that runs the generated run cases of `src` (ADR 0093): `piac --test --harness --test-object`, linked with the objects of `deps` and the C `srcs` that define its externs, as a `cc_test` | `run_proved = True` runs the cases of proved functions too; `pia_test_harness` alone gives the harness and objects, for cases meant to fail. See `tests/std:bit_cases` |
+
+`load("//tools/lean:lean.bzl", "pia_lean_proof")`: `pia_lean_proof(name, src, proofs)` checks the Lean proofs in `proofs` of the lemmas of `src` proved in Lean and writes `<name>.receipt`, for `piac --lean-receipt=` (ADR 0061, the `pia-lean` skill).
+
+All three take `embeds = [...]` (binary assets available to `@embed(file = "...")`, ADR 0070), `allow_unproved = [...]` (each becomes `--allow-unproved=`), `solver_rlimit` and `solver_timeout_ms`, with the same deterministic defaults as `piac`, so a proof does not depend on how loaded the build machine is.
+
+`piac --emit=obj --report=f.goals -o f.o f.pia` also writes the goal report, exactly as `--verify` prints it, to `f.goals` (it works with `--verify` and the other emit modes too). `pia_library` passes it, so a test of a library module's goals FileChecks `<name>.goals` from the build instead of proving the module again: put the `pia_library` targets in a `filegroup` with `output_group = "report"` and add it to the test's `data`, as `tests/std/BUILD.bazel` does.
+
+## Raw binary embedding
+
+A top-level fixed `let` binding embeds raw binary files directly as read-only `[u8]` slices with exact length and zero per-byte SMT overhead (ADR 0070): `let blob : [u8] @embed(file = "asset.bin", symbol = "my_blob", section = "...", align = 16)`. Relative paths only; resolve hermetically with `--embed-path=<dir>` or `--embed=<logical>=<path>` (repeatable on `piac` and `pia`).
+
+```sh
+piac --verify --embed-path=assets app.pia
+piac --emit=obj --embed=add.metallib=bazel-bin/add.metallib -o app.o app.pia
+```
+
+## What a build trusts
+
+`--trust-report` lists the trusted items the proofs rest on: axioms of theories with no model, `assume`s (only allowed in a `@trusted` file), contracts of `extern` functions and `unsafe` calls. `--why` adds, for each trusted item, the goals whose proofs used it, and the report ends with how many proved goals rest on one. Lemmas proved in Lean (`= by lean T`, the `pia-lean` skill) are not trusted, but have a section of their own after the count: each with its theorem, Lean toolchain, axioms and statement hash, and with `--why` the goals that use it, since they rest on Lean's kernel and on piac's translation of the statement. A Lean proof by `native_decide` trusts Lean's compiler, so it is allowed only in a `@trusted` file and listed as a trusted item. By default the optimiser uses only facts (`nsw`, `nuw`, `noalias`) whose goals were proved from proofs alone; `--optimise-from=trusted` also uses those whose proofs rest on a trusted item, and `--trust-report` lists each such fact, `trusted fact: 'nowrap' in 'f' rests on the contract of the extern 'g'`, saying whether this build uses it (ADR 0098). `--check-vacuity` re-solves each goal proved from a trusted axiom or an `assume` without its negation, and fails it if its hypotheses contradict each other.
+
+```sh
+piac --verify --trust-report --why f.pia
+piac --verify --check-vacuity f.pia
+```
+
+Read the trust report before shipping: everything in it is something a person has to believe.
+
+## Proof certificates
+
+Every object `piac` writes carries a certificate in the `__TEXT,__pia_cert` section: the module, the interfaces it provides and the interfaces it requires, each with the hash it was proved against, its trusted items (`trusted lowering ...`, `trusted native_decide ...`) and its lemmas proved in Lean (`proved lean <lemma> <statement hash> by <theorem> (<toolchain>; axioms ...)`), plus a witness symbol per interface, so a stale library fails to link instead of running against contracts it was never proved with ([docs/abi.md](../../docs/abi.md), ADR 0024). Format 3 also records who proved it (ADR 0073): the Pia ABI version and target (`abi 1 arm64-apple-macos`), piac's version (`prover piac 0.0.0+512.9f3c2e1a7b04`, or `dev` for a build that is not stamped) and Z3's (`solver z3 5.4.1`), and the proof engines that discharged a goal (`engines intervals,z3,theory:Lip`). `pia-cert check` refuses objects for different ABI versions or targets, and objects from a piac too old to record an ABI version: compile them again with one piac.
+
+```sh
+piac --version                             # piac's version, the Pia ABI version and Z3's
+pia-cert dump f.o                          # print the certificate
+pia-cert check a.o b.o main.o              # every required interface is provided, with the same hash
+pia-cert check --stamp=ok.txt a.o b.o      # also write the result, for a build step to depend on
+```
+
+An **advisory** (`security/advisories/PIA-YYYY-NNNN.toml`, compiled into `pia-cert`; [docs/advisories.md](../../docs/advisories.md)) names piac or solver versions that may have proved false goals. `pia-cert check` refuses an object whose `prover` or `solver` line is in an advisory's range, naming the advisory and the piac to rebuild with. Rebuild it; accept it only when you have checked the proofs another way, and then by name, which prints it as a trusted item. A `dev` prover (unstamped piac) is in no range.
+
+```sh
+pia-cert advisories                                       # the advisories this pia-cert applies
+pia-cert check --advisories=new/ a.o b.o                  # add a newer set to the compiled-in ones
+pia-cert check --accept-advisory=PIA-2026-0001:Image.Pixels a.o b.o   # let one module through, as a trusted item
+pia-cert check --require-released a.o b.o                 # refuse objects from an unstamped piac too
+```
+
+`pia_library` runs `pia-cert check` as a validation action. Exit status: 0 when the objects link, 1 when they do not, 2 for bad usage or an unreadable object.
+
+## Migrating old source
+
+When piac changes in a way that breaks source, the change ships a migration rule ([docs/migrations.md](../../docs/migrations.md), ADR 0073). Run it before fixing errors by hand:
+
+```sh
+piac migrate f.pia g.pia                      # apply every safe rewrite in place, then prove each changed file
+piac migrate --from=0.0.0+600 f.pia           # only the rules after that piac version (piac --version, or a certificate's prover line)
+piac migrate --check lib/*.pia                # write nothing; fail if a rewrite would apply
+```
+
+A line `f.pia:3:11: [rule] ...` is a suggestion that needs a person: read it, and take its quick fix only if the old meaning was meant. Suggestions never fail `--check`.
+
+When you change piac itself so that old source breaks, add the rule in the same PR (`src/migrate/rules/`, a test in `tests/migrate`). A PR that touches the grammar, keyword table or prelude and breaks nothing says `no-migration: <why>` on a line of its description, or `tools/migrate/check.py` fails it.
+
+## Other tools
+
+| Tool | Use |
+| --- | --- |
+| `pia repl`, `pia repl --json`, `pia mcp` | cell-by-cell sessions with a JIT (`pia-repl`, `pia-mcp`) |
+| `pia-lsp` | the language server, over stdio: diagnostics, lints with quick fixes, hover, definitions, rename and a deep proof check (`--timeout-ms=N` per goal, default 10000) |
+| `pia-opt` | `mlir-opt` with the Pia dialects registered, for compiler work |
+
+## Diagnosing overloads and metaprograms
+
+- `--explain-overloads=f.pia:L` prints, for each overloaded or generic call on line L, the candidates, why each was removed, and which one won.
+- `--dump-expanded` shows the program after metaprograms run: the place to look when a `@derive` or an operator does something surprising.
+- `--meta-stats` prints, to stderr, each metaprogram's runs, calls, steps (of the million-step budget per expansion) and time, most steps first: the place to look when expansion is slow or runs out of steps.
+- `--meta-memory=MiB` (default 256) is the length of `arena`, the fresh memory a metaprogram passes for a mutable slice parameter of a compile-time call.
+- With `--proof-cache=<dir>`, the code compiled for compile-time calls is cached in `<dir>/compiled` as well, so a warm run loads it instead of compiling it; `--meta-stats` reports `compiled_functions=` and `cached=`.
+- `--stats=<file>` writes, as JSON when piac exits, each phase's wall time (parse, expand, irgen, verify, lower, llvm, emit), the IR counts after IRGen and after lowering, goals and solver cost, LLVM instructions, object bytes and peak RSS: the place to look when piac itself is slow or large. `tools/bench/compiler_bench.py` runs it, with callgrind per phase, on stress inputs, and CI gates the counts (ADR 0099).

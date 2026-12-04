@@ -1,0 +1,158 @@
+(* Pia.Float.MatvecGpu: Pia.Float.Matvec's matrix-vector product on the
+   GPU, one thread per output row (ADR 0068, step 6; ADR 0067, E4).
+
+   `matvec y w x bw bx` writes into y[r] the dot product of x with row r
+   of the row-major matrix w, which has len y rows of len x columns, and
+   evaluates to Ok, or to the GPU's error with y unknown. On Ok each
+   output is proved finite and within a bound of the exact dot product of
+   its row. bw and bx bound the magnitudes of w's and x's elements.
+
+   The bound is not Pia.Float.Matvec's. Code placed on the GPU is proved
+   from the device's float model, in which a subnormal may be read as
+   zero, so each step's absolute error is 1.01 flush (bw + bx + 6) where the
+   CPU's is 3 tiny f32. For weights and activations of ordinary size that
+   is some 1e-37 a term, far below the relative term.
+
+   `matvec2` and `matvec3` are two or three such products of one shape
+   against the same x, fused into one dispatch.
+
+   - row_ok w x v r t: v is finite and within
+     gamma (len x) * (the row's sum of magnitudes) + 1.01 * len x * t of
+     the exact dot product of x with row r of w. It is opaque;
+     `with Pia.Float.MatvecGpu.row_ok` unfolds it. *)
+module Pia.Float.MatvecGpu : MatvecGpu
+
+import Pia.Float.Error.Error
+
+interface MatvecGpu = sig
+  let spec row_ok : (w : [f32]) -> (x : [f32]) -> (v : f32) -> (r : usize) -> (t : real) -> bool
+  let matvec : (y : borrowed inout mutable [f32]) -> (w : [f32]) -> (x : [f32]) -> (bw : real) -> (bx : real) -> result unit gpu_error
+    requires len x <= 65536 && bw >= 0.0 && bx >= 0.0
+    requires len y * len x = len w
+    requires real (len x) * (bw * bx) <= 1.0e30
+    requires forall (i in 0..len w). finite w.[i] && Pia.Float.Error.near (to_real w.[i]) 0.0 bw
+    requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 bx
+    requires bw <= 1.0e30 && bx <= 1.0e30
+    ensures result = Ok ==> forall (r in 0..len y). row_ok w x y.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  let matvec2 : (y1 : borrowed inout mutable [f32]) -> (y2 : borrowed inout mutable [f32]) -> (w1 : [f32]) -> (w2 : [f32]) -> (x : [f32]) -> (bw : real) -> (bx : real) -> result unit gpu_error
+    requires len x <= 65536 && bw >= 0.0 && bx >= 0.0
+    requires real (len x) * (bw * bx) <= 1.0e30
+    requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 bx
+    requires bw <= 1.0e30 && bx <= 1.0e30
+    requires len y1 * len x = len w1
+    requires forall (i in 0..len w1). finite w1.[i] && Pia.Float.Error.near (to_real w1.[i]) 0.0 bw
+    requires len y2 * len x = len w2
+    requires forall (i in 0..len w2). finite w2.[i] && Pia.Float.Error.near (to_real w2.[i]) 0.0 bw
+    requires len y2 = len y1
+    ensures result = Ok ==> forall (r in 0..len y1). row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  let matvec3 : (y1 : borrowed inout mutable [f32]) -> (y2 : borrowed inout mutable [f32]) -> (y3 : borrowed inout mutable [f32]) -> (w1 : [f32]) -> (w2 : [f32]) -> (w3 : [f32]) -> (x : [f32]) -> (bw : real) -> (bx : real) -> result unit gpu_error
+    requires len x <= 65536 && bw >= 0.0 && bx >= 0.0
+    requires real (len x) * (bw * bx) <= 1.0e30
+    requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 bx
+    requires bw <= 1.0e30 && bx <= 1.0e30
+    requires len y1 * len x = len w1
+    requires forall (i in 0..len w1). finite w1.[i] && Pia.Float.Error.near (to_real w1.[i]) 0.0 bw
+    requires len y2 * len x = len w2
+    requires forall (i in 0..len w2). finite w2.[i] && Pia.Float.Error.near (to_real w2.[i]) 0.0 bw
+    requires len y3 * len x = len w3
+    requires forall (i in 0..len w3). finite w3.[i] && Pia.Float.Error.near (to_real w3.[i]) 0.0 bw
+    requires len y2 = len y1
+    requires len y3 = len y1
+    ensures result = Ok ==> forall (r in 0..len y1). row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w3 x y3.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+end
+
+(* Row r of a rows-by-cols matrix of n elements fits in it, as machine
+   integers for the slice and as integers for row_ok's guard. *)
+let lemma row_fits (rows : usize) (cols : usize) (n : usize) (r : usize) : unit
+  requires rows * cols = n && r < rows
+  ensures r * cols <= n - cols && r * cols + cols <= n
+  ensures int r * int cols + int cols <= int n
+= ()
+
+(* Guarded by integers rather than requiring the row to fit, so it is
+   total, and keyed by the row index rather than its slice, as
+   Pia.Float.Matvec's row_ok is. t is the absolute error of one step on a
+   device that flushes subnormals (Pia.Float.Error.dot_step_device), in
+   place of the CPU's 3 tiny f32. *)
+let spec row_ok (w : [f32]) (x : [f32]) (v : f32) (r : usize) (t : real) : bool @opaque
+= if int r * int (len x) + int (len x) <= int (len w) then
+    finite v && Pia.Float.Error.near (to_real v) (Pia.Float.Error.dot_r (w.[r * len x .. r * len x + len x]) x (len x)) (Pia.Float.Error.gamma (real (len x)) * Pia.Float.Error.dot_abs (w.[r * len x .. r * len x + len x]) x (len x) + 1.01 * real (len x) * t)
+  else false
+
+(* One step of a row, s + a * b, as the device computes it: the product
+   rounded, then the sum. A function of three floats, so that its goals
+   see none of the row's quantifiers. Flushing can move the product by
+   flush times the other operand, and the sum by 4 flush. *)
+let madd (s : f32) (a : f32) (b : f32) (bw : real) (bx : real) : f32 @allow(nonlinear_contract)
+  requires finite s && finite a && finite b
+  requires 0.0 <= bw && bw <= 1.0e30 && 0.0 <= bx && bx <= 1.0e30 && bw * bx <= 1.0e30
+  requires Pia.Float.Error.near (to_real s) 0.0 1.02e30 && Pia.Float.Error.near (to_real a) 0.0 bw && Pia.Float.Error.near (to_real b) 0.0 bx
+  ensures finite result
+  ensures Pia.Float.Error.near (to_real result) (to_real s + to_real a * to_real b) (eps f32 * Pia.Float.Error.rabs (to_real s + to_real a * to_real b) + 1.01 * eps f32 * Pia.Float.Error.rabs (to_real a * to_real b) + 1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+= Pia.Float.Error.mul_bound (to_real a) (to_real b) bw bx;
+  let q = a * b in
+  s + q
+
+(* Row r's dot product, read by index instead of through a slice, so that
+   it can run in a GPU thread, which has loads and stores but no slices.
+   The reduction is in order, as a GPU thread runs it, and its proof is
+   Pia.Float.Error.dot's over the slice the indices walk, with the
+   device's step error. *)
+let row (w : [f32]) (x : [f32]) (bw : real) (bx : real) (rows : usize) (r : usize) : f32 @allow(nonlinear_contract)
+  requires rows * len x = len w && r < rows && len x <= 65536 && bw >= 0.0 && bx >= 0.0
+  requires bw <= 1.0e30 && bx <= 1.0e30
+  requires real (len x) * (bw * bx) <= 1.0e30
+  requires forall (i in 0..len w). finite w.[i] && Pia.Float.Error.near (to_real w.[i]) 0.0 bw
+  requires forall (i in 0..len x). finite x.[i] && Pia.Float.Error.near (to_real x.[i]) 0.0 bx
+  ensures row_ok w x result r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  with row_ok
+= row_fits rows (len x) (len w) r;
+  let base = r * len x in
+  let s : mutable f32 = 0.0 in
+  for j in 0..len x
+    invariant finite s
+    invariant Pia.Float.Error.near (Pia.Float.Error.dot_r (w.[base .. base + len x]) x j) 0.0 (Pia.Float.Error.dot_abs (w.[base .. base + len x]) x j) && Pia.Float.Error.dot_abs (w.[base .. base + len x]) x j <= real j * (bw * bx)
+    invariant Pia.Float.Error.near (to_real s) (Pia.Float.Error.dot_r (w.[base .. base + len x]) x j) (Pia.Float.Error.gamma (real j) * Pia.Float.Error.dot_abs (w.[base .. base + len x]) x j + 1.01 * real j * (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)))
+  do
+    let a = w.[base + j] in
+    let b = x.[j] in
+    Pia.Float.Error.usize_lt_real j (len x) a;
+    Pia.Float.Error.mul_bound (to_real a) (to_real b) bw bx;
+    Pia.Float.Error.dot_mag_device (real (len x)) (real j) (bw * bx) (Pia.Float.Error.dot_r (w.[base .. base + len x]) x j) (Pia.Float.Error.dot_abs (w.[base .. base + len x]) x j) (to_real s) (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0));
+    let t = madd s a b bw bx in
+    Pia.Float.Error.dot_step_device (real (len x)) (real j) (bw * bx) (Pia.Float.Error.dot_r (w.[base .. base + len x]) x j) (Pia.Float.Error.dot_abs (w.[base .. base + len x]) x j) (to_real s) (to_real a * to_real b) (Pia.Float.Error.rabs (to_real a * to_real b)) (to_real t) (real (j + 1)) (Pia.Float.Error.dot_r (w.[base .. base + len x]) x (j + 1)) (Pia.Float.Error.dot_abs (w.[base .. base + len x]) x (j + 1)) (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0));
+    s <- t
+  done;
+  s
+
+(* One thread per output row. *)
+let matvec (y : borrowed inout mutable [f32]) (w : [f32]) (x : [f32]) (bw : real) (bx : real) : result unit gpu_error
+=
+  spread r in 0 .. len y @place(gpu)
+    ensures row_ok w x y.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  do
+    y.[r] <- row w x bw bx (len y) r
+  done
+
+(* Fused products: two or three matrices of one shape against the same x,
+   in one dispatch. Thread r computes row r of each, so the fixed cost of
+   a dispatch, which at a small model's sizes is most of a product's
+   time, is paid once for the group. Each output has matvec's bound. *)
+let matvec2 (y1 : borrowed inout mutable [f32]) (y2 : borrowed inout mutable [f32]) (w1 : [f32]) (w2 : [f32]) (x : [f32]) (bw : real) (bx : real) : result unit gpu_error
+=
+  spread r in 0 .. len y1 @place(gpu)
+    ensures row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  do
+    y1.[r] <- row w1 x bw bx (len y1) r;
+    y2.[r] <- row w2 x bw bx (len y1) r
+  done
+
+let matvec3 (y1 : borrowed inout mutable [f32]) (y2 : borrowed inout mutable [f32]) (y3 : borrowed inout mutable [f32]) (w1 : [f32]) (w2 : [f32]) (w3 : [f32]) (x : [f32]) (bw : real) (bx : real) : result unit gpu_error
+=
+  spread r in 0 .. len y1 @place(gpu)
+    ensures row_ok w1 x y1.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w2 x y2.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0)) && row_ok w3 x y3.[r] r (1.01 * Pia.Float.Error.flush * (bw + bx + 6.0))
+  do
+    y1.[r] <- row w1 x bw bx (len y1) r;
+    y2.[r] <- row w2 x bw bx (len y1) r;
+    y3.[r] <- row w3 x bw bx (len y1) r
+  done

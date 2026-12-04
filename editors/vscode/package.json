@@ -7,7 +7,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/deanberris/pia-lang"
+    "url": "https://github.com/pia-language/pia-lang"
   },
   "engines": {
     "vscode": "^1.82.0"

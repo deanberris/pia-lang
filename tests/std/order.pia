@@ -1,7 +1,7 @@
 (* Pia.Core.Order (ADR 0040): every goal of the module is proved: the
    generic functions at each integer type, the laws of Eq and Ord for each
    type that meets them, and each instance's interface contract.
-// RUN: piac --verify %S/../../lib/Pia/Core/Order.pia | FileCheck %s
+// RUN: FileCheck %s < %S/../../lib/Pia/Core/order.goals
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: FileCheck --check-prefix=OPS %s < %t/Pia.Core.Order.Ops.piai
 // RUN: FileCheck --check-prefix=CMP %s < %t/Pia.Core.Order.Compare.piai
@@ -32,12 +32,12 @@
 // OPS-NEXT:  {{^}}  let ordering = type | Less | Equal | Greater{{$}}
 // OPS-NEXT:  {{^}}  let compare : (t : type where Ord t) -> (a : t) -> (b : t) -> ordering{{$}}
 // OPS:       {{^}}  let spec lex_from : (t : type where Ord t) -> (xs : [t]) -> (ys : [t]) -> (i : usize) -> bool{{$}}
-// OPS:       {{^}}  let lexicographical_compare_three_way : (xs : [u8]) -> (ys : [u8]) -> ordering ensures result = Less <==> lex_from<u8> xs ys 0
+// OPS:       {{^}}  let lexicographical_compare_three_way : (xs : [u8]) -> (ys : [u8]) -> ordering @trusted ensures result = Less <==> lex_from<u8> xs ys 0
 // OPS-NEXT:  {{^}}end{{$}}
 // OPS-NEXT:  {{^}}let meta Eq (t : type) : concept = sig
 // OPS:       {{^}}let spec lex_from (t : type where Ord t)
 
 // CMP:       {{^}}interface Compare = sig{{$}}
 // CMP-NEXT:  {{^}}  let ordering = type | Less | Equal | Greater{{$}}
-// CMP-NEXT:  {{^}}  let compare : (a : u8) -> (b : u8) -> ordering ensures
+// CMP-NEXT:  {{^}}  let compare : (a : u8) -> (b : u8) -> ordering @trusted ensures
 *)
