@@ -604,26 +604,33 @@ bool isProof(mlir::func::FuncOp f) {
   return f && f->hasAttr("pia.generic_proof");
 }
 
-// Whether a function of this pass, a proof's when `proofs`, has records.
+// Whether a function of this pass, a proof's when `proofs`, or an op
+// outside every function, has records. Each function is skipped or walked
+// whole, so no op looks up its function.
 bool hasRecords(mlir::ModuleOp module, bool proofs) {
-  bool found = false;
-  module.walk([&](mlir::Operation *op) {
-    auto f = mlir::dyn_cast<mlir::func::FuncOp>(op);
-    if (!f)
-      f = op->getParentOfType<mlir::func::FuncOp>();
-    if (f && isProof(f) != proofs)
-      return mlir::WalkResult::advance();
-    auto isRecord = [](Type t) { return hasRecordLeaves(t); };
-    if (llvm::any_of(op->getOperandTypes(), isRecord) ||
-        llvm::any_of(op->getResultTypes(), isRecord))
-      found = true;
-    if (auto fn = mlir::dyn_cast<mlir::func::FuncOp>(op); fn && fn == f)
+  auto isRecord = [](Type t) { return hasRecordLeaves(t); };
+  auto opHas = [&](mlir::Operation *op) {
+    return llvm::any_of(op->getOperandTypes(), isRecord) ||
+           llvm::any_of(op->getResultTypes(), isRecord);
+  };
+  for (mlir::Operation &top : *module.getBody()) {
+    if (auto f = mlir::dyn_cast<mlir::func::FuncOp>(top)) {
+      if (isProof(f) != proofs)
+        continue;
       if (llvm::any_of(f.getFunctionType().getInputs(), isRecord) ||
           llvm::any_of(f.getFunctionType().getResults(), isRecord))
-        found = true;
-    return found ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
-  });
-  return found;
+        return true;
+    }
+    bool found = false;
+    top.walk([&](mlir::Operation *op) {
+      found = opHas(op);
+      return found ? mlir::WalkResult::interrupt()
+                   : mlir::WalkResult::advance();
+    });
+    if (found)
+      return true;
+  }
+  return false;
 }
 
 // The tag IRGen's `pia.one_address` marks give leaf `leaf` of a value, as
@@ -738,9 +745,9 @@ mlir::LogicalResult scalarizeRecords(mlir::ModuleOp module) {
   return scalarizePass(module, true);
 }
 
+// Converts the functions of one pass, which scalarizePass has found to
+// have records, with the other pass's set aside.
 mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module, bool proofs) {
-  if (!hasRecords(module, proofs))
-    return mlir::success();
   mlir::MLIRContext *ctx = module.getContext();
 
   // Remember each parameter's name and type, to name its fields after the
