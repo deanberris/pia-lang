@@ -760,10 +760,12 @@ class Gen {
     return create<ToIndexOp>(l, b_.getIndexType(), v);
   }
 
-  // A `for` loop's bound as an index, which may be negative.
+  // A `for` loop's bound as an index, which may be negative when its type
+  // is signed.
   Value loopBound(Location l, Value v) {
     auto op = create<ToIndexOp>(l, b_.getIndexType(), v);
-    op.setLoopBound(true);
+    if (mlir::cast<IntType>(v.getType()).isSigned())
+      op.setLoopBound(true);
     return op;
   }
 
