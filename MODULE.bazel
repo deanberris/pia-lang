@@ -65,11 +65,21 @@ bazel_dep(name = "z3", version = "5.4.1")
 # thread, which proof_bench's determinism check caught on
 # lib/Pia/Core/Charconv.pia. The patch always takes the branch a small
 # process takes, so every cost is what a single thread already measured.
+#
+# 5.4.1 still has one theory_intblast use-after-free (#371): its final check
+# internalizes the terms bv2int(e) and x mod 2^n with nothing holding a
+# reference to them, so int-blasting a query that mixes bit-vectors and reals
+# freed a term while the arithmetic solver still used it: an ASSERTION
+# VIOLATION in ast.cpp, then a segfault. intblast_term_refs.patch holds them;
+# drop it once upstream does.
 archive_override(
     module_name = "z3",
     integrity = "sha256-WQAsyGrrhFeYpssgD48J5SBbIM1/qwMWvvsuNV45bIM=",
     patch_strip = 1,
-    patches = ["//third_party/z3:qfbv_memory_independent.patch"],
+    patches = [
+        "//third_party/z3:qfbv_memory_independent.patch",
+        "//third_party/z3:intblast_term_refs.patch",
+    ],
     strip_prefix = "z3-z3-5.4.1",
     urls = ["https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-source.tar.gz"],
 )

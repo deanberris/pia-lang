@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -7042,8 +7043,8 @@ std::string abstractArithmetic(const std::string &script, unsigned width) {
 // Decides one goal in a Z3 context of its own, so jobs can run on any
 // thread. The rlimit makes the result independent of which thread, and of
 // how busy the machine is.
-void solve(const Job &job, const Options &options, Outcome &out,
-           JobStats &js) {
+void solveInContext(const Job &job, const Options &options, Outcome &out,
+                    JobStats &js) {
   const Query &q = job.query;
   if (q.smtlib.empty() || !q.reached) {
     out.status = Status::Failed;
@@ -7364,6 +7365,19 @@ void solve(const Job &job, const Options &options, Outcome &out,
   }
   out.status = Status::Failed;
   out.method = "counterexample";
+  // Reading the model back is the one call into Z3 a goal makes outside a
+  // handler of its own. PIA_SOLVER_FAULT=model makes Z3 raise an error
+  // here, so tests/verify/solver_failure.pia can show that piac reports it
+  // as a failed goal rather than ending.
+  static const bool injectFault = [] {
+    const char *fault = std::getenv("PIA_SOLVER_FAULT");
+    return fault && llvm::StringRef(fault) == "model";
+  }();
+  if (injectFault) {
+    // A Boolean is not a numeral: Z3 rejects it with an error of its own.
+    Z3_get_numeral_decimal_string(ctx, ctx.bool_val(true), 0);
+    ctx.check_error();
+  }
   z3::model m = last->get_model();
   using Sort = Encoder::Sort;
   auto value = [&](const Encoder::Decl &d) -> std::string {
@@ -7409,6 +7423,20 @@ void solve(const Job &job, const Options &options, Outcome &out,
     out.counterexample.push_back({d.display, value(d)});
   for (const Encoder::Decl &d : answer->witnesses)
     out.counterexample.push_back({d.display, value(d)});
+}
+
+// Z3 reports an internal error, such as an assertion of its own that
+// fails (#371), as an exception, and so do the calls that read a
+// counterexample back from its model. One that escaped a solver thread
+// would end piac with no report, so the goal fails with Z3's message.
+void solve(const Job &job, const Options &options, Outcome &out, JobStats &js) {
+  try {
+    solveInContext(job, options, out, js);
+  } catch (const z3::exception &e) {
+    out.status = Status::Failed;
+    out.method = std::string("the solver failed: ") + e.msg();
+    out.counterexample.clear();
+  }
 }
 
 // What a goal FPL proved may rest on: any `assume` its query asserts. FPL
