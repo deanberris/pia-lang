@@ -2989,6 +2989,48 @@ void eraseSpecState(mlir::ModuleOp module) {
   }
 }
 
+// Keeps an `@fp(contract)` product from being fused anywhere the
+// verifier did not see it fused (#887). The verifier lets a licensed add
+// or subtract fuse with a licensed product it reads directly, and bounds
+// that case (ADR 0038). Every other way a product reaches an add takes it
+// as a float already rounded: stored to a buffer and read back, chosen by
+// an `if`, carried round a loop, negated, or put in a record. MLIR and
+// LLVM see through each of those, folding the `if` or forwarding a store
+// to its load, and LLVM would then fuse the product into an add the proof
+// took as separate, as in `s.[0] <- a * b; s.[0] + c` becoming
+// `fma(a, b, c)` while `s.[0]` holds the rounded product. So each use of a
+// licensed product other than a float operation or comparison reading it
+// reads it through `llvm.arithmetic.fence`, which neither optimises
+// across. A product only read by arithmetic, as in a dot product, keeps
+// no fence. A kernel placed on the GPU takes the fences out again and
+// keeps its adds from fusing instead (`forbidContraction`).
+static void fenceEscapingProducts(mlir::ModuleOp module) {
+  auto escapes = [](mlir::OpOperand &use) {
+    return !mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp,
+                      mlir::arith::MulFOp, mlir::arith::DivFOp,
+                      mlir::arith::RemFOp, mlir::arith::CmpFOp>(use.getOwner());
+  };
+  llvm::SmallVector<mlir::arith::MulFOp> products;
+  module.walk([&](mlir::arith::MulFOp mul) {
+    if (mlir::arith::bitEnumContainsAll(mul.getFastmath(),
+                                        mlir::arith::FastMathFlags::contract) &&
+        llvm::any_of(mul->getUses(), escapes))
+      products.push_back(mul);
+  });
+  if (products.empty())
+    return;
+  module.getContext()->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  for (mlir::arith::MulFOp mul : products) {
+    OpBuilder b(mul->getContext());
+    b.setInsertionPointAfter(mul);
+    Value fence = make<mlir::LLVM::ArithmeticFenceOp>(
+        b, mul.getLoc(), mul.getType(), mul.getResult());
+    mul.getResult().replaceUsesWithIf(fence, [&](mlir::OpOperand &use) {
+      return use.getOwner() != fence.getDefiningOp() && escapes(use);
+    });
+  }
+}
+
 void eraseContracts(mlir::ModuleOp module) {
   // A generic's proof over sorts (ADR 0043) is for the verifier only.
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>()))
@@ -3297,6 +3339,8 @@ void eraseContracts(mlir::ModuleOp module) {
         f->hasAttr(PiaDialect::getSpecAttrName()) ||
         f->hasAttr(PiaDialect::getAxiomAttrName()))
       f.erase();
+  // What is left is the code the proofs were about.
+  fenceEscapingProducts(module);
 }
 
 // The heap's lease, `pia$l$heap` (BoxGiveLowering), defined before the
@@ -4915,6 +4959,15 @@ std::string hostCpu() {
   return name.str();
 }
 
+std::string defaultCpu(const std::string &triple) {
+  llvm::Triple t(triple);
+  if (t.isAArch64())
+    return t.isOSDarwin() ? kAppleSiliconCpu : "generic";
+  if (t.getArch() == llvm::Triple::x86_64)
+    return kLinuxX86Cpu;
+  return "generic";
+}
+
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
                           unsigned optLevel, unsigned vectorBits,
                           unsigned maskedBits, bool debugInfo) {
@@ -5195,6 +5248,19 @@ std::unique_ptr<llvm::TargetMachine> targetMachine(const Options &options,
   // a multiply and an add into an FMA only when both carry the `contract`
   // fast-math flag, which IRGen never sets, and it never flushes
   // subnormals unless a function asks for it.
+  // A CPU the backend does not know would only be a warning from LLVM,
+  // which then builds for a target with no features: on AArch64 that has
+  // no FP or SIMD, so every float operation becomes a soft-float call
+  // (#882). Asking a subtarget with no CPU named does not warn.
+  std::unique_ptr<llvm::MCSubtargetInfo> probe(
+      target->createMCSubtargetInfo(triple, "", ""));
+  if (probe && !probe->isCPUStringValid(options.cpu)) {
+    error = "'" + options.cpu + "' is not a CPU of " + options.triple +
+            " (name one with --cpu, or leave --cpu out for the target's "
+            "default, " +
+            defaultCpu(options.triple) + ")";
+    return nullptr;
+  }
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
       triple, options.cpu, "", llvm::TargetOptions(), llvm::Reloc::PIC_,
       std::nullopt, level));

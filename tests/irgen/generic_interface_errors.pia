@@ -1,20 +1,18 @@
 (* An interface's contract for a generic that is proved only at its
    instances cannot be checked against the definition over its type
-   parameters, so it must be the definition's exactly (#725).
+   parameters, so it must be the definition's exactly (#725). A 'where'
+   predicate that is not a concept keeps a generic at its instances.
 // RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
 *)
-module Boxed : B
+module Bytes : B
 
 interface B = sig
-  let box = let (t : type) => type { v : t }
   (*
-  // CHECK: generic_interface_errors.pia:[[@LINE+2]]:3: error: the interface's contract of 'wrap' is not its definition's, and cannot be proved from it over its type parameters, since it makes a value of box<t>; state the definition's contract in the interface exactly
+  // CHECK: generic_interface_errors.pia:[[@LINE+2]]:3: error: the interface's contract of 'keep' is not its definition's, and cannot be proved from it over its type parameters, since a 'where' predicate that is not a concept constrains 't'; state the definition's contract in the interface exactly
   *)
-  let wrap : (t : type) -> (x : t) -> box t
-    ensures result.v = x
+  let keep : (t : type where t = u8 || t = i8) -> (x : t) -> t
+    ensures result = x
 end
 
-let box = let (t : type) => type { v : t }
-
-let wrap (t : type) (x : t) : box t
-= { v = x }
+let keep (t : type where t = u8 || t = i8) (x : t) : t
+= x

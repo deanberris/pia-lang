@@ -412,6 +412,10 @@ class Parser {
         sort->text = std::string(take().text);
         expect(K::Eq, "'=' and the type the sort is, as in 'let sort s = u8'");
         sort->add(type());
+        // `let sort s = t @witness(e)`: a value of t that shows the sort
+        // is inhabited (ADR 0102, section 1).
+        if (at(K::Attr) || at(K::AttrOpen))
+          sort->add(attrs());
         n->add(std::move(sort));
       } else {
         n->add(let(true, false));

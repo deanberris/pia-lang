@@ -1,12 +1,12 @@
 (* Pia.Exec (ADR 0106, steps 1 and 3): fork/join over any monoid is
    proved once, generically, so the parallel reduce equals the sequential
    fold for every instance. The protocol's functions over variant types
-   are proved at each instance (ADR 0043).
+   are proved once too, the variants over their fields (#770).
 // RUN: FileCheck %s < %S/../../lib/Pia/exec.goals
 *)
 
 (*
 // CHECK-NOT: failed
-// CHECK: not proved generically: 'run' is proved at each instance
-// CHECK: 198 proved, 0 failed, 0 skipped
+// CHECK-NOT: not proved generically
+// CHECK: 200 proved, 0 failed, 0 skipped
 *)

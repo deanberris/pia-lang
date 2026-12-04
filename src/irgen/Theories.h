@@ -37,6 +37,13 @@ bool isTrustedFile(const syntax::Node &program);
 struct TheoryInfo {
   // `m.a` -> {model m, axiom T.a}: the lemmas of the model check.
   std::map<std::string, std::pair<std::string, std::string>> obligations;
+  // `m.carrier.s` -> {model m, sort T.s}: the model check's proof that the
+  // sort's type has a value (ADR 0102, section 1). With `@witness(e)` it is
+  // the spec function `e` with the type as its result, whose invariant is
+  // its postcondition (`named` holds it); without, a lemma over a value of
+  // the type, whose hypotheses the verifier shows satisfiable.
+  std::map<std::string, std::pair<std::string, std::string>> carriers;
+  std::set<std::string> named;
   std::map<std::string, std::string> modelOf;   // a model's item -> model
   std::map<std::string, std::string> modelled;  // theory -> its model
   // A theory modelled in Lean (ADR 0061, section 2) -> its model, whose

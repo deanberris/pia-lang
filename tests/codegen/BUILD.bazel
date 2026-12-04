@@ -197,6 +197,25 @@ cc_test(
     target_compatible_with = PIA_TARGETS,
 )
 
+# negative_bounds.pia, for loops over negative bounds (#888), against C.
+genrule(
+    name = "negative_bounds_obj",
+    srcs = ["negative_bounds.pia"],
+    outs = ["negative_bounds.o"],
+    cmd = "$(location //tools/piac) --emit=obj " + PIAC_TARGET_FLAGS + " -o $@ $<",
+    target_compatible_with = PIA_TARGETS,
+    tools = ["//tools/piac"],
+)
+
+cc_test(
+    name = "negative_bounds_run_test",
+    srcs = [
+        "negative_bounds_test.c",
+        ":negative_bounds_obj",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
 # affine_loops.pia, plain loop nests through MLIR's affine path (#675),
 # against C bit for bit.
 genrule(

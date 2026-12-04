@@ -764,6 +764,15 @@ class Gen {
     return create<ToIndexOp>(l, b_.getIndexType(), v);
   }
 
+  // A `for` loop's bound as an index, which may be negative when its type
+  // is signed.
+  Value loopBound(Location l, Value v) {
+    auto op = create<ToIndexOp>(l, b_.getIndexType(), v);
+    if (mlir::cast<IntType>(v.getType()).isSigned())
+      op.setLoopBound(true);
+    return op;
+  }
+
   // Cost bounds (ADR 0062): the counters that the function being generated
   // bounds, each with its clause, its bound at the parameters' entry values
   // and the local that `spent c` reads.
@@ -1739,6 +1748,23 @@ class Gen {
                   b_.getStringAttr("the model '" + o->second.first +
                                    "' meets the axiom '" + o->second.second +
                                    "'"));
+    // The model check's proof that a sort's type has a value (ADR 0102,
+    // section 1): a witness's postcondition, or, with no witness, a lemma
+    // whose hypotheses the verifier shows satisfiable (`pia.carrier`).
+    if (auto c = theoryInfo_.carriers.find(sig.name);
+        c != theoryInfo_.carriers.end()) {
+      fn->setAttr("pia.obligation",
+                  b_.getStringAttr("the model '" + c->second.first +
+                                   "' gives the sort '" + c->second.second +
+                                   "' a type with a value"));
+      if (!theoryInfo_.named.count(sig.name))
+        fn->setAttr("pia.carrier", b_.getUnitAttr());
+      else
+        fn->setAttr("pia.case_failure",
+                    b_.getStringAttr("the value '@witness' names is not one "
+                                     "of the sort's type: it breaks the "
+                                     "type's refinements or invariant"));
+    }
     // A concept's law at a type says which law it is (requirementsUnmet).
     if (auto l = lawClaims_.find(sig.name); l != lawClaims_.end()) {
       fn->setAttr("pia.obligation", b_.getStringAttr(l->second));
@@ -3233,7 +3259,7 @@ class Gen {
       const std::string &item = entry.first;
       const std::string &model = entry.second;
       if (theoryInfo_.obligations.count(item) ||
-          theoryInfo_.witnesses.count(item))
+          theoryInfo_.carriers.count(item) || theoryInfo_.witnesses.count(item))
         continue;
       auto f = module_.lookupSymbol<mlir::func::FuncOp>(item);
       if (!f) continue;
@@ -7474,9 +7500,10 @@ class Gen {
       return std::nullopt;
     // In a definition check, a requirement's precondition is a goal at
     // each call, which its uninterpreted function cannot raise itself
-    // (ADR 0044: an arrow with `requires` proved once).
+    // (ADR 0044: an arrow with `requires` proved once). One that writes or
+    // returns a record is called on its contract, which raises it (#770).
     if (checking_ && !contract_ && !ghost_ && sig.item &&
-        sig.item->kind == NodeKind::SigVal &&
+        sig.item->kind == NodeKind::SigVal && sig.result && !effectful(sig) &&
         std::any_of(promisedSigs_.begin(), promisedSigs_.end(),
                     [&](const sema::FuncSig &r) { return &r == &sig; })) {
       pushScope();
@@ -11859,27 +11886,36 @@ class Gen {
 
   // Why the function `f`, made at stand-in types, is not one the verifier
   // can prove over sorts, or empty. Values of a type parameter may only be
-  // passed on, stored in and loaded from buffers, chosen between by `if`,
-  // and given to the concepts' functions.
+  // passed on, stored in and loaded from buffers and records, chosen
+  // between by `if`, and given to the concepts' functions. A record, or a
+  // variant, is its fields in the proof as anywhere else, those of a type
+  // parameter over its sort (#770); only a record with no fields, which
+  // has no leaves, cannot stand beside the stand-ins, which are records
+  // with no fields too.
   std::string notAbstract(mlir::func::FuncOp f) {
-    auto plain = [&](Type t) -> bool {
-      if (!t) return true;
-      if (standIns_.contains(t)) return true;
-      if (mlir::isa<RecordType>(t)) return false;
+    std::function<bool(Type)> plain = [&](Type t) -> bool {
+      if (!t)
+        return true;
+      if (standIns_.contains(t))
+        return true;
+      if (auto r = mlir::dyn_cast<RecordType>(t))
+        return !r.getFieldTypes().empty() &&
+               llvm::all_of(r.getFieldTypes(), plain);
       if (auto a = mlir::dyn_cast<ArrayType>(t))
-        return standIns_.contains(a.getElementType()) ||
-               !mlir::isa<RecordType>(a.getElementType());
+        return plain(a.getElementType());
       if (auto sl = mlir::dyn_cast<SliceType>(t))
-        return standIns_.contains(sl.getElementType()) ||
-               !mlir::isa<RecordType>(sl.getElementType());
+        return plain(sl.getElementType());
       return true;
     };
-    auto touches = [&](Type t) -> bool {
-      if (standIns_.contains(t)) return true;
+    std::function<bool(Type)> touches = [&](Type t) -> bool {
+      if (standIns_.contains(t))
+        return true;
+      if (auto r = mlir::dyn_cast<RecordType>(t))
+        return llvm::any_of(r.getFieldTypes(), touches);
       if (auto a = mlir::dyn_cast<ArrayType>(t))
-        return standIns_.contains(a.getElementType());
+        return touches(a.getElementType());
       if (auto sl = mlir::dyn_cast<SliceType>(t))
-        return standIns_.contains(sl.getElementType());
+        return touches(sl.getElementType());
       return false;
     };
     std::string why;
@@ -11898,10 +11934,11 @@ class Gen {
       bool abstract = llvm::any_of(op->getOperandTypes(), touches) ||
                       llvm::any_of(op->getResultTypes(), touches);
       if (!abstract) return;
-      if (mlir::isa<mlir::func::CallOp, mlir::func::ReturnOp,
-                    mlir::scf::IfOp, mlir::scf::YieldOp, mlir::scf::WhileOp,
-                    mlir::scf::ConditionOp, mlir::scf::ForOp, LoadOp,
-                    StoreOp, SliceOp, LenOp>(op))
+      if (mlir::isa<mlir::func::CallOp, mlir::func::ReturnOp, mlir::scf::IfOp,
+                    mlir::scf::YieldOp, mlir::scf::WhileOp,
+                    mlir::scf::ConditionOp, mlir::scf::ForOp, LoadOp, StoreOp,
+                    SliceOp, LenOp, RecordOp, FieldOp, ArbitraryOp, EmptyOp>(
+              op))
         return;
       if (op->getDialect() &&
           op->getDialect()->getNamespace() == "pia_contract")
@@ -11910,6 +11947,63 @@ class Gen {
             "' to a value of a type parameter";
     });
     return why;
+  }
+
+  // Whether `t` is a stand-in or is made of one.
+  bool mentionsStandIn(Type t) {
+    if (!t)
+      return false;
+    if (standIns_.contains(t))
+      return true;
+    if (auto r = mlir::dyn_cast<RecordType>(t))
+      return llvm::any_of(r.getFieldTypes(),
+                          [&](Type f) { return mentionsStandIn(f); });
+    if (auto a = mlir::dyn_cast<ArrayType>(t))
+      return mentionsStandIn(a.getElementType());
+    if (auto sl = mlir::dyn_cast<SliceType>(t))
+      return mentionsStandIn(sl.getElementType());
+    return false;
+  }
+
+  // Why a cost the proof `f` counts cannot be bounded over sorts, or
+  // empty: a call, perhaps through others, of a requirement that writes or
+  // returns a record (#770), whose cost the concept does not bound, is
+  // known only at each instance's own function (ADR 0062).
+  std::string unboundedCost(mlir::func::FuncOp f) {
+    std::string why;
+    f.walk([&](ConstantOp c) {
+      auto callee = c->getAttrOfType<mlir::StringAttr>("pia.cost_of");
+      auto counter = c->getAttrOfType<mlir::StringAttr>("pia.cost_counter");
+      if (!why.empty() || !callee || !counter)
+        return;
+      std::set<std::string> seen;
+      if (std::string r =
+              unboundedRequirement(callee.str(), counter.str(), seen);
+          !r.empty())
+        why = "the requirement '" + r + "' has no bound on " + counter.str();
+    });
+    return why;
+  }
+
+  // The requirement on contract that `symbol` calls, perhaps through other
+  // functions, with no bound on `counter`, or empty.
+  std::string unboundedRequirement(const std::string &symbol,
+                                   const std::string &counter,
+                                   std::set<std::string> &seen) {
+    auto f = module_.lookupSymbol<mlir::func::FuncOp>(symbol);
+    if (!f || !seen.insert(symbol).second)
+      return "";
+    if (f->hasAttr("pia.requirement")) {
+      auto sig = sigs_.find(symbol);
+      return sig == sigs_.end() || !costClause(sig->second, counter) ? symbol
+                                                                     : "";
+    }
+    std::string found;
+    f.walk([&](mlir::func::CallOp c) {
+      if (found.empty())
+        found = unboundedRequirement(c.getCallee().str(), counter, seen);
+    });
+    return found;
   }
 
   // Keeps the check's body of `generic`, made at the stand-ins `bound`, as
@@ -11935,26 +12029,12 @@ class Gen {
           return;
         }
       }
-    for (const sema::FuncSig &r : promisedSigs_) {
-      // A requirement's precondition is a goal at each call in the body
-      // (genCall), and its axiom holds where the precondition does.
-      if (!r.result ||
-          (mlir::isa<RecordType>(r.result) && !standIns_.contains(r.result))) {
-        notParametric(generic, "the requirement '" + r.name +
-                                   "' returns a record");
+    for (const sema::FuncSig &r : promisedSigs_)
+      if (!r.result) {
+        notParametric(generic,
+                      "the requirement '" + r.name + "' has no result type");
         return;
       }
-      // A requirement is an uninterpreted function of the theory, which
-      // cannot write: one that writes a parameter, such as Assignable's
-      // `assign (d : inout mutable c)`, is proved at each instance.
-      for (const sema::Param &p : r.params)
-        if (sema::hasModifier(p.modifiers, "out") ||
-            sema::hasModifier(p.modifiers, "inout")) {
-          notParametric(generic, "the requirement '" + r.name +
-                                     "' writes its parameter '" + p.name + "'");
-          return;
-        }
-    }
     std::vector<std::string> made = {key};
     // An instance the body made at concrete types, `first<u32>` for a call
     // `first ys` with `ys : [u32]`, is not part of the proof: it is the
@@ -11981,6 +12061,23 @@ class Gen {
         atConcrete.push_back(k);
         continue;
       }
+      // An instance at concrete type arguments whose parameters still name
+      // a stand-in, such as a higher-order copy at a function parameter's,
+      // is an ordinary instance too: made outside the proof and kept, it is
+      // discharged by its generic's proof like any other (#770).
+      if (!it->second.typeArgs.empty() &&
+          llvm::none_of(it->second.typeArgs, [&](const auto &a) {
+            return mentionsStandIn(a.second);
+          })) {
+        size_t errors = diags_.count();
+        bool saved = std::exchange(checking_, false);
+        genFunction(k);
+        checking_ = saved;
+        if (diags_.count() != errors)
+          return dropProof(generic, made, errors);
+        kept.insert(k);
+        continue;
+      }
       size_t errors = diags_.count();
       genFunction(k);
       made.push_back(k);
@@ -12002,6 +12099,29 @@ class Gen {
       // The concept at the stand-ins, `Pia.Core.Order.Ord<t>`: the name
       // up to its requirement.
       std::string theory = llvm::StringRef(r.name).rsplit('.').first.str();
+      // A requirement that writes a parameter, such as Freeing's `take (m
+      // : inout mutable a)`, or returns a record, such as its lease, is not
+      // a function of the theory: the proof calls it as it calls an
+      // imported function, on its contract, which the use check proves of
+      // every function that meets it (#770).
+      if (effectful(r)) {
+        if (module_.lookupSymbol<mlir::func::FuncOp>(r.name))
+          continue;
+        size_t errors = diags_.count();
+        if (!queueRequirementImport(r, requirementScope(theory, bound))) {
+          made.push_back(r.name);
+          return dropProof(generic, made, errors);
+        }
+        genFunction(r.name);
+        made.push_back(r.name);
+        if (diags_.count() != errors)
+          return dropProof(generic, made, errors);
+        auto f = module_.lookupSymbol<mlir::func::FuncOp>(r.name);
+        if (!f)
+          return dropProof(generic, made, errors);
+        f->setAttr("pia.requirement", b_.getUnitAttr());
+        continue;
+      }
       if (!module_.lookupSymbol<mlir::func::FuncOp>(r.name)) {
         llvm::SmallVector<Type> ins;
         for (const sema::Param &p : r.params) ins.push_back(p.type);
@@ -12027,17 +12147,7 @@ class Gen {
         ensures |= c->kind == NodeKind::Ensures;
       if (!ensures || sigs_.count(axiom)) continue;
       size_t errors = diags_.count();
-      // The requirement's types name the concept's own parameters, `t` in
-      // `Ord (t : type)`, which an imported concept's syntax still spells:
-      // bind them to the concept's arguments beside the generic's (#714).
-      std::map<std::string, Type> scope = bound;
-      if (auto pa = promisedArgs_.find(theory); pa != promisedArgs_.end())
-        if (auto c = concepts_.find(pa->second.first); c != concepts_.end()) {
-          size_t i = 0;
-          for (const syntax::NodePtr &p : c->second->kids[0]->kids)
-            if (sema::isTypeParam(*p) && i < pa->second.second.size())
-              scope[p->text] = pa->second.second[i++];
-        }
+      std::map<std::string, Type> scope = requirementScope(theory, bound);
       if (!queueRequirementAxiom(r, axiom, scope)) {
         made.push_back(axiom);
         return dropProof(generic, made, errors);
@@ -12090,6 +12200,8 @@ class Gen {
       if (!f) return;
       if (f.isExternal()) continue;
       std::string why = notAbstract(f);
+      if (why.empty())
+        why = unboundedCost(f);
       if (!why.empty()) {
         for (const std::string &k : made)
           if (k != key)
@@ -12227,6 +12339,78 @@ class Gen {
 
   // The axiom `name` about the requirement `r` at the stand-ins `scope`:
   // `forall params. requires ==> ensures`, with `result` as the call.
+  // The types a requirement of `theory` may name: the generic's stand-ins
+  // `bound`, and the concept's own parameters, `t` in `Ord (t : type)`,
+  // which an imported concept's syntax still spells, bound to the
+  // concept's arguments (#714).
+  std::map<std::string, Type>
+  requirementScope(const std::string &theory,
+                   const std::map<std::string, Type> &bound) {
+    std::map<std::string, Type> scope = bound;
+    if (auto pa = promisedArgs_.find(theory); pa != promisedArgs_.end())
+      if (auto c = concepts_.find(pa->second.first); c != concepts_.end()) {
+        size_t i = 0;
+        for (const syntax::NodePtr &p : c->second->kids[0]->kids)
+          if (sema::isTypeParam(*p) && i < pa->second.second.size())
+            scope[p->text] = pa->second.second[i++];
+      }
+    return scope;
+  }
+
+  // Whether the requirement `r` writes a parameter or returns a record
+  // other than a stand-in: then it is no uninterpreted function.
+  bool effectful(const sema::FuncSig &r) {
+    if (mlir::isa<RecordType>(r.result) && !standIns_.contains(r.result))
+      return true;
+    for (const sema::Param &p : r.params)
+      if (sema::hasModifier(p.modifiers, "out") ||
+          sema::hasModifier(p.modifiers, "inout"))
+        return true;
+    return false;
+  }
+
+  // The requirement `r` as a function the proof calls on its contract,
+  // like an imported one (genImport): `r`'s parameters, modifiers and all,
+  // its result, and its `requires` and `ensures`, at the stand-ins `scope`.
+  bool queueRequirementImport(const sema::FuncSig &r,
+                              const std::map<std::string, Type> &scope) {
+    const Node &req = *r.item;
+    syntax::SourceLoc at = req.loc;
+    auto item = syntax::makeNode(NodeKind::LetItem, at, r.name);
+    item->flags = "import";
+    Node *params = item->add(syntax::makeNode(NodeKind::Params, at));
+    const Node *cur = req.kids[0]->kids[1].get();
+    for (; cur->kind == NodeKind::ArrowType; cur = cur->kids[1].get()) {
+      const Node &d = *cur->kids[0];
+      if (d.text.empty())
+        return false;
+      Node *p = params->add(syntax::makeNode(NodeKind::Param, at, d.text));
+      Node *annot = p->add(syntax::makeNode(NodeKind::Annot, at));
+      annot->add(syntax::clone(*d.kids[0]));
+      annot->add(syntax::clone(*d.kids[1]));
+      annot->add(syntax::makeNode(NodeKind::None, at));
+    }
+    Node *ret = item->add(syntax::makeNode(NodeKind::RetAnnot, at));
+    Node *annot = ret->add(syntax::makeNode(NodeKind::Annot, at));
+    annot->add(syntax::makeNode(NodeKind::Modifiers, at));
+    annot->add(syntax::clone(*cur));
+    annot->add(syntax::makeNode(NodeKind::None, at));
+    ret->add(syntax::makeNode(NodeKind::Attrs, at));
+    item->add(syntax::clone(*req.kids[2]));
+    item->add(syntax::makeNode(NodeKind::Unit, at));
+    sema::FuncSig sig;
+    sig.name = r.name;
+    sig.item = item.get();
+    sig.typeArgs = scope;
+    for (auto &[n, t] : scope)
+      sig.typeParams.push_back(n);
+    synthesized_.push_back(std::move(item));
+    if (!sema::resolveSignature(sig, types_, diags_))
+      return false;
+    sigs_.insert_or_assign(r.name, std::move(sig));
+    return true;
+  }
+
   bool queueRequirementAxiom(const sema::FuncSig &r, const std::string &name,
                              const std::map<std::string, Type> &scope) {
     const Node &req = *r.item;
@@ -16663,8 +16847,11 @@ class Gen {
     auto bounds = genRange(iterable);
     if (!bounds) return std::nullopt;
     Type t = bounds->first.type;
-    Value lb = toIndex(l, bounds->first.value);
-    Value ub = toIndex(l, bounds->second.value);
+    // The bounds may be negative, as in `for i in -3 .. n`: scf.for compares
+    // them signed, and `i` reads back in t, so they need no proof that they
+    // are not negative (#888).
+    Value lb = loopBound(l, bounds->first.value);
+    Value ub = loopBound(l, bounds->second.value);
     Value step;
     if (stepNode.kind != NodeKind::None) {
       R s = genExpr(stepNode, t);
