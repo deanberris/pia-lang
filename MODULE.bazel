@@ -78,6 +78,7 @@ archive_override(
     patch_strip = 1,
     patches = [
         "//third_party/z3:qfbv_memory_independent.patch",
+        "//third_party/z3:mod_mul_rewrite.patch",
         "//third_party/z3:intblast_term_refs.patch",
     ],
     strip_prefix = "z3-z3-5.4.1",
