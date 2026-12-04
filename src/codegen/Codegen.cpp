@@ -2939,6 +2939,48 @@ void eraseSpecState(mlir::ModuleOp module) {
   }
 }
 
+// Keeps an `@fp(contract)` product from being fused anywhere the
+// verifier did not see it fused (#887). The verifier lets a licensed add
+// or subtract fuse with a licensed product it reads directly, and bounds
+// that case (ADR 0038). Every other way a product reaches an add takes it
+// as a float already rounded: stored to a buffer and read back, chosen by
+// an `if`, carried round a loop, negated, or put in a record. MLIR and
+// LLVM see through each of those, folding the `if` or forwarding a store
+// to its load, and LLVM would then fuse the product into an add the proof
+// took as separate, as in `s.[0] <- a * b; s.[0] + c` becoming
+// `fma(a, b, c)` while `s.[0]` holds the rounded product. So each use of a
+// licensed product other than a float operation or comparison reading it
+// reads it through `llvm.arithmetic.fence`, which neither optimises
+// across. A product only read by arithmetic, as in a dot product, keeps
+// no fence. A kernel placed on the GPU takes the fences out again and
+// keeps its adds from fusing instead (`forbidContraction`).
+static void fenceEscapingProducts(mlir::ModuleOp module) {
+  auto escapes = [](mlir::OpOperand &use) {
+    return !mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp,
+                      mlir::arith::MulFOp, mlir::arith::DivFOp,
+                      mlir::arith::RemFOp, mlir::arith::CmpFOp>(use.getOwner());
+  };
+  llvm::SmallVector<mlir::arith::MulFOp> products;
+  module.walk([&](mlir::arith::MulFOp mul) {
+    if (mlir::arith::bitEnumContainsAll(mul.getFastmath(),
+                                        mlir::arith::FastMathFlags::contract) &&
+        llvm::any_of(mul->getUses(), escapes))
+      products.push_back(mul);
+  });
+  if (products.empty())
+    return;
+  module.getContext()->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  for (mlir::arith::MulFOp mul : products) {
+    OpBuilder b(mul->getContext());
+    b.setInsertionPointAfter(mul);
+    Value fence = make<mlir::LLVM::ArithmeticFenceOp>(
+        b, mul.getLoc(), mul.getType(), mul.getResult());
+    mul.getResult().replaceUsesWithIf(fence, [&](mlir::OpOperand &use) {
+      return use.getOwner() != fence.getDefiningOp() && escapes(use);
+    });
+  }
+}
+
 void eraseContracts(mlir::ModuleOp module) {
   // A generic's proof over sorts (ADR 0043) is for the verifier only.
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>()))
@@ -3247,6 +3289,8 @@ void eraseContracts(mlir::ModuleOp module) {
         f->hasAttr(PiaDialect::getSpecAttrName()) ||
         f->hasAttr(PiaDialect::getAxiomAttrName()))
       f.erase();
+  // What is left is the code the proofs were about.
+  fenceEscapingProducts(module);
 }
 
 // The heap's lease, `pia$l$heap` (BoxGiveLowering), defined before the
