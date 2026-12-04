@@ -36,6 +36,6 @@ let rebuilt (m : borrowed mutable [u8]) (f : borrowed mutable [u32]) (q : borrow
   Pia.Mem.Pool.reset p;
   let a = Pia.Mem.Pool.take p? in
   match a with
-  | { slot; i } ->
+  | { slot; i; _ } ->
     Pia.Mem.Pool.give p { slot = slot; i = i; owner = 1 };
     Ok (first slot)
