@@ -1875,9 +1875,9 @@ void inheritInterfaceContracts(Node &program, Diagnostics &diags) {
     contracts.flags = "inherited";
     // Before any `with`, where the clauses would be written: a spec
     // function's are written so in its interface artifact (#591).
-    auto at = std::find_if(
-        contracts.kids.begin(), contracts.kids.end(),
-        [](const NodePtr &c) { return c->kind == N::Reveal; });
+    auto at =
+        std::find_if(contracts.kids.begin(), contracts.kids.end(),
+                     [](const NodePtr &c) { return c->kind == N::Reveal; });
     std::vector<NodePtr> copies;
     for (const NodePtr &c : h.entry->kids[2]->kids) {
       if (!callerClause(*c))
