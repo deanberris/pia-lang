@@ -3,9 +3,10 @@
 # and linked with lines_main.c, stops at a breakpoint on a line of the Pia
 # file, shows the loop's locals on its second iteration, and steps into the
 # Pia function that line calls, whose parameters it shows. types.pia stops
-# in `f` and prints its record, distinct, slice, variant and array
-# parameters, simd.pia its `simd f32 4` local's lanes, and box.pia a
-# `box Shape`'s type and object. gdb on Linux, lldb on macOS. CI runs it after the tests, on
+# in `g` and prints its buffers of records, then in `f` and prints its
+# record, distinct, slice, variant and array parameters; simd.pia prints
+# its `simd f32 4` local's lanes, and box.pia a `box Shape`'s type and
+# object. gdb on Linux, lldb on macOS. CI runs it after the tests, on
 # the piac they built.
 #
 #   tests/debug/debugger_test.sh <piac>
@@ -54,24 +55,33 @@ grep -Eq "$locals" out.txt || { echo "FAIL: the loop's 'i' is not 1 on its secon
 grep -Eq "$stepped" out.txt || { echo "FAIL: step did not reach bump (t=0, i=1) at lines.pia:$bump"; exit 1; }
 
 # `f`'s parameters, field by field, and a slice's elements through its
-# pointer. A debugger for C prints an 8-bit integer as a character too.
+# pointer; then `g`'s buffers of records, a field's element by index. A
+# debugger for C prints an 8-bit integer as a character too.
 if [ "$(uname)" = Darwin ]; then
   dsymutil types
-  lldb --batch -o "breakpoint set --name f" -o run -o 'frame variable' \
+  lldb --batch -o "breakpoint set --name f" -o "breakpoint set --name g" \
+    -o run -o 'frame variable ps' -o 'expression -- ps.x[1]' \
+    -o 'expression -- (int)qs.y[1]' -o continue -o 'frame variable' \
     -o 'expression -- s.ptr[1]' -o 'expression -- a[3]' -o kill \
     ./types > types.txt 2>&1 || true
-  expect='\(point\) p = \(x = 5, y = .*\)$
+  expect='^ *len = 2$
+\$0 = 3$
+\$1 = -4$
+\(point\) p = \(x = 5, y = .*\)$
 \(metres\) m = 42$
-^ *len = 2$
 ^ *tag = Dot$
 ^ *Dot = \(x = 9, y = .*\)$
-\$0 = 20$
-\$1 = .*4.*$'
+\$2 = 20$
+\$3 = .*4.*$'
 else
-  gdb -nx -batch -ex 'break f' -ex run -ex 'info args' \
+  gdb -nx -batch -ex 'break f' -ex 'break g' -ex run -ex 'print ps' \
+    -ex 'print ps.x[1]' -ex 'print/d qs.y[1]' -ex continue -ex 'info args' \
     -ex 'print s.ptr[1]' -ex 'print/d a[3]' -ex kill \
     ./types > types.txt 2>&1 || true
-  expect='^p = \{x = 5, y = -1 .*\}$
+  expect='= \{x = 0x[0-9a-f]+, y = 0x[0-9a-f]+.*, len = 2\}$
+= 3$
+= -4$
+^p = \{x = 5, y = -1 .*\}$
 ^m = 42$
 ^s = \{ptr = 0x[0-9a-f]+, len = 2\}$
 ^o = \{tag = Dot, Dot = \{x = 9, y = 3 .*\}\}$

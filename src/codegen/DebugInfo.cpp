@@ -352,8 +352,8 @@ private:
 
   Layout buffer(mlir::Type t, mlir::Type element,
                 std::optional<uint64_t> length) {
-    // A buffer of records holds one buffer per field (ScalarizeRecords),
-    // which no one C type describes; only a buffer of scalars has one.
+    if (auto r = mlir::dyn_cast<pia::RecordType>(element))
+      return records(t, r, length);
     Layout e = get(element);
     if (!e.scalar())
       return {};
@@ -385,6 +385,53 @@ private:
              derived(llvm::dwarf::DW_TAG_member, "len",
                      basic("usize", ptrBits_, llvm::dwarf::DW_ATE_unsigned),
                      ptrBits_, ptrBits_))});
+    return l;
+  }
+
+  // A buffer of records is one buffer per field (ScalarizeRecords), as
+  // a struct of arrays is in C: to the debugger, a struct with each
+  // field's data pointer, named for the field, and a slice's one length
+  // after them, so `print ps.x[1]` reads field `x` of element 1. Only
+  // records of scalar fields, so far.
+  Layout records(mlir::Type t, pia::RecordType r,
+                 std::optional<uint64_t> length) {
+    if (cases_ && cases_.get(sema::typeName(r)))
+      return {};
+    Layout l;
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> members;
+    auto fields = r.getFieldNames();
+    for (auto [i, field] : llvm::enumerate(fields)) {
+      if (r.isSpecField(i))
+        continue;
+      Layout f = get(r.getFieldTypes()[i]);
+      if (!f.scalar() || field.getValue().starts_with("raw#"))
+        return {};
+      DITypeAttr ptr =
+          derived(llvm::dwarf::DW_TAG_pointer_type, "", f.type, ptrBits_, 0);
+      members.push_back(mlir::cast<mlir::LLVM::DINodeAttr>(
+          derived(llvm::dwarf::DW_TAG_member, field.getValue(), ptr, ptrBits_,
+                  l.size)));
+      Piece p;
+      p.path = field.getValue().str();
+      p.offset = l.size;
+      p.element = f.pieces[0].llvm;
+      l.pieces.push_back(std::move(p));
+      l.size += ptrBits_;
+    }
+    if (l.pieces.empty())
+      return {};
+    // The fields' buffers share one length, stored once, after them.
+    if (!length) {
+      l.pieces.back().slice = true;
+      members.push_back(mlir::cast<mlir::LLVM::DINodeAttr>(
+          derived(llvm::dwarf::DW_TAG_member, "len",
+                  basic("usize", ptrBits_, llvm::dwarf::DW_ATE_unsigned),
+                  ptrBits_, l.size)));
+      l.size += ptrBits_;
+    }
+    l.align = ptrBits_;
+    l.type = composite(llvm::dwarf::DW_TAG_structure_type, sema::typeName(t),
+                       {}, l.size, members);
     return l;
   }
 
