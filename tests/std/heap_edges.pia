@@ -14,7 +14,7 @@
 
 (* Every goal is proved.
 // CHECK-NOT: failed
-// CHECK: 57 proved, 0 failed, 0 skipped
+// CHECK: 59 proved, 0 failed, 0 skipped
 *)
 import Pia.Mem.Alloc.Allocators
 import Pia.Mem.Blocks.Protocol
@@ -46,6 +46,8 @@ let run (r : region) (s : borrowed inout mutable G.space r) : i32
   | Ok h ->
     let m : mutable H.typed u64 = H.of_heap<u64> h in
     let seven : u64 = 7 in
-    match twice m seven with
+    let t = twice m seven in
+    H.close m;
+    match t with
     | Err _ -> 2
     | Ok ok -> if ok then 0 else 3

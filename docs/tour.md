@@ -505,7 +505,7 @@ let birthday (p : inout mutable person) : unit
   age <- age + 1
 ```
 
-A ref needs a named value to refer to, so `borrowed` on a call's result is an error that says to bind it first. Patterns in parameters and `for` are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
+A parameter the function only borrows cannot have parts taken out of it. An `inout` parameter can, as long as the function assigns it whole again before every exit, as a container swaps in new buffers: take it apart, give the old parts back, and write `p <- { ... }` with the new ones. A ref needs a named value to refer to, so `borrowed` on a call's result is an error that says to bind it first. Patterns in parameters and `for` are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
 
 ## Variants and match
 

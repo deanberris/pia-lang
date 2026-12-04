@@ -44,11 +44,21 @@ let key (i : int{0..20000000}) : u32
    element type, with room for one entry. *)
 let made (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : result (Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) Pia.Mem.Alloc.oom
   ensures (match result with | Ok m -> Pia.Mem.BtreeMap.valid m | Err _ -> true)
-= let hk = Pia.Mem.Heap.make sp 0 4096 1024 256 16? in
-  let hv = Pia.Mem.Heap.make sp 1 4096 1024 256 16? in
-  let hu = Pia.Mem.Heap.make sp 2 4096 1024 256 16? in
-  let hz = Pia.Mem.Heap.make sp 3 4096 1024 256 16? in
-  let hb = Pia.Mem.Heap.make sp 4 4096 1024 256 16? in
+= match Pia.Mem.Heap.make sp 0 4096 1024 256 16 with
+  | Err e -> Err e
+  | Ok hk ->
+  match Pia.Mem.Heap.make sp 1 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Err e)
+  | Ok hv ->
+  match Pia.Mem.Heap.make sp 2 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Err e)
+  | Ok hu ->
+  match Pia.Mem.Heap.make sp 3 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Err e)
+  | Ok hz ->
+  match Pia.Mem.Heap.make sp 4 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Pia.Mem.Heap.close hz; Err e)
+  | Ok hb ->
   let km : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hk in
   let vm : Pia.Mem.Heap.typed u64 r = Pia.Mem.Heap.of_heap<u64> hv in
   let um : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hu in
@@ -60,8 +70,8 @@ let bt_run (n : int{0..10000000}) (res : borrowed inout mutable [u64]) : i32
 = let sp : mutable Pia.Sys.Pages.space = { maps = 0 } in
   match made sp with
   | Err _ -> 1
-  | Ok made ->
-    let m : mutable Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32) (Pia.Mem.Heap.typed u64) (Pia.Mem.Heap.typed u32) (Pia.Mem.Heap.typed usize) (Pia.Mem.Heap.typed bool) = made in
+  | Ok fresh ->
+    let m : mutable Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32) (Pia.Mem.Heap.typed u64) (Pia.Mem.Heap.typed u32) (Pia.Mem.Heap.typed usize) (Pia.Mem.Heap.typed bool) = fresh in
     let ok : mutable bool = true in
     for i in 0 .. n
       invariant Pia.Mem.BtreeMap.valid m

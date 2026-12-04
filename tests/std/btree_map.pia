@@ -7,6 +7,12 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Blocks.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Pool.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Slab.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Sys/Gen/arm64_macos.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Sys/Pages.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Mem/Heap.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Btree.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
@@ -16,10 +22,10 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeErase.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeWalk.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRange.pia
-// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
+// RUN: piac --emit=interface --iface-path=%t -o %t %S/../../lib/Pia/Mem/BtreeMap.pia
 *)
 
 (*
 // CHECK-NOT: failed
-// CHECK: 1632 proved, 0 failed, 0 skipped
+// CHECK: 1974 proved, 0 failed, 0 skipped
 *)

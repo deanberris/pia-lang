@@ -20,7 +20,7 @@
    1 to 64 slots by size class.
 
    The concept `Freeing a t r` is what a container needs of an allocator
-   that frees: `take`, `give`, and the live blocks they change. *)
+   that frees: `take`, `give`, the live blocks they change, and `close`. *)
 module Pia.Mem.Pool : Pools
 
 import Pia.Mem.Alloc.Allocators
@@ -76,7 +76,7 @@ interface Pools = sig
     requires ok p && b.owner = p.id && Pia.Mem.Blocks.Blocks.live p.heap b.i
     ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
     ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) b.i
-  (** An allocator that frees (ADR 0100, section 7): `take m n` lends a block of at least n elements of t from r, `give` takes it back, and each says what it does to `blocks m`, the live blocks, which `Pia.Mem.Blocks` models. A container generic over it frees through any instance, such as Pia.Mem.Heap's `typed`. *)
+  (** An allocator that frees (ADR 0100, section 7): `take m n` lends a block of at least n elements of t from r, `give` takes it back, and each says what it does to `blocks m`, the live blocks, which `Pia.Mem.Blocks` models. `close` ends it, so a container that took it by move consumes it, when its making fails and when it is freed. A container generic over it frees through any instance, such as Pia.Mem.Heap's `typed`. *)
   let meta Freeing : concept
 end
 
@@ -100,6 +100,7 @@ let meta Freeing (a : type) (t : type) (r : region) : concept = sig
     requires ready m && b.owner = owner m && Pia.Mem.Blocks.Blocks.live (blocks m) b.i
     ensures ready m && owner m = old (owner m)
     ensures blocks m = Pia.Mem.Blocks.Blocks.give (old (blocks m)) b.i
+  let close : (m : moved a) -> unit
 end
 
 (* Whether cap blocks of size elements fit in m elements. *)

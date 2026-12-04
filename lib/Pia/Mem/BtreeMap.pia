@@ -392,7 +392,7 @@ interface BtreeMaps = sig
     requires len m.kp.seps.slot = 8 * ni && len m.kp.ilo.slot = ni && len m.kp.ihi.slot = ni && len m.kp.keys.slot = 8 * nl && len m.kp.llo.slot = nl && len m.kp.lhi.slot = nl && len m.up.kids.slot = 8 * ni && len m.up.ipar.slot = ni && len m.up.lpar.slot = nl && len m.up.lstk.slot = nl && len m.up.lpos.slot = nl && len m.zp.deg.slot = ni && len m.zp.ht.slot = ni && len m.zp.cnt.slot = nl && len m.bp.ilop.slot = ni && len m.bp.ihop.slot = ni && len m.bp.ilive.slot = ni && len m.bp.llop.slot = nl && len m.bp.lhop.slot = nl && len m.bp.llive.slot = nl && len m.vals.slot = 8 * nl && len m.st.slot = 5
     ensures valid result && result.len = 0 && (forall (z : k). holds result z = false)
   (** An empty map with room for n entries before it grows. *)
-  let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : ka) -> (vm : va) -> (um : ua) -> (zm : za) -> (bm : ba) -> (n : usize) -> result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
+  let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : moved ka) -> (vm : moved va) -> (um : moved ua) -> (zm : moved za) -> (bm : moved ba) -> (n : usize) -> result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
     requires ready km && ready vm && ready um && ready zm && ready bm
     ensures (match result with
              | Ok m -> valid m && m.len = 0 && (forall (z : k). holds m z = false)
@@ -523,7 +523,7 @@ interface BtreeMaps = sig
     requires len m.kp.seps.slot = 8 * ni && len m.kp.ilo.slot = ni && len m.kp.ihi.slot = ni && len m.kp.keys.slot = 8 * nl && len m.kp.llo.slot = nl && len m.kp.lhi.slot = nl && len m.up.kids.slot = 8 * ni && len m.up.ipar.slot = ni && len m.up.lpar.slot = nl && len m.up.lstk.slot = nl && len m.up.lpos.slot = nl && len m.zp.deg.slot = ni && len m.zp.ht.slot = ni && len m.zp.cnt.slot = nl && len m.bp.ilop.slot = ni && len m.bp.ihop.slot = ni && len m.bp.ilive.slot = ni && len m.bp.llop.slot = nl && len m.bp.lhop.slot = nl && len m.bp.llive.slot = nl && len m.vals.slot = 8 * nl && len m.st.slot = 5
     ensures valid result && result.len = 0 && (forall (z : k). holds result z = false)
   (** An empty set with room for n keys before it grows. *)
-  let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : ka) -> (um : ua) -> (zm : za) -> (bm : ba) -> (n : usize) -> result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
+  let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : moved ka) -> (um : moved ua) -> (zm : moved za) -> (bm : moved ba) -> (n : usize) -> result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
     requires ready km && ready um && ready zm && ready bm
     ensures (match result with
              | Ok m -> valid m && m.len = 0 && (forall (z : k). holds m z = false)
@@ -628,7 +628,7 @@ interface BtreeMaps = sig
     requires forall (z : k). Pia.Mem.Btree.has ka ca la z ==> Pia.Mem.Btree.has kb cb lb z
     ensures forall (j in 0 .. i). Pia.Mem.Btree.has kb cb lb xs.[j].key
   (** What a map held of xs.[0 .. i], a map holding all it did holds too. *)
-  let lemma carried : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m0 : btree_map k v ka va ua za ba r) -> (m : btree_map k v ka va ua za ba r) -> (xs : [Pia.Mem.Map.entry k v]) -> (i : usize) -> unit
+  let lemma carried_map : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m0 : btree_map k v ka va ua za ba r) -> (m : btree_map k v ka va ua za ba r) -> (xs : [Pia.Mem.Map.entry k v]) -> (i : usize) -> unit
     requires valid m0 && valid m && i <= len xs
     requires forall (z : k). holds m0 z ==> holds m z
     requires forall (j in 0 .. i). holds m0 xs.[j].key
@@ -640,7 +640,7 @@ interface BtreeMaps = sig
     ensures valid m
     ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j].key
   (** What a set held of xs.[0 .. i], a set holding all it did holds too. *)
-  let lemma carried : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m0 : btree_set k ka ua za ba r) -> (m : btree_set k ka ua za ba r) -> (xs : [k]) -> (i : usize) -> unit
+  let lemma carried_set : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m0 : btree_set k ka ua za ba r) -> (m : btree_set k ka ua za ba r) -> (xs : [k]) -> (i : usize) -> unit
     requires valid m0 && valid m && i <= len xs
     requires forall (z : k). holds m0 z ==> holds m z
     requires forall (j in 0 .. i). holds m0 xs.[j]
@@ -658,7 +658,7 @@ interface BtreeMaps = sig
     ensures valid m
     ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j].key
   (** A map of xs's entries; a key that comes twice keeps its first value. *)
-  let from_entries : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : ka) -> (vm : va) -> (um : ua) -> (zm : za) -> (bm : ba) -> (xs : [Pia.Mem.Map.entry k v]) -> result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
+  let from_entries : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : moved ka) -> (vm : moved va) -> (um : moved ua) -> (zm : moved za) -> (bm : moved ba) -> (xs : [Pia.Mem.Map.entry k v]) -> result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
     requires ready km && ready vm && ready um && ready zm && ready bm
     ensures (match result with
              | Ok m -> valid m && forall (i in 0 .. len xs). holds m xs.[i].key
@@ -670,7 +670,7 @@ interface BtreeMaps = sig
     ensures valid m
     ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j]
   (** A set of xs's keys. *)
-  let from_keys : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : ka) -> (um : ua) -> (zm : za) -> (bm : ba) -> (xs : [k]) -> result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
+  let from_keys : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : moved ka) -> (um : moved ua) -> (zm : moved za) -> (bm : moved ba) -> (xs : [k]) -> result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
     requires ready km && ready um && ready zm && ready bm
     ensures (match result with
              | Ok m -> valid m && forall (i in 0 .. len xs). holds m xs.[i]
@@ -689,6 +689,10 @@ interface BtreeMaps = sig
     ensures result = holds (old m) x
     ensures forall (z : k). holds m z ==> holds (old m) z
     ensures forall (z : k). holds (old m) z && Pia.Mem.Map.equiv x z = false ==> holds m z
+  (** Ends the map's allocators. *)
+  let close_map_allocators : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (a : moved ka) -> (b : moved va) -> (u : moved ua) -> (z : moved za) -> (c : moved ba) -> unit
+  (** Ends the set's allocators. *)
+  let close_set_allocators : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (a : moved ka) -> (u : moved ua) -> (z : moved za) -> (c : moved ba) -> unit
 end
 
 (* Leaf pool b is pool a widened: the same up to a's length, and no leaf
@@ -1506,7 +1510,12 @@ let spec holds_value (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type
   with valid, shaped
 = Pia.Mem.BtreeInsert.maps m.kp.keys.slot m.vals.slot m.zp.cnt.slot m.bp.llive.slot x y
 
-(* Gives every lease of the map back to its allocator. *)
+(* Ends the map's allocators, which it took by move. *)
+let close_map_allocators (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (a : moved ka) (b : moved va) (u : moved ua) (z : moved za) (c : moved ba) : unit
+= close a; close b; close u; close z; close c
+
+(* Gives every lease of the map back to its allocator, and ends its
+   allocators. *)
 let free (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m : moved btree_map k v ka va ua za ba r) : unit
   requires valid m
   with valid
@@ -1521,7 +1530,8 @@ let free (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : typ
     give b vals;
     give_u u up;
     give_zs z zp st;
-    give_b c bp
+    give_b c bp;
+    close_map_allocators<k, v> a b u z c
 
 (* The map's arrays, just taken, set up as an empty map: the one
    place outside the operations where its invariant is revealed. *)
@@ -1538,12 +1548,12 @@ let open_map (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka :
   m
 
 (* An empty map with room for n entries before it grows. *)
-let with_capacity (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : ka) (vm : va) (um : ua) (zm : za) (bm : ba) (n : usize) : result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
+let with_capacity (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : moved ka) (vm : moved va) (um : moved ua) (zm : moved za) (bm : moved ba) (n : usize) : result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
   requires ready km && ready vm && ready um && ready zm && ready bm
   ensures (match result with
            | Ok m -> valid m && m.len = 0 && (forall (z : k). holds m z = false)
            | Err _ -> true)
-= if n > 268435456 then Err Pia.Mem.Alloc.OutOfMemory else (
+= if n > 268435456 then (close_map_allocators<k, v> km vm um zm bm; Err Pia.Mem.Alloc.OutOfMemory) else (
   let nl = n / 4 + 2 in
   let ni = n / 16 + 16 in
   let a : mutable ka = km in
@@ -1552,22 +1562,22 @@ let with_capacity (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) 
   let z : mutable za = zm in
   let c : mutable ba = bm in
   match take_k<k> a ni nl with
-  | Err e -> (Err e)
+  | Err e -> (close_map_allocators<k, v> a b u z c; Err e)
   | Ok kq ->
     match take b (8 * nl) with
-    | Err e -> (give_k a kq; Err e)
+    | Err e -> (give_k a kq; close_map_allocators<k, v> a b u z c; Err e)
     | Ok vq ->
       match take_u u ni nl with
-      | Err e -> (give b vq; give_k a kq; Err e)
+      | Err e -> (give b vq; give_k a kq; close_map_allocators<k, v> a b u z c; Err e)
       | Ok uq ->
         match take_z z ni nl with
-        | Err e -> (give_u u uq; give b vq; give_k a kq; Err e)
+        | Err e -> (give_u u uq; give b vq; give_k a kq; close_map_allocators<k, v> a b u z c; Err e)
         | Ok zq ->
           match take_b c ni nl with
-          | Err e -> (give_z z zq; give_u u uq; give b vq; give_k a kq; Err e)
+          | Err e -> (give_z z zq; give_u u uq; give b vq; give_k a kq; close_map_allocators<k, v> a b u z c; Err e)
           | Ok bq ->
             match take z 5 with
-            | Err e -> (give_b c bq; give_z z zq; give_u u uq; give b vq; give_k a kq; Err e)
+            | Err e -> (give_b c bq; give_z z zq; give_u u uq; give b vq; give_k a kq; close_map_allocators<k, v> a b u z c; Err e)
             | Ok st ->
               let m : mutable btree_map k v ka va ua za ba r = { kalloc = a; valloc = b; ualloc = u; zalloc = z; balloc = c; kp = kq; vals = vq; up = uq; zp = zq; bp = bq; st = st; len = 0 } in
               Ok (open_map<k, v> m ni nl))
@@ -1884,7 +1894,12 @@ let spec holds_value (k : type where Pia.Core.Order.Ord k) (ka : type where Pia.
   with valid, shaped
 = Pia.Mem.BtreeInsert.maps m.kp.keys.slot m.vals.slot m.zp.cnt.slot m.bp.llive.slot x y
 
-(* Gives every lease of the set back to its allocator. *)
+(* Ends the set's allocators, which it took by move. *)
+let close_set_allocators (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (a : moved ka) (u : moved ua) (z : moved za) (c : moved ba) : unit
+= close a; close u; close z; close c
+
+(* Gives every lease of the set back to its allocator, and ends its
+   allocators. *)
 let free (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m : moved btree_set k ka ua za ba r) : unit
   requires valid m
   with valid
@@ -1897,7 +1912,8 @@ let free (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia
     give_k a kp;
     give_u u up;
     give_zs z zp st;
-    give_bs c bp vals
+    give_bs c bp vals;
+    close_set_allocators<k> a u z c
 
 (* The set's arrays, just taken, set up as an empty set: the one
    place outside the operations where its invariant is revealed. *)
@@ -1914,12 +1930,12 @@ let open_set (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where
   m
 
 (* An empty set with room for n keys before it grows. *)
-let with_capacity (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : ka) (um : ua) (zm : za) (bm : ba) (n : usize) : result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
+let with_capacity (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : moved ka) (um : moved ua) (zm : moved za) (bm : moved ba) (n : usize) : result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
   requires ready km && ready um && ready zm && ready bm
   ensures (match result with
            | Ok m -> valid m && m.len = 0 && (forall (z : k). holds m z = false)
            | Err _ -> true)
-= if n > 268435456 then Err Pia.Mem.Alloc.OutOfMemory else (
+= if n > 268435456 then (close_set_allocators<k> km um zm bm; Err Pia.Mem.Alloc.OutOfMemory) else (
   let nl = n / 4 + 2 in
   let ni = n / 16 + 16 in
   let a : mutable ka = km in
@@ -1927,22 +1943,22 @@ let with_capacity (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type 
   let z : mutable za = zm in
   let c : mutable ba = bm in
   match take_k<k> a ni nl with
-  | Err e -> (Err e)
+  | Err e -> (close_set_allocators<k> a u z c; Err e)
   | Ok kq ->
     match take_u u ni nl with
-    | Err e -> (give_k a kq; Err e)
+    | Err e -> (give_k a kq; close_set_allocators<k> a u z c; Err e)
     | Ok uq ->
       match take_z z ni nl with
-      | Err e -> (give_u u uq; give_k a kq; Err e)
+      | Err e -> (give_u u uq; give_k a kq; close_set_allocators<k> a u z c; Err e)
       | Ok zq ->
         match take_b c ni nl with
-        | Err e -> (give_z z zq; give_u u uq; give_k a kq; Err e)
+        | Err e -> (give_z z zq; give_u u uq; give_k a kq; close_set_allocators<k> a u z c; Err e)
         | Ok bq ->
           match take c (8 * nl) with
-          | Err e -> (give_b c bq; give_z z zq; give_u u uq; give_k a kq; Err e)
+          | Err e -> (give_b c bq; give_z z zq; give_u u uq; give_k a kq; close_set_allocators<k> a u z c; Err e)
           | Ok vq ->
             match take z 5 with
-            | Err e -> (give c vq; give_b c bq; give_z z zq; give_u u uq; give_k a kq; Err e)
+            | Err e -> (give c vq; give_b c bq; give_z z zq; give_u u uq; give_k a kq; close_set_allocators<k> a u z c; Err e)
             | Ok st ->
               let m : mutable btree_set k ka ua za ba r = { kalloc = a; ualloc = u; zalloc = z; balloc = c; kp = kq; vals = vq; up = uq; zp = zq; bp = bq; st = st; len = 0 } in
               Ok (open_set<k> m ni nl))
@@ -2208,7 +2224,7 @@ let lemma kept_entries (k : type where Pia.Core.Order.Ord k) (v : type) (ka : [k
   done
 
 (* What a map held of xs.[0 .. i], a map holding all it did holds too. *)
-let lemma carried (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m0 : btree_map k v ka va ua za ba r) (m : btree_map k v ka va ua za ba r) (xs : [Pia.Mem.Map.entry k v]) (i : usize) : unit
+let lemma carried_map (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m0 : btree_map k v ka va ua za ba r) (m : btree_map k v ka va ua za ba r) (xs : [Pia.Mem.Map.entry k v]) (i : usize) : unit
   requires valid m0 && valid m && i <= len xs
   requires forall (z : k). holds m0 z ==> holds m z
   requires forall (j in 0 .. i). holds m0 xs.[j].key
@@ -2226,11 +2242,11 @@ let absorb (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : t
   ensures valid m
   ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j].key
 = match insert m xs.[i].key xs.[i].value with
-  | Ok _ -> (carried (old m) m xs i; true)
+  | Ok _ -> (carried_map (old m) m xs i; true)
   | Err _ -> false
 
 (* What a set held of xs.[0 .. i], a set holding all it did holds too. *)
-let lemma carried (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m0 : btree_set k ka ua za ba r) (m : btree_set k ka ua za ba r) (xs : [k]) (i : usize) : unit
+let lemma carried_set (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m0 : btree_set k ka ua za ba r) (m : btree_set k ka ua za ba r) (xs : [k]) (i : usize) : unit
   requires valid m0 && valid m && i <= len xs
   requires forall (z : k). holds m0 z ==> holds m z
   requires forall (j in 0 .. i). holds m0 xs.[j]
@@ -2248,7 +2264,7 @@ let absorb (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where P
   ensures valid m
   ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j]
 = match insert m xs.[i] with
-  | Ok _ -> (carried (old m) m xs i; true)
+  | Ok _ -> (carried_set (old m) m xs i; true)
   | Err _ -> false
 
 (* absorb when ok, and false otherwise: the step of from_entries' loop. *)
@@ -2260,7 +2276,7 @@ let step (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : typ
 = if ok then absorb m xs i else false
 
 (* A map of xs's entries; a key that comes twice keeps its first value. *)
-let from_entries (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : ka) (vm : va) (um : ua) (zm : za) (bm : ba) (xs : [Pia.Mem.Map.entry k v]) : result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
+let from_entries (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : moved ka) (vm : moved va) (um : moved ua) (zm : moved za) (bm : moved ba) (xs : [Pia.Mem.Map.entry k v]) : result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
   requires ready km && ready vm && ready um && ready zm && ready bm
   ensures (match result with
            | Ok m -> valid m && forall (i in 0 .. len xs). holds m xs.[i].key
@@ -2282,7 +2298,7 @@ let step (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia
 = if ok then absorb m xs i else false
 
 (* A set of xs's keys. *)
-let from_keys (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : ka) (um : ua) (zm : za) (bm : ba) (xs : [k]) : result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
+let from_keys (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (km : moved ka) (um : moved ua) (zm : moved za) (bm : moved ba) (xs : [k]) : result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
   requires ready km && ready um && ready zm && ready bm
   ensures (match result with
            | Ok m -> valid m && forall (i in 0 .. len xs). holds m xs.[i]
@@ -2299,25 +2315,25 @@ let from_keys (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type wher
    typed heaps: a record over a type parameter is proved at each instance
    (ADR 0043). Each instance is made in a small function of its own, so
    each goal's query holds only that call's state. *)
-let check_map (r : region) (km : Pia.Mem.Heap.typed u32 r) (vm : Pia.Mem.Heap.typed u64 r) (um : Pia.Mem.Heap.typed u32 r) (zm : Pia.Mem.Heap.typed usize r) (bm : Pia.Mem.Heap.typed bool r) : result bool Pia.Mem.Alloc.oom
+let check_map (r : region) (km : moved Pia.Mem.Heap.typed u32 r) (vm : moved Pia.Mem.Heap.typed u64 r) (um : moved Pia.Mem.Heap.typed u32 r) (zm : moved Pia.Mem.Heap.typed usize r) (bm : moved Pia.Mem.Heap.typed bool r) : result bool Pia.Mem.Alloc.oom
   requires Pia.Mem.Heap.ready km && Pia.Mem.Heap.ready vm && Pia.Mem.Heap.ready um && Pia.Mem.Heap.ready zm && Pia.Mem.Heap.ready bm
 = let m = with_capacity<u32, u64> km vm um zm bm 64? in
   free m;
   Ok true
 
-let check_set (r : region) (km : Pia.Mem.Heap.typed u32 r) (um : Pia.Mem.Heap.typed u32 r) (zm : Pia.Mem.Heap.typed usize r) (bm : Pia.Mem.Heap.typed bool r) : result bool Pia.Mem.Alloc.oom
+let check_set (r : region) (km : moved Pia.Mem.Heap.typed u32 r) (um : moved Pia.Mem.Heap.typed u32 r) (zm : moved Pia.Mem.Heap.typed usize r) (bm : moved Pia.Mem.Heap.typed bool r) : result bool Pia.Mem.Alloc.oom
   requires Pia.Mem.Heap.ready km && Pia.Mem.Heap.ready um && Pia.Mem.Heap.ready zm && Pia.Mem.Heap.ready bm
 = let s = with_capacity<u32> km um zm bm 64? in
   free s;
   Ok true
 
-let check_entries (r : region) (km : Pia.Mem.Heap.typed u32 r) (vm : Pia.Mem.Heap.typed u64 r) (um : Pia.Mem.Heap.typed u32 r) (zm : Pia.Mem.Heap.typed usize r) (bm : Pia.Mem.Heap.typed bool r) (xs : [Pia.Mem.Map.entry u32 u64]) : result bool Pia.Mem.Alloc.oom
+let check_entries (r : region) (km : moved Pia.Mem.Heap.typed u32 r) (vm : moved Pia.Mem.Heap.typed u64 r) (um : moved Pia.Mem.Heap.typed u32 r) (zm : moved Pia.Mem.Heap.typed usize r) (bm : moved Pia.Mem.Heap.typed bool r) (xs : [Pia.Mem.Map.entry u32 u64]) : result bool Pia.Mem.Alloc.oom
   requires Pia.Mem.Heap.ready km && Pia.Mem.Heap.ready vm && Pia.Mem.Heap.ready um && Pia.Mem.Heap.ready zm && Pia.Mem.Heap.ready bm
 = let m = from_entries<u32, u64> km vm um zm bm xs? in
   free m;
   Ok true
 
-let check_keys (r : region) (km : Pia.Mem.Heap.typed u32 r) (um : Pia.Mem.Heap.typed u32 r) (zm : Pia.Mem.Heap.typed usize r) (bm : Pia.Mem.Heap.typed bool r) (ks : [u32]) : result bool Pia.Mem.Alloc.oom
+let check_keys (r : region) (km : moved Pia.Mem.Heap.typed u32 r) (um : moved Pia.Mem.Heap.typed u32 r) (zm : moved Pia.Mem.Heap.typed usize r) (bm : moved Pia.Mem.Heap.typed bool r) (ks : [u32]) : result bool Pia.Mem.Alloc.oom
   requires Pia.Mem.Heap.ready km && Pia.Mem.Heap.ready um && Pia.Mem.Heap.ready zm && Pia.Mem.Heap.ready bm
 = let s = from_keys<u32> km um zm bm ks? in
   free s;

@@ -2090,6 +2090,11 @@ class Gen {
         if (!b)
           continue;
         for (const BindingPtr &l : b->lenders) {
+          // A field written back into its own record, such as an
+          // allocator's heap after an inout call on `m.bytes`, is lent
+          // from that record, which it cannot outlive.
+          if (l == b)
+            continue;
           if (l->region && !l->regionOf.empty() &&
               l->regionOf != sig.params[i].name) {
             fail(bodyNode, "'" + name + "' stores in '" + b->name +
@@ -2179,6 +2184,17 @@ class Gen {
                        "cannot be consumed here; take it as 'moved'");
           owned = false;
         }
+        if (sema::hasModifier(p.modifiers, "inout"))
+          for (auto it = parts_.lower_bound({b.get(), ""});
+               it != parts_.end() && it->first.first == b.get(); ++it)
+            if (auto m = moved_.find(it->second); m != moved_.end()) {
+              diags_.error(m->second.at,
+                           "'" + it->second->name + "' is taken out of '" +
+                               p.name + "', which is 'inout', so '" + p.name +
+                               "' must be assigned whole before every exit");
+              owned = false;
+              break;
+            }
       }
       // An owning element read as a value out of a buffer this function
       // cannot write would leave the box in both places.
@@ -5153,8 +5169,11 @@ class Gen {
         moves = true;
         if (full(b).empty())
           whole = true;
+        // An `inout` parameter may be taken apart if it is put back whole
+        // before every exit, which the function's end checks.
         if (root && root->isParam &&
-            !sema::hasModifier(root->modifiers, "moved"))
+            !sema::hasModifier(root->modifiers, "moved") &&
+            !sema::hasModifier(root->modifiers, "inout"))
           return failAt(b.at, "'" + root->name +
                                   "' is borrowed by this "
                                   "function, so '" +
@@ -5191,7 +5210,8 @@ class Gen {
         for (const RecordBind &b : shapes[0].binds)
           if (consumes(b))
             moved_[part(root, full(b))] =
-                Move{b.at, "moved out by a pattern", false, n.kids[0].get()};
+                Move{b.at, "moved out by a pattern", false, n.kids[0].get(),
+                     false, loopDepth_};
     }
     auto fieldPath = [&](const std::vector<std::string> &path,
                          syntax::SourceLoc l) {
@@ -13862,6 +13882,9 @@ class Gen {
       debugName(b->value, b->name, b->type);
       addLenders(b->lenders, lendersOf(valueNode));
       moved_.erase(b);  // a moved local holds a value again
+      for (auto it = parts_.lower_bound({b.get(), ""});
+           it != parts_.end() && it->first.first == b.get(); ++it)
+        moved_.erase(it->second);
       return unit();
     }
     if (place.kind == NodeKind::Index) {
@@ -14216,7 +14239,8 @@ class Gen {
                 "loop, or move it after the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "moved to '" + sig.name + "'", false, &arg};
+    moved_[b] = Move{arg.loc, "moved to '" + sig.name + "'", false, &arg,
+                     false, loopDepth_};
     return true;
   }
 
@@ -14333,7 +14357,8 @@ class Gen {
                "loop, or bind it inside the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg, true};
+    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg, true,
+                     loopDepth_};
     lastEmptied_ = {b, &arg};
     return true;
   }
@@ -14366,8 +14391,18 @@ class Gen {
   // A `@linear` type, or a record, variant or instance holding one.
   // Whether a value of type `t` owns the slices it holds: it is
   // `@linear` or has a `drop`, so it is never copied (ADR 0048).
-  bool ownsSlices(Type t) {
-    return mlir::isa_and_nonnull<RecordType>(t) && (isLinear(t) || hasDrop(t));
+  // It owns only the slices it holds itself, or in a part that owns
+  // them, as a vec's lease does: a slice reached through a plain record,
+  // such as the slabs of a `@linear` heap, is its region's, since nothing
+  // gives that record's memory back.
+  bool ownsSlices(Type t, unsigned depth = 0) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt || depth > 8 || !(isLinear(t) || hasDrop(t)))
+      return false;
+    for (Type f : rt.getFieldTypes())
+      if (mlir::isa<SliceType>(f) || ownsSlices(f, depth + 1))
+        return true;
+    return false;
   }
 
   bool isLinear(Type t) {
@@ -16012,7 +16047,8 @@ class Gen {
     // is used: only `drop r` moves it (ADR 0103).
     if (!(isLinear(b->type) || hasDrop(b->type)) || isRefType(b->type))
       return;
-    moved_[b] = Move{n.loc, "consumed by its use as a value", false, &n};
+    moved_[b] = Move{n.loc, "consumed by its use as a value", false, &n, false,
+                     loopDepth_};
   }
 
   // `n` was only borrowed: a field read, `len`, or an argument of a

@@ -53,7 +53,9 @@ let typed (r : region) (h : moved H.heap r) : int{0..2}
   requires H.ok h
 = let m : mutable H.typed u64 = H.of_heap<u64> h in
   let seven : u64 = 7 in
-  match twice m seven with
+  let t = twice m seven in
+  H.close m;
+  match t with
   | Err _ -> 1
   | Ok ok -> if ok then 0 else 2
 

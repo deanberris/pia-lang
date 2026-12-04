@@ -34,9 +34,10 @@ let added_one (r : region) (m : inout mutable Pia.Mem.BtreeMap.btree_map u32 u64
   | Err _ -> 0
 
 (* 0 when key k is there with value k + 1, or gone when k is 15. *)
-let kept (r : region) (m : Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) (k : int{0..999}) : int{0..1}
+let kept_value (r : region) (m : Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) (k : int{0..999}) : int{0..1}
   requires Pia.Mem.BtreeMap.valid m
-= match Pia.Mem.BtreeMap.get m k with
+= let key : u32 = k in
+  match Pia.Mem.BtreeMap.get m key with
   | None -> if k = 15 then 0 else 1
   | Some v -> if k <> 15 && v = (k + 1) then 0 else 1
 
@@ -58,7 +59,7 @@ let erased (r : region) (m : inout mutable Pia.Mem.BtreeMap.btree_map u32 u64 (P
   let lost : mutable u32 = 0 in
   for i in 0 .. 100
     invariant Pia.Mem.BtreeMap.valid m && lost <= i
-  do lost <- lost + kept m (i * 6 + 3)
+  do lost <- lost + kept_value m (i * 6 + 3)
   done;
   if bad <> 0 then bad
   else if lost <> 0 then 32
@@ -112,11 +113,21 @@ let ranged (r : region) (m : Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.ty
    element type, with room for one entry. *)
 let made (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : result (Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) Pia.Mem.Alloc.oom
   ensures (match result with | Ok m -> Pia.Mem.BtreeMap.valid m | Err _ -> true)
-= let hk = Pia.Mem.Heap.make sp 0 64 16 4 1? in
-  let hv = Pia.Mem.Heap.make sp 1 64 16 4 1? in
-  let hu = Pia.Mem.Heap.make sp 2 64 16 4 1? in
-  let hz = Pia.Mem.Heap.make sp 3 64 16 4 1? in
-  let hb = Pia.Mem.Heap.make sp 4 64 16 4 1? in
+= match Pia.Mem.Heap.make sp 0 64 16 4 1 with
+  | Err e -> Err e
+  | Ok hk ->
+  match Pia.Mem.Heap.make sp 1 64 16 4 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Err e)
+  | Ok hv ->
+  match Pia.Mem.Heap.make sp 2 64 16 4 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Err e)
+  | Ok hu ->
+  match Pia.Mem.Heap.make sp 3 64 16 4 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Err e)
+  | Ok hz ->
+  match Pia.Mem.Heap.make sp 4 64 16 4 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Pia.Mem.Heap.close hz; Err e)
+  | Ok hb ->
   let km : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hk in
   let vm : Pia.Mem.Heap.typed u64 r = Pia.Mem.Heap.of_heap<u64> hv in
   let um : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hu in
@@ -127,8 +138,8 @@ let made (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : resu
 let maps (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : i32 =
   match made sp with
   | Err _ -> 1
-  | Ok made ->
-    let m : mutable Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r) = made in
+  | Ok fresh ->
+    let m : mutable Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r) = fresh in
     let added : mutable u32 = 0 in
     for i in 0 .. 200
       invariant Pia.Mem.BtreeMap.valid m && added <= i
@@ -177,13 +188,13 @@ let sets (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : i32 
   | Err _ -> 28
   | Ok hk ->
   match Pia.Mem.Heap.make sp 11 64 16 4 1 with
-  | Err _ -> 28
+  | Err _ -> (Pia.Mem.Heap.close hk; 28)
   | Ok hu ->
   match Pia.Mem.Heap.make sp 12 64 16 4 1 with
-  | Err _ -> 28
+  | Err _ -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hu; 28)
   | Ok hz ->
   match Pia.Mem.Heap.make sp 13 64 16 4 1 with
-  | Err _ -> 28
+  | Err _ -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hu; Pia.Mem.Heap.close hz; 28)
   | Ok hb ->
   let km : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hk in
   let um : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hu in
