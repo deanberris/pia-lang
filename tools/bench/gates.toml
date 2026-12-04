@@ -20,6 +20,13 @@ tier = "gate"
 threshold = 0.10
 total_threshold = 0.02
 
+# The clauses Z3 made (ADR 0113): they count the circuits it bit-blasts for a
+# division during the search, which cost does not. Gated as cost is.
+[proof.clauses]
+tier = "gate"
+threshold = 0.10
+total_threshold = 0.02
+
 [proof.goals]
 tier = "report"
 

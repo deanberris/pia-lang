@@ -8,17 +8,22 @@ checked-in baseline:
     python3 tools/bench/proof_bench.py --piac bazel-bin/tools/piac/piac \\
         --baseline tools/bench/baseline.json --out bench.json
 
-Two numbers are tracked per file:
+Three numbers are tracked per file:
 
 * cost: Z3's deterministic resource count over every query. It does not
   depend on the machine or on how busy it is, so it is gated tightly
   (--cost-threshold, 10% by default). A slower encoding shows up here first.
+* clauses: the clauses Z3 made over every query (ADR 0113), as
+  deterministic as cost. They count the circuits Z3 bit-blasts for a
+  division during the search, which cost does not, so a goal that is slow
+  at a low cost shows up here. Gated as cost is, once the baseline has them.
 * wall time, on one thread and on all cores. It depends on the machine, so
   it is gated (--wall-threshold) only against a baseline recorded on the
   same host label (--host).
 
 The run also checks that the report is identical on one thread and on
-many, and the cost within 5%: parallel proving must not change any result.
+many, and the cost and the clauses within 5%: parallel proving must not
+change any result.
 `--passes=parallel` skips the one-thread run, and with it that check, and
 gates the cost of the parallel run: it halves the time, and CI uses it on
 pull requests, keeping both passes for the nightly run.
@@ -134,7 +139,10 @@ def measure(piac, files, cores, passes):
             # Z3's resource count varies by about 1% between runs, since some
             # of its hash tables depend on memory addresses; the report may
             # not vary.
-            if report1 != reportn or abs(one["cost"] - many["cost"]) > 0.05 * max(one["cost"], 1):
+            if (report1 != reportn
+                    or abs(one["cost"] - many["cost"]) > 0.05 * max(one["cost"], 1)
+                    or abs(one.get("clauses", 0) - many.get("clauses", 0))
+                    > 0.05 * max(one.get("clauses", 0), 1)):
                 nondeterministic.append(rel)
         else:
             one, wall1 = many, None
@@ -142,6 +150,7 @@ def measure(piac, files, cores, passes):
             "goals": one["goals"],
             "solved": one["solved"],
             "cost": one["cost"],
+            "clauses": one.get("clauses", 0),
             "wall_ms_n": round(walln, 1),
             "solve_ms_n": many["solve_ms"],
             "encode_ms_n": many.get("encode_ms", 0),
@@ -161,7 +170,7 @@ def measure(piac, files, cores, passes):
 
 
 def totals(files):
-    keys = ["goals", "solved", "cost", "wall_ms_1", "wall_ms_n"]
+    keys = ["goals", "solved", "cost", "clauses", "wall_ms_1", "wall_ms_n"]
     return {k: round(sum(f.get(k, 0) for f in files.values()), 1) for k in keys}
 
 
@@ -250,7 +259,7 @@ def main():
     if args.write_baseline:
         write_baseline(args.baseline, base, files, set(listed), args.host, cores)
         return 0
-    failures = ["%s: the report or the cost differs between 1 and %d threads"
+    failures = ["%s: the report, the cost or the clauses differ between 1 and %d threads"
                 % (rel, cores) for rel in nondeterministic]
     same_host = base.get("host") == args.host
     rows = []
@@ -262,6 +271,9 @@ def main():
         notes = []
         if now["cost"] > old["cost"] * (1 + args.cost_threshold):
             notes.append("cost +%.1f%%" % pct(now["cost"], old["cost"]))
+        # A baseline from before ADR 0113 has no clauses, and gates none.
+        if old.get("clauses") and now.get("clauses", 0) > old["clauses"] * (1 + args.cost_threshold):
+            notes.append("clauses +%.1f%%" % pct(now["clauses"], old["clauses"]))
         if args.wall_threshold is not None and same_host:
             for k in ("wall_ms_1", "wall_ms_n"):
                 if k not in now or k not in old:
