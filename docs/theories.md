@@ -732,6 +732,8 @@ let theory Target = sig
   let spec cache_line : usize   \ the destructive interference size
   let spec vector_bits : usize  \ the widest vector the CPU runs natively
   let spec rmw_flags : bool     \ an atomic add sets overflow and carry flags
+  let spec store_releases : bool  \ every atomic store releases (TSO)
+  let spec load_acquires : bool   \ every atomic load acquires (TSO)
   let spec masked_bits : usize  \ the narrowest lane a vector load or store can mask, 0 if none
 
   let spec is_pow2 (n : usize) : bool = popcount n = 1
@@ -744,8 +746,12 @@ let theory Target = sig
   let axiom vector_min ensures vector_bits >= 128
   (* rmw_flags has no axiom: the targets differ, and no proof may depend
      on it. Codegen reads it to lower an atomic add's overflow check
-     (ADR 0052, section 2). Nor has masked_bits: codegen reads it to give
-     a vectorised loop a masked tail rather than a scalar one (#674). *)
+     (ADR 0052, section 2). store_releases and load_acquires differ too:
+     only a `@target(x86_64_linux)` item sees that they hold there, and
+     codegen emits its relaxed accesses as release and acquire to match,
+     then checks after optimisation that they still are (section 6). Nor
+     has masked_bits: codegen reads it to give a vectorised loop a masked
+     tail rather than a scalar one (#674). *)
 end
 
 (* Apple silicon: 16 KiB pages, 128-byte cache lines, 128-bit NEON, with
@@ -759,6 +765,8 @@ let model arm64_macos : Target = struct
   let spec cache_line : usize = 128
   let spec vector_bits : usize = 128
   let spec rmw_flags : bool = false
+  let spec store_releases : bool = false
+  let spec load_acquires : bool = false
   let spec masked_bits : usize = 0
 end
 
@@ -772,6 +780,8 @@ let model x86_64_linux : Target = struct
   let spec cache_line : usize = 64
   let spec vector_bits : usize = 256
   let spec rmw_flags : bool = true
+  let spec store_releases : bool = true
+  let spec load_acquires : bool = true
   let spec masked_bits : usize = 32
 end
 ```
