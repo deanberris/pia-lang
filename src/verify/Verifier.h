@@ -34,6 +34,9 @@ struct Outcome {
                        // else the reason
   std::vector<ModelValue> counterexample;
   unsigned long long cost = 0;  // Z3's resource count, with reportCost
+  // The clauses Z3 made, with reportCost (ADR 0113). They count the
+  // circuits it bit-blasts during the search, which `cost` does not.
+  unsigned long long clauses = 0;
   // Wall-clock milliseconds spent solving it, 0 for a goal decided without
   // the solver. It depends on the machine; `cost` does not.
   double ms = 0;
@@ -175,6 +178,7 @@ struct Stats {
   unsigned intBlasted = 0;   // goals int-blasting proved (ADR 0066)
   unsigned threads = 0;
   unsigned long long cost = 0;  // Z3 resource count over every query
+  unsigned long long clauses = 0; // the clauses Z3 made (ADR 0113)
   double encodeMs = 0, solveMs = 0;
   // Where the selected goals came from (ADR 0037). Type goals are raised by
   // operations on typed values: overflow and narrowing into a range type,

@@ -73,6 +73,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | `assume`, `@trusted` and `--trust-report --why` | [how verification works](verification.md), [ADR 0023](adr/0023-minimal-core-self-hosted-stdlib.md) | [assumes](../tests/verify/assumes.pia) |
 | `--check-vacuity` | [verifier](verifier.md#theories) | [vacuity](../tests/verify/vacuity.pia) |
 | Parallel, sliced and cached proving | [verifier](verifier.md#parallel-sliced-and-cached-proving) | [parallel](../tests/verify/parallel.pia) |
+| Each goal's Z3 resource count and clause count, `--solver-cost`, and `costly_goal` on either (`--costly-goal`, `--costly-clauses`) | [verifier](verifier.md#parallel-sliced-and-cached-proving), [idioms](idioms.md#decomposed-reasoning), [ADR 0113](adr/0113-count-the-clauses-z3-makes.md) | [costly](../tests/lint/costly.pia), [costly_clauses](../tests/lint/costly_clauses.pia) |
 | Solver strategies `@solver` and tactics `@by` | [verifier](verifier.md#solver-strategies-and-tactics) | [solver](../tests/verify/solver.pia), [tactics](../tests/verify/tactics.pia) |
 | `--emit=mlir` with proved ops marked | [getting started](getting-started.md#piac-at-a-glance) | [emit](../tests/verify/emit.pia) |
 
