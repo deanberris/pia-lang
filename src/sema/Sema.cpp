@@ -918,9 +918,12 @@ mlir::Type buildVariant(const std::string &name, const Node &body,
       // `Ok of unit`, as in `result unit e`, carries nothing.
       if (types.isUnit(payload)) payload = {};
       if (payload && mlir::isa<ArrayType>(payload)) {
-        diags.error(c->kids[0]->loc,
-                    "a constructor's payload of type " + typeName(payload) +
-                        " is not supported yet");
+        // In an instance, at the use that forms it: `result [pt; 1] u8`.
+        syntax::SourceLoc at = c->kids[0]->loc;
+        if (instance && types.formedAt().line)
+          at = types.formedAt();
+        diags.error(at, "a constructor's payload of type " + typeName(payload) +
+                            " is not supported yet");
         return {};
       }
     }

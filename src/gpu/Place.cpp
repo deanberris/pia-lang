@@ -76,8 +76,21 @@ std::string *mslSink = nullptr;
 bool targetHasMetal = true;
 bool kernelDebugInfo = false;
 
+// Takes the `@fp` licence (ADR 0012) off `op`, if it has one.
+void unlicense(Operation *op) {
+  if (auto fm = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+      fm && fm.getValue() != arith::FastMathFlags::none)
+    op->setAttr("fastmath", arith::FastMathFlagsAttr::get(
+                                op->getContext(), arith::FastMathFlags::none));
+}
+
 // Inlines every call in the spread's body: the GPU has no call stack. A
 // callee must have a body of one block; recursion is cut off by depth.
+// The verifier bounds a licensed operation from its operands as values,
+// so a call's result and a parameter are floats already rounded (#627):
+// an operation that reads one is made strict, so that `forbidContraction`
+// keeps the Metal compiler from fusing it with a product from the other
+// side of the call.
 mlir::LogicalResult inlineCalls(scf::ForOp f, mlir::ModuleOp module) {
   for (int depth = 0; depth < 32; ++depth) {
     llvm::SmallVector<mlir::func::CallOp> calls;
@@ -99,8 +112,21 @@ mlir::LogicalResult inlineCalls(scf::ForOp f, mlir::ModuleOp module) {
       mlir::IRMapping map;
       for (auto [arg, v] : llvm::zip(body.getArguments(), call.getOperands()))
         map.map(arg, v);
-      for (Operation &op : body.without_terminator())
-        b.clone(op, map);
+      for (Operation &op : body.without_terminator()) {
+        Operation *copy = b.clone(op, map);
+        // Nested regions read parameters too, so the walk covers them.
+        op.walk([&](Operation *inner) {
+          for (Value v : inner->getOperands())
+            if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v);
+                arg && arg.getOwner() == &body) {
+              unlicense(inner == &op ? copy : map.lookup(inner));
+              break;
+            }
+        });
+      }
+      for (Value r : call.getResults())
+        for (Operation *user : r.getUsers())
+          unlicense(user);
       auto ret = mlir::cast<mlir::func::ReturnOp>(body.getTerminator());
       for (auto [r, v] : llvm::zip(call.getResults(), ret.getOperands()))
         r.replaceAllUsesWith(map.lookupOrDefault(v));

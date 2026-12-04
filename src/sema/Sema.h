@@ -288,6 +288,10 @@ class TypeResolver {
   }
 
   // Generic types and their instances.
+  // Where the instance being formed is used, or an empty location outside
+  // an instantiation. An error in an instance's body belongs here: the
+  // generic's own text may be in another buffer, such as the prelude.
+  syntax::SourceLoc formedAt() const { return formedAt_; }
   void defineGeneric(Generic g) { generics_[g.name] = std::move(g); }
   const Generic *generic(const std::string &name) const {
     auto it = generics_.find(name);

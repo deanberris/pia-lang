@@ -1,0 +1,55 @@
+(* The right operand of `&&`, `||` and `==>` runs on one path only, so a
+   variable it writes, through an `inout` argument or an assignment, is
+   merged after it as after an `if` branch: the new value where the right
+   operand ran, the old one where it was skipped (#865).
+// RUN: piac --verify %s | FileCheck %s
+*)
+let bump (x : inout mutable u32) : bool
+  requires x < 100
+  ensures x = old x + 1 && result
+= x <- x + 1; true
+
+let refuse (x : inout mutable u32) : bool
+  ensures x = old x && result = false
+= false
+
+let twice (z : u32) : u32
+  ensures result = 2
+= let y : mutable u32 = 0 in
+  let ok = bump y && bump y in
+  if ok then y else 0
+
+let skipped (z : u32) : u32
+  ensures result = 0
+= let y : mutable u32 = 0 in
+  let ok = refuse y && bump y in
+  if ok then 7 else y
+
+let either (z : u32) : u32
+  ensures result = 1
+= let y : mutable u32 = 0 in
+  let ok = bump y || bump y in
+  if ok then y else 9
+
+let chain (c : bool) : u32
+  ensures result = (if c then 2 else 0)
+= let y : mutable u32 = 0 in
+  let ok = c && bump y && bump y in
+  y
+
+let implied (c : bool) : u32
+  ensures result = (if c then 1 else 0)
+= let y : mutable u32 = 0 in
+  let ok = c ==> bump y in
+  y
+
+let assigned (c : bool) : u32
+  ensures result = (if c then 5 else 0)
+= let y : mutable u32 = 0 in
+  let ok = c && (y <- 5; true) in
+  y
+
+(*
+// CHECK-NOT: failed
+// CHECK: 0 failed, 0 skipped
+*)

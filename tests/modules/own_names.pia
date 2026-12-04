@@ -1,0 +1,26 @@
+(* Code instantiated from another module's generic means that module's
+   names, as where it was written and proved (#870): `Cap.Own.poke` calls
+   its lemma `kept` and binds a local `f`, and this importer's own
+   functions `kept` and `f` neither capture the call nor count as
+   shadowed.
+// RUN: piac --emit=interface -o %t %S/Inputs/own_names.pia
+// RUN: piac --verify %S/Inputs/own_names.pia | FileCheck --check-prefix=LIB %s
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+*)
+import Cap.Own.Api
+
+let kept (x : u32) : u32 = x
+
+let f (x : u32) : u32 = x
+
+let use (c : Cap.Own.cell u8) : bool
+  ensures result <==> c.v <> 0
+= let d : mutable Cap.Own.cell u8 = c in
+  Cap.Own.poke d
+
+(*
+// LIB-NOT: failed
+// LIB: 0 failed, 0 skipped
+// CHECK-NOT: failed
+// CHECK: 0 failed, 0 skipped
+*)

@@ -41,6 +41,13 @@ inline constexpr const char *kLinuxX86Cpu = "x86-64-v3";
 // The target's oldest supported CPU when LLVM cannot tell.
 std::string hostCpu();
 
+// The CPU a build for `triple` gets when `--target` names it and `--cpu`
+// does not: the oldest CPU Pia supports on that target (`apple-m1` on
+// arm64 Apple, `generic` on other AArch64, `x86-64-v3` on x86_64),
+// never the host's, which another architecture's backend would not know
+// (#882).
+std::string defaultCpu(const std::string &triple);
+
 struct Options {
 #if defined(__x86_64__) && defined(__linux__)
   std::string triple = kLinuxX86Triple;
