@@ -66,6 +66,13 @@ build:optimised --features=thin_lto
 build:optimised --features=thin_lto_linkstatic_tests_use_shared_nonlto_backends
 build:optimised --per_file_copt=^(src|tools|tests|examples)/.*@-Wno-unused-command-line-argument
 
+# The published macOS binaries' ThinLTO (ci.yml, job package-macos): Apple
+# ld cannot run Bazel's distributed ThinLTO, so the linker does it. The
+# links run on the runner and are never cached, so the LTO objects that
+# dsymutil reads (-object_path_lto, which the job passes) are always there.
+build:macos_lto --copt=-flto=thin --linkopt=-flto=thin
+build:macos_lto --strategy=CppLink=local --modify_execution_info=CppLink=+no-cache
+
 # Linker-managed ThinLTO across Pia, LLVM, MLIR and Z3, for the targets and
 # for the tools Bazel runs (piac in pia_object), as the build-time benchmark
 # measures it. CI and releases build with config optimised instead.
