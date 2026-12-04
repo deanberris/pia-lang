@@ -1015,3 +1015,11 @@ cc_test(
     ],
     target_compatible_with = PIA_TARGETS,
 )
+
+# Every codegen test file, which tests/debug:text_test compiles with and
+# without -g to check that debug info changes no code (#658, step 4).
+filegroup(
+    name = "sources",
+    srcs = glob(["*.pia"]),
+    visibility = ["//tests/debug:__pkg__"],
+)

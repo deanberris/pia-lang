@@ -41,6 +41,7 @@ cc_library(
         "//src/sema",
         "//src/syntax",
         "//src/transforms",
+        "@llvm-project//llvm:AllTargetsAsmParsers",
         "@llvm-project//llvm:AllTargetsCodeGens",
         "@llvm-project//llvm:BitWriter",
         "@llvm-project//llvm:Core",

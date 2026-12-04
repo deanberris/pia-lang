@@ -684,6 +684,11 @@ void printStats(const pia::verify::Stats &st) {
   if (st.probes)
     std::cerr << "verify-stats-probes: probes=" << st.probes
               << " dead=" << st.deadArms << " cost=" << st.probeCost << "\n";
+  // Narrowing the trusted class to unsat cores (#758), likewise.
+  if (st.trustCores)
+    std::cerr << "verify-stats-trust: solved=" << st.trustCores
+              << " narrowed=" << st.trustNarrowed
+              << " cost=" << st.trustCoreCost << "\n";
   for (const auto &[axiom, triggers] : st.triggers) {
     std::cerr << "verify-stats-axiom: " << axiom << " triggers=";
     for (size_t i = 0; i < triggers.size(); ++i)
@@ -1096,6 +1101,45 @@ void recordVerify(const pia::verify::Stats &st) {
   stats::count("solve_ms", static_cast<uint64_t>(st.solveMs));
 }
 
+// The facts `resolveFacts` kept although their goals rest on a trusted
+// item, which only --optimise-from=trusted keeps, as the certificate lists
+// them (ADR 0098, section 5).
+std::vector<pia::cert::TrustedFact> trustedFactsUsed(mlir::ModuleOp module) {
+  std::vector<pia::cert::TrustedFact> out;
+  auto list = module->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts");
+  if (!list)
+    return out;
+  for (auto e : list.getAsRange<mlir::DictionaryAttr>()) {
+    auto cls = e.getAs<mlir::StringAttr>("class");
+    auto kept = e.getAs<mlir::BoolAttr>("kept");
+    if (!cls || cls.getValue() != "trusted" || !kept || !kept.getValue())
+      continue;
+    pia::cert::TrustedFact f;
+    f.kind = e.getAs<mlir::StringAttr>("kind").getValue().str();
+    f.function = e.getAs<mlir::StringAttr>("function").getValue().str();
+    // The line and column only: the path the source was given by is not
+    // part of what the module is, so two builds of it agree.
+    mlir::cast<mlir::Location>(e.get("loc"))->walk([&](mlir::Location l) {
+      auto at = mlir::dyn_cast<mlir::FileLineColLoc>(l);
+      if (!at)
+        return mlir::WalkResult::advance();
+      f.line = at.getLine();
+      f.column = at.getColumn();
+      return mlir::WalkResult::interrupt();
+    });
+    if (auto name = e.getAs<mlir::StringAttr>("name"))
+      f.subject = name.getValue().str();
+    if (auto goals = e.getAs<mlir::ArrayAttr>("goals"))
+      for (auto g : goals.getAsRange<mlir::StringAttr>())
+        f.goals.push_back(g.getValue().str());
+    if (auto items = e.getAs<mlir::ArrayAttr>("trusted"))
+      for (auto i : items.getAsRange<mlir::StringAttr>())
+        f.items.push_back(i.getValue().str());
+    out.push_back(std::move(f));
+  }
+  return out;
+}
+
 int generateCode(mlir::ModuleOp module, const std::string &mode,
                  const std::string &output, pia::codegen::Options options,
                  const pia::verify::Options &verifyOptions, bool lower,
@@ -1107,6 +1151,7 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
   if (!checkExportMarks(module))
     return 1;
   pia::codegen::resolveFacts(module, options.trustedFacts);
+  std::vector<pia::cert::TrustedFact> usedTrusted = trustedFactsUsed(module);
   pia::codegen::eraseContracts(module);
   // `--emit=msl` stops each placed spread at its Metal source, which needs
   // no Metal toolchain, so the GPU lowering can be read and tested on any
@@ -1170,6 +1215,10 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
       cert->trusted.push_back({"native_decide", lemma, p.statement, compiler});
     }
     cert->engines = proofEngines(outcomes, stats, anyLean);
+    // What the optimiser was allowed to believe beyond the proofs (ADR
+    // 0098, section 5), so whoever links the object can see it.
+    cert->optimiseFrom = options.trustedFacts ? "trusted" : "proved";
+    cert->trustedFacts = std::move(usedTrusted);
     options.certificate = pia::cert::encode(*cert);
   }
 
@@ -2193,6 +2242,9 @@ int main(int argc, char **argv) {
       // A build that optimises drops the match arms and error handlers a
       // proof shows cannot run (#685), so it asks which those are.
       options.probeArms = codegen && cg.optLevel > 0;
+      // A goal that never used the trusted item its function's queries
+      // were given keeps its facts (#758): asked only where facts are read.
+      options.narrowTrust = codegen || trustReport;
       options.leanProofs =
           checkLean(lean, receipts, pia::irgen::isTrustedFile(*tree));
       // Which axioms each proof used is only reported by these, and kept
