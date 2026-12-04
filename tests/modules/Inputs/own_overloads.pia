@@ -1,0 +1,20 @@
+(* An exported overload set whose parameter types include a type the module
+   defines (#447): the module and its importers must name each overload's
+   link symbol alike, `get(box)`, or the program does not link. *)
+module Repro.Own : Own
+
+interface Own = sig
+  let box = type { v : i32 }
+  let get : (b : box) -> i32
+    ensures result = b.v
+  let get : (n : i64) -> i32
+    requires n >= 0 && n < 100
+    ensures result = n
+end
+
+let box = type { v : i32 }
+
+let get (b : box) : i32 = b.v
+
+let get (n : i64) : i32
+= let r : i32 = n in r

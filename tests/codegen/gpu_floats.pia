@@ -18,6 +18,11 @@
    CHECK: = (pia_kernel_1_arg_0._m0[{{.*}}] * pia_kernel_1_arg_1._m0[{{.*}}]) + pia_kernel_1_arg_2._m0[0u];
    CHECK: // kernel pia_kernel_2
    CHECK: spvFSub(
+
+   A licensed add of a licensed call's product is strict once the call is
+   inlined (#627): the proof took the product as rounded.
+   CHECK: // kernel pia_kernel_3
+   CHECK: = spvFAdd(
 *)
 module GpuFloats : Kernels
 
@@ -27,6 +32,8 @@ interface Kernels @abi(c) = sig
   let muladd_fused : (a : [f32]) -> (b : [f32]) -> (k : f32) -> (c : out mutable [f32]) -> i32
     requires len a = len c && len b = len c
   let clamp_diff : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+  let muladd_call : (a : [f32]) -> (b : [f32]) -> (k : f32) -> (c : out mutable [f32]) -> i32
     requires len a = len c && len b = len c
 end
 
@@ -51,4 +58,13 @@ let clamp_diff (a : [f32]) (b : [f32]) (c : out mutable [f32]) : i32
 = status (spread i in 0 .. len c @place(gpu) do
     let d : f32 = a.[i] - b.[i] in
     c.[i] <- if d < 0.0 then -d else d
+  done)
+
+(* The product behind a call: both sides licensed, but not across it. *)
+let prod (x : f32) (y : f32) : f32 @fp(contract)
+= x * y
+
+let muladd_call (a : [f32]) (b : [f32]) (k : f32) (c : out mutable [f32]) : i32 @fp(contract)
+= status (spread i in 0 .. len c @place(gpu) do
+    c.[i] <- prod a.[i] b.[i] + k
   done)

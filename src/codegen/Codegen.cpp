@@ -70,12 +70,15 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -2651,6 +2654,38 @@ std::string linkSymbol(llvm::StringRef path, llvm::StringRef name) {
   std::replace(p.begin(), p.end(), '.', '$');
   return "__pia$" + p + "$" + cName(name);
 }
+
+// An imported overload's name as its own module spells it (#447). The
+// importer names the module's own types by their path, `get(Repro.A.box)`,
+// where the module says `get(box)`, and an overload's link symbol carries
+// its parameter types, so the path comes off each type the module itself
+// defines. A type of a module nested in it, `Repro.A.Sub.t`, keeps its path,
+// as the module spells it too.
+std::string definerSpelling(llvm::StringRef path, llvm::StringRef name) {
+  size_t open = name.find('(');
+  if (open == llvm::StringRef::npos)
+    return name.str();
+  std::string prefix = (path + ".").str();
+  auto isIdent = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '\'';
+  };
+  std::string out = name.take_front(open).str();
+  for (size_t i = open; i < name.size();) {
+    bool starts = !isIdent(name[i - 1]) && name[i - 1] != '.';
+    if (starts && name.substr(i).starts_with(prefix)) {
+      size_t j = i + prefix.size();
+      while (j < name.size() && isIdent(name[j]))
+        ++j;
+      if (j > i + prefix.size() && (j == name.size() || name[j] != '.')) {
+        out += name.slice(i + prefix.size(), j);
+        i = j;
+        continue;
+      }
+    }
+    out += name[i++];
+  }
+  return out;
+}
 }  // namespace
 
 // Spec state (ADR 0058): the storage of each `let spec` local and each
@@ -2966,8 +3001,9 @@ void eraseContracts(mlir::ModuleOp module) {
     llvm::StringRef local = f.getSymName();
     local.consume_front(from.getValue());
     local.consume_front(".");
-    auto link = mlir::StringAttr::get(module.getContext(),
-                                      linkSymbol(from.getValue(), local));
+    auto link = mlir::StringAttr::get(
+        module.getContext(),
+        linkSymbol(from.getValue(), definerSpelling(from.getValue(), local)));
     (void)mlir::SymbolTable::replaceAllSymbolUses(f, link, module);
     f.setSymName(link);
     f.getBody().getBlocks().clear();
@@ -5474,6 +5510,86 @@ static void markEffects(llvm::Module &m) {
     f->setWillReturn();
 }
 
+// Whether `i` carries an `@fp` licence (ADR 0012): `reassoc` or
+// `contract`, from `@fp(...)` or a licensed type such as `fast f32`.
+static bool licensedFloatOp(const llvm::Instruction &i) {
+  auto *fp = llvm::dyn_cast<llvm::FPMathOperator>(&i);
+  return fp && (fp->hasAllowReassoc() || fp->hasAllowContract());
+}
+
+// Puts each float in `v` through `llvm.arithmetic.fence` right after
+// `at`, for every use of it but the fence's own. An aggregate, such as a
+// record returned by value, has each float that is read out of it fenced.
+static void fenceFloats(llvm::Value *v, llvm::Instruction *at,
+                        llvm::DebugLoc loc) {
+  if (v->use_empty())
+    return;
+  llvm::Type *t = v->getType();
+  if (t->isAggregateType()) {
+    llvm::SmallVector<llvm::ExtractValueInst *> reads;
+    for (llvm::User *u : v->users())
+      if (auto *x = llvm::dyn_cast<llvm::ExtractValueInst>(u))
+        reads.push_back(x);
+    for (llvm::ExtractValueInst *x : reads)
+      fenceFloats(x, x, x->getDebugLoc());
+    return;
+  }
+  if (!t->isFPOrFPVectorTy())
+    return;
+  llvm::IRBuilder<> b(at->getNextNode());
+  b.SetCurrentDebugLocation(loc);
+  llvm::Value *fence =
+      b.CreateUnaryIntrinsic(llvm::Intrinsic::arithmetic_fence, v);
+  v->replaceUsesWithIf(fence,
+                       [&](llvm::Use &u) { return u.getUser() != fence; });
+}
+
+// Keeps an `@fp` licence inside the function that has it (#627). The
+// verifier bounds a licensed operation's error from its operands as
+// values: a call's result or a parameter is a leaf, a float already
+// rounded. Once LLVM inlines a call, that leaf may be the callee's own
+// licensed operation, which LLVM would then fuse or reassociate with the
+// caller's, as in `q = prod a b; r = q + c` becoming `fma(a, b, c)` while
+// `q` is rounded apart. The proofs hold only for the code they saw, so
+// every float crossing a call into or out of a licensed function goes
+// through an arithmetic fence, which LLVM never optimises across:
+// - in a licensed function, each parameter and each call's result;
+// - so in any function, nothing from a licensed callee meets a licensed
+//   operation of its caller, and nothing from the caller meets the
+//   callee's, however deep the inlining.
+// A strict operation never fuses or reassociates, so a function with no
+// licensed operation needs no fence, and an unlicensed program has none.
+static void fenceLicensedCalls(llvm::Module &m) {
+  for (llvm::Function &f : m) {
+    if (f.isDeclaration() ||
+        llvm::none_of(llvm::instructions(f), licensedFloatOp))
+      continue;
+    llvm::SmallVector<llvm::CallInst *> calls;
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&i))
+        if (!call->getCalledFunction() ||
+            !call->getCalledFunction()->isIntrinsic())
+          calls.push_back(call);
+    for (llvm::CallInst *call : calls)
+      fenceFloats(call, call, call->getDebugLoc());
+    llvm::Instruction *entry = &*f.getEntryBlock().getFirstInsertionPt();
+    for (llvm::Argument &arg : f.args()) {
+      if (arg.getType()->isAggregateType()) {
+        fenceFloats(&arg, entry, entry->getDebugLoc());
+        continue;
+      }
+      if (!arg.getType()->isFPOrFPVectorTy() || arg.use_empty())
+        continue;
+      llvm::IRBuilder<> b(entry);
+      b.SetCurrentDebugLocation(entry->getDebugLoc());
+      llvm::Value *fence =
+          b.CreateUnaryIntrinsic(llvm::Intrinsic::arithmetic_fence, &arg);
+      arg.replaceUsesWithIf(fence,
+                            [&](llvm::Use &u) { return u.getUser() != fence; });
+    }
+  }
+}
+
 // LLVM's per-module pipeline at `optLevel`, with every loop and SLP
 // transform on. `inlineThreshold`, when positive, replaces the level's
 // inlining threshold.
@@ -5544,6 +5660,7 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   lowerOrdered(*m);
   markEffects(*m);
   finishDebugInfo(*m, tm->getTargetTriple(), facts);
+  fenceLicensedCalls(*m);
   if (optimise) {
     runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
     if (!checkTso(*m, tagged, error))
