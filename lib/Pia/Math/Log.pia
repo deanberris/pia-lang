@@ -52,22 +52,19 @@ interface Bits = sig
 end
 
 (* The leading zeros of a 64-bit word: `usize` is 64 bits on every
-   target Pia has (ADR 0049). Each lemma takes its contract from the
-   interface (ADR 0077); a spec function states its own, which is what
-   its definition is proved against. *)
+   target Pia has (ADR 0049). Each spec function and lemma takes its
+   contract from the interface (ADR 0077), and its definition is proved
+   against it. *)
 let spec bits (m : usize) : usize @opaque
-  ensures result <= 64
 = let w : u64 = m in
   let z : usize = clz w in
   64 - z
 
 let spec log2 (m : usize) : usize
-  requires m >= 1
   with bits
 = bits m - 1
 
 let spec clog2 (m : usize) : usize
-  requires m >= 1
 = bits (m - 1)
 
 let lemma bits_zero (m : usize) : unit

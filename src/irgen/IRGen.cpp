@@ -11243,11 +11243,13 @@ class Gen {
           diags_.error(r.loc, "'" + r.text + "' is exported, but its type "
                                   "names '" + *name + "', which no "
                                   "interface of '" + header.text + "' lists");
-        bool found = false;
+        const sema::FuncSig *own = nullptr;
         for (const std::string &symbol : overloads_[r.text])
-          found = found || (sigs_.at(symbol).item &&
-                            hasFlag(*sigs_.at(symbol).item, "spec") &&
-                            sameSignature(r, *sigs_.at(symbol).item));
+          if (!own && sigs_.at(symbol).item &&
+              hasFlag(*sigs_.at(symbol).item, "spec") &&
+              sameSignature(r, *sigs_.at(symbol).item))
+            own = &sigs_.at(symbol);
+        bool found = own != nullptr;
         // A spec function over function values, such as a law (ADR 0044).
         if (auto h = hofs_.find(r.text); h != hofs_.end())
           for (const sema::FuncSig &f : h->second)
@@ -11259,6 +11261,21 @@ class Gen {
                                   "function is exported with its definition, "
                                   "so its interface entry repeats its "
                                   "parameters and result");
+        // Importers reason with the definition, but the interface's
+        // contract is a claim too, so it must follow from the definition's
+        // (#591): by the lemma an ordinary function's is proved by. One
+        // the definition took from the interface, or states exactly, has
+        // nothing to prove.
+        if (own && !r.kids[2]->kids.empty() &&
+            own->item->kids[2]->flags != "inherited" &&
+            !sameContract(*own->item->kids[2], *r.kids[2])) {
+          std::vector<std::string> names;
+          for (const Node *a = r.kids[0]->kids[1].get();
+               a->kind == NodeKind::ArrowType; a = a->kids[1].get())
+            names.push_back(a->kids[0]->text);
+          if (names.size() == own->params.size())
+            queueContractLemma(r, key, names, *own, {}, nullptr);
+        }
         continue;
       }
       // A generic function is exported with its definition, which
@@ -11380,14 +11397,10 @@ class Gen {
   // whose body is the call (as queueContractCall makes for a monomorphic
   // function). A check that cannot be proved over its type parameters is
   // an error, since nothing would prove it at all.
-  void checkGenericInterface(const Node &req, const std::string &key,
-                             const sema::FuncSig &generic) {
-    const Node &def = *generic.item;
-    syntax::SourceLoc at = req.loc;
-    // The definition's own contract is what importers get with its body,
-    // so an interface that states it exactly has nothing to prove. A
-    // definition's `with` reveals are how it is proved, not part of its
-    // contract, and an interface cannot state them.
+  // Whether a definition's contract `def` is the interface's `req`
+  // exactly. A definition's `with` reveals are how it is proved, not part
+  // of its contract, and an interface cannot state them.
+  static bool sameContract(const Node &def, const Node &req) {
     auto clauses = [](const Node &cs) {
       std::vector<const Node *> out;
       for (const syntax::NodePtr &c : cs.kids)
@@ -11395,11 +11408,20 @@ class Gen {
           out.push_back(c.get());
       return out;
     };
-    std::vector<const Node *> mine = clauses(*def.kids[2]),
-                              theirs = clauses(*req.kids[2]);
-    if (mine.size() == theirs.size() &&
-        llvm::all_of(llvm::seq<size_t>(0, mine.size()),
-                     [&](size_t i) { return sameTree(*mine[i], *theirs[i]); }))
+    std::vector<const Node *> mine = clauses(def), theirs = clauses(req);
+    return mine.size() == theirs.size() &&
+           llvm::all_of(llvm::seq<size_t>(0, mine.size()), [&](size_t i) {
+             return sameTree(*mine[i], *theirs[i]);
+           });
+  }
+
+  void checkGenericInterface(const Node &req, const std::string &key,
+                             const sema::FuncSig &generic) {
+    const Node &def = *generic.item;
+    syntax::SourceLoc at = req.loc;
+    // The definition's own contract is what importers get with its body,
+    // so an interface that states it exactly has nothing to prove.
+    if (sameContract(*def.kids[2], *req.kids[2]))
       return;
     auto unproved = [&](const std::string &why) {
       diags_.error(at, "the interface's contract of '" + req.text +
