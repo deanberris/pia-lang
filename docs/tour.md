@@ -841,7 +841,7 @@ There is no vtable and no hidden allocation. In compiled code a `box Shape` is o
 let starts_with_zero (xs : [u8]) : bool = len xs > 0 && xs.[0] = 0
 ```
 
-`for i in lo..hi do ... done` loops over a half-open range, optionally with `step`. `while c do ... done` loops while `c` holds, and can carry an `invariant` and a `decreases` measure:
+`for i in lo..hi do ... done` loops over a half-open range, optionally with `step`, and `i` has the bounds' type, so they may be negative: `for i in -3..n` runs `i` from -3 up to `n - 1`. `while c do ... done` loops while `c` holds, and can carry an `invariant` and a `decreases` measure:
 
 ```ocaml
 let add_rows (a : [u8]) (b : [u8]) (dst : out mutable [u8]) : unit
