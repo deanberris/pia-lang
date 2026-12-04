@@ -2,7 +2,7 @@
 
 Date: 2026-11-24
 
-Status: Proposed
+Status: Accepted (2026-11-24, with Dean's answers below; the Z3 half of cost proofs moved to [ADR 0062](0062-cost-bounds-in-contracts.md), which goes first)
 
 ## Context
 
@@ -100,28 +100,14 @@ A theory lemma proved in Lean is proved from the structure's axiom fields only, 
 
 Most complexity clauses are exact bounds, not asymptotics, and Z3 can prove exact bounds if cost is part of the contract. So cost comes in two layers.
 
-**Cost in contracts, proved by Z3.** A function may state `costs e`: under its cost model, a run of the function costs at most `e`, where `e` is a spec expression over the parameters. The default cost model counts one unit per loop iteration and per call, and a function's calls cost what their `costs` clauses say. `@counts(f)` counts calls to `f` instead (comparisons, for C++'s clauses). Inside the function, the spec-only value `spent` is the cost so far, so loops bound it with an invariant, and the goal at return is `spent <= e`:
+**Cost in contracts, proved by Z3.** A function bounds what it spends on a named counter with a `costs c <= e` clause, proved by Z3 like any other contract, with the spec-only value `spent c` bounded by loop invariants. That design is its own decision, [ADR 0062](0062-cost-bounds-in-contracts.md), and it needs no Lean. This section is only about what Lean adds to it.
 
-```ocaml
-let lower_bound (xs : [u32]) (v : u32) : usize @counts(less)
-  requires sorted xs
-  costs log2 (len xs) + 1
-= let lo : mutable usize = 0 in
-  let hi : mutable usize = len xs in
-  while lo < hi
-    invariant spent + log2 (hi - lo) + 1 <= log2 (len xs) + 1
-  do ... done;
-  lo
-```
+**Closed forms and asymptotics in Lean.** Some bounds are recurrences: a divide-and-conquer function's `costs` is a recursive spec function `t n = 2 * t (n / 2) + n`, which Z3 can check step by step but cannot solve. Two kinds of lemma about such a `t` are proved in Lean by part 1 of this ADR:
 
-`spent` is erased by codegen like any spec value. This is the time-credit and RAML style, and it needs only goals Z3 already proves (linear arithmetic, `log2` from a spec theory with its laws). It is the larger part of the work and comes first.
-
-**Closed forms and asymptotics in Lean.** Some bounds are recurrences: a divide-and-conquer function's `costs` is a recursive spec function `t n = 2 * t (n / 2) + n`, which Z3 can check step by step but cannot solve. Two kinds of lemma about such a `t` are proved in Lean by part 1:
-
-- a **closed form**, `t n <= 2 * n * log2 n + n`, which callers then use in their own `costs` clauses, so Z3 never sees the recurrence;
+- a **closed form**, `t n <= 2 * n * log2 n + n`, which callers then use in their own cost clauses, so Z3 never sees the recurrence;
 - an **asymptotic claim**, written with the spec-only form `t in O(fun n => n * log2 n)`, translated to Mathlib's `IsBigO atTop`. Mathlib's Akra–Bazzi theorem covers most divide-and-conquer recurrences. An asymptotic claim is documentation that is proved: no Pia goal can use it, since contracts are about concrete runs, but the interface publishes it, and the C++ library's complexity clauses become proved facts instead of comments.
 
-Amortised bounds (a `vec` push, union–find) use a potential as a spec function over the data structure's model, as in Charguéraud and Pottier's work: `costs 1 + potential (old v) - potential v`. Z3 proves the per-operation bound, and Lean proves any closed form of the potential that needs induction.
+Amortised bounds (a `vec` push, union–find) use a potential as a spec function over the data structure's model, as in Charguéraud and Pottier's work: `costs calls <= 1 + potential (old v) - potential v`. Z3 proves the per-operation bound (ADR 0062), and Lean proves any closed form of the potential that needs induction.
 
 ### 4. Certificates and trust
 
@@ -167,11 +153,11 @@ Lean proofs are checked in the Linux CI job of [ADR 0049](0049-targets-are-theor
 
 - Facts that are trusted today, such as ADR 0036's spectral norm bound, can become proved, and the theory can mean what its names say, not only be consistent.
 - Lemmas that Z3 cannot prove by one-step induction, such as the parked `next_permutation`, have a way forward that does not need more fuel or new solver strategies.
-- Pia gains cost proofs: exact bounds by Z3 for most functions, and closed forms and asymptotic claims in Lean, so the C++ library's complexity clauses become proved.
+- With ADR 0062's exact bounds, Pia gains closed forms and asymptotic claims proved in Lean, so the C++ library's complexity clauses become proved.
 - The trusted base gains one component, piac's translation of spec statements into Lean, which is listed in `--trust-report`. It is small and tested in both directions, but a mistake in it can make a Lean proof prove the wrong statement.
 - The build gains Lean and Mathlib, several gigabytes, but only in the targets that check Lean proofs, so the edit loop and the default test suite are unchanged.
 - Lean proofs are written, not found. Agents can write them, with Lean-auto, Lean-SMT and `grind` doing most of the work, but every Lean-proved lemma is something a person or an agent has to maintain across Lean and Mathlib upgrades.
-- New syntax: `by lean Name` as a lemma's or model's body, the `costs e` clause, the spec-only `spent`, `@counts(f)`, and the spec form `f in O(g)`. `lean` is a keyword only after `by`.
+- New syntax: `by lean Name` as a lemma's or model's body, and the spec form `f in O(g)`. `lean` is a keyword only after `by`.
 
 ### Implementation order
 
@@ -180,13 +166,47 @@ Each step is a PR with tests.
 1. **Toolchain and a receipt.** Lean as a Bazel module (pinned toolchain, no Mathlib), `piac --emit-lean` for spec functions over `int`, `bool` and records, `by lean` on lemmas, `pia_lean_proof` and receipts, and the round-trip tests. Measure the download size, the cold and warm build times and the disk used.
 2. **Certificates and trust report.** The `lean` status in certificates, axioms from `#print axioms`, `--trust-report` and `--why`, `pia-cert audit` replay.
 3. **The rest of the translation.** Machine integers as `BitVec`, slices and spec buffers, sums and `let rec` sums, `real` with Mathlib, `--emit-lean --goal`.
-4. **Cost in contracts.** `costs`, `spent`, `@counts`, the default cost model, a `log2` theory, and the first proved clauses in `Pia.Core.Algo` (binary search, heap operations). This step needs no Lean and can go before step 1.
-5. **Lean models of theories**, and the spectral norm as the first trusted axiom made proved.
-6. **Closed forms and `O(...)`**, with Akra–Bazzi, starting with merge sort and heap sort's bounds.
+4. **Lean models of theories**, and the spectral norm as the first trusted axiom made proved.
+5. **Closed forms and `O(...)`**, with Akra–Bazzi, starting with merge sort and heap sort's bounds. This needs ADR 0062's `costs` clauses.
 
-## Open questions
+Cost in contracts ([ADR 0062](0062-cost-bounds-in-contracts.md)) needs no Lean and goes first. Step 1 includes a `pia-lean` skill: how to read the generated statements, and which tactics to try first.
 
-1. **Is cost first?** Step 4 (cost bounds proved by Z3) needs no Lean and gives most of the value for complexity. It could be its own ADR and go first, leaving Lean for steps 1–3, 5 and 6.
-2. **Should Lean facts need an opt-in?** This ADR treats them as proved, so importers write no `trusting`, and `--trust-report` lists them separately. The alternative is to treat Lean's kernel and the translation like a trusted theory, which would need `trusting`.
-3. **Is Mathlib in scope from the start?** Without it, Lean has induction, `omega`, `grind` and `bv_decide`, which covers the parked algorithm lemmas, but not reals, linear algebra or asymptotics. Fetching Mathlib's cache costs several gigabytes on the iMac, whose disk has filled twice.
-4. **Who writes the Lean?** If agents write most Lean proofs, a `pia-lean` skill (how to read the generated statements, which tactics to try first) would be part of step 1.
+**Step 1 as built (2026-11-27).** Four choices differ from or add to the text above:
+
+- The flag is `piac --emit=lean`, like the other emit modes, and receipts come in with `--lean-receipt=<file>`.
+- A receipt has one hash, the SHA-256 of the Lean text of the statement and of every definition it uses. It covers the Pia statement too, since the translation is a function of it. The separate Pia statement hash comes with certificates in step 2.
+- A spec function with a `requires` is, outside it, an opaque Lean constant `f'outside` applied to the arguments. Pia says nothing about the function there, and Lean can prove nothing about an opaque constant, so no Lean fact depends on how the translation made the function total.
+- Lean is an `http_archive` of the release for each host, v4.36.0, about 600 MB compressed per platform, and runs only in `pia_lean_proof` actions, locally rather than on the remote executors. The cold and warm build times are in the PR that built it.
+
+**Step 2 as built (2026-11-27).** Certificates and the trust report:
+
+- The certificate has a `proved lean <lemma> <hash> <theorem> <toolchain> <axioms>` line per proved lemma, in format 3 with the spelling [ADR 0073](0073-prover-identity-abi-version-and-advisories.md) gives per-item Lean lines, so that format holds both ADRs' lines. There is no Mathlib field until Mathlib is in the build.
+- One hash, still: the Lean closure hash covers the Pia statement and everything it uses, since the translation is a function of them, so a second Pia hash would add nothing a reader could check that this one does not.
+- `native_decide` fails the goal, `[native_decide]`, outside a `@trusted` file. Its axioms are `Lean.ofReduceBool` and `Lean.trustCompiler` in older Lean, and in 4.36 one per use, `T._native.native_decide.ax_1_1`. Inside a `@trusted` file it is a `trusted native_decide` item in the certificate and the trust report.
+- `--trust-report` lists each proved Lean lemma after the trusted items, with its theorem, toolchain, axioms and hash, and with `--why` the goals that use it, then how many proved goals use one.
+- The translation now types every literal as `Int`. A term of literals alone was a `Nat`, where `0 - 1 = 0` holds, so Lean could prove a statement that is false in Pia.
+- `pia-cert audit` replay waits for `pia-cert audit` itself ([docs/abi.md](../abi.md), step 8). Meanwhile a receipt comes only from a `pia_lean_proof` run, and its hash ties it to the statement.
+
+**Step 3, machine integers, as built (2026-11-28).** Step 3 lands in parts, one PR each. The first translates machine integers, and differs from the table above:
+
+- A machine integer is an `Int`, not a `BitVec n`. The verifier's encoding of one is a bit-vector wide enough never to wrap, with the type's range as a constraint ([verifier.md](../verifier.md#encoding)), which is an integer in that range, so an `Int` with the range as a hypothesis states the same thing, and `omega` proves it. A `BitVec n` would wrap where Pia's arithmetic does not.
+- The range is a hypothesis of the lemma, ahead of its `requires`; of a spec function's definition, which outside it is the opaque `f'outside`, as outside its `requires`; and of each bound variable. A range type `int{lo..hi}` adds its bounds the same way. A record field of a machine type has nowhere to put its range, so it waits for record invariants in Lean.
+- A literal's suffix only names its type, and `int x` is `x`, since both are exact. An integer meets a machine type with no conversion, where the verifier proves that it fits, so the value is the same `Int`.
+- Division, `mod` and `saturate` wait for the guarded translation above (tests/lean/bytes.pia). A function under `@overflow(wrap)` whose body is `+`, `-` and `*` alone is its exact value reduced once, `Int.bmod` into a signed type's range or `%` for an unsigned one, since reducing modulo `2^n` is a ring homomorphism (ADR 0091, `lib/Pia/Wrap.pia`). Any other function under `@overflow(wrap)`, `saturate` or `trap` is refused: before this, such a function was translated as if it never wrapped, so a false lemma about it could be proved in Lean.
+
+**Step 3, slices, as built (2026-11-28).** A slice `[t]` is a `Slice' t`, a Lean structure of its length and a function from index to element, which is the SMT array encoding. `len xs` is `xs.len` and `xs.[i]` is `xs.get i`. The length's range, `0 ≤ len ≤ 2^64 - 1`, and each element's range, `∀ i, 0 ≤ i < len → range (xs.get i)`, are hypotheses of a lemma and of a bound variable. A spec function's guard has the length's range but not the elements', since an `if` needs a decidable test and a `∀` over `Int` is not one. That is sound: a statement applies the function only to its parameters and bound variables, whose elements are in range, so its value at any other slice decides nothing. A slice of slices and a record field that is a slice wait for buffers of slices (tests/lean/slices.pia).
+
+**Step 3, fixed arrays and spec buffers, as built (2026-11-28).** A fixed array `[t; n]` is a `Slice' t` too, with `xs.len = n` as its length's hypothesis, which the guard tests as well. A spec buffer ([ADR 0058](0058-spec-buffers.md)) is a fixed array, and a spec function or lemma reads its parameters the same whether they are spec-only or not, so it needs nothing more.
+
+**Step 3, variant types, as built (2026-11-28).** A variant type is a Lean `inductive` deriving `DecidableEq`, a constructor is `t.C`, and `match` is Lean's `match`, which checks exhaustiveness again. A payload of a machine integer or range type is an `Int`, and its range is a hypothesis of each value of the type, of a lemma and of a bound variable, written as a `match` that is the range for the constructors with such a payload and `True` for the rest. It is not in a spec function's guard, for the reason a slice's elements are not. A recursive variant, a nested pattern and a match arm with a contract are still errors; `let rec` sums need the recursive case (tests/lean/variants.pia).
+
+**Step 3, reals, Mathlib and Lean models, as built (2026-11-28).** `real` is Mathlib's `ℝ`, a literal the exact rational it spells, `/` of reals ℝ's division and `real n` the cast of an `Int`; a file with a real imports `Mathlib.Basic.Real.Basic` and its definitions are `noncomputable`. Mathlib is the repository `@mathlib`, made by `mathlib_repository` (`tools/lean/mathlib.bzl`): it fetches the pinned commit (the one tagged v4.36.0, the pinned Lean's) and runs `lake exe cache get`, which downloads the prebuilt `.olean` files, about 460 MB compressed and 6.5 GB unpacked, and checks them against the sources. CI keeps lake's download cache, `~/.cache/mathlib`, keyed by the commit, so a run unpacks it in about two minutes and downloads nothing. Only a `pia_lean_proof` that sets `mathlib` fetches it. There is still no Mathlib field in the certificate: the receipt's toolchain is `leanprover/lean4:v4.36.0+mathlib@<commit>`, which the certificate, the trust report and an advisory already read. A theory is modelled in Lean with `let model m : T = by lean N` (section 2): `T` is a `structure` with a field per sort, abstract function and axiom, the model is the statement `Nonempty T`, and `m` is a lemma whose receipt proves it, after which `T`'s axioms are not trusted. Functions take and give sorts, `int`, `real` and `bool`; a theory with a Pia model as well, or a spec function with a body inside the theory, is not translated yet. The first use is `Pia.Float.Exp`, whose `exp` is proved within 1e-7 of Mathlib's `Real.exp` ([ADR 0067](0067-release-0-1-0-a-proved-small-llm.md), X2).
+
+## Answers to the open questions
+
+Dean answered when he accepted it (2026-11-24):
+
+1. **Cost goes first, in its own ADR.** Cost bounds proved by Z3 are [ADR 0062](0062-cost-bounds-in-contracts.md), and they are built before Lean, since they need none of it.
+2. **Lean facts need no opt-in.** They are proved, so importers write no `trusting`. `--trust-report` lists them in their own section, with what they rest on (Lean's kernel, Mathlib and piac's translation), and `--why` names the goals that used each.
+3. **Mathlib is in scope from the start.** It is already on the iMac. Step 1 still keeps a target without Mathlib for proofs that need only Lean's core, so they stay fast, and it measures the disk Mathlib takes.
+4. **Lean is installed on the iMac** for step 1, and the Linux CI job fetches the same pinned toolchain.

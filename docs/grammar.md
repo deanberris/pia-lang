@@ -1,6 +1,6 @@
 # Pia grammar
 
-Status: accepted for milestone M1 ([#2](https://github.com/deanberris/pia-lang/issues/2)), 2026-11-20. The disambiguation rules are recorded in [ADR 0019](adr/0019-grammar-disambiguation.md).
+Status: accepted for milestone M1 ([#2](https://github.com/pia-language/pia-lang/issues/2)), 2026-11-20. The disambiguation rules are recorded in [ADR 0019](adr/0019-grammar-disambiguation.md).
 
 This document is the specification. Two files make it executable:
 
@@ -64,7 +64,11 @@ borrowed moved out inout fixed mutable mod handle defer as
 
 `step` is a keyword only inside a `for` or `spread` header, between the keyword and `do`. Everywhere else it is an ordinary identifier, so a function can still be called `step`. Likewise `reads` is a keyword only first on a line and before a name, where a spec function's `reads` clause starts.
 
-`theory`, `sort` and `axiom` are keywords only right after `let`, when a name follows, and `model` only in `let model m :` ([verifier.md](verifier.md#theories)). `spec` and `lemma` are keywords only right after `let` or `let rec`, when a name follows: `let spec sorted ...` defines a spec function and `let lemma split ...` a lemma ([verifier.md](verifier.md#spec-functions-and-lemmas)). `let spec = 3` binds a value called `spec`.
+`costs` is a keyword only before a name and `<=`, where a cost clause starts, `costs iterations <= len xs` ([verifier.md](verifier.md#cost-bounds), [ADR 0062](adr/0062-cost-bounds-in-contracts.md)), so a function can still be called `costs`. Its counters `iterations` and `calls` are names only after `costs` and after `spent`, as in `spent iterations`.
+
+`theory`, `sort` and `axiom` are keywords only right after `let`, when a name follows, and `model` only in `let model m :` ([verifier.md](verifier.md#theories)). `spec` and `lemma` are keywords only right after `let` or `let rec`, when a name follows: `let spec sorted ...` defines a spec function and `let lemma split ...` a lemma ([verifier.md](verifier.md#spec-functions-and-lemmas)). `let spec = 3` binds a value called `spec`. Inside a body, `let spec ref : mutable [u8; 4096] = zeros in ...` binds spec state, and `(spec log : inout [u16; 64])` is a spec parameter, where `spec` is a keyword only when a name and a colon follow it, so `(spec : u8)` is still a parameter called `spec`; likewise `spec seen : [u8; 256]` in a record type is a spec field ([verifier.md](verifier.md#spec-state), ADR 0058).
+
+A lemma's body may be `by lean T`, where `T` is a dotted Lean name: `let lemma sum_nonneg (n : int) : unit requires n >= 0 ensures sum n >= 0 = by lean Proofs.sum_nonneg` is proved by the Lean theorem `Proofs.sum_nonneg` ([verifier.md](verifier.md#spec-functions-and-lemmas), [ADR 0061](adr/0061-lean-proved-facts.md)). A model's body may be `by lean N` too, `let model m : T = by lean N`, a model given in Lean. `by` and `lean` mean this only right after a lemma's or a model's `=`; everywhere else they are ordinary identifiers. The reference grammar reads the form as an application.
 
 Names such as `result`, `old`, `dyn`, `concept`, `adapter`, `item`, `ident`, `prec`, `left` and `right` are ordinary identifiers that the prelude or the contract checker gives meaning to.
 
@@ -99,11 +103,11 @@ Every other operator gets its precedence from the operator table. The table come
 | 1 | `==>` `<==>` | right |
 | 2 | `\|\|` | right |
 | 3 | `&&` | right |
-| 4 | `=` `<>` `<` `>` `<=` `>=` | none |
+| 4 | `=` `<>` `<` `>` `<=` `>=` `~=` (`≈`) | none |
 | 5 | `..` (range) | none |
 | 5.5 | `<<` `>>` | left |
 | 6 | `+` `-` `+\|` `-\|` | left |
-| 6.3 | `\|` (bitwise or, inside brackets) | left |
+| 6.3 | `\|` (bitwise or, inside brackets or a loop header) | left |
 | 6.4 | `^` | left |
 | 6.5 | `&` | left |
 | 7 | `*` `/` `%` `mod` | left |
@@ -113,7 +117,7 @@ Every other operator gets its precedence from the operator table. The table come
 
 The levels match the design's `let meta operator ( + ) : prec 6 left`. A level may have one decimal place, as in `prec 6.5`. A user operator declared at a level above 7 binds tighter than `*` and looser than application.
 
-Unlike C, the bit operators bind tighter than comparisons, so `x & mask = 0` is `(x & mask) = 0`. Because `|` also separates variants and match arms, it is bitwise or only inside parentheses, brackets or braces, and not directly in a match arm's body there: `| A -> (x | y)` needs its parentheses. `~x` is the builtin `bnot x`. The lexer reads a run of operator characters as one token, so `a&~b` is the operator `&~`; write `a & ~b`.
+Unlike C, the bit operators bind tighter than comparisons, so `x & mask = 0` is `(x & mask) = 0`. Because `|` also separates variants and match arms, it is bitwise or only inside parentheses, brackets or braces, and in a loop's header, as in `for x in a | b`, and not directly in a match arm's body there: `| A -> (x | y)` needs its parentheses. `~x` is the builtin `bnot x`. `a ~= e within b`, also spelled `a ≈ e within b`, is the tolerance form of a float against a real: `finite a && to_real a - e <= b && e - to_real a <= b` ([ADR 0038](adr/0038-float-kernels-against-real-theories.md)). `within` is a word only after a `~=`'s real, where it ends that expression, so it is free as a name elsewhere; the bound is an expression above the comparisons, so `&&` after it ends it. Without `within`, `a ~= e` in a function's `ensures` takes the bound derived from its body (src/syntax/Tolerance.cpp). The lexer reads a run of operator characters as one token, so `a&~b` is the operator `&~`; write `a & ~b`.
 
 ### Other punctuation
 
@@ -168,16 +172,18 @@ path      = IDENT { "." IDENT } ;
 ### Bindings
 
 ```ebnf
-let_item  = "let" [ "rec" ] [ "meta" ] binder { param } [ ret_annot ] { contract } "=" handled ;
-let_in    = "let" [ "rec" ] binder { param } [ ret_annot ] { contract } "=" handled "in" seq ;
+let_item  = "let" [ "rec" ] [ "meta" ] binder { param } [ ret_annot ] { contract } [ "with" names ] "=" handled ;   (* with: reveal, ADR 0063 *)
+let_in    = "let" [ "rec" ] [ "spec" ] binder { param } [ ret_annot ] { contract } "=" handled "in" seq ;
+let_pat   = "let" top_pattern "=" handled "in" seq ;   (* takes a value apart, ADR 0112 *)
 handled   = seq [ "handle" [ "|" ] arm { "|" arm } ] ;
 binder    = IDENT | SPLICE_IDENT ;
 param     = IDENT | SPLICE_IDENT
-          | "(" ( IDENT | SPLICE_IDENT ) ":" annot { contract } ")"
+          | "(" [ "spec" ] ( IDENT | SPLICE_IDENT ) ":" annot { contract } ")"
           | "(" ")" | "(" "..." ")" ;
 ret_annot = ":" annot { attribute } | attribute { attribute } ;
 contract  = "requires" stmt | "ensures" stmt | "decreases" stmt
-          | "reads" stmt ;   (* a spec function's footprint, ADR 0060 *)
+          | "reads" stmt     (* a spec function's footprint, ADR 0060 *)
+          | "costs" IDENT "<=" stmt ;   (* a cost bound, ADR 0062 *)
 
 lambda    = "let" [ captures ] lparam { lparam } [ ":" annot ] { contract } "=>" seq ;
 captures  = "[" capture { "," capture } "]" ;
@@ -191,7 +197,9 @@ meta_operator = "let" "meta" "operator" "(" operator ")"
 
 A parameter whose type is a function type may end with contracts, which belong to its innermost arrow and may name the arrow's parameters and `result`: `(f : (x : u8) -> u8 requires x < 255 ensures result > x)`. Only a parameter's annotation takes them; after an item's result type, contracts are the item's own.
 
-`let` followed by `(` is a function literal, a lambda. Like a named function, it may give its result type and contracts before the `=>`, as in `let (x : u8) : u8 requires x < 255 => x + 1` ([ADR 0044](adr/0044-function-values-and-lambdas.md)). `let` followed by a name is a binding. Pia has no tuple destructuring in `let` today; if it is added, the `=>` still tells the two apart.
+`let` followed by `(` is a function literal, a lambda. Like a named function, it may give its result type and contracts before the `=>`, as in `let (x : u8) : u8 requires x < 255 => x + 1` ([ADR 0044](adr/0044-function-values-and-lambdas.md)). `let` followed by a name is a binding. `let` followed by a pattern takes a value apart ([ADR 0112](adr/0112-core-tuples-and-multiple-results.md)): `let q, r = divmod a b in ...`, `let (x, (y : u8)) = t in ...` or `let { at; found } = e in ...`. A pattern there is a name and a comma, a `{`, a binder mode (`moved`, `borrowed`, `inout`), or parentheses that hold a comma or are followed by one, so `let (x) => ...` and `let (x : u8) : u8 => ...` stay function literals. It is the one-arm `match e with | p -> body`, so its pattern must match every value: a literal or a constructor in it is an error that says to use `match`.
+
+A function's result type may name a tuple's elements for its contracts, `: (q : u32, r : u32)`: `ensures r < b` there means `ensures result.1 < b`. The names are not part of the type, which is `(u32, u32)`.
 
 ### Annotations and types
 
@@ -203,7 +211,7 @@ lender     = "(" IDENT ")" ;                      (* borrowed(m), with no space 
 
 type       = arrow_type | union_type ;
 arrow_type = arrow_dom "->" type ;
-arrow_dom  = modifiers union_type | "(" IDENT ":" annot ")" ;
+arrow_dom  = modifiers union_type | "(" [ "spec" ] IDENT ":" annot ")" ;
 union_type = app_type { "|" app_type } ;
 app_type   = type_atom { type_arg } ;             (* pair u8 f32, adapter Eq f32 *)
 type_arg   = type_atom | INT | "(" expr ")"
@@ -212,26 +220,30 @@ type_arg   = type_atom | INT | "(" expr ")"
 type_atom  = IDENT
            | "type"                               (* the type of types *)
            | IDENT "." IDENT { "." IDENT }        (* a theory's sort: Lip.layer *)
-           | IDENT "<" targ { "," targ } ">"      (* vec<u8, 16>, tiled<cell, 256, 256, halo = 1> *)
+           | IDENT { "." IDENT } "<" targ { "," targ } ">" [ "." IDENT ] (* vec<u8, 16>, M.lanes_theory<f32, 4>.vec *)
            | IDENT "{" expr ".." expr "}"         (* int{0..255} *)
            | "[" type "]"                         (* slice, length carried at run time *)
            | "[" type ";" expr "]"                (* array, length known to the prover *)
            | "{" field_decl { ";" field_decl } [ ";" ] "}"
            | "{" IDENT ":" type "|" stmt "}"      (* refinement *)
            | "(" type ")" | "(" ")"
+           | "(" tuple_elem "," tuple_elem { "," tuple_elem } ")"   (* a tuple type, ADR 0112 *)
            | SPLICE_IDENT | "$(" expr ")" ;
+tuple_elem = [ IDENT ":" ] type ;                 (* a name, in a result type only: (q : u32, r : u32) *)
 targ       = type | elem | IDENT "=" elem ;
-field_decl = IDENT ":" annot { attribute } ;   (* attributes a derive reads *)
+field_decl = [ "spec" ] IDENT ":" annot { attribute } ;   (* attributes a derive reads; spec: ADR 0058 *)
 ```
 
 Modifiers come in a fixed order: ownership, then access, then mutability. Each one is optional. Before a function type they belong to its first parameter: `borrowed in [pixel] -> [u8]` takes a borrowed input slice.
 
 `borrowed(m)` in a function's result type names the parameter `m` that the result is borrowed from, as in `let alloc (m : borrowed arena) (n : usize) : result (borrowed(m) out mutable [u8]) OutOfMemory` (#70). It is written with no space before the parenthesis: `borrowed (t)` is `borrowed` before a parenthesised type. Inside a type argument, such as `result`'s, the parenthesised argument carries the modifiers.
 
-A type value is an expression:
+A type value is an expression. A `let` whose value names a type, such as `let byte = u8`, `let percent = int{0..100}` or `let bytes = option byte`, is another name for that type, and `type` makes a new one ([ADR 0064](adr/0064-distinct-types.md)). So `let length = type u32` is a type distinct from `u32`, and `length 5` and `u32 l` convert between them.
+
+The type value:
 
 ```ebnf
-type_value = "type" ( variants | type ) { attribute } [ "where" stmt ] { attribute } ;
+type_value = "type" ( variants | type ) { attribute | "where" stmt | "with" app } ;
 variants   = "|" ctor { "|" ctor } ;
 ctor       = IDENT { attribute } [ "of" app_type ] ;
 attribute  = "@" IDENT [ "(" attr_arg { "," attr_arg } ")" ] ;
@@ -248,12 +260,13 @@ Constructs that extend as far right as possible sit at the sequence level. The r
 
 ```ebnf
 expr   = seq ;
-seq    = stmt [ ";" [ seq ] ] | let_in | match | lambda ;
+seq    = stmt [ ";" [ seq ] ] | let_in | match | lambda | "with" names "in" seq ;   (* reveal in one expression, ADR 0063 *)
+names  = IDENT { "." IDENT } { "," IDENT { "." IDENT } } ;
 elem   = stmt | "let" lparam { lparam } "=>" elem ;     (* list, record and argument elements *)
 
 stmt   = postfix "<-" stmt
        | "if" seq "then" stmt [ "else" stmt ]
-       | "for" pattern "in" or_e [ "step" add_e ] { loop_annot } "do" handled "done"
+       | "for" pattern "in" or_e [ "step" add_e ] { attribute } { loop_annot } "do" handled "done"   (* @place(gpu): a placed sequence, ADR 0068 *)
        | "spread" pattern "in" or_e { attribute } { loop_annot } "do" handled "done"
        | "while" seq { loop_annot } "do" handled "done"
        | quantifier
@@ -282,13 +295,17 @@ application = postfix { postfix } { "?" } ;   (* f x? is (f x)? *)
 
 postfix = atom
         | postfix "." ( IDENT | SPLICE_IDENT )
+        | postfix "." INT                         (* t.0, a tuple's element *)
         | postfix ".[" seq "]"                    (* xs.[i], frame.[0 .. w] *)
         | postfix "<" targ { "," targ } ">" ;     (* sum<i64> *)
 
 atom = IDENT | INT | FLOAT | STRING | "true" | "false"
+     | IDENT "{" add_e ".." add_e "}"                (* a range type as a value: let percent = int{0..100} *)
      | QIDENT | "..."
      | "(" handled ")" | "(" ")" | "(" operator ")"
+     | "(" handled "," handled { "," handled } ")"   (* a tuple, ADR 0112 *)
      | "[" [ elem { ";" elem } [ ";" ] ] "]"
+     | "[" elem "for" IDENT "<" elem "]"     (* spec comprehension, ADR 0088 *)
      | "{" field_init { ";" field_init } [ ";" ] "}"
      | "{" postfix "with" field_init { ";" field_init } [ ";" ] "}"
      | "`(" quoted ")"
@@ -300,7 +317,7 @@ quoted = let_item { [ SEP ] let_item }            (* items *)
        | seq ;                                     (* an expression *)
 
 match = "match" seq "with" [ "|" ] arm { "|" arm } ;
-arm   = pattern { ( "requires" | "ensures" ) stmt } "->" seq ;
+arm   = top_pattern { ( "requires" | "ensures" ) stmt } "->" seq ;
 ```
 
 `e?` passes an error on ([ADR 0028](adr/0028-error-propagation-and-cleanup.md)): it applies to the whole application before it, so `read_all m f?` is `(read_all m f)?`, and it binds tighter than every binary operator. `handle` ends the expression before it and attaches to what encloses it: a function body, a `let` value, a parenthesised expression (which is how a `let ... in` scope gets one) or a loop body. Its arms are parsed like a `match`'s. `defer e; rest` registers `e` as cleanup for `rest`, the rest of the sequence it starts; `defer` with nothing after it is an error.
@@ -311,13 +328,18 @@ arm   = pattern { ( "requires" | "ensures" ) stmt } "->" seq ;
 pattern      = pattern_core [ "as" IDENT ] ;                          (* NoEntry as e *)
 pattern_core = IDENT pattern_atom { pattern_atom } | pattern_atom ;   (* Num n *)
 pattern_atom = IDENT | INT | STRING | "true" | "false" | SPLICE_IDENT
+             | binder_mode IDENT                                    (* moved buf, ADR 0112 *)
              | "(" pattern ":" type ")" | "(" pattern ")"
+             | "(" tpat "," tpat { "," tpat } ")"                  (* a tuple, ADR 0112 *)
              | "{" pfield { ";" pfield } [ ";" ] "}"
              | "[" pattern "]" | "[" pattern ";" pattern "]" ;       (* types *)
-pfield       = IDENT [ "=" pattern ] ;
+tpat         = pattern [ ":" type ] ;
+pfield       = IDENT [ "=" pattern ] | binder_mode IDENT ;          (* a last "_" leaves the rest *)
+binder_mode  = "moved" | "borrowed" [ "inout" ] | "inout" ;
+top_pattern  = pattern { "," pattern } ;                            (* a tuple without parentheses *)
 ```
 
-`_` is an ordinary identifier pattern that binds nothing. `p as x` matches `p` and also binds `x` to the whole value, as in a handler arm `| NoEntry as e -> Err (Wrapped e)`.
+A tuple pattern takes a tuple apart element by element, and a record pattern a record field by field; they nest, and a name in either may carry a type, `(q : u32)`. A tuple pattern must have as many elements as the tuple. In a `match`, an element or field may be a literal, which the arm tests, and the last arm must match every value. In a `let` every piece must match every value. A record pattern names every field, or ends with `; _` to leave the rest, as in `{ at; _ }`. A binder may carry a mode, as parameters do: `moved x` takes the element out of the value, `borrowed x` refers to it in place, and `inout x` (or `borrowed inout x`) refers to it writably, writing it back after its last use; a plain name copies the element, or takes it out when it cannot be copied. `_` is an ordinary identifier pattern that binds nothing. `p as x` matches `p` and also binds `x` to the whole value, as in a handler arm `| NoEntry as e -> Err (Wrapped e)`.
 
 ### Modules and interfaces
 
@@ -327,6 +349,7 @@ sig_item  = "let" binder ":" annot { attribute } { contract } [ "=" seq ]   (* e
           | "let" "meta" binder ":" annot                         (* exported concept, "let meta Ord : concept" *)
           | "let" "spec" binder ":" annot { attribute } { contract }   (* exported spec function, with its definition *)
           | "let" binder "=" type_value                           (* exported type *)
+          | "let" binder "=" type                                 (* exported alias, "let byte = u8" (ADR 0064) *)
           | "let" binder "=" "let" lparam { lparam } "=>" type_value   (* exported generic type *)
           | "..." ;
 sig_value = "sig" { sig_item | concept_item } "end" ;          (* a concept's body *)
@@ -343,7 +366,7 @@ theory_member = "let" "sort" IDENT [ "=" type ]
               | let_item ;
 model     = "let" "model" IDENT ":" IDENT "=" "struct" { model_member } "end" ;
 model_member = "let" "sort" IDENT "=" type | let_item ;
-file_attr = ATTR ;                                             (* `@trusted`, on its own line *)
+file_attr = ATTR [ item ] ;                                    (* `@trusted`, on its own line; `@test item` *)
 ```
 
 A file is one module. Its first item may be a module header, `module Pixels : PixelOps, PixelCodec`, which names the module and the interfaces it claims; the rest of the file is the module's body. A `let` is private unless one of those interfaces lists it, and each item an interface lists is checked against the module, with contracts proved ([ADR 0039](adr/0039-module-and-interface-syntax.md)). A header anywhere but first is an error. `module M : I = struct ... end` is a module nested in a file.
@@ -369,7 +392,7 @@ The grammar is ambiguous in a few places. Each one is settled by a rule, and eac
 
 These are in the design's direction but have no syntax yet. Each will get an ADR when it is needed.
 
-- Tuple types, values and patterns (planned in ADR 0040 section 9; an ADR of their own)
+- Patterns in parameters and `for` ([ADR 0112](adr/0112-core-tuples-and-multiple-results.md), section 2)
 - Guards on match arms (`when`)
 - Placement and task-graph syntax beyond `spread` and `@place` (M12)
 - Doc comments

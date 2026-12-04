@@ -1,0 +1,28 @@
+(* One-shot bufferisation may write a tensor in place only into the
+   destination (ADR 0074, section 4): a lowering whose tensors need a
+   buffer of their own, because it writes an input, which is never
+   writable, or makes a fresh tensor, is an error at the attribute,
+   rather than storage the program did not ask for.
+// RUN: not piac --emit=core --no-lint %s 2>&1 | FileCheck %s
+*)
+@trusted
+
+let tensor = let (t : type) (s : shape) (r : region) => type {
+  data : borrowed(r) mutable [t]
+} where len s = 2 && len data = s.[0] * s.[1]
+  @lower("tensor<$s x $t>", data)
+
+let zero_a (r : region) (a : tensor i32 [2; 2] r) (c : moved mutable tensor i32 [2; 2] r) : tensor i32 [2; 2] r
+  @lower("%zero = arith.constant 0 : i32\n%z = linalg.fill ins(%zero : i32) outs($a : $a.type) -> $a.type\n$result = linalg.copy ins(%z : $a.type) outs($c : $c.type) -> $c.type")
+= for i in 0 .. 4 do c.data.[i] <- 0 done;
+  c
+
+let fresh (r : region) (c : moved mutable tensor i32 [2; 2] r) : tensor i32 [2; 2] r
+  @lower("%zero = arith.constant 0 : i32\n%e = tensor.empty() : $c.type\n$result = linalg.fill ins(%zero : i32) outs(%e : $c.type) -> $c.type")
+= for i in 0 .. 4 do c.data.[i] <- 0 done;
+  c
+
+(*
+// CHECK: loc("{{.*}}lower_tensor_invalid.pia":16:3): error: the @lower of 'zero_a' needs 1 buffer of its own after bufferisation; a tensor op may write in place only into its 'moved mutable' destination, and nothing allocates behind the program's back (ADR 0074, section 4)
+// CHECK: loc("{{.*}}lower_tensor_invalid.pia":21:3): error: the @lower of 'fresh' needs 1 buffer of its own and 1 copy after bufferisation
+*)

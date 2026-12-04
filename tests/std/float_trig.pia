@@ -1,0 +1,18 @@
+(* Pia.Float.Trig (ADR 0067, X3): every goal of the module is proved, among
+   them sin's and cos's error against RealTrig.rsin and RealTrig.rcos, and
+   the Lean model of RealTrig (Mathlib's Real.sin and Real.cos) is proved
+   by its receipt, so nothing is trusted. Its interface exports RealTrig,
+   modelled, and both error bounds.
+// RUN: FileCheck %s < %S/../../lib/Pia/Float/trig.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Float/Trig.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Float.Trig.Trig.piai
+*)
+
+(* CHECK-NOT: failed
+// CHECK: proved: the Lean theorem 'TrigProofs.reals' proves 'reals' [lean]
+// CHECK: {{[0-9]+}} proved, 0 failed, 0 skipped
+// IFACE: module Pia.Float.Trig
+// IFACE: let theory RealTrig @modelled
+// IFACE: let sin : (x : f32) -> f32
+// IFACE: let cos : (x : f32) -> f32
+*)

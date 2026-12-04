@@ -1,0 +1,54 @@
+(* Buffers of fixed arrays in code (tests/verify/array_buffers.pia proves
+   them): a buffer of `[u32; 4]` is one block of rows, each in its C
+   layout, so C passes a pointer to rows of four and their count. Reading a
+   row copies it to the stack, and writing one stores it whole. A record
+   with an array field in a slice is a buffer per field, the array field's
+   a buffer of rows. array_buffers_test.c runs them.
+// RUN: piac --emit=llvm --no-lint -O2 %s | FileCheck %s
+// CHECK-LABEL: define {{.*}} @pick(
+// CHECK: getelementptr inbounds nuw i8, ptr %2, i64 16
+// CHECK: load i32
+*)
+module ArrayBuffers : Run
+interface Run @abi(c) = sig
+  let total : (s : borrowed [[u32; 4]]) -> u64
+    requires len s <= 1000
+  let put : (s : inout mutable [[u32; 4]]) -> (i : usize) -> (v : u32) -> unit
+    requires i < len s
+  let tail_first : (s : borrowed [[u32; 4]]) -> u32
+    requires len s >= 2
+  let swap : (s : inout mutable [[u32; 4]]) -> unit
+    requires len s = 2
+  let line = type { tag : u8; w : [u32; 4] }
+  let pick : (s : borrowed [line]) -> u32
+    requires len s = 2
+end
+let row_sum (r : [u32; 4]) : u64 ensures result <= 17179869180 = r.[0] + r.[1] + r.[2] + r.[3]
+let total (s : borrowed [[u32; 4]]) : u64
+  requires len s <= 1000
+= let t : mutable u64 = 0 in
+  for i in 0 .. len s
+    invariant t <= i * 17179869180
+  do t <- t + row_sum s.[i] done;
+  t
+let put (s : inout mutable [[u32; 4]]) (i : usize) (v : u32) : unit
+  requires i < len s
+= let r : [u32; 4] = [v; v; 7; v] in
+  s.[i] <- r
+let tail_first (s : borrowed [[u32; 4]]) : u32
+  requires len s >= 2
+= let t = s.[1 .. len s] in
+  let r = t.[0] in r.[0]
+let swap (s : inout mutable [[u32; 4]]) : unit
+  requires len s = 2
+= let a = s.[0] in
+  let b = s.[1] in
+  s.[0] <- b;
+  s.[1] <- a
+
+let line = type { tag : u8; w : [u32; 4] }
+(* The second line's last word if its tag is 1, else its first. *)
+let pick (s : borrowed [line]) : u32
+  requires len s = 2
+= let l = s.[1] in
+  if l.tag = 1 then l.w.[3] else l.w.[0]

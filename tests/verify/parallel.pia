@@ -5,7 +5,7 @@
 // RUN: FileCheck %s < "$TEST_TMPDIR/one"
 // RUN: not piac --verify --jobs=8 %s | diff "$TEST_TMPDIR/one" -
 // RUN: not piac --verify --jobs=3 --slice %s | diff "$TEST_TMPDIR/one" -
-// RUN: not piac --verify --slice --verify-stats %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SLICED
+// RUN: not piac --verify --slice --no-presburger --verify-stats %s 2>&1 >/dev/null | FileCheck %s --check-prefix=SLICED
 // RUN: not piac --verify --proof-cache="$TEST_TMPDIR/cache" --verify-stats %s 2>&1 >/dev/null | FileCheck %s --check-prefix=COLD
 // RUN: not piac --verify --proof-cache="$TEST_TMPDIR/cache" --verify-stats %s 2>&1 > "$TEST_TMPDIR/warm" | FileCheck %s --check-prefix=WARM
 // RUN: diff "$TEST_TMPDIR/one" "$TEST_TMPDIR/warm"

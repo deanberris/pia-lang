@@ -10,7 +10,7 @@
 let oom = type | OutOfMemory
 let bump = type { mem : [u8]; used : usize }
 
-let alloc (m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) out mutable [u8]) oom
+let alloc (@keeps m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) out mutable [u8]) oom
   requires m.used <= len m.mem
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures (match result with
@@ -24,7 +24,7 @@ let alloc (m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) ou
 
 let vec = type { buf : [u8]; len : usize }
 
-let with_capacity (m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) vec) oom
+let with_capacity (@keeps m : borrowed inout mutable bump) (n : usize) : result (borrowed(m) vec) oom
   requires m.used <= len m.mem
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures (match result with
@@ -34,7 +34,7 @@ let with_capacity (m : borrowed inout mutable bump) (n : usize) : result (borrow
   Ok { buf = b; len = 0 }
 
 (* Moves the elements into a loan twice as large, plus one. *)
-let grow (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
+let grow (@keeps m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
   requires m.used <= len m.mem && v.len <= len v.buf
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures v.len = old v.len && v.len <= len v.buf
@@ -54,7 +54,7 @@ let grow (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) :
      Ok ())
 
 (* Makes room for one more element, growing the vector if it is full. *)
-let reserve (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
+let reserve (@keeps m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) : result unit oom
   requires m.used <= len m.mem && v.len <= len v.buf
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures v.len = old v.len && v.len <= len v.buf
@@ -64,7 +64,7 @@ let reserve (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec
   ensures forall (i in 0 .. v.len). v.buf.[i] = old (v.buf.[i])
 = if v.len = len v.buf then grow m v else Ok ()
 
-let push (m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) (x : u8) : result unit oom
+let push (@keeps m : borrowed inout mutable bump) (v : borrowed(m) inout mutable vec) (x : u8) : result unit oom
   requires m.used <= len m.mem && v.len <= len v.buf
   ensures m.used <= len m.mem && len m.mem = old (len m.mem)
   ensures v.len <= len v.buf
@@ -88,41 +88,41 @@ let demo (storage : borrowed [u8]) : result u8 oom =
   Ok (b.[0] + b.[1])
 
 (* Expected report, in order.
-// CHECK: vec_bump.pia:19:21: proved: '-' does not overflow usize [smt]
-// CHECK: vec_bump.pia:21:22: proved: '+' does not overflow usize [smt]
-// CHECK: vec_bump.pia:22:31: proved: '+' does not overflow usize [smt]
-// CHECK: vec_bump.pia:22:9: proved: the slice is within bounds [smt]
+// CHECK: vec_bump.pia:19:21: proved: '-' does not overflow usize [presburger]
+// CHECK: vec_bump.pia:21:22: proved: '+' does not overflow usize [presburger]
+// CHECK: vec_bump.pia:22:31: proved: '+' does not overflow usize [presburger]
+// CHECK: vec_bump.pia:22:9: proved: the slice is within bounds [presburger]
 // CHECK: vec_bump.pia:15:3: proved: the postcondition holds [smt]
 // CHECK: vec_bump.pia:16:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:33:11: proved: the precondition of 'alloc' holds [smt]
-// CHECK: vec_bump.pia:29:3: proved: the postcondition holds [smt]
+// CHECK: vec_bump.pia:33:11: proved: the precondition of 'alloc' holds [presburger]
+// CHECK: vec_bump.pia:29:3: proved: the postcondition holds [presburger]
 // CHECK: vec_bump.pia:30:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:48:26: proved: '*' does not overflow usize [smt]
-// CHECK: vec_bump.pia:48:32: proved: '+' does not overflow usize [smt]
-// CHECK: vec_bump.pia:48:15: proved: the precondition of 'alloc' holds [smt]
+// CHECK: vec_bump.pia:48:26: proved: '*' does not overflow usize [presburger]
+// CHECK: vec_bump.pia:48:32: proved: '+' does not overflow usize [presburger]
+// CHECK: vec_bump.pia:48:15: proved: the precondition of 'alloc' holds [presburger]
 // CHECK: vec_bump.pia:51:8: proved: the loop invariant holds on entry [smt]
-// CHECK: vec_bump.pia:52:19: proved: the index is within bounds [smt]
-// CHECK: vec_bump.pia:52:9: proved: the index is within bounds [smt]
+// CHECK: vec_bump.pia:52:19: proved: the index is within bounds [presburger]
+// CHECK: vec_bump.pia:52:9: proved: the index is within bounds [presburger]
 // CHECK: vec_bump.pia:51:8: proved: the loop invariant holds after each iteration [smt]
-// CHECK: vec_bump.pia:39:3: proved: the postcondition holds [smt]
+// CHECK: vec_bump.pia:39:3: proved: the postcondition holds [presburger]
 // CHECK: vec_bump.pia:40:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:41:3: proved: the postcondition holds [smt]
+// CHECK: vec_bump.pia:41:3: proved: the postcondition holds [presburger]
 // CHECK: vec_bump.pia:44:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:65:29: proved: the precondition of 'grow' holds [smt]
+// CHECK: vec_bump.pia:65:29: proved: the precondition of 'grow' holds [presburger]
 // CHECK: vec_bump.pia:59:3: proved: the postcondition holds [smt]
 // CHECK: vec_bump.pia:60:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:61:3: proved: the postcondition holds [smt]
+// CHECK: vec_bump.pia:61:3: proved: the postcondition holds [presburger]
 // CHECK: vec_bump.pia:64:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:75:3: proved: the precondition of 'reserve' holds [smt]
-// CHECK: vec_bump.pia:77:3: proved: the index is within bounds [smt]
-// CHECK: vec_bump.pia:78:18: proved: '+' does not overflow usize [smt]
-// CHECK: vec_bump.pia:69:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:70:3: proved: the postcondition holds [smt]
+// CHECK: vec_bump.pia:75:3: proved: the precondition of 'reserve' holds [presburger]
+// CHECK: vec_bump.pia:77:3: proved: the index is within bounds [presburger]
+// CHECK: vec_bump.pia:78:18: proved: '+' does not overflow usize [presburger]
+// CHECK: vec_bump.pia:69:3: proved: the postcondition holds [presburger]
+// CHECK: vec_bump.pia:70:3: proved: the postcondition holds [presburger]
 // CHECK: vec_bump.pia:71:3: proved: the postcondition holds [smt]
 // CHECK: vec_bump.pia:74:3: proved: the postcondition holds [smt]
-// CHECK: vec_bump.pia:84:25: proved: the precondition of 'with_capacity' holds [smt]
-// CHECK: vec_bump.pia:85:3: proved: the precondition of 'push' holds [smt]
-// CHECK: vec_bump.pia:86:3: proved: the precondition of 'push' holds [smt]
+// CHECK: vec_bump.pia:84:25: proved: the precondition of 'with_capacity' holds [presburger]
+// CHECK: vec_bump.pia:85:3: proved: the precondition of 'push' holds [presburger]
+// CHECK: vec_bump.pia:86:3: proved: the precondition of 'push' holds [presburger]
 // CHECK: vec_bump.pia:88:7: proved: the index is within bounds [smt]
 // CHECK: vec_bump.pia:88:15: proved: the index is within bounds [smt]
 // CHECK: vec_bump.pia:88:13: proved: '+' does not overflow u8 [smt]

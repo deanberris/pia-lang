@@ -1,0 +1,54 @@
+(Program
+  (LetItem "max_c"
+    (Params
+      (Param "a"
+        (Annot
+          (Modifiers)
+          (TypeName "u8")
+          (None)
+        )
+      )
+      (Param "b"
+        (Annot
+          (Modifiers)
+          (TypeName "u8")
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeName "u8")
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts
+      (Ensures
+        (Binary "&&"
+          (Binary ">="
+            (Name "result")
+            (Name "a")
+          )
+          (Binary ">="
+            (Name "result")
+            (Name "b")
+          )
+        )
+      )
+    )
+    (Apply
+      (Name "extern")
+      (StringLit "\"max_c\"")
+    )
+  )
+  (FileAttr "test"
+    (ExprItem
+      (Apply
+        (Name "cases")
+        (Name "max_c")
+      )
+    )
+  )
+)

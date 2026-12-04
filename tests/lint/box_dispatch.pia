@@ -1,0 +1,55 @@
+(* A call through a box costs nothing when the prover knows which type
+   the box holds (ADR 0046, the 2026-11-30 amendment): straight after
+   widen, inside `if is<t> b`, or where a contract states `is<t> b`, the
+   call names the type's entry directly, with no load from the descriptor. Where the type is not
+   proved, the box_dispatch lint says so and how to make it known;
+   `@allow(box_dispatch)` keeps a dispatch that is meant. The direct
+   call in the IR is checked by tests/codegen/box_drop.pia.
+// RUN: piac --verify %s 2>&1 | FileCheck %s
+*)
+let box = let (@unsized t : type) (r : region) => type { slot : borrowed(r) mutable [t]; state : int }
+
+let meta Shape (t : type) : concept = sig
+  let area : (s : t) -> u32 ensures result <= 10000
+end
+
+let square = type { side : u8 }
+let area (s : square) : u32 ensures result <= 10000 =
+  if s.side <= 100 then s.side * s.side else 10000
+let rect = type { w : u8; h : u8 }
+let area (s : rect) : u32 ensures result <= 10000 =
+  if s.w <= 100 && s.h <= 100 then s.w * s.h else 10000
+
+(* The box was widened here from a square, so the call is direct. *)
+let known (sq : borrowed mutable [square]) : u32
+  requires len sq = 1
+= let a : box square = { slot = sq; state = 1 } in
+  let b = widen a in
+  area b
+
+(* Narrowed by asking the box, so the call in the branch is direct. *)
+let narrowed (b : borrowed box Shape) : u32
+  requires full b
+= if is<square> b then area b else 0
+
+(* The contract says which type b holds, so the call is direct. *)
+let stated (b : borrowed box Shape) : u32
+  requires full b && is<square> b
+= area b
+
+(* Nothing says which type b holds, so the call loads the entry from the
+   descriptor.
+// CHECK: box_dispatch.pia:[[@LINE+4]]:3: warning: 'through' calls 'area' through a box whose type is not proved here{{.*}}[box_dispatch]
+*)
+let through (b : borrowed box Shape) : u32
+  requires full b
+= area b
+
+(* A dispatch that is meant, kept without a warning. *)
+let meant (b : borrowed box Shape) : u32 @allow(box_dispatch)
+  requires full b
+= area b
+
+(* CHECK-NOT: [box_dispatch]
+   CHECK: proved, 0 failed, 0 skipped
+*)

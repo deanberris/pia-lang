@@ -1,0 +1,16 @@
+(* A module whose interface bounds find's iterations; tests/modules/cost_import.pia imports it. *)
+module Cost.Find : Find
+
+interface Find = sig
+  let find : (xs : [u32]) -> (v : u32) -> usize
+    ensures result <= len xs
+    costs iterations <= len xs
+end
+
+let find (xs : [u32]) (v : u32) : usize
+= let i : mutable usize = 0 in
+  while i < len xs && xs.[i] <> v
+    invariant i <= len xs && spent iterations <= i
+    decreases len xs - i
+  do i <- i + 1 done;
+  i

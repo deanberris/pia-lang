@@ -9,7 +9,16 @@
 #ifndef PIA_META_EXPAND_H
 #define PIA_META_EXPAND_H
 
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "meta/Interpreter.h"
+#include "meta/Stats.h"
 #include "syntax/Diagnostics.h"
+#include "syntax/Embeds.h"
 #include "syntax/Syntax.h"
 
 namespace pia::meta {
@@ -21,6 +30,29 @@ struct Options {
   // `redefine` (ADR 0031). Only `pia repl` sets it; compiled programs
   // never have them.
   bool live = false;
+  // Hermetic lookup options for `@embed` byte access in `let meta` (ADR 0070).
+  syntax::EmbedOptions embeds;
+  // Set when re-running expansion on an already-expanded program to build
+  // theories synthesized for generic types' `with` clauses (ADR 0088).
+  bool reexpand = false;
+  // What `target_value s` gives a metaprogram that runs during expansion:
+  // the value the model of the target being compiled for gives the
+  // `Target` spec `s` (ADR 0087). Unset where no target is known, as in
+  // the language server, and `target_value` is then an error there.
+  std::function<std::optional<int64_t>(const std::string &)> target;
+  // Where `piac --meta-stats` counts each metaprogram's runs, steps and
+  // time (ADR 0097, section 7); null counts nothing.
+  MetaStats *stats = nullptr;
+  // Where `note at s` in a metaprogram puts its notes, such as the
+  // comparisons a generator's cases never decide (ADR 0093); null drops
+  // them.
+  std::vector<syntax::Diagnostic> *notes = nullptr;
+  // What `test_seed ()` gives a metaprogram: `piac --seed=N`, which the
+  // test generators mix into every sampling seed (ADR 0093, section 4).
+  uint64_t testSeed = 0;
+  // Runs the ordinary functions metaprograms call, compiled (ADR 0097).
+  // piac sets it when built with MLIR; unset, such a call is an error.
+  ComptimeHost comptime;
 };
 
 // Expands `program` in place. Reports each failure to `diags` and returns

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "meta/Expand.h"
+#include "sema/Sema.h"
 #include "syntax/Parser.h"
 
 namespace pia::irgen {
@@ -135,6 +136,36 @@ void foldTargetIs(NodePtr &n, const std::string &model,
 
 } // namespace
 
+std::optional<int64_t> targetModelValue(std::string_view triple,
+                                        const std::string &name) {
+  std::string model = targetModelFor(triple);
+  if (model.empty())
+    return std::nullopt;
+  // The models' values are literals, read once from the theory's source.
+  static const std::map<std::string, std::map<std::string, int64_t>> values =
+      [] {
+        std::map<std::string, std::map<std::string, int64_t>> out;
+        syntax::Diagnostics own;
+        NodePtr theory = syntax::parseProgram(targetTheorySource(), own);
+        if (own.hasErrors())
+          return out;
+        for (const NodePtr &item : theory->kids)
+          if (item->kind == NodeKind::Model)
+            for (const NodePtr &m : item->kids)
+              if (m->kids.size() > 3 && m->kids[3]->kind == NodeKind::IntLit)
+                if (auto lit = sema::parseIntLiteral(m->kids[3]->text))
+                  out[item->text][m->text] = lit->value.getSExtValue();
+        return out;
+      }();
+  auto m = values.find(model);
+  if (m == values.end())
+    return std::nullopt;
+  auto v = m->second.find(name);
+  if (v == m->second.end())
+    return std::nullopt;
+  return v->second;
+}
+
 bool usesTargetTheory(const Node &program) {
   for (const NodePtr &item : program.kids)
     if (item->text == "Target" && item->kind != NodeKind::Import)
@@ -142,19 +173,13 @@ bool usesTargetTheory(const Node &program) {
   for (const NodePtr &item : program.kids)
     if (targetAttr(*item))
       return true;
-  std::function<bool(const Node &)> uses = [&](const Node &n) {
+  return syntax::containsNode(program, [](const Node &n) {
     if (n.kind == NodeKind::Field && n.kids.size() == 1 &&
         n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty() &&
         n.kids[0]->text == "Target")
       return true;
-    if (n.kind == NodeKind::TypeName && n.text.rfind("Target.", 0) == 0)
-      return true;
-    for (const NodePtr &k : n.kids)
-      if (uses(*k))
-        return true;
-    return false;
-  };
-  return uses(program);
+    return n.kind == NodeKind::TypeName && n.text.rfind("Target.", 0) == 0;
+  });
 }
 
 bool addTargetTheory(Node &program, std::string_view triple,

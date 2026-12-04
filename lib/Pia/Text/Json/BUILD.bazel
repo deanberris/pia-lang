@@ -12,8 +12,11 @@ package(default_visibility = ["//visibility:public"])
 
 # Its tests read the source, to prove it and to write its interfaces.
 exports_files([
+    "Derive.pia",
+    "Dom.pia",
     "Lex.pia",
     "Read.pia",
+    "Shape.pia",
     "Spec.pia",
     "Write.pia",
 ])
@@ -56,5 +59,43 @@ pia_library(
     deps = [
         ":lex",
         ":spec",
+    ],
+)
+
+# @derive(json), exported with its definitions (ADR 0039): the code it
+# writes calls Read and Write, which its importers link.
+pia_library(
+    name = "derive",
+    src = "Derive.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# The document as a recursive type over its text (ADR 0045, step 6):
+# tests/std/json_dom.pia checks its goals, and :json_dom_run_test runs it.
+pia_library(
+    name = "dom",
+    src = "Dom.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":lex",
+        ":spec",
+        "//lib/Pia/Mem:alloc",
+    ],
+)
+
+# What @derive(json_dom) builds a type's conformance on, and the derive
+# itself (ADR 0045, step 7): tests/std/json_shape.pia checks its goals,
+# tests/std/json_shape_derive.pia a derived record's, and
+# :json_shape_run_test runs one.
+pia_library(
+    name = "shape",
+    src = "Shape.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        ":dom",
+        ":lex",
+        ":spec",
+        ":write",
+        "//lib/Pia/Mem:alloc",
     ],
 )

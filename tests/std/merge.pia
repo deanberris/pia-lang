@@ -3,7 +3,7 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Fn.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Algo/Permutation.pia
-// RUN: piac --verify --iface-path=%t %S/../../lib/Pia/Core/Algo/Merge.pia | FileCheck %s
+// RUN: FileCheck %s < %S/../../lib/Pia/Core/Algo/merge.goals
 // RUN: mkdir -p %t/m && piac --emit=interface -o %t/m %S/../../lib/Pia/Core/Algo/Merge.pia
 // RUN: FileCheck --check-prefix=IFACE %s < %t/m/Pia.Core.Algo.Merge.Merge.piai
 *)
@@ -12,7 +12,7 @@
    and lex_compare_three_way, imported, are proved at each instance.)
 // CHECK-NOT: not proved generically: '{{[a-z_]+}}'
 // CHECK-NOT: failed
-// CHECK: 57 proved, 0 failed, 0 skipped
+// CHECK: 52 proved, 0 failed, 0 skipped
 *)
 
 (*

@@ -3,15 +3,17 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Lex.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Read.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Write.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Derive.pia
 // RUN: not piac --dump-expanded --iface-path=%t %s 2>&1 | FileCheck %s
 *)
 import Pia.Text.Json.Spec.Grammar
 import Pia.Text.Json.Lex.Lexer
 import Pia.Text.Json.Read.Reader
 import Pia.Text.Json.Write.Writer
+import Pia.Text.Json.Derive.Derive as Json
 
 (* A slice field.
-// CHECK: json_derive_errors.pia:[[@LINE+2]]:41: error: @derive(json) on 'blob' failed: @derive(json): the field 'data' has a type that @derive(json) cannot read or write yet; it takes integers, range types, bool and an option of one
+// CHECK: json_derive_errors.pia:[[@LINE+2]]:41: error: @derive(json) on 'blob' failed: @derive(json): the field 'data' has a type that @derive(json) cannot read or write yet; it takes integers, range types, bool, records, and an option or a fixed array of one
 *)
 let blob = type { data : [u8]; n : u8 } @derive(json)
 
@@ -40,3 +42,17 @@ let tagged = type
   | Count of u8
   | Nothing
   @derive(json) @json(tag = "kind")
+
+(* An array of records is not supported yet.
+// CHECK: json_derive_errors.pia:[[@LINE+3]]:43: error: @derive(json) on 'polyline' failed: @derive(json): the field 'pts' is an array of records, which @derive(json) cannot read or write yet
+*)
+let vertex = type { x : u8 } @derive(json)
+let polyline = type { pts : [vertex; 2] } @derive(json)
+
+(* A tag that is also a payload's member name.
+// CHECK: json_derive_errors.pia:[[@LINE+5]]:3: error: @derive(json) on 'clash' failed: @derive(json): the tag 'x' is also a member of the payload of 'Dot'
+*)
+let spot = type { x : u8 } @derive(json)
+let clash = type
+  | Dot of spot
+  @derive(json) @json(tag = "x")

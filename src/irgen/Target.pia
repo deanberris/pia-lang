@@ -22,6 +22,7 @@ let theory Target = sig
   let spec cache_line : usize   \ the destructive interference size
   let spec vector_bits : usize  \ the widest vector the CPU runs natively
   let spec rmw_flags : bool     \ an atomic add sets overflow and carry flags
+  let spec masked_bits : usize  \ the narrowest lane a vector load or store can mask, 0 if none
 
   let spec is_pow2 (n : usize) : bool = popcount n = 1
 
@@ -33,11 +34,13 @@ let theory Target = sig
   let axiom vector_min ensures vector_bits >= 128
   (* rmw_flags has no axiom: the targets differ, and no proof may depend
      on it. Codegen reads it to lower an atomic add's overflow check
-     (ADR 0052, section 2). *)
+     (ADR 0052, section 2). Nor has masked_bits: codegen reads it to give
+     a vectorised loop a masked tail rather than a scalar one (#674). *)
 end
 
-(* Apple silicon: 16 KiB pages, 128-byte cache lines, 128-bit NEON, and
-   LSE atomics, whose `ldadd` sets no flags. *)
+(* Apple silicon: 16 KiB pages, 128-byte cache lines, 128-bit NEON, with
+   no masked loads or stores, and LSE atomics, whose `ldadd` sets no
+   flags. *)
 let model arm64_macos : Target = struct
   let spec ptr_bits : usize = 64
   let spec little_endian : bool = true
@@ -46,10 +49,11 @@ let model arm64_macos : Target = struct
   let spec cache_line : usize = 128
   let spec vector_bits : usize = 128
   let spec rmw_flags : bool = false
+  let spec masked_bits : usize = 0
 end
 
 (* x86_64 Linux at x86-64-v3: 4 KiB pages, 64-byte lines, 256-bit AVX2,
-   and a `lock`-prefixed add that sets the overflow and carry flags. *)
+   whose `vmaskmov` masks 32- and 64-bit lanes, and a `lock`-prefixed add that sets the overflow and carry flags. *)
 let model x86_64_linux : Target = struct
   let spec ptr_bits : usize = 64
   let spec little_endian : bool = true
@@ -58,4 +62,5 @@ let model x86_64_linux : Target = struct
   let spec cache_line : usize = 64
   let spec vector_bits : usize = 256
   let spec rmw_flags : bool = true
+  let spec masked_bits : usize = 32
 end

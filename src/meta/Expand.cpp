@@ -11,6 +11,7 @@
 
 #include "meta/Interpreter.h"
 #include "meta/Totality.h"
+#include "syntax/Interfaces.h"
 #include "syntax/Parser.h"
 
 namespace pia::meta {
@@ -48,10 +49,102 @@ const Node &preludeProgram() {
 // The type names that resolve without a definition (docs/irgen.md, "Types").
 bool isBuiltinType(const std::string &name) {
   static const std::set<std::string> names = {
-      "u8", "u16", "u32", "u64", "i8",   "i16", "i32",
-      "i64", "usize", "isize", "bool", "unit",
+      "u8",  "u16",   "u32",   "u64", "i8",  "i16",  "i32",
+      "i64", "usize", "isize", "f32", "f64", "bool", "unit",
   };
   return names.count(name);
+}
+
+// `let name = let (t : type) ... => type ...`: a generic type.
+bool isGenericTypeItem(const Node &item) {
+  return item.kind == NodeKind::LetItem && item.kids.size() > 3 &&
+         item.kids[0]->kids.empty() && item.kids[3]->kind == NodeKind::Lambda &&
+         !item.kids[3]->kids.empty() &&
+         item.kids[3]->kids.back()->kind == NodeKind::TypeValue;
+}
+
+// The dotted name of `a.b.c`, or "" when `e` is not a chain of names.
+std::string dottedName(const Node &e) {
+  if (e.kind == NodeKind::Name)
+    return e.text;
+  if (e.kind != NodeKind::Field || e.kids.size() != 1)
+    return "";
+  std::string base = dottedName(*e.kids[0]);
+  return base.empty() ? "" : base + "." + e.text;
+}
+
+// The type that the expression `e` names, written as a type, or null when
+// it names none of `types` (ADR 0064, section 1): `u8`, `byte`,
+// `option u8`, `Pia.Core.Option.option u8`, `[u8; 4]` and `[u8]`. A type
+// is a value, so `let byte = u8` is another name for `u8`, while
+// `let length = type u32` makes a new type.
+NodePtr asType(const Node &e, const std::set<std::string> &types,
+               const std::set<std::string> &generics) {
+  if (e.kind == NodeKind::TypeValue && e.flags == "alias")
+    return clone(*e.kids[0]);
+  std::string name = dottedName(e);
+  if (!name.empty()) {
+    if (!isBuiltinType(name) && !types.count(name))
+      return nullptr;
+    return makeNode(NodeKind::TypeName, e.loc, name);
+  }
+  // `(a | b)`, which an expression reads as `bor a b`: the error set of
+  // both (ADR 0028), so `let e = (a | b)` names a union.
+  if (e.kind == NodeKind::Apply && e.kids.size() == 3 &&
+      e.kids[0]->kind == NodeKind::Name && e.kids[0]->text == "bor" &&
+      e.kids[0]->flags == "prelude") {
+    auto u = makeNode(NodeKind::UnionType, e.loc);
+    for (size_t i = 1; i < 3; ++i) {
+      NodePtr t = asType(*e.kids[i], types, generics);
+      if (!t)
+        return nullptr;
+      // `a | b | c` is `bor (bor a b) c`: one union of all three.
+      if (t->kind == NodeKind::UnionType) {
+        for (NodePtr &k : t->kids)
+          u->add(std::move(k));
+        continue;
+      }
+      u->add(std::move(t));
+    }
+    return u;
+  }
+  if (e.kind == NodeKind::Apply && e.kids.size() > 1) {
+    std::string head = dottedName(*e.kids[0]);
+    if (head.empty() || !generics.count(head))
+      return nullptr;
+    auto app = makeNode(NodeKind::TypeApp, e.loc);
+    app->add(makeNode(NodeKind::TypeName, e.kids[0]->loc, head));
+    for (size_t i = 1; i < e.kids.size(); ++i) {
+      const Node &a = *e.kids[i];
+      if (a.kind == NodeKind::IntLit) {
+        app->add(clone(a));
+        continue;
+      }
+      NodePtr t = asType(a, types, generics);
+      if (!t)
+        return nullptr;
+      app->add(std::move(t));
+    }
+    return app;
+  }
+  if (e.kind == NodeKind::ListLit &&
+      (e.kids.size() == 1 || e.kids.size() == 2)) {
+    NodePtr elem = asType(*e.kids[0], types, generics);
+    if (!elem)
+      return nullptr;
+    if (e.kids.size() == 1) {
+      auto slice = makeNode(NodeKind::SliceType, e.loc);
+      slice->add(std::move(elem));
+      return slice;
+    }
+    if (e.kids[1]->kind != NodeKind::IntLit)
+      return nullptr;
+    auto array = makeNode(NodeKind::ArrayType, e.loc);
+    array->add(std::move(elem));
+    array->add(clone(*e.kids[1]));
+    return array;
+  }
+  return nullptr;
 }
 
 // A metaprogram that asked for a type that is not defined yet.
@@ -74,23 +167,53 @@ class Expander {
                  t.find('.') != std::string::npos;
         }) {
     interp_.setLive(options.live);
+    interp_.setStats(options.stats);
+    interp_.setNotes(options.notes);
+    interp_.setTestSeed(options.testSeed);
+    interp_.setComptime(options.comptime);
+    interp_.setEmbedOptions(&options_.embeds);
+    if (options_.target) {
+      TypeHost host;
+      host.target = options_.target;
+      interp_.setTypeHost(std::move(host));
+    }
   }
 
   void run() {
-    declare(preludeProgram());
-    declare(program_);
-    checkListedMetaprograms();
+    for (const NodePtr &item : program_.kids) {
+      if (item->kind == NodeKind::ModuleHeader)
+        moduleName_ = item->text;
+      if (item->kind == NodeKind::Theory && item->flags != "call" &&
+          item->flags != "alias")
+        instances_[item->text] = item->text;
+    }
+    declare(preludeProgram(), /*isPrelude=*/true);
+    declare(program_, /*isPrelude=*/false);
+    if (!options_.reexpand)
+      checkListedMetaprograms();
     for (unsigned pass = 1;; ++pass) {
       size_t errors = diags_.errors().size();
       producers_.clear();
       producerLoc_ = program_.loc;
       waiting_.clear();
       types_.clear();
+      nameAliases();
+      makeDistinct();
+      convertCalls();
       for (const NodePtr &item : program_.kids)
         if (isTypeItem(*item)) types_.insert(item->text);
       bool changed = runPass();
       if (diags_.errors().size() != errors) break;
       if (!changed) {
+        // Bring in transparent types shown in claimed interfaces once
+        // metaprograms have generated any types of their own (#602). If any
+        // were added, run another pass so aliases, distinct types and waiting
+        // metaprograms (such as @derive) see them.
+        bool added = syntax::inheritInterfaceTypes(program_, diags_);
+        if (diags_.errors().size() != errors)
+          break;
+        if (added)
+          continue;
         for (const Waiting &w : waiting_)
           diags_.error(w.loc, w.what + " needs the type '" + w.type +
                                   "', which is never defined");
@@ -108,18 +231,96 @@ class Expander {
         break;
       }
     }
+    // Keep metaprograms named by generic types' `with` clauses (and any
+    // helper metaprograms they call), so IRGen can instantiate a type's
+    // theory at each concrete type instance (ADR 0088, section 3).
+    std::set<std::string> keepTheoryGens;
+    std::function<void(const Node &)> collectMetaRefs = [&](const Node &n) {
+      if (n.kind == NodeKind::Name && metaItems_.count(n.text) &&
+          !preludeMeta_.count(n.text))
+        keepTheoryGens.insert(n.text);
+      for (const NodePtr &k : n.kids)
+        collectMetaRefs(*k);
+    };
+    for (const NodePtr &item : program_.kids) {
+      if (!isGenericTypeItem(*item))
+        continue;
+      const Node &tv = *item->kids[3]->kids.back();
+      if (tv.kind == NodeKind::TypeValue && tv.kids.size() > 3)
+        collectMetaRefs(*tv.kids[3]);
+    }
+    for (bool more = true; more;) {
+      more = false;
+      std::vector<std::string> cur(keepTheoryGens.begin(),
+                                   keepTheoryGens.end());
+      for (const std::string &name : cur) {
+        auto it = metaItems_.find(name);
+        if (it == metaItems_.end())
+          continue;
+        size_t before = keepTheoryGens.size();
+        collectMetaRefs(*it->second);
+        if (keepTheoryGens.size() != before)
+          more = true;
+      }
+    }
     std::vector<NodePtr> kept;
-    for (NodePtr &item : program_.kids)
+    for (NodePtr &item : program_.kids) {
+      bool theoryGen = isMetaItem(*item) &&
+                       (keepTheoryGens.count(item->text) ||
+                        item->flags.find("theory_gen") != std::string::npos);
+      if (theoryGen && item->flags.find("theory_gen") == std::string::npos)
+        item->flags += item->flags.empty() ? "theory_gen" : " theory_gen";
       // A concept stays: the compiler checks types against it (ADR 0034).
       // So does a type-level metaprogram, which types and `where`
-      // predicates call (ADR 0035).
+      // predicates call (ADR 0035), and a theory generator a generic type's
+      // `with` clause names (ADR 0088).
       if (!isMetaItem(*item) || syntax::isConceptItem(*item) ||
-          syntax::isTypeLevelMetaItem(*item))
+          syntax::isTypeLevelMetaItem(*item) || theoryGen)
         kept.push_back(std::move(item));
+    }
     program_.kids = std::move(kept);
   }
 
  private:
+   // `let byte = u8`, and `let buf = option byte` after it: a `let` with
+   // no parameters, annotation or contracts whose value names a type is
+   // another name for that type, the type item `let byte = type u8` marked
+   // "alias" (ADR 0064, section 1). Repeated until nothing changes, so a
+   // chain of aliases resolves in any order.
+   void nameAliases() {
+     std::set<std::string> types, generics;
+     for (const Node *program :
+          {&preludeProgram(), static_cast<const Node *>(&program_)})
+       for (const NodePtr &item : program->kids) {
+         if (isTypeItem(*item))
+           types.insert(item->text);
+         if (isGenericTypeItem(*item))
+           generics.insert(item->text);
+       }
+     for (bool changed = true; changed;) {
+       changed = false;
+       for (NodePtr &item : program_.kids) {
+         if (item->kind != NodeKind::LetItem || item->kids.size() != 4 ||
+             isTypeItem(*item) || isMetaItem(*item) ||
+             !item->kids[0]->kids.empty() ||
+             item->kids[1]->kind != NodeKind::None ||
+             !item->kids[2]->kids.empty())
+           continue;
+         NodePtr t = asType(*item->kids[3], types, generics);
+         if (!t)
+           continue;
+         auto value = makeNode(NodeKind::TypeValue, item->kids[3]->loc);
+         value->flags = "alias";
+         value->add(std::move(t));
+         value->add(makeNode(NodeKind::Attrs, item->kids[3]->loc));
+         value->add(makeNode(NodeKind::None, item->kids[3]->loc));
+         item->kids[3] = std::move(value);
+         types.insert(item->text);
+         changed = true;
+       }
+     }
+   }
+
    // An interface's `let meta m : item` (any result but `concept`) lists a
    // metaprogram, which the module must define (ADR 0039).
    void checkListedMetaprograms() {
@@ -140,22 +341,264 @@ class Expander {
      }
    }
 
-  void declare(const Node &program) {
-    for (const NodePtr &item : program.kids) {
-      if (item->kind == NodeKind::MetaOperator) {
-        if (item->kids[1]->kind != NodeKind::None) {
-          diags_.error(item->loc, "operators declared for a type are not "
-                                  "supported yet");
-          continue;
-        }
-        operators_[item->text] = item.get();
-        closures_.erase(item->text);
-      } else if (isMetaItem(*item)) {
-        interp_.define(*item);
-        metaItems_[item->text] = item.get();
-      }
-    }
-  }
+   // `let length = type u32`: a new type, distinct from u32 (ADR 0064,
+   // section 2). It becomes a record of one field that no source can name,
+   // since its name holds a `#`, and two conversions:
+   //
+   //   let length = type { raw#length : u32 }          (flagged "distinct")
+   //   let length#of (x : u32) : length  ensures result.raw#length = x
+   //   let u32#of (x : length) : u32     ensures result = x.raw#length
+   //
+   // `length 5` calls the first and `u32 l` the second (convertCalls), so
+   // every conversion is written, and a distinct type over a record or
+   // scalar costs nothing once records are scalarized.
+   //
+   // A generic one, `let fast = let (t : type) => type t`, is a generic
+   // record, and its conversion is generic too, `fast#of (t : type) (x :
+   // t) : fast t`, deduced from its argument.
+   //
+   // Applying a built-in integer or float type unwraps without a function
+   // of its own: IRGen reads the field when `u32` or `f32` is applied to a
+   // distinct type over it, and converts as before otherwise, so `let
+   // length = type u32` leaves `u32 x` of a u8 alone.
+   void makeDistinct() {
+     std::vector<NodePtr> out;
+     for (NodePtr &item : program_.kids) {
+       bool generic = isGenericTypeItem(*item);
+       if ((!isTypeItem(*item) && !generic) ||
+           (!generic && item->kids[3]->flags == "alias") ||
+           item->flags.find("distinct") != std::string::npos) {
+         out.push_back(std::move(item));
+         continue;
+       }
+       Node &value = generic ? *item->kids[3]->kids.back() : *item->kids[3];
+       NodeKind body = value.kids[0]->kind;
+       // A refinement type, `type { n : u32 | n <= 64 }`, names a subset
+       // of its base rather than a new type (ADR 0006).
+       if (body == NodeKind::RecordType || body == NodeKind::Variants ||
+           body == NodeKind::RefinementType ||
+           (body == NodeKind::TypeName && value.kids[0]->text == "#sort")) {
+         out.push_back(std::move(item));
+         continue;
+       }
+       const std::string n = item->text;
+       if (n.find('.') != std::string::npos) {
+         diags_.error(item->loc, "importing the distinct type '" + n +
+                                     "' is not supported yet (ADR 0064)");
+         out.push_back(std::move(item));
+         continue;
+       }
+       if (value.kids.size() > 2 && value.kids[2]->kind != NodeKind::None) {
+         diags_.error(value.kids[2]->loc,
+                      "a distinct type with a 'where' refinement is not "
+                      "supported yet (ADR 0064, section 6)");
+         out.push_back(std::move(item));
+         continue;
+       }
+       SourceLoc at = item->loc;
+       // A generic distinct type's parameters, as a function's: `(t :
+       // type)`. A value parameter is not built yet.
+       std::vector<NodePtr> typeParams;
+       if (generic) {
+         bool types = true;
+         for (size_t i = 0; i + 1 < item->kids[3]->kids.size(); ++i) {
+           const Node &lp = *item->kids[3]->kids[i];
+           if (lp.kind != NodeKind::LParam || lp.kids.size() < 2 ||
+               lp.kids[0]->kind != NodeKind::PVar ||
+               lp.kids[1]->kids.size() < 2 ||
+               lp.kids[1]->kids[1]->kind != NodeKind::TypeKind) {
+             types = false;
+             break;
+           }
+           auto p = makeNode(NodeKind::Param, lp.loc, lp.kids[0]->text);
+           p->add(clone(*lp.kids[1]));
+           typeParams.push_back(std::move(p));
+         }
+         if (!types) {
+           diags_.error(item->loc, "a generic distinct type takes only type "
+                                   "parameters for now, as in 'let fast = "
+                                   "let (t : type) => type t' (ADR 0064)");
+           out.push_back(std::move(item));
+           continue;
+         }
+       }
+       const std::string field = "raw#" + n;
+       NodePtr under = std::move(value.kids[0]);
+       auto annot = [&](NodePtr type) {
+         auto a = makeNode(NodeKind::Annot, at);
+         a->add(makeNode(NodeKind::Modifiers, at));
+         a->add(std::move(type));
+         a->add(makeNode(NodeKind::None, at));
+         return a;
+       };
+       auto record = makeNode(NodeKind::RecordType, at);
+       auto decl = makeNode(NodeKind::FieldDecl, at, field);
+       decl->add(annot(clone(*under)));
+       record->add(std::move(decl));
+       value.kids[0] = std::move(record);
+       item->flags += item->flags.empty() ? "distinct" : " distinct";
+       distinct_[n] = clone(*under);
+       // A distinct arrow type (ADR 0071, amendment of 2026-11-28) holds a
+       // function reference: `op succ` stores `succ` in the field, where it
+       // is checked against the arrow, and nothing converts an `op` back,
+       // since an `op` is called as it is.
+       if (under->kind == NodeKind::ArrowType) {
+         arrowTypes_.insert(n);
+         out.push_back(std::move(item));
+         continue;
+       }
+
+       auto fn = [&](const std::string &name, NodePtr param, NodePtr result,
+                     NodePtr ensures, NodePtr body) {
+         auto f = makeNode(NodeKind::LetItem, at, name);
+         auto ps = makeNode(NodeKind::Params, at);
+         for (const NodePtr &tp : typeParams)
+           ps->add(clone(*tp));
+         auto x = makeNode(NodeKind::Param, at, "x");
+         x->add(annot(std::move(param)));
+         ps->add(std::move(x));
+         f->add(std::move(ps));
+         auto ret = makeNode(NodeKind::RetAnnot, at);
+         ret->add(annot(std::move(result)));
+         ret->add(makeNode(NodeKind::Attrs, at));
+         f->add(std::move(ret));
+         auto cs = makeNode(NodeKind::Contracts, at);
+         auto e = makeNode(NodeKind::Ensures, at);
+         e->add(std::move(ensures));
+         cs->add(std::move(e));
+         f->add(std::move(cs));
+         f->add(std::move(body));
+         return f;
+       };
+       auto name = [&](const std::string &t) {
+         return makeNode(NodeKind::Name, at, t);
+       };
+       auto rawOf = [&](const std::string &v) {
+         auto f = makeNode(NodeKind::Field, at, field);
+         f->add(name(v));
+         return f;
+       };
+       auto equals = [&](NodePtr a, NodePtr b) {
+         auto eq = makeNode(NodeKind::Binary, at, "=");
+         eq->add(std::move(a));
+         eq->add(std::move(b));
+         return eq;
+       };
+       auto lit = makeNode(NodeKind::RecordLit, at);
+       auto init = makeNode(NodeKind::FieldInit, at, field);
+       init->add(name("x"));
+       lit->add(std::move(init));
+       // `length`, or `fast t` for a generic one.
+       NodePtr self = makeNode(NodeKind::TypeName, at, n);
+       if (generic) {
+         auto app = makeNode(NodeKind::TypeApp, at);
+         app->add(std::move(self));
+         for (const NodePtr &tp : typeParams)
+           app->add(makeNode(NodeKind::TypeName, at, tp->text));
+         self = std::move(app);
+       }
+       // A float is not equal to itself when it is a NaN, so over a float,
+       // or a type parameter that may be one, the conversion's contract
+       // says `result.raw#n = x || x <> x`: still exact for every value it
+       // can state.
+       NodePtr made = equals(rawOf("result"), name("x"));
+       if (generic || (under->kind == NodeKind::TypeName &&
+                       (under->text == "f32" || under->text == "f64"))) {
+         auto ne = makeNode(NodeKind::Binary, at, "<>");
+         ne->add(name("x"));
+         ne->add(name("x"));
+         auto either = makeNode(NodeKind::Binary, at, "||");
+         either->add(std::move(made));
+         either->add(std::move(ne));
+         made = std::move(either);
+       }
+       NodePtr make = fn(n + "#of", clone(*under), clone(*self),
+                         std::move(made), std::move(lit));
+       std::string head = unwrapName(*under);
+       // A type parameter names no type to apply; a built-in number type
+       // unwraps in IRGen (above).
+       if (generic || (isBuiltinType(head) && head != "bool" && head != "unit"))
+         head.clear();
+       NodePtr raw;
+       if (!head.empty())
+         raw =
+             fn(head + "#of", makeNode(NodeKind::TypeName, at, n),
+                clone(*under), equals(name("result"), rawOf("x")), rawOf("x"));
+       out.push_back(std::move(item));
+       out.push_back(std::move(make));
+       if (raw) {
+         unwrapHeads_.insert(head);
+         out.push_back(std::move(raw));
+       }
+     }
+     program_.kids = std::move(out);
+   }
+
+   // The name that unwraps a distinct type over `t` when applied: `u32` for
+   // u32, `byte` for an alias, `int` for `int{0..100}`, `option` for
+   // `option u8`. Empty for a type no name can be applied for, such as an
+   // array.
+   static std::string unwrapName(const Node &t) {
+     if (t.kind == NodeKind::TypeName || t.kind == NodeKind::RangeType)
+       return t.text;
+     if (t.kind == NodeKind::TypeApp && !t.kids.empty() &&
+         t.kids[0]->kind == NodeKind::TypeName)
+       return t.kids[0]->text;
+     return "";
+   }
+
+   // `length 5` and `u32 l`: a type applied to one value converts it
+   // (ADR 0064, section 2). Both are calls of `<type>#of`, whose overloads
+   // are told apart by their argument's type: with `let pixels = type
+   // length`, `length#of` takes a u32 and makes a length, or takes a pixels
+   // and unwraps it.
+   void convertCalls() {
+     if (distinct_.empty())
+       return;
+     std::function<void(Node &)> walk = [&](Node &e) {
+       for (NodePtr &k : e.kids)
+         walk(*k);
+       if (e.kind != NodeKind::Apply || e.kids.size() != 2 ||
+           e.kids[0]->kind != NodeKind::Name ||
+           (!e.kids[0]->flags.empty() && e.kids[0]->flags != "toplevel"))
+         return;
+       std::string &head = e.kids[0]->text;
+       if (arrowTypes_.count(head)) {
+         // `op succ` is the record `{ raw#op = succ }`.
+         auto init = makeNode(NodeKind::FieldInit, e.loc, "raw#" + head);
+         init->add(std::move(e.kids[1]));
+         e.kind = NodeKind::RecordLit;
+         e.text.clear();
+         e.kids.clear();
+         e.add(std::move(init));
+         return;
+       }
+       if (distinct_.count(head) || unwrapHeads_.count(head))
+         head += "#of";
+     };
+     for (NodePtr &item : program_.kids)
+       if (!isMetaItem(*item))
+         walk(*item);
+   }
+
+   void declare(const Node &program, bool isPrelude) {
+     for (const NodePtr &item : program.kids) {
+       if (item->kind == NodeKind::MetaOperator) {
+         if (item->kids[1]->kind != NodeKind::None) {
+           diags_.error(item->loc, "operators declared for a type are not "
+                                   "supported yet");
+           continue;
+         }
+         operators_[item->text] = item.get();
+         closures_.erase(item->text);
+       } else if (isMetaItem(*item)) {
+         interp_.define(*item);
+         metaItems_[item->text] = item.get();
+         if (isPrelude)
+           preludeMeta_.insert(item->text);
+       }
+     }
+   }
 
   void produced(const std::string &who, SourceLoc at) {
     if (producers_.empty()) producerLoc_ = at;
@@ -212,6 +655,9 @@ class Expander {
       // step 6), before its operators expand, so the tactic sees the goal
       // as written.
       if (item->kind == NodeKind::LetItem) changed |= runTactic(*item);
+      // `@lower(gen args)` computes the function's MLIR (ADR 0065, step 2).
+      if (item->kind == NodeKind::LetItem)
+        changed |= runLowering(*item);
       if (item->kind == NodeKind::Theory && item->flags != "call")
         for (NodePtr &m : item->kids)
           if (m->kind == NodeKind::LetItem) changed |= runTactic(*m);
@@ -279,16 +725,47 @@ class Expander {
   bool runCall(const Node &item, const Node &callee,
                std::vector<NodePtr> &out) {
     std::string who = "the metaprogram '" + callee.text + "'";
+    // An argument naming an overloaded function, as `G.cases
+    // Pia.Core.Bit.bit_floor` names one for each width, runs the call once
+    // for each overload, with the name standing for that one (ADR 0093).
+    const Node &e = *item.kids[0];
+    std::string overloaded;
+    std::vector<const Node *> overloads;
+    if (e.kind == NodeKind::Apply)
+      for (size_t i = 1; i < e.kids.size() && overloaded.empty(); ++i)
+        if (e.kids[i]->kind == NodeKind::Name) {
+          overloads = interp_.functionsNamed(e.kids[i]->text);
+          if (overloads.size() > 1)
+            overloaded = e.kids[i]->text;
+        }
+    if (overloaded.empty())
+      overloads = {nullptr};
     try {
       interp_.setSite(item.loc);
-      ValuePtr v = interp_.eval(*item.kids[0]);
+      // Every overload's values first, so a call that waits for a type
+      // runs again whole.
+      std::vector<ValuePtr> values;
+      for (const Node *o : overloads) {
+        if (o)
+          interp_.pin(overloaded, o);
+        values.push_back(interp_.eval(e));
+      }
+      if (!overloaded.empty())
+        interp_.pin(overloaded, nullptr);
       produced(callee.text, item.loc);
-      return takeItems(v, item.loc, who, out);
+      bool ok = true;
+      for (const ValuePtr &v : values)
+        ok &= takeItems(v, item.loc, who, out);
+      return ok;
     } catch (const Deferred &d) {
+      if (!overloaded.empty())
+        interp_.pin(overloaded, nullptr);
       waiting_.push_back({"the call of '" + callee.text + "'", d.type,
                           item.loc});
-    } catch (const MetaError &e) {
-      diags_.error(e.loc, who + " failed: " + e.message);
+    } catch (const MetaError &err) {
+      if (!overloaded.empty())
+        interp_.pin(overloaded, nullptr);
+      diags_.error(err.loc, who + " failed: " + err.message);
     }
     return false;
   }
@@ -296,9 +773,11 @@ class Expander {
   // `let theory T = gen args`: runs the metaprogram `gen`, which must be
   // total and pure, since what it returns becomes hypotheses of proofs
   // (ADR 0035, ADR 0036). It returns one theory, under any name, and any
-  // number of models of it and other items. The theory is named T and
-  // the models' theory is T. One argument tuple builds one theory: a
-  // second `let theory U` with the same call names the same theory.
+  // number of models of it and other items. The instance is named after
+  // the metaprogram and its arguments, `gen<args>` (or `M.gen<args>` for
+  // a module's metaprogram), wherever it is built, so two modules that
+  // build the same instance agree on its items and SMT symbols (ADR 0088).
+  // `T` aliases that canonical name.
   bool runTheoryCall(const Node &item, std::vector<NodePtr> &out) {
     const Node &call = *item.kids[0];
     const Node &head = call.kind == NodeKind::Apply ? *call.kids[0] : call;
@@ -313,13 +792,16 @@ class Expander {
                              "terminate and be pure, but " + *why);
       return false;
     }
-    // The instance: the generator and its arguments, as written.
-    std::string key = instanceKey(call);
-    if (auto it = instances_.find(key); it != instances_.end()) {
-      auto alias = makeNode(NodeKind::Theory, item.loc, item.text);
-      alias->flags = "alias";
-      alias->add(makeNode(NodeKind::TypeName, item.loc, it->second));
-      out.push_back(std::move(alias));
+    bool simpleArgs = true;
+    std::string canonical = canonicalTheoryName(call, simpleArgs);
+    bool isAnonymous = item.text == "#type_theory";
+    if (auto it = instances_.find(canonical); it != instances_.end()) {
+      if (!isAnonymous && item.text != it->second) {
+        auto alias = makeNode(NodeKind::Theory, item.loc, item.text);
+        alias->flags = "alias";
+        alias->add(makeNode(NodeKind::TypeName, item.loc, it->second));
+        out.push_back(std::move(alias));
+      }
       produced(who, item.loc);
       return true;
     }
@@ -350,8 +832,10 @@ class Expander {
           return false;
         }
         built = g->text;
-        g->text = item.text;
+        g->text = canonical;
         g->loc = item.loc;
+        if (g->flags.find("generated") == std::string::npos)
+          g->flags += g->flags.empty() ? "generated" : " generated";
         // `let theory T @solver(...) = gen args` (ADR 0036, step 6).
         if (item.kids.size() > 1 && item.kids[1]->kind == NodeKind::Attrs)
           syntax::applyTheoryAttrs(*g, *item.kids[1]);
@@ -361,13 +845,88 @@ class Expander {
                              "= sig ... end'");
       return false;
     }
+    std::string argsSuffix;
+    if (simpleArgs) {
+      size_t lt = canonical.find('<');
+      if (lt != std::string::npos)
+        argsSuffix = canonical.substr(lt);
+    }
     for (NodePtr &g : items)
       if (g->kind == NodeKind::Model && !g->kids.empty() &&
-          g->kids[0]->text == built)
-        g->kids[0]->text = item.text;
-    instances_[key] = item.text;
+          g->kids[0]->text == built) {
+        g->kids[0]->text = canonical;
+        // Disambiguate a generated model's name by its instance's arguments
+        // so multiple instances of one generator can live in the same module.
+        if (!argsSuffix.empty() && g->text.find('<') == std::string::npos)
+          g->text += argsSuffix;
+      }
+    instances_[canonical] = canonical;
     for (NodePtr &g : items) out.push_back(std::move(g));
+    if (!isAnonymous && item.text != canonical) {
+      auto alias = makeNode(NodeKind::Theory, item.loc, item.text);
+      alias->flags = "alias";
+      alias->add(makeNode(NodeKind::TypeName, item.loc, canonical));
+      out.push_back(std::move(alias));
+    }
     return true;
+  }
+
+  static std::string fnv1aHex(const std::string &s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(8, '0');
+    for (int i = 7; i >= 0; --i) {
+      out[i] = kHex[h & 0xf];
+      h >>= 4;
+    }
+    return out;
+  }
+
+  static std::string formatTheoryArg(const Node &n, bool &simpleArgs) {
+    switch (n.kind) {
+    case NodeKind::Name:
+    case NodeKind::TypeName:
+    case NodeKind::IntLit:
+    case NodeKind::FloatLit:
+    case NodeKind::BoolLit:
+    case NodeKind::StringLit:
+      return n.text;
+    case NodeKind::TypeInst: {
+      std::string out = n.text + "<";
+      for (size_t i = 0; i < n.kids.size(); ++i)
+        out += (i ? ", " : "") + formatTheoryArg(*n.kids[i], simpleArgs);
+      return out + ">";
+    }
+    case NodeKind::TypeApp: {
+      std::string out;
+      for (size_t i = 0; i < n.kids.size(); ++i)
+        out += (i ? " " : "") + formatTheoryArg(*n.kids[i], simpleArgs);
+      return out;
+    }
+    default:
+      simpleArgs = false;
+      return "#" + fnv1aHex(instanceKey(n));
+    }
+  }
+
+  std::string canonicalTheoryName(const Node &call, bool &simpleArgs) const {
+    const Node &head = call.kind == NodeKind::Apply ? *call.kids[0] : call;
+    std::string gen = head.text;
+    // Qualify a module's own theory generator with its module name so the
+    // defining module and every importer agree on the same instance name.
+    if (gen.find('.') == std::string::npos && !moduleName_.empty() &&
+        !preludeMeta_.count(gen))
+      gen = moduleName_ + "." + gen;
+    if (call.kind != NodeKind::Apply || call.kids.size() <= 1)
+      return gen;
+    std::string out = gen + "<";
+    for (size_t i = 1; i < call.kids.size(); ++i)
+      out += (i > 1 ? ", " : "") + formatTheoryArg(*call.kids[i], simpleArgs);
+    return out + ">";
   }
 
   static std::string instanceKey(const Node &n) {
@@ -543,6 +1102,76 @@ class Expander {
     return true;
   }
 
+  // `@lower(gen args)` on a function runs the metaprogram `gen` on the
+  // arguments, and the string it returns becomes the attribute's MLIR, as
+  // if written there (ADR 0065, step 2). In the arguments, the function's
+  // parameters stand for themselves, as names, as in a tactic's. So a
+  // lowering can depend on a shape, an element type or a target that its
+  // author passes. `@lower("text")` is left as it is; IRGen checks both
+  // the same way, and the MLIR is parsed before anything is proved.
+  bool runLowering(Node &item) {
+    if (item.kids.size() < 4 || item.kids[1]->kind != NodeKind::RetAnnot ||
+        item.kids[1]->kids.size() < 2)
+      return false;
+    Node &attrs = *item.kids[1]->kids[1];
+    Node *lower = nullptr;
+    for (NodePtr &a : attrs.kids)
+      if (a->text == "lower")
+        lower = a.get();
+    if (!lower || lower->kids.size() != 1)
+      return false;
+    const Node &e = *lower->kids[0];
+    const Node &head = e.kind == NodeKind::Apply ? *e.kids[0] : e;
+    // A string, or anything that is not a metaprogram's call, is for IRGen
+    // to accept or explain.
+    if (head.kind != NodeKind::Name || !interp_.isMeta(head.text))
+      return false;
+    std::string who = "the metaprogram '" + head.text + "'";
+    std::vector<std::pair<std::string, ValuePtr>> bindings;
+    for (const NodePtr &p : item.kids[0]->kids)
+      if (p->kind == NodeKind::Param)
+        bindings.emplace_back(p->text, Interpreter::syntaxValue(makeNode(
+                                           NodeKind::Name, p->loc, p->text)));
+    ValuePtr v;
+    try {
+      interp_.setSite(lower->loc);
+      v = interp_.evalWith(e, bindings);
+      produced(head.text, lower->loc);
+    } catch (const Deferred &d) {
+      diags_.error(lower->loc, who + " needs the type '" + d.type + "'");
+      lower->kids.clear();
+      return true;
+    } catch (const MetaError &err) {
+      diags_.error(err.loc, who + " failed: " + err.message);
+      lower->kids.clear();
+      return true;
+    }
+    if (v->kind != Value::Kind::Str) {
+      diags_.error(lower->loc, "@lower(" + head.text +
+                                   " ...) must compute a string of "
+                                   "MLIR, but " +
+                                   who + " returned " +
+                                   Interpreter::kindName(v->kind));
+      lower->kids.clear();
+      return true;
+    }
+    // The string as a literal's spelling, which IRGen decodes.
+    std::string spelling = "\"";
+    for (char c : v->s) {
+      if (c == '\n')
+        spelling += "\\n";
+      else if (c == '\t')
+        spelling += "\\t";
+      else if (c == '"' || c == '\\')
+        spelling += std::string("\\") + c;
+      else
+        spelling += c;
+    }
+    spelling += "\"";
+    lower->kids[0] = makeNode(NodeKind::StringLit, lower->loc, spelling);
+    return true;
+  }
+
   // `| Circle of { r : u16 }`: a constructor's record payload becomes a
   // record type of its own, `shape_Circle`, defined just before the
   // variant, and the payload names it. Its fields keep their attributes,
@@ -556,7 +1185,10 @@ class Expander {
         continue;
       std::string name = item.text + "_" + c->text;
       auto rec = makeNode(NodeKind::LetItem, c->kids[0]->loc, name);
-      rec->flags = "payload";
+      // A recursive variant's payload is in its cycle, and `rec` too
+      // (ADR 0047).
+      rec->flags = item.flags.find("rec") != std::string::npos ? "rec payload"
+                                                               : "payload";
       rec->add(makeNode(NodeKind::Params, c->loc));
       rec->add(makeNode(NodeKind::None, c->loc));
       rec->add(makeNode(NodeKind::Contracts, c->loc));
@@ -604,10 +1236,23 @@ class Expander {
         }
         std::string fn = "derive_" + arg->text;
         std::string what = "@derive(" + arg->text + ") on '" + item.text + "'";
+        // A derive of the program's own, or one an imported interface
+        // exports, as Pia.Text.Json.Derive's derive_json (ADR 0039).
         if (!interp_.isMeta(fn)) {
-          diags_.error(arg->loc, "there is no metaprogram '" + fn + "' for " +
-                                     what);
-          continue;
+          std::vector<std::string> found = interp_.importedMetas(fn);
+          if (found.size() > 1) {
+            std::string names;
+            for (const std::string &f : found) names += (names.empty() ? "'" : ", '") + f + "'";
+            diags_.error(arg->loc, "more than one imported metaprogram is '" + fn +
+                                       "' for " + what + ": " + names);
+            continue;
+          }
+          if (found.empty()) {
+            diags_.error(arg->loc, "there is no metaprogram '" + fn + "' for " +
+                                       what);
+            continue;
+          }
+          fn = found[0];
         }
         try {
           interp_.setSite(attr->loc);
@@ -664,12 +1309,18 @@ class Expander {
       return false;
     const std::set<std::string> &done = derived_[item.text];
     bool changed = false;
-    auto settle = [&](Node &attrs, const std::string *member) {
+    auto settle = [&](Node &attrs, const std::string *member,
+                      const std::string &owner) {
       std::vector<NodePtr> kept;
       for (NodePtr &a : attrs.kids) {
         if (a->text == "derive" || pending.count(a->text)) {
           kept.push_back(std::move(a));
         } else if (done.count(a->text)) {
+          // Another type's derive may still read it, as a variant's
+          // reads its record payload's member names, so it is kept
+          // aside where field_attrs and ctor_attrs find it.
+          if (member)
+            interp_.settleAttr(owner, *member, std::move(a));
           changed = true;
         } else if (member) {
           diags_.error(a->loc, "the attribute @" + a->text + " on '" +
@@ -683,27 +1334,118 @@ class Expander {
       }
       attrs.kids = std::move(kept);
     };
-    settle(*item.kids[3]->kids[1], nullptr);
+    settle(*item.kids[3]->kids[1], nullptr, item.text);
     Node &body = *item.kids[3]->kids[0];
     if (body.kind == NodeKind::RecordType || body.kind == NodeKind::Variants)
       for (NodePtr &m : body.kids)
         for (NodePtr &k : m->kids)
-          if (k->kind == NodeKind::Attrs) settle(*k, &m->text);
+          if (k->kind == NodeKind::Attrs)
+            settle(*k, &m->text, item.text);
     if (body.kind == NodeKind::Variants)
       for (NodePtr &c : body.kids)
         if (auto r = lifted_.find(item.text + "_" + c->text);
             r != lifted_.end() && !derives(*r->second))
           for (NodePtr &f : r->second->kids[3]->kids[0]->kids)
             for (NodePtr &k : f->kids)
-              if (k->kind == NodeKind::Attrs) settle(*k, &f->text);
+              if (k->kind == NodeKind::Attrs)
+                settle(*k, &f->text, r->second->text);
     return changed;
   }
 
-  // Replaces each binary operator by its expansion, innermost first.
-  bool expandOperators(NodePtr &slot) {
-    if (slot->kind == NodeKind::Quote) return false;
+  // Replaces each binary operator by its expansion, innermost first. The
+  // walk keeps its own stack: a chain of thousands of operators is one node
+  // deeper per link, and a recursion overflowed the stack (#642).
+  bool expandOperators(NodePtr &root) {
     bool changed = false;
-    for (NodePtr &k : slot->kids) changed |= expandOperators(k);
+    std::vector<std::pair<NodePtr *, bool>> todo{{&root, false}};
+    while (!todo.empty()) {
+      auto [slot, kidsDone] = todo.back();
+      todo.pop_back();
+      if (kidsDone) {
+        changed |= expandOperator(*slot);
+        continue;
+      }
+      if ((*slot)->kind == NodeKind::Quote)
+        continue;
+      todo.push_back({slot, true});
+      for (auto k = (*slot)->kids.rbegin(); k != (*slot)->kids.rend(); ++k)
+        todo.push_back({&*k, false});
+    }
+    return changed;
+  }
+
+  // Whether operator `op`'s expansion uses its operands only by splicing
+  // each once into a quote, as every prelude operator does: `let (a) (b)
+  // => `( and $a $b )`. Its result then does not depend on what they are.
+  bool placesOperands(const std::string &op, const Node &decl) {
+    auto known = places_.find(op);
+    if (known != places_.end())
+      return known->second;
+    bool &places = places_[op];
+    const Node &fn = *decl.kids[2];
+    if (fn.kind != NodeKind::Lambda || fn.kids.size() != 3)
+      return places = false;
+    std::string names[2];
+    for (int i = 0; i < 2; ++i) {
+      const Node &p = *fn.kids[i];
+      if (p.kind != NodeKind::LParam || p.kids.size() != 2 ||
+          p.kids[0]->kind != NodeKind::PVar ||
+          p.kids[1]->kind != NodeKind::None)
+        return places = false;
+      names[i] = "$" + p.kids[0]->text;
+    }
+    const Node &quote = *fn.kids[2];
+    if (quote.kind != NodeKind::Quote || quote.kids.size() != 1)
+      return places = false;
+    int uses[2] = {0, 0};
+    std::vector<const Node *> todo{quote.kids[0].get()};
+    while (!todo.empty()) {
+      const Node &n = *todo.back();
+      todo.pop_back();
+      if (n.kind == NodeKind::Quote || n.kind == NodeKind::PSplice)
+        return places = false;
+      if (n.kind == NodeKind::Splice) {
+        if (!n.kids.empty() || (n.text != names[0] && n.text != names[1]))
+          return places = false;
+        ++uses[n.text == names[0] ? 0 : 1];
+        continue;
+      }
+      // Any other splice, such as a binder's `$x`, reads a value.
+      if (!n.text.empty() && n.text[0] == '$')
+        return places = false;
+      for (const NodePtr &k : n.kids)
+        todo.push_back(k.get());
+    }
+    return places = uses[0] == 1 && uses[1] == 1;
+  }
+
+  // The stand-in for operand `i`, a name no source can spell.
+  static NodePtr standIn(int i, syntax::SourceLoc loc) {
+    return makeNode(NodeKind::Name, loc, i == 0 ? "#operand-0" : "#operand-1");
+  }
+
+  // Replaces the stand-ins in `out` by `from`'s operands, moved, each
+  // keeping the comments its splice brought.
+  static void placeOperands(NodePtr &out, Node &from) {
+    std::vector<NodePtr *> todo{&out};
+    while (!todo.empty()) {
+      NodePtr &n = *todo.back();
+      todo.pop_back();
+      if (n->kind == NodeKind::Name &&
+          (n->text == "#operand-0" || n->text == "#operand-1")) {
+        NodePtr operand = std::move(from.kids[n->text == "#operand-0" ? 0 : 1]);
+        moveComments(*n, *operand);
+        n = std::move(operand);
+        continue;
+      }
+      for (NodePtr &k : n->kids)
+        todo.push_back(&k);
+    }
+  }
+
+  // Replaces `slot`, if it is a binary operator, by its expansion.
+  bool expandOperator(NodePtr &slot) {
+    bool changed = false;
     if (slot->kind != NodeKind::Binary) return changed;
     const std::string &op = slot->text;
     auto decl = operators_.find(op);
@@ -718,15 +1460,23 @@ class Expander {
       interp_.setSite(slot->loc);
       ValuePtr &fn = closures_[op];
       if (!fn) fn = interp_.eval(*decl->second->kids[2]);
+      // An operator that only places its operands sees stand-ins, which
+      // are then replaced by the operands themselves, moved: copying them
+      // in and out made a chain of n operators cost n^2 (#642).
+      bool places = placesOperands(op, *decl->second);
       ValuePtr v = interp_.apply(
-          fn, {Interpreter::syntaxValue(clone(*slot->kids[0])),
-               Interpreter::syntaxValue(clone(*slot->kids[1]))});
+          fn, {Interpreter::syntaxValue(places ? standIn(0, slot->loc)
+                                               : clone(*slot->kids[0])),
+               Interpreter::syntaxValue(places ? standIn(1, slot->loc)
+                                               : clone(*slot->kids[1]))});
       if (v->kind != Value::Kind::Syntax || !v->syntax ||
           v->syntax->kind == NodeKind::Program) {
         diags_.error(slot->loc, who + " must produce an expression");
         return changed;
       }
       NodePtr replacement = clone(*v->syntax);
+      if (places)
+        placeOperands(replacement, *slot);
       moveComments(*slot, *replacement);
       slot = std::move(replacement);
       produced(who, slot->loc);
@@ -745,7 +1495,14 @@ class Expander {
   Interpreter interp_;
   std::map<std::string, const Node *> operators_;
   std::map<std::string, ValuePtr> closures_;
+  // Whether each operator only places its operands (placesOperands).
+  std::map<std::string, bool> places_;
   std::set<std::string> types_;
+  // The distinct types made so far, each with its underlying type, and
+  // the names that unwrap one (makeDistinct).
+  std::map<std::string, NodePtr> distinct_;
+  std::set<std::string> unwrapHeads_;
+  std::set<std::string> arrowTypes_; // distinct arrow types
   std::set<std::string> producers_;
   SourceLoc producerLoc_;  // where the first of them ran in the last pass
   std::vector<Waiting> waiting_;
@@ -756,7 +1513,9 @@ class Expander {
   // Each lifted payload record, by its name; the program owns it.
   std::map<std::string, Node *> lifted_;
   // Theory-building metaprograms (ADR 0036): every `let meta`, for the
-  // totality check, and each instance built, by its call.
+  // totality check, and each instance built, by its canonical name.
+  std::string moduleName_;
+  std::set<std::string> preludeMeta_;
   std::map<std::string, const Node *> metaItems_;
   std::map<std::string, std::string> instances_;
 };
@@ -1005,7 +1764,16 @@ void addFrameLemmas(Node &program, Diagnostics &diags) {
     if (measure)
       cs->add(clone(*measure));
     item->add(std::move(cs));
-    item->add(b.body(value));
+    // An imported spec function's frame lemma was proved in its module, so
+    // here it is an import: its contract, a fact at each use, and no body
+    // to prove again.
+    size_t from = fn.flags.find("from:");
+    if (from != std::string::npos) {
+      item->flags = "lemma import " + fn.flags.substr(from);
+      item->add(makeNode(NodeKind::None, l));
+    } else {
+      item->add(b.body(value));
+    }
     if (!b.ok)
       continue;
     program.kids.insert(program.kids.begin() + i + 1, std::move(item));

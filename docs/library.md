@@ -1,0 +1,347 @@
+# The standard library today
+
+This page lists every module of Pia's standard library as it is built, in [`lib/Pia`](../lib/Pia/). Each module is written in Pia and proved: what its contracts promise holds for every input, so a caller proves its own code from those contracts alone. [The standard library and its core](stdlib.md) is the design the library follows, and [The C++23 standard library in Pia](cpp-std.md) maps each C++ header to the module that covers it.
+
+A program uses a module through an interface it names, `import Pia.Core.Order.Compare` ([getting started](getting-started.md), [ADR 0039](adr/0039-module-and-interface-syntax.md)). In Bazel, each module is a `pia_library` target in [`lib/Pia/BUILD.bazel`](../lib/Pia/BUILD.bazel).
+
+`tools/docs/check.py` fails a pull request that adds a module without a line here.
+
+## Core
+
+The vocabulary types, concepts and algorithms that everything else is built from ([ADR 0040](adr/0040-cpp23-standard-library-in-pia.md)).
+
+| Module | What it gives |
+| --- | --- |
+| [`Pia.Core.Order`](../lib/Pia/Core/Order.pia) | The concepts `Eq` and `Ord` with their laws, and `min`, `max`, `clamp`, `swap`, `exchange` and `lexicographical_compare` over them: C++'s `<compare>` and `<concepts>` |
+| [`Pia.Core.Option`](../lib/Pia/Core/Option.pia) | `option t`, `None` or `Some` of a `t`, and the functions over it: C++'s `<optional>` |
+| [`Pia.Core.Result`](../lib/Pia/Core/Result.pia) | What C++23's `std::expected` has on top of the language's own `result t e` |
+| [`Pia.Core.Int`](../lib/Pia/Core/Int.pia) | `gcd`, `midpoint`, `abs`, `div` and saturating arithmetic for `u8` to `i64`, with C++'s undefined cases ruled out by preconditions |
+| [`Pia.Core.Bit`](../lib/Pia/Core/Bit.pia) | The rest of C++23's `<bit>`, beside the builtins `clz`, `ctz`, `popcount`, `bswap`, `rotl` and `rotr` |
+| [`Pia.Core.Hash`](../lib/Pia/Core/Hash.pia) | The concept `Hash`, an `Eq` whose `hash` agrees with it, its instances, and `@derive(hash)` |
+| [`Pia.Core.Ratio`](../lib/Pia/Core/Ratio.pia) | C++'s `<ratio>`, as metaprograms over exact integers |
+| [`Pia.Core.Ascii`](../lib/Pia/Core/Ascii.pia) | C++'s `<cctype>` for ASCII bytes, each classifier exact |
+| [`Pia.Core.Utf8`](../lib/Pia/Core/Utf8.pia) | UTF-8 decoding, encoding and validity, with both round trips proved |
+| [`Pia.Core.Charconv`](../lib/Pia/Core/Charconv.pia) | `from_chars` and `to_chars` for integers in bases 2 to 36, with the round trip proved |
+| [`Pia.Core.Digits`](../lib/Pia/Core/Digits.pia) | The facts about digit strings that formatting and parsing proofs need, as lemmas |
+| [`Pia.Fn`](../lib/Pia/Fn.pia) | Laws of function arguments, such as `strict_weak_order` and `sorted`, that a higher-order function states as preconditions ([ADR 0044](adr/0044-function-values-and-lambdas.md)) |
+| [`Pia.Simd`](../lib/Pia/Simd.pia) | `simd t k`, a vector of `k` lanes whose widths depend on the target (`supports t k`, `natural t`), and its ops `splat`, `lane`, `with_lane`, `load`, `store`, `plus`, `minus`, `times`, `over`, `fma`, `min`, `max` and `sum`, and on integer lanes `wrap_plus`, `wrap_minus` and `wrap_times`, each proved on its lanes, with each float lane's rounding error against real arithmetic (`rounded`, `fused`), and lowered to MLIR `vector` by a trusted `@lower` ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md)) |
+| [`Pia.Math.Log`](../lib/Pia/Math/Log.pia) | `bits`, `log2` and `clog2` over `usize`, the binary logarithms cost bounds are written with, and their laws as lemmas: halving takes a digit off, and `bits` is monotone; `bits` is opaque, so a goal uses the lemmas ([ADR 0062](adr/0062-cost-bounds-in-contracts.md)) |
+| [`Pia.Math`](../lib/Pia/Math.pia) | `sqrt` on `f32` and `f64`, proved correctly rounded over its bits and compiled to the hardware instruction by `@lower` ([ADR 0078](adr/0078-pia-lib-ops-with-proved-substitutions.md)) |
+| [`Pia.Time`](../lib/Pia/Time.pia) | C++'s `<chrono>` durations, as types a metaprogram makes over a ratio |
+| [`Pia.Test.Gen`](../lib/Pia/Test/Gen.pia) | Tests generated from a function's contract: boundary values, pairwise rows or covering arrays of strength 3 and 4, rows sampled from a seed, and a specification check and an oracle per case, run cases and examples, and a theory's axioms over its terms ([ADR 0056](adr/0056-tests-generated-from-contracts-and-theories.md), [meta](meta.md#tests-from-contracts)) |
+
+### Numerics
+
+| Module | What it gives |
+|---|---|
+| [`Pia.Float.Error`](../lib/Pia/Float/Error.pia) | Rounding error bounds for `f32` sums and dot products: exact sums as spec functions, γₙ, step lemmas for loops, and the kernels `sum` and `dot` proved finite and within their bound ([ADR 0038](adr/0038-float-kernels-against-real-theories.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.Exp`](../lib/Pia/Float/Exp.pia) | `exp` for `f32` on `x <= 0`, for softmax and SiLU, proved within 1e-7 relative of the real exp (Mathlib's `Real.exp`, through a theory modelled in Lean), and finite, in `[0, 1]` and at least 0.25 near 0; its interface exports the theory `RealExp`, modelled, and states the error against `RealExp.rexp`, so callers prove from it; within 5.95e-8 of libm's, measured ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.Trig`](../lib/Pia/Float/Trig.pia) | `sin` and `cos` for `f32` on `|x| <= 65536`, for RoPE, proved within 1e-7 of the real functions (Mathlib's `Real.sin` and `Real.cos`, through `RealTrig` modelled in Lean) and finite in `[-1, 1]`; its interface exports `RealTrig`, modelled, with bounds and the Pythagorean identity ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#proved-sin-and-cos)) |
+| [`Pia.Float.Nn`](../lib/Pia/Float/Nn.pia) | A transformer's activations: `softmax` with every output in `[0, 1]` and their sum within 5γₙ of 1, `sigmoid` in `[0, 1]`, `silu` no larger than its input, and `rmsnorm`'s outputs finite and bounded ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Scalar`](../lib/Pia/Scalar.pia) | The scalar theory tiles and layers are written over ([ADR 0091](adr/0091-models-as-pipelines-of-layers-over-tile-theories.md), step 1): `Fold`, a fold of steps `fold c a b lo hi` that a dot product, a matmul cell and a reduction share, stated by the axioms `fold_nil` and `fold_step`. Models for `i32` with wrapping (`wrap32`), `i8` products into `i32` (`widen8`) and `f32` (`float32`, the accumulator as its bits, so equal is the same float). `fold_split`, the k-split of a tiled matmul, is proved once over the theory, so it holds in every model; `step_error` bounds one `f32` step by its two roundings |
+| [`Pia.Wrap`](../lib/Pia/Wrap.pia) | The ring laws of `i32` wrapping arithmetic ([ADR 0091](adr/0091-models-as-pipelines-of-layers-over-tile-theories.md), step 1): `wadd`, `wmul` and `wneg` with `add_assoc`, `add_comm`, `add_zero`, `add_neg`, `mul_assoc`, `mul_comm`, `mul_one` and `distrib`, each proved in Lean against Mathlib ([ADR 0061](adr/0061-lean-proved-facts.md)), since Z3 cannot prove distributivity of wrapping arithmetic. Call a law where a proof reorders a sum, such as a tree reduction or split-k partial sums |
+| [`Pia.Linalg`](../lib/Pia/Linalg.pia) | Shape-generic linear algebra, proved once for every shape ([ADR 0090](adr/0090-shape-generic-linalg-through-theories-and-metaprograms.md), step 2): `matmul` of an `m x k` and a `k x n` row-major matrix of `i8` with `i32` sums, `plus` and `fill`, with the extents as arguments. Cell `(i, j)` of a product is `cell a b 0i32 i j k m k n`. The index `at2`, the element count `size` and `fits` are opaque, so a caller's goals never multiply symbolic extents; `size_of` turns the caller's own product into them |
+| [`Pia.Linalg.Float`](../lib/Pia/Linalg/Float.pia) | The `f32` ops a transformer layer is built from, over flat row-major buffers (issue #672): `matvec`, `rmsnorm`, `softmax`, `accumulate` (a residual add), `swiglu`, `rope`, `store_column` (a KV cache write) and grouped-query `attention`. Each contract is stated over the opaque `bounded xs b`, every element finite and within `b` of 0, and proved from the kernels of `Pia.Float`; `weaken` and `slice` carry a bound to a larger `b` and to a slice. [`Pia.Llm.Llama`](llm.md)'s forward pass is written with them |
+| [`Pia.Float.Matvec`](../lib/Pia/Float/Matvec.pia) | A matrix-vector product over a row-major `f32` matrix, each output proved finite and within `dot`'s bound of its row's exact dot product, as the opaque `row_ok` ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+| [`Pia.Float.MatvecGpu`](../lib/Pia/Float/MatvecGpu.pia) | `Pia.Float.Matvec`'s product on the GPU, one thread per output row, as a `result unit gpu_error` ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md), step 6). On `Ok` each output is proved finite and within `gamma n` of its row's magnitudes plus `1.01² n flush (bw + bx + 6)` of the exact dot product, the opaque `row_ok`: the bound is proved from the GPU's float model, which may read a subnormal as zero ([verifier](verifier.md#floats-as-reals)). On a target with no Metal it evaluates to `Err Gpu_unavailable`. Each thread sums its row in order through `madd`, one step as a function of three floats, so the row's 84 goals take 20 seconds. `matvec2` and `matvec3` fuse two or three products of one shape against the same vector into one dispatch, thread `r` computing row `r` of each, with `matvec`'s bound on every output. An importer gets the `gpu_error` type with the interface. `Pia.Float.Error` has the step lemmas, `dot_step_device` and `dot_mag_device`, and `flush`, the smallest normal `f32`. |
+| [`Pia.Float.Attention`](../lib/Pia/Float/Attention.pia) | Rotary position embeddings (`rope_freq`, `rope_vec`, `rope`, and `rope_t`, which computes each angle's cosine and sine once for every head), KV cache storage (`kv_store`, time-major, and `kv_store_t`, coordinate-major, which Pia.Llm uses for both caches so that scores and weighted sums run over contiguous memory), and grouped-query attention (`gqa_attention`) over a KV cache, proved finite and bounded independent of sequence length ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md), [verifier](verifier.md#floats-as-reals)) |
+
+### Algorithms
+
+C++'s `<algorithm>` and `<numeric>` on slices. Each takes its comparison or operation as a function value and is proved once, for every element type and every such function ([ADR 0043](adr/0043-generic-definitions-proved-once.md)).
+
+| Module | What it gives |
+| --- | --- |
+| [`Pia.Core.Algo.Search`](../lib/Pia/Core/Algo/Search.pia) | `find`, `count`, `contains`, `equal`, `mismatch`, `search`, `min_element`, `is_sorted` and the rest of the non-modifying algorithms |
+| [`Pia.Core.Algo.BinarySearch`](../lib/Pia/Core/Algo/BinarySearch.pia) | `lower_bound`, `upper_bound`, `equal_range` and `binary_search` |
+| [`Pia.Core.Algo.Modify`](../lib/Pia/Core/Algo/Modify.pia) | `fill`, `copy`, `copy_backward`, `swap_ranges`, `reverse`, `replace`, `shift_left` and `shift_right` |
+| [`Pia.Core.Algo.Remove`](../lib/Pia/Core/Algo/Remove.pia) | `remove`, whose contract says where each kept element goes |
+| [`Pia.Core.Algo.Numeric`](../lib/Pia/Core/Algo/Numeric.pia) | `iota`, `accumulate`, `reduce`, `inner_product`, the scans and `adjacent_difference` |
+| [`Pia.Core.Algo.Permutation`](../lib/Pia/Core/Algo/Permutation.pia) | The multiset spec functions that sorting states its results with |
+| [`Pia.Core.Algo.Sort`](../lib/Pia/Core/Algo/Sort.pia) | `insertion_sort`: sorted, and a permutation of its input |
+| [`Pia.Core.Algo.Heap`](../lib/Pia/Core/Algo/Heap.pia) | The heap operations, and `sort` as a heap sort |
+| [`Pia.Core.Algo.PartialSort`](../lib/Pia/Core/Algo/PartialSort.pia) | `partial_sort` and `nth_element` |
+| [`Pia.Core.Algo.Partition`](../lib/Pia/Core/Algo/Partition.pia) | `is_partitioned`, `partition_point` and `partition` |
+| [`Pia.Core.Algo.Merge`](../lib/Pia/Core/Algo/Merge.pia) | `merge` of two sorted ranges |
+| [`Pia.Core.Algo.Set`](../lib/Pia/Core/Algo/Set.pia) | `includes`, `set_intersection` and `set_difference` on sorted ranges |
+| [`Pia.Core.Algo.SetUnion`](../lib/Pia/Core/Algo/SetUnion.pia) | `set_union` |
+| [`Pia.Core.Algo.SetSymmetric`](../lib/Pia/Core/Algo/SetSymmetric.pia) | `set_symmetric_difference` |
+
+## Memory
+
+Allocators, boxes, vectors, maps and sets, with no garbage collector and every allocation fallible ([ADR 0026](adr/0026-memory-manager.md), [ADR 0041](adr/0041-allocator-semantics-as-a-theory.md), [ADR 0042](adr/0042-lifetimes-liveness-and-escape-analysis.md)).
+
+| Module | What it gives |
+| --- | --- |
+| [`Pia.Mem.Alloc`](../lib/Pia/Mem/Alloc.pia) | `oom`, the one way an allocation fails; the concept `Allocator a t r`, an allocator of `t`s lent from the region `r`; the bump allocator `bump t r`; and `heap`, the process's heap over malloc and free, which a box over a concept leases an object too large for its line from (`make Heap v`) |
+| [`Pia.Mem.Box`](../lib/Pia/Mem/Box.pia) | `box t r`, an owning box of one `t`, whose fullness is spec-only state, so a use after `release` is a failed goal; its type parameter is `@unsized`, so it may be a concept, and `box Shape` holds any type that meets `Shape` ([tour](tour.md#boxes-over-concepts), [ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)) |
+| [`Pia.Mem.Blocks`](../lib/Pia/Mem/Blocks.pia) | The protocol of every freeing allocator ([ADR 0100](adr/0100-freeing-allocators.md)), as the theory `Blocks`: a `heap` of live blocks, `none`, `live`, `take` and `give`, with a block going free to live to free; modelled in Lean by sets of block numbers, so the heap has no bound. Each allocator keeps a spec-only `heap` and says what `take` and `give` do as the theory's `take` and `give` |
+| [`Pia.Mem.Pool`](../lib/Pia/Mem/Pool.pia) | A freeing allocator ([ADR 0100](adr/0100-freeing-allocators.md)): `pool t r`, blocks of `size` elements over a caller's buffer, with its free list as side metadata, 8 bytes a block; `reset`, `take`, which hands out a block that was not live or `OutOfMemory` with nothing changed, and `give`, which takes it back; and `lease t r`, the `@linear` block every freeing allocator hands out, whose slice cannot be used once it is given back |
+| [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) | A freeing allocator of blocks of 1 to 64 slots by size class ([ADR 0100](adr/0100-freeing-allocators.md)), for sparse hash groups: `slab t r` over `n` spans of 64 slots, each given a class on first use; `reset`, `take p k`, a lease of at least `k` slots rounded up to a power of two, and `give`, both O(1); `apart` proves two live blocks' slots disjoint |
+| [`Pia.Mem.Vec`](../lib/Pia/Mem/Vec.pia) | `vec t a r`, a growable vector that holds its allocator, C++'s `std::vector` with every growth fallible. Each operation has proved cost bounds ([tour](tour.md#cost-bounds)): `with_capacity` calls `alloc` once; `push` is amortised constant, at most 2 iterations plus what it takes out of the potential `phi v.len (len v.buf)`, calls `alloc` at most once, and fails only when full; `get`, `set` and `pop` make no calls and run no loop |
+| [`Pia.Mem.Map`](../lib/Pia/Mem/Map.pia) | Maps and sets ([ADR 0092](adr/0092-maps-and-sets.md)): the concepts `Map c k v` and `Set c k`, stated over a model, `holds m x`; `Assignable c v`, a place a value can be moved into with `assign d x`, which an option cell meets ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md)); `flat_map k v ka va r` and `flat_set k ka r`, C++'s `std::flat_map` and `std::flat_set`, sorted keys searched by binary search, each buffer from its own allocator; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, and `from_entries`, `from_keys` and `from_sorted` to build one from a slice. Every key stays across an insert and every other key across an erase, a failed allocation leaves the container as it was, and the kernels under them are proved once for every ordered key type. The B-tree `map` follows; and `ref v r`, the proxy a container lends for one of its values with `let r = m.[k]` ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md), section 4), a one-cell view of the value and its slot `at`, which reads through wherever a `v` is wanted, is written by `r <- v` through the container's `set`, and whose loan `drop r` ends where the reader can see it; and `spot`, where `entry m k ?` found `k` or made room for it, with `found` saying which; a map's `insert m k v ?` returns one too, with `found` saying whether `k` was there before |
+| [`Pia.Mem.HashMap`](../lib/Pia/Mem/HashMap.pia) | Unordered maps and sets over `Hash` ([ADR 0092](adr/0092-maps-and-sets.md), step 4): `flat_hash_map k v ka va ga r` and `flat_hash_set k ka ga r`, C++'s `std::unordered_map` and `std::unordered_set` laid out as Abseil's flat tables, with keys (and values) inline in a linearly probed table and a byte of each key's hash per slot; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, `from_entries` and `from_keys`. Entries are reached three ways ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md), section 4): moved out by `take` (the key must be there), `consume`, or `move m k d` into anything that meets `Assignable`, such as an option cell, leased by `find` (a one-slot view of a map's value), or written in place by `update m k { val = v }`; and indexed with the key proved present: `m.[k]` reads the value (`value`), `m.[k] <- v` writes it, and `let r = m.[k]` lends a `ref` through `index` that reads through to the value (`read`) and that `r <- v` writes at the slot `index` found (`set`), each with a contract over the map's model, while `s.[x]` reads a set's element and never writes it; and upserted in one search by `let e = entry m k ?`, which finds `k`'s slot or makes room for it and returns a `spot`, after which `e <- v` writes or inserts with no second search and no failure (`put_at`), and `insert m k v ?` returns the same `spot`, whose `found` says whether `k` was there before, so `let e = insert m k v ? in e <- w` overwrites with no second search; and walked by `for e in m`, which visits every entry through `begin`, `more`, `item`, `advance` and `left` over a cursor, the slot it is at. `retain m f` keeps exactly the entries whose keys `f` accepts, sweeping until a sweep erases nothing, and `extend m src ?` grows `m` once to hold both and inserts what it lacks, so on success `m` holds the union; both work on sets too. The set operators are walked and built with no view value ([ADR 0105](adr/0105-ranges-walks-and-set-operators.md), section 4): `for x in a & b` visits the elements both sets have, `a - b` those of `a` that `b` lacks, `a | b` each element of either once, and `a ^ b` those of exactly one, allocating nothing, and `extend s (a | b) ?` inserts every element of the operation into `s` with one fallible call. Each element is proved to be one of the operation's. Maps take the operators by key, and values fold from left to right: an entry of `a & b`, or of `a | b` whose key both have, has `b`'s value, and `extend m (a | b) ?` gives a key `m` lacks the value the walk would. A key hashes to its slot, so it is never written in place: `update m k { key = k2; val = v }` (or `update s k k2` for a set) inserts the new key and takes the old one, and leaves every key as it was when the allocation fails; whole containers swap in O(1) with `swap a b`, which ends every loan from either, and `copy b km vm gm ?` makes a new one from other allocators with the same keys and values, so a copy is never implicit; while a lease is live, `insert`, `erase` and the rest that move entries are rejected at build time. A search is proved to find a key exactly when the table holds one, an erase shifts keys back so no tombstone is left, and the table grows at three quarters' load. The kernels are proved once for every `Hash` key type. The node tables follow; the sparse ones are [`Pia.Mem.SparseHash`](../lib/Pia/Mem/SparseHash.pia) |
+| [`Pia.Mem.SparseHash`](../lib/Pia/Mem/SparseHash.pia) | Sparse unordered maps and sets over `Hash` ([ADR 0092](adr/0092-maps-and-sets.md), step 6), Google's `sparse_hash_map` laid out flat: `flat_sparse_hash_map k v ba ia r` and `flat_sparse_hash_set k ba ia r`. Slots come in groups of 64, each a bitmap of its full slots and a block of a [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) holding just those entries, packed by rank, so an empty slot costs about a bit. The slab is passed to every call that may take or give a block, so maps can share one. `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, `take`, `consume`, `move`, `update m sp k { val = v }` and `update m sp k { key = k2; val = v }`, and `swap`. `m.[k]` reads a value, `m.[k] <- v` writes it in place, and `let r = m.[k]` lends a `ref` that reads through and is written with `r <- v`, all with one search, as for `flat_hash_map`; a set's `s.[x]` is read-only. A group's block grows in its size class and moves to the next class when full, giving the old one back; an erase shifts keys back with no tombstone and never allocates, and a group that empties gives its block back. A failed allocation leaves every key where it was. Blocks are proved live and pairwise apart, and the set is the map with a byte per slot until buffers of `unit` take no space ([#828](https://github.com/pia-language/pia-lang/issues/828), 0.2.0) |
+| [`Pia.Mem.BtreeMap`](../lib/Pia/Mem/BtreeMap.pia) | Ordered maps and sets as B+ trees ([ADR 0092](adr/0092-maps-and-sets.md), step 2): `btree_map k v ka va ua za ba r` and `btree_set k ka ua za ba r`, C++'s `std::map` and `std::set`, over two pools of nodes of eight keys, struct of arrays, each array from the allocator of its element type; `with_capacity`, `size`, `contains`, `get`, `insert`, `assign`, `erase`, `from_entries` and `from_keys`. An insert walks down once from the root, splitting each full node it meets, so a split never climbs back; the pools double when an insert might not fit, and a failed allocation leaves every key where it was. The invariant (every node routes each key of its range to one child, children one lower, leaves sorted in disjoint ranges) and the model (`holds`) are spec functions over the pools in [`Pia.Mem.Btree`](../lib/Pia/Mem/Btree.pia); the split and insert kernels, in `Pia.Mem.BtreeSplit`, `Pia.Mem.BtreeGrow` and `Pia.Mem.BtreeInsert`, are proved once for every ordered key type, and so are `Pia.Mem.BtreeErase`'s, which take a key out of its leaf and then rebalance it: a leaf left under half full takes a key from a sibling under the same parent, or merges with it when both fit in one leaf, and the parent's separators follow ([`Pia.Mem.BtreeRebalance`](../lib/Pia/Mem/BtreeRebalance.pia)); then each internal node on the way up that is left under half full does the same with a sibling ([`Pia.Mem.BtreeInner`](../lib/Pia/Mem/BtreeInner.pia)). `next m x` and `prev m x` give the least key above x and the greatest below it, and `first m` and `last m` the ends, each an `option k` stated over the model ([`Pia.Mem.BtreeWalk`](../lib/Pia/Mem/BtreeWalk.pia)); leaves have no sibling links, so each step goes down from the root. `keys_in m lo hi dst` writes the keys from `lo` up to, not including, `hi` to the front of `dst` in order and returns how many, proved sorted and, when fewer than `len dst`, complete ([`Pia.Mem.BtreeRange`](../lib/Pia/Mem/BtreeRange.pia)). Collapsing a root left with one child, and key-range views `m.[lo .. hi]` with splice and the set operators (ADR 0105), follow |
+
+A flat map holds its keys and its values in two buffers, each from an allocator of its element type, and every growth returns `result _ oom`. Its contracts are stated over its keys with `has`, so a caller proves what it holds with no lemma of its own: after three inserts and an erase, the keys that stayed are there and the erased one is not. A key is compared by equivalence under `Ord`, as `std::map` does.
+
+Its importer builds the interfaces it names first:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Order.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Option.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Alloc.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Map.pia
+```
+
+<!-- example: grows.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+
+let grows (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let m : mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) = Pia.Mem.Map.with_capacity<u16, u8> km vm 1? in
+  let a = Pia.Mem.Map.insert m 20 2? in
+  assert a.found = false && Pia.Mem.Map.size m = 1;
+  let b = Pia.Mem.Map.insert m 10 1? in
+  assert b.found = false && Pia.Mem.Map.size m = 2;
+  let c = Pia.Mem.Map.insert m 30 3? in
+  assert c.found = false && Pia.Mem.Map.size m = 3;
+  assert Pia.Mem.Map.contains m 10 && Pia.Mem.Map.contains m 20 && Pia.Mem.Map.contains m 30;
+  assert Pia.Mem.Map.contains m 15 = false;
+  let d = Pia.Mem.Map.erase m 10 in
+  assert d && Pia.Mem.Map.size m = 2;
+  assert Pia.Mem.Map.contains m 10 = false && Pia.Mem.Map.contains m 20 && Pia.Mem.Map.contains m 30;
+  Ok ()
+```
+
+Code generic over any map takes `(c : type where Pia.Mem.Map.Map c k v)` and calls `insert`, `contains` and `erase` through the concept, so it runs on every container that meets it.
+
+A flat hash map is used the same way, with a third allocator for its tags, a byte per slot. Its model is `stored`, a key in a full slot `same` as the one asked for, under `Hash`'s `Eq`, whose law makes equal keys hash alike; that law is what lets a search that meets an empty slot prove the key is absent. Its importer also builds `Pia.Core.Hash`'s interface and its own:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Core/Hash.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/HashMap.pia
+```
+
+<!-- example: hashes.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+let hashes (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (gmem : borrowed mutable [u8]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let gm : Pia.Mem.Alloc.bump u8 = { mem = gmem; used = 0 } in
+  let m : mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8) = Pia.Mem.HashMap.with_capacity<u16, u8> km vm gm 4? in
+  let a = Pia.Mem.HashMap.insert m 20 2? in
+  let b = Pia.Mem.HashMap.insert m 10 1? in
+  let c = Pia.Mem.HashMap.insert m 20 9? in
+  assert a.found = false && b.found = false && c.found && Pia.Mem.HashMap.size m = 2;
+  c <- 4;
+  assert m.[20] = 4;
+  assert Pia.Mem.HashMap.contains m 10 && Pia.Mem.HashMap.contains m 20 && Pia.Mem.HashMap.contains m 15 = false;
+  let d = Pia.Mem.HashMap.erase m 10 in
+  assert d && Pia.Mem.HashMap.size m = 1 && Pia.Mem.HashMap.contains m 10 = false && Pia.Mem.HashMap.contains m 20;
+  m.[20] <- 5;
+  let r = m.[20] in
+  r <- r + 1;
+  assert m.[20] = 6;
+  let e = Pia.Mem.HashMap.entry m 30? in
+  (if e.found then e <- e / 2 else e <- 3);
+  assert m.[30] < 128;
+  Ok ()
+```
+
+A key the map is proved to hold is indexed like a slice's position ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md), section 4). `m.[k]` reads its value in one search, `m.[k] <- v` writes it in place, and `let r = m.[k]` lends a `ref`, a handle on the value in its slot. `r` reads through to the value wherever a `u8` is wanted, and `r <- v` writes the slot with no second search. A key that may be missing goes through `find`, whose `option` makes the miss explicit. A set indexes read-only: `s.[x]` is the stored element the same as `x`, since writing an element would change its hash and so its slot.
+
+A key that may or may not be there is upserted in one search with `entry`. `let e = entry m k ?` finds `k`'s slot, or makes room for it, growing the table if it must, so its one failure is at the `?`. `e.found` says which. Where `k` was found, `e` reads through to its value, and `e <- v` writes it; where it was not, `e <- v` inserts `k` with `v`, and cannot fail. Afterwards `m.[k]` needs no search to prove the key is there. `insert m k v ?` gives the same `spot`: `found` says whether `k` was there before, and `k` is in its slot either way, so `e <- w` after it overwrites, as `c <- 4` does above. Testing `contains m k` and then searching again, with `m.[k]`, `insert` or `take`, is the `double_probe` lint.
+
+`for e in m do ... done`, or `for e in all m`, walks every entry in slot order ([ADR 0105](adr/0105-ranges-walks-and-set-operators.md)). A map's `e` is a `Pia.Mem.Map.entry` with `e.key` and `e.value`, and a set's is the element. Each is proved to be one the container holds, so `m.[e.key]` needs no proof of its own, and the loop takes `invariant`s as any loop does; the cursor gives its measure.
+
+A B-tree map takes five allocators, one for each element type of its pools: keys, values, `u32` children and parents, `usize` counts and `bool` flags. Its importer builds the interfaces of the ten modules under it:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Btree.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeSplit.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeGrow.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeInsert.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeRebalance.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeInner.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeErase.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeWalk.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeRange.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/BtreeMap.pia
+```
+
+<!-- example: btrees.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.Btree.Btrees
+import Pia.Mem.BtreeSplit.Splits
+import Pia.Mem.BtreeGrow.Grows
+import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeRebalance.Rebalances
+import Pia.Mem.BtreeInner.Inners
+import Pia.Mem.BtreeErase.Erases
+import Pia.Mem.BtreeWalk.Walks
+import Pia.Mem.BtreeRange.Ranges
+import Pia.Mem.BtreeMap.BtreeMaps
+
+let btrees (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : result unit Pia.Mem.Alloc.oom =
+  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
+  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
+  let um : Pia.Mem.Alloc.bump u32 = { mem = umem; used = 0 } in
+  let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
+  let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
+  let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = Pia.Mem.BtreeMap.with_capacity<u16, u8> km vm um zm bm 1? in
+  let a = Pia.Mem.BtreeMap.insert m 20 2? in
+  let b = Pia.Mem.BtreeMap.insert m 10 1? in
+  let c = Pia.Mem.BtreeMap.insert m 20 9? in
+  assert a && b && c = false;
+  assert Pia.Mem.BtreeMap.contains m 10 && Pia.Mem.BtreeMap.contains m 20 && Pia.Mem.BtreeMap.contains m 15 = false;
+  let d = Pia.Mem.BtreeMap.erase m 10 in
+  assert d && Pia.Mem.BtreeMap.contains m 10 = false && Pia.Mem.BtreeMap.contains m 20;
+  let f = Pia.Mem.BtreeMap.first m in
+  assert (match f with | Some _ -> true | None -> false);
+  Ok ()
+```
+
+## Text and data formats
+
+| Module | What it gives |
+| --- | --- |
+| [`Pia.Text.Json.Spec`](../lib/Pia/Text/Json/Spec.pia) | RFC 8259's token grammar, as spec functions over bytes, which the rest of the JSON modules are proved against ([ADR 0045](adr/0045-json-derived-codecs-and-conforming-dom.md)) |
+| [`Pia.Text.Json.Lex`](../lib/Pia/Text/Json/Lex.pia) | A JSON tokenizer over a byte slice that never reads outside its input and always ends |
+| [`Pia.Text.Json.Write`](../lib/Pia/Text/Json/Write.pia) | A JSON writer into a caller's buffer, whose room is its precondition, so nothing fails at run time |
+| [`Pia.Text.Json.Read`](../lib/Pia/Text/Json/Read.pia) | The token readers that derived decoders are built from |
+| [`Pia.Text.Json.Derive`](../lib/Pia/Text/Json/Derive.pia) | `@derive(json)`: the metaprograms that write a JSON codec for a type |
+| [`Pia.Text.Json.Dom`](../lib/Pia/Text/Json/Dom.pia) | A JSON document as a recursive sum type over spans of its input, copying no text ([ADR 0047](adr/0047-recursive-sum-types-and-shared-references.md)) |
+| [`Pia.Text.Json.Shape`](../lib/Pia/Text/Json/Shape.pia) | Checks that a JSON DOM has the shape of a type, and builds that type from it, with `@derive(json_dom)` ([JSON](json.md)) |
+| [`Pia.Format.Safetensors`](../lib/Pia/Format/Safetensors.pia) | The safetensors container that model weights come in, read from a file's bytes and proved total and safe on every input ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
+| [`Pia.Llm.Tokenizer`](../lib/Pia/Llm/Tokenizer.pia) | llama2.c's byte-pair tokenizer, read from its `tokenizer.bin` and proved ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
+| [`Pia.Llm.Sample`](../lib/Pia/Llm/Sample.pia) | llama2.c's token sampler: xorshift64* PRNG, `argmax`, temperature scaling, multinomial and top-p sampling, proved in bounds and support-preserving ([ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
+| [`Pia.Llm.Llama`](../lib/Pia/Llm/Llama.pia) | llama2.c's Llama 2 transformer: safetensors config & weight validation, `zero_cache`, `forward` (RMSNorm, RoPE, GQA, SwiGLU, residual, classifier), and autoregressive `generate`, proved finite and in bounds. With their `gpu` flag the matrix-vector products are `Pia.Float.MatvecGpu`'s, and a GPU that cannot run one is the error `GpuFailed` ([the model on the GPU](llm.md#on-the-gpu), [ADR 0067](adr/0067-release-0-1-0-a-proved-small-llm.md)) |
+
+## Compression and images
+
+The codecs are proved total and safe on every input, and allocate nothing: the caller lends every buffer ([ADR 0054](adr/0054-proved-gif-and-inflate-codecs.md)).
+
+| Module | What it gives |
+| --- | --- |
+| [`Pia.Image.Bits`](../lib/Pia/Image/Bits.pia) | LSB-first bit readers and writers over a byte slice, as GIF and deflate read them |
+| [`Pia.Image.Raster`](../lib/Pia/Image/Raster.pia) | An image's dimensions and the indices of its samples |
+| [`Pia.Image.Gif.Spec`](../lib/Pia/Image/Gif/Spec.pia) | What a GIF means, as spec functions: the LZW dictionary of GIF89a |
+| [`Pia.Image.Gif.Lzw`](../lib/Pia/Image/Gif/Lzw.pia) | GIF's LZW decoder, proved against the spec's dictionary |
+| [`Pia.Image.Gif.Ref`](../lib/Pia/Image/Gif/Ref.pia) | GIF89a's LZW reading of a whole code stream, as a trace spec (`lzw_ok`), which `Lzw`'s decoder is proved against |
+| [`Pia.Image.Gif.LzwEncode`](../lib/Pia/Image/Gif/LzwEncode.pia) | GIF's LZW encoder |
+| [`Pia.Image.Gif.Decode`](../lib/Pia/Image/Gif/Decode.pia) | The GIF container, proved to accept exactly what the spec's block grammar accepts |
+| [`Pia.Image.Gif.Encode`](../lib/Pia/Image/Gif/Encode.pia) | Animated GIF encoding |
+| [`Pia.Image.Gif.Quantise`](../lib/Pia/Image/Gif/Quantise.pia) | An RGB raster to a palette of at most 256 colours and an index raster |
+| [`Pia.Compress.Huffman`](../lib/Pia/Compress/Huffman.pia) | Canonical Huffman codes as deflate defines them, with the completeness check and decoding |
+| [`Pia.Compress.Inflate.Spec`](../lib/Pia/Compress/Inflate/Spec.pia) | The parts of a deflate block, as spec functions |
+| [`Pia.Compress.Inflate.Ref`](../lib/Pia/Compress/Inflate/Ref.pia) | What a deflate stream says, as a trace of its blocks (`stream_ok`), of a dynamic block's code lengths (`cl_from`) and of a Huffman block's symbols (`blk_ok`), which `Inflate`'s `inflate_ref` and `codes_ref` are proved against |
+| [`Pia.Compress.Inflate`](../lib/Pia/Compress/Inflate.pia) | Deflate decoding into a caller's buffer, after zlib's `puff.c` |
+| [`Pia.Compress.Zlib`](../lib/Pia/Compress/Zlib.pia) | The zlib format, with `adler32` proved equal to RFC 1950's definition |
+
+## The system and the GPU
+
+| Module | What it gives |
+| --- | --- |
+| [`Pia.Sys.Posix`](../lib/Pia/Sys/Posix.pia) | The contracts of the POSIX functions Pia calls, as one interface that every target meets ([ADR 0057](adr/0057-posix-module-per-target-behind-one-interface.md)) |
+| [`Pia.Sys.Fs`](../lib/Pia/Sys/Fs.pia) | Files over `Pia.Sys.Posix`, written once for both targets: a `@linear` `file` that must be closed exactly once, `open_read`, `create`, `read_some`, `write_all` and `close`, each failing with a decoded `errno` |
+| [`Pia.Sys.Gen.arm64_macos`](../lib/Pia/Sys/Gen/arm64_macos.pia) | The bindings for arm64 macOS, generated from the system headers by `tools/bindings/gen.py`, which CI checks are current |
+| [`Pia.Sys.Gen.x86_64_linux`](../lib/Pia/Sys/Gen/x86_64_linux.pia) | The same for x86_64 Linux |
+| [`Pia.Par`](../lib/Pia/Par.pia) | The collectives a `spread` body calls, each a proved `@collective` function over every iteration's argument: `sum`, `least`, `most`, `any`, `every` and the barrier `exchange`; `sum`'s contract is the exact sum, over the spec fold `sum_upto` ([ADR 0086](adr/0086-spread-collectives.md), [Collectives](tour.md#collectives)) |
+| [`Pia.Exec`](../lib/Pia/Exec.pia) | Senders, receivers and fork/join ([ADR 0106](adr/0106-senders-and-receivers.md), steps 1 and 3), C++'s `std::execution` with proofs. `Protocol`: the `Receiver`, `Sender` and `Scheduler` concepts, `completion t e` (`Value`, `Error`, `Stopped`), `connect`, `start_op` and `run`, the senders `just` and `now`, and the `inline` scheduler; a receiver is a `@linear` record its completions take `moved`, so each operation completes it exactly once. `Fork`: the `Monoid` and `Commutative_monoid` concepts, whose laws each instance proves, `fork` (cut points for `k` parts), `bulk` (a `spread` that folds each part), `join` and `reduce`, whose result is proved equal to the sequential `fold_map`, once for every monoid ([Fork and join](#fork-and-join)) |
+| [`Pia.Gpu`](../lib/Pia/Gpu.pia) | Devices, buffers and kernels on the GPU through a Metal host shim, which `--trust-report` lists as trusted ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)) |
+
+A spread marked `@place(gpu)` runs on the GPU without calling `Pia.Gpu` itself: [the GPU demo](placed.pia.md) shows one.
+
+### Fork and join
+
+A reduction runs in parallel when its operation is a monoid: an associative `combine` with an `empty` on both sides. `Pia.Exec.reduce` cuts its input into parts, folds each part in its own iteration of a `spread`, then joins the parts in order, and its contract says the result is the sequential fold, `fold_map f xs 0 (len xs)`. That theorem is proved once in `Pia.Exec`, for every monoid. An instance proves only the laws, at its own type, from its `combine`'s contract. A type's `empty` is a value, a definition with no parameters, and it may be overloaded by its type, so every monoid in a program calls its own `empty`.
+
+Its importer builds the interface first:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Exec.pia
+```
+
+<!-- example: smallest.pia -->
+<!-- flags: --iface-path=. -->
+```ocaml
+import Pia.Exec.Fork
+
+let least = type u32
+
+let combine (a : least) (b : least) : least
+  ensures u32 result = (if u32 a < u32 b then u32 a else u32 b)
+= if u32 a < u32 b then a else b
+
+let empty : least = least (max u32)
+
+let as_least (x : u32) : least = least x
+
+let smallest (xs : [u32]) (cuts : out mutable [usize]) (parts : out mutable [least]) : least
+  requires len cuts = len parts + 1 && len parts >= 1
+  ensures result = Pia.Exec.fold_map as_least xs 0 (len xs)
+= Pia.Exec.fork (len xs) cuts;
+  Pia.Exec.reduce as_least xs cuts parts
+```
+
+`fork` writes the cut points, one more than the parts, and `reduce` fills `parts` before it joins them. A `combine` that breaks a law is refused where it is defined, naming the law: keeping the right-hand side, `combine a b = b`, is associative but has no right identity, so `the law 'right_id' of Pia.Exec.Monoid<last> holds` fails, and such a reduction stays a sequential loop. Senders and receivers are the same protocol as C++'s `std::execution`: `connect` a sender to a receiver, then `start_op` the operation, which calls exactly one of the receiver's `set_value`, `set_error` and `set_stopped`, or `run` a sender for its `result`.

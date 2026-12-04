@@ -1,0 +1,20 @@
+(* A second module that applies Lib.Bounded.bounded to 10 and exports a
+   spec function over that generated instance's sort (ADR 0088, step 2). *)
+module Mod.Use : Use
+
+import Lib.Bounded.Bounded as B
+
+interface Use = sig
+  let spec doubled : (r : Lib.Bounded.bounded<10>.reading) -> int
+  let lemma doubled_bound : (r : Lib.Bounded.bounded<10>.reading) -> unit
+    ensures doubled r <= 20
+end
+
+let theory Ten = B.bounded 10
+
+let spec doubled (r : Lib.Bounded.bounded<10>.reading) : int =
+  2 * Lib.Bounded.bounded<10>.value r
+
+let lemma doubled_bound (r : Ten.reading) : unit
+  ensures doubled r <= 20
+= ()

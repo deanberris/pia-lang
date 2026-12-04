@@ -1,0 +1,63 @@
+(* `piac -g` (#658): line tables (step 1) and variables (step 2). The RUN
+   lines at the end, kept there so this code's line numbers stay put,
+   check the compile unit, the subprograms, the lines and the variables in
+   the LLVM IR, on any host; debugger_test.sh stops in a debugger at a line
+   of this file, reads locals and steps, on Linux with gdb and on macOS
+   with lldb.
+*)
+module DebugLines : Run
+
+interface Run @abi(c) = sig
+  let total : (n : int{0..1000}) -> int{0..1000000}
+end
+
+let bump (t : int{0..999000}) (i : int{0..999}) : int{0..999999} =
+  t + i
+
+let total (n : int{0..1000}) : int{0..1000000} =
+  let t : mutable int{0..1000000} = 0 in
+  for i in 0 .. n
+    invariant t <= i * 999
+  do
+    t <- bump t i
+  done;
+  t
+
+(*
+// RUN: piac --emit=llvm --no-lint -g -O0 %s | FileCheck %s
+// CHECK: define internal {{.*}} @bump({{.*}} !dbg [[BUMP:![0-9]+]]
+// CHECK: define {{.*}} @"__pia$DebugLines$total"({{.*}} !dbg [[TOTAL:![0-9]+]]
+// CHECK: call {{.*}} @bump({{.*}} !dbg [[CALL:![0-9]+]]
+// CHECK: define {{.*}} @total({{.*}} !dbg [[ENTRY:![0-9]+]]
+// CHECK: [[FILE:![0-9]+]] = !DIFile(filename: "{{.*}}lines.pia"
+// CHECK: distinct !DICompileUnit(language: DW_LANG_C11, file: [[FILE]], producer: "clang LLVM (piac)", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+// CHECK: [[BUMP]] = distinct !DISubprogram(name: "bump", {{.*}}line: 14,
+// CHECK: [[TOTAL]] = distinct !DISubprogram(name: "total", linkageName: "__pia$DebugLines$total", {{.*}}line: 17,
+// CHECK: [[ENTRY]] = distinct !DISubprogram(name: "total", {{.*}}line: 17,
+// CHECK: [[CALL]] = !DILocation(line: 22, column: 10
+// CHECK: !{i32 2, !"Debug Info Version", i32 3}
+// CHECK: !{i32 7, !"Dwarf Version", i32 4}
+// Variables (step 2): at -O0 each parameter and local has a stack slot,
+// named with its Pia type; optimised, each value is described where it is.
+// RUN: piac --emit=llvm --no-lint -g -O0 %s | FileCheck --check-prefix=VARS %s
+// VARS: define internal {{.*}} @bump(
+// VARS: [[SLOT:%[0-9]+]] = alloca i16
+// VARS-NEXT: store i16 %1, ptr [[SLOT]]
+// VARS-NEXT: #dbg_declare(ptr [[SLOT]], [[I:![0-9]+]]
+// VARS-DAG: [[I]] = !DILocalVariable(name: "i", arg: 2, {{.*}}line: 14, type: [[IT:![0-9]+]])
+// VARS-DAG: [[IT]] = !DIBasicType(name: "int{0..999}", size: 16, encoding: DW_ATE_unsigned)
+// VARS-DAG: !DILocalVariable(name: "t", arg: 1, {{.*}}line: 14,
+// VARS-DAG: !DILocalVariable(name: "t", scope: {{.*}}line: 18, type: [[TT:![0-9]+]])
+// VARS-DAG: [[TT]] = !DIBasicType(name: "int{0..1000000}", size: 32, encoding: DW_ATE_unsigned)
+// VARS-DAG: !DILocalVariable(name: "i", scope: {{.*}}line: 19,
+// VARS-DAG: !DILocalVariable(name: "n", arg: 1, {{.*}}line: 17,
+// VARS-DAG: !DICompileUnit({{.*}}producer: "clang LLVM (piac)"
+// RUN: piac --emit=llvm --no-lint -g -O2 %s | FileCheck --check-prefix=OPT %s
+// OPT-NOT: alloca
+// OPT: #dbg_value(i16 %0, [[N:![0-9]+]]
+// OPT: [[N]] = !DILocalVariable(name: "n", arg: 1,
+// Without -g there is none.
+// RUN: piac --emit=llvm --no-lint -O0 %s | FileCheck --check-prefix=NONE %s
+// NONE-NOT: !dbg
+// NONE-NOT: DICompileUnit
+*)

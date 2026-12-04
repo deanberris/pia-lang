@@ -17,6 +17,7 @@ DOCS = [
     "//docs:streams.pia.md",
     "//docs:sediment.pia.md",
     "//docs:basins.pia.md",
+    "//docs:pull.pia.md",
     "//docs:theories.md",
 ]
 
@@ -57,6 +58,7 @@ CASES = [
     "//docs:cases/bun-readfile.pia.md",
     "//docs:cases/zlib-gzip-extra.pia.md",
     "//docs:cases/giflib-background.pia.md",
+    "//docs:cases/spectre-rowhammer.pia.md",
 ]
 
 py_test(
@@ -78,10 +80,14 @@ SKILLS = [
     "//skills:README.md",
     "//skills:pia-contracts/SKILL.md",
     "//skills:pia-fast-proofs/SKILL.md",
+    "//skills:pia-idioms/SKILL.md",
     "//skills:pia-language/SKILL.md",
+    "//skills:pia-lean/SKILL.md",
     "//skills:pia-mcp/SKILL.md",
+    "//skills:pia-porting/SKILL.md",
     "//skills:pia-proof-debugging/SKILL.md",
     "//skills:pia-repl/SKILL.md",
+    "//skills:piac-build/SKILL.md",
     "//skills:piac-verify/SKILL.md",
 ]
 
@@ -96,6 +102,80 @@ py_test(
     ] + ["$(rootpath %s)" % s for s in SKILLS],
     data = SKILLS + [
         "//tools/pia",
+        "//tools/piac",
+    ],
+    main = "doc_examples_test.py",
+)
+
+# The library page (docs/library.md): its flat map example imports
+# Pia.Mem.Map, so the modules it names are data, which the page builds
+# interfaces from as `lib/...` (ADR 0092).
+py_test(
+    name = "library_docs_test",
+    size = "large",
+    srcs = ["doc_examples_test.py"],
+    args = ["$(rootpath //tools/piac)", "$(rootpath //docs:library.md)"],
+    data = [
+        "//docs:library.md",
+        "//lib/Pia:Exec.pia",
+        "//lib/Pia/Core:Option.pia",
+        "//lib/Pia/Core:Order.pia",
+        "//lib/Pia/Core:Hash.pia",
+        "//lib/Pia/Mem:Alloc.pia",
+        "//lib/Pia/Mem:Btree.pia",
+        "//lib/Pia/Mem:BtreeErase.pia",
+        "//lib/Pia/Mem:BtreeInner.pia",
+        "//lib/Pia/Mem:BtreeRebalance.pia",
+        "//lib/Pia/Mem:BtreeGrow.pia",
+        "//lib/Pia/Mem:BtreeInsert.pia",
+        "//lib/Pia/Mem:BtreeMap.pia",
+        "//lib/Pia/Mem:BtreeSplit.pia",
+        "//lib/Pia/Mem:BtreeWalk.pia",
+        "//lib/Pia/Mem:BtreeRange.pia",
+        "//lib/Pia/Mem:HashMap.pia",
+        "//lib/Pia/Mem:Map.pia",
+        "//tools/piac",
+    ],
+    main = "doc_examples_test.py",
+)
+
+# The JSON page (docs/json.md): its examples import the library, so the
+# library's sources are data, which the page builds interfaces from as
+# `lib/...` (ADR 0045).
+py_test(
+    name = "json_docs_test",
+    size = "large",
+    srcs = ["doc_examples_test.py"],
+    args = ["$(rootpath //tools/piac)", "$(rootpath //docs:json.md)"],
+    data = [
+        "//docs:json.md",
+        "//lib/Pia/Mem:Alloc.pia",
+        "//lib/Pia/Text/Json:Derive.pia",
+        "//lib/Pia/Text/Json:Dom.pia",
+        "//lib/Pia/Text/Json:Lex.pia",
+        "//lib/Pia/Text/Json:Read.pia",
+        "//lib/Pia/Text/Json:Shape.pia",
+        "//lib/Pia/Text/Json:Spec.pia",
+        "//lib/Pia/Text/Json:Write.pia",
+        "//tools/piac",
+    ],
+    main = "doc_examples_test.py",
+)
+
+# The model's walkthrough (docs/llm.pia.md, ADR 0067, E5): its examples
+# import the float kernels, so their sources are data, which the page builds
+# interfaces from as `lib/...`.
+py_test(
+    name = "llm_docs_test",
+    size = "large",
+    srcs = ["doc_examples_test.py"],
+    args = ["$(rootpath //tools/piac)", "$(rootpath //docs:llm.pia.md)"],
+    data = [
+        "//docs:llm.pia.md",
+        "//lib/Pia/Float:Error.pia",
+        "//lib/Pia/Float:Exp.pia",
+        "//lib/Pia/Float:Matvec.pia",
+        "//lib/Pia/Float:Nn.pia",
         "//tools/piac",
     ],
     main = "doc_examples_test.py",

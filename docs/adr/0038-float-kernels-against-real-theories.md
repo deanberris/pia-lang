@@ -62,7 +62,7 @@ A goal of this kind is proved in three layers, cheapest first:
 
 1. **Ranges and finiteness by interval analysis** (ADR 0011's first stage, extended to floats): every intermediate is bounded, so `finite result` and the absence of overflow are proved without Z3 in the common case. An overflow is a failed goal, and its counterexample gives input magnitudes.
 2. **Per-operation error** for straight-line code: each operation gets a fresh `δ` with `|δ| <= eps t` (from `standard`), and the goal is a nonlinear real query that Z3's `nlsat` decides for small kernels. Interval bounds from the first layer are added as hypotheses, so the query has only a few products.
-3. **Library lemmas for loops.** A reduction is never unrolled. `Pia.Float.Error` proves, once and by induction (spec functions and lemmas with `decreases`, [PR #133](https://github.com/deanberris/pia-lang/pull/133)), the classical bounds for summation, dot products, matrix-vector products and Horner evaluation. A loop states the accumulated bound in its invariant and calls the step lemma. The query per goal stays the size of one iteration.
+3. **Library lemmas for loops.** A reduction is never unrolled. `Pia.Float.Error` proves, once and by induction (spec functions and lemmas with `decreases`, [PR #133](https://github.com/pia-language/pia-lang/pull/133)), the classical bounds for summation, dot products, matrix-vector products and Horner evaluation. A loop states the accumulated bound in its invariant and calls the step lemma. The query per goal stays the size of one iteration.
 
 The bit-precise FP theory stays available for a goal that asks for it with `@solver(fp_exact)`, for single operations and tests of the encoding itself.
 

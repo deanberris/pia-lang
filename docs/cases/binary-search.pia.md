@@ -12,7 +12,7 @@ The bug is one line, and it is not in the logic of the search. It is in
 the arithmetic.
 
 This page is a literate Pia file,
-[`docs/cases/binary-search.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/binary-search.pia.md).
+[`docs/cases/binary-search.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/binary-search.pia.md).
 The `pia` blocks are the fixed search, which the test suite proves, and the
 other code blocks are the broken versions, each checked to fail exactly as
 shown.
@@ -87,7 +87,7 @@ search.pia:12:26: failed: '+' does not overflow i32
   counterexample: len xs = 2147483647, key = 0, result = 2147483648
 ...
 search.pia:18:39: failed: '+' does not overflow i32
-  counterexample: len xs = 2147483647, key = 2131628096, result = 2147483648
+  counterexample: len xs = 2147483647, key = 264, result = 2147483648
 ...
 13 proved, 2 failed, 0 skipped
 ```
@@ -133,7 +133,7 @@ let search (xs : [i32]) (key : i32) : usize =
 $ piac --verify search_usize.pia
 ...
 search_usize.pia:9:28: failed: '+' does not overflow usize
-  counterexample: len xs = 18446744073709420544, key = 0, result = 18455470898401229053
+  counterexample: len xs = 18446744073709543424, key = 0, result = 32286305728651853941
 ...
 7 proved, 1 failed, 0 skipped
 ```

@@ -1,12 +1,24 @@
 """Bazel rules for compiling Pia programs with piac."""
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
 load(":targets.bzl", "PIAC_TARGET_FLAGS")
+
+# Solver threads for each piac action. By default piac uses one per core, so
+# a build running several Pia actions at once oversubscribed the machine many
+# times over. The result does not depend on it: the rlimit decides each goal.
+PIAC_JOBS = 2
+
+def _piac_resources(_os, _inputs):
+    # Tells Bazel's scheduler that a compile takes PIAC_JOBS cores, so
+    # --local_resources=cpu=N runs N / PIAC_JOBS of them at once.
+    return {"cpu": PIAC_JOBS}
 
 def pia_object(
         name,
         src,
+        embeds = [],
         allow_unproved = [],
+        opt_level = None,
         solver_rlimit = 1200000000,
         solver_timeout_ms = 600000,
         **kwargs):
@@ -23,6 +35,8 @@ def pia_object(
     is. The default is about 20 times the costliest goal in the repository,
     as measured by `piac --solver-cost` (docs/verifier.md, "Timeouts").
 
+    `opt_level`, when set, is piac's `-O<n>`; piac's own default is `-O3`.
+
     `solver_timeout_ms` is only a last-resort safety net against a query
     that runs for a long time without spending its rlimit; it should never
     be what decides a goal.
@@ -32,12 +46,25 @@ def pia_object(
     """
     flags = " ".join(["--allow-unproved=" + spec for spec in allow_unproved] +
                      ["--solver-rlimit=%d" % solver_rlimit,
-                      "--solver-timeout=%d" % solver_timeout_ms])
+                      "--solver-timeout=%d" % solver_timeout_ms,
+                      "--jobs=%d" % PIAC_JOBS] +
+                     (["-O%d" % opt_level] if opt_level != None else []))
+    if embeds:
+        embed_locs = " ".join(["$(locations %s)" % e for e in embeds])
+        cmd = (
+            'embed_flags=""; ' +
+            'for f in %s; do embed_flags="$$embed_flags --embed=$$(basename "$$f")=$$f"; done; ' % embed_locs +
+            '$(location //tools/piac) --emit=obj %s $$embed_flags ' % flags +
+            PIAC_TARGET_FLAGS +
+            ' -o $@ $(location %s)' % src
+        )
+    else:
+        cmd = "$(location //tools/piac) --emit=obj %s " % flags + PIAC_TARGET_FLAGS + " -o $@ $<"
     native.genrule(
         name = name,
-        srcs = [src],
+        srcs = [src] + list(embeds),
         outs = [name + ".o"],
-        cmd = "$(location //tools/piac) --emit=obj %s " % flags + PIAC_TARGET_FLAGS + " -o $@ $<",
+        cmd = cmd,
         tools = ["//tools/piac"],
         **kwargs
     )
@@ -56,6 +83,7 @@ PiaInfo = provider(
     fields = {
         "interfaces": "The directory of the module's `.piai` interface artifacts.",
         "objects": "A depset of the object files of the module and of every module it imports.",
+        "bitcode": "A depset of the unoptimised LLVM bitcode of the module and of every module it imports, which pia_link optimises as one unit.",
     },
 )
 
@@ -63,13 +91,34 @@ def _pia_library_impl(ctx):
     src = ctx.file.src
     piac = ctx.executable._piac
 
-    # The interfaces need only the source, so importers can start on them
-    # while this module is still being proved.
+    embed_files = ctx.files.embeds
+    seen_basenames = {}
+    embed_args = []
+    for f in embed_files:
+        if f.basename in seen_basenames:
+            fail("duplicate embedded file basename %r (%s and %s)" % (
+                f.basename,
+                seen_basenames[f.basename],
+                f.short_path,
+            ))
+        seen_basenames[f.basename] = f.short_path
+        embed_args.append("--embed=%s=%s" % (f.basename, f.path))
+        if f.short_path != f.basename:
+            embed_args.append("--embed=%s=%s" % (f.short_path, f.path))
+
+    # The interfaces need only the source (plus `embeds` if an interface
+    # explicitly exports an `@embed` binding, ADR 0070 section 5), and the
+    # interfaces it imports, whose `@trusted` marks its own follow (ADR
+    # 0098, section 5), so importers can start on them while this module is
+    # still being proved.
+    imported = [dep[PiaInfo].interfaces for dep in ctx.attr.deps]
     interfaces = ctx.actions.declare_directory(ctx.label.name + ".piai")
     ctx.actions.run(
         executable = piac,
-        arguments = ["--emit=interface", "-o", interfaces.path, src.path],
-        inputs = [src],
+        arguments = ["--emit=interface", "-o", interfaces.path] +
+                    ["--iface-path=" + d.path for d in imported] +
+                    embed_args + [src.path],
+        inputs = [src] + embed_files + imported,
         outputs = [interfaces],
         mnemonic = "PiaInterface",
         progress_message = "Writing the interfaces of %s" % src.short_path,
@@ -77,25 +126,35 @@ def _pia_library_impl(ctx):
 
     # Strict dependencies: a module sees the interfaces of the modules it
     # declares, never those they import in turn, nor any object file.
-    imported = [dep[PiaInfo].interfaces for dep in ctx.attr.deps]
     obj = ctx.actions.declare_file(ctx.label.name + ".o")
-    args = ["--emit=obj", "-o", obj.path] + _target_args(ctx)
+    bc = ctx.actions.declare_file(ctx.label.name + ".bc")
+
+    # The goal report, as `piac --verify` prints it. A test of the module's
+    # goals reads it (the `report` output group) instead of proving the
+    # module a second time.
+    goals = ctx.actions.declare_file(ctx.label.name + ".goals")
+    args = ["--emit=obj", "-o", obj.path, "--bitcode=" + bc.path, "--report=" + goals.path] + _target_args(ctx)
     args += ["--iface-path=" + d.path for d in imported]
+    args += embed_args
     args += ["--allow-unproved=" + spec for spec in ctx.attr.allow_unproved]
+    args += ["--lean-receipt=" + f.path for f in ctx.files.lean_receipts]
     args += [
         "--solver-rlimit=%d" % ctx.attr.solver_rlimit,
         "--solver-timeout=%d" % ctx.attr.solver_timeout_ms,
+        "--jobs=%d" % PIAC_JOBS,
         src.path,
     ]
     ctx.actions.run(
         executable = piac,
         arguments = args,
-        inputs = [src] + imported,
-        outputs = [obj],
+        inputs = [src] + imported + embed_files + ctx.files.lean_receipts,
+        outputs = [obj, bc, goals],
         mnemonic = "PiaCompile",
+        resource_set = _piac_resources,
         progress_message = "Proving and compiling %s" % src.short_path,
     )
     objects = depset([obj], transitive = [dep[PiaInfo].objects for dep in ctx.attr.deps])
+    bitcode = depset([bc], transitive = [dep[PiaInfo].bitcode for dep in ctx.attr.deps])
 
     # The link check (docs/abi.md): every interface an object of this
     # module's closure was proved against is provided by another, with the
@@ -112,9 +171,10 @@ def _pia_library_impl(ctx):
     )
     return [
         DefaultInfo(files = objects),
-        PiaInfo(interfaces = interfaces, objects = objects),
+        PiaInfo(interfaces = interfaces, objects = objects, bitcode = bitcode),
         OutputGroupInfo(
             interfaces = depset([interfaces]),
+            report = depset([goals]),
             _validation = depset([checked]),
         ),
     ]
@@ -128,18 +188,28 @@ imports, so a cc_library, cc_binary or cc_test can list it in `srcs` to call
 its C entry points (docs/codegen.md, "C ABI").
 
 Importers depend only on its interface artifacts, `<name>.piai/`, which
-`piac --emit=interface` writes from the source alone. A change that leaves
+`piac --emit=interface` writes from the source and its deps' interfaces,
+without proving it. A change that leaves
 them byte-identical (a private item, a body, a comment) does not rebuild any
 importer. Each `import M.I` must be provided by a module in `deps`: the
 interfaces of modules further down are not visible (ADR 0039).
 
+Its `report` output group is `<name>.goals`, the goal report of the
+proof the build did, exactly as `piac --verify` prints it (`--report`). A
+test of the module's goals checks that file rather than proving the
+module again.
+
+`embeds` declares binary files available to `@embed(file = "...")` (ADR 0070).
 `allow_unproved`, `solver_rlimit` and `solver_timeout_ms` are as for
-pia_object.
+pia_object. `lean_receipts` are pia_lean_proof targets, whose receipts
+prove the module's lemmas and models given `by lean` (ADR 0061).
 """,
     attrs = {
         "src": attr.label(allow_single_file = [".pia", ".pia.md"], mandatory = True),
         "deps": attr.label_list(providers = [PiaInfo]),
+        "embeds": attr.label_list(allow_files = True),
         "allow_unproved": attr.string_list(),
+        "lean_receipts": attr.label_list(allow_files = True),
         "solver_rlimit": attr.int(default = 1200000000),
         "solver_timeout_ms": attr.int(default = 600000),
         "_linux": attr.label(default = "@platforms//os:linux"),
@@ -157,20 +227,147 @@ pia_object.
     },
 )
 
-def pia_binary(name, src, deps = [], **kwargs):
+def _pia_link_impl(ctx):
+    bitcode = depset(transitive = [dep[PiaInfo].bitcode for dep in ctx.attr.deps])
+    obj = ctx.actions.declare_file(ctx.label.name + ".o")
+    args = ctx.actions.args()
+    args.add("--link")
+    args.add("-o", obj)
+    args.add_all(_target_args(ctx))
+    args.add_all(bitcode)
+    ctx.actions.run(
+        executable = ctx.executable._piac,
+        arguments = [args],
+        inputs = bitcode,
+        outputs = [obj],
+        mnemonic = "PiaLink",
+        progress_message = "Optimising %s as one unit" % ctx.label,
+    )
+    return [DefaultInfo(files = depset([obj]))]
+
+pia_link = rule(
+    implementation = _pia_link_impl,
+    doc = """One object file for a program's Pia modules, optimised as one unit
+(ADR 0076, step 6).
+
+It links the unoptimised bitcode of every module in the closure of `deps`
+(pia_library targets) and runs LLVM's -O3 pipeline over the whole, so a
+call into another module inlines, and a loop around it vectorises, as
+within one module. Each module was proved when pia_library compiled it,
+and its certificate and witness symbols come along unchanged. Put it in a
+cc_library's or cc_binary's `srcs` in place of the pia_library targets,
+never beside them, since it defines the same symbols.
+""",
+    attrs = {
+        "deps": attr.label_list(providers = [PiaInfo], mandatory = True),
+        "_linux": attr.label(default = "@platforms//os:linux"),
+        "_x86_64": attr.label(default = "@platforms//cpu:x86_64"),
+        "_piac": attr.label(
+            default = "//tools/piac",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+)
+
+def pia_binary(name, src, deps = [], embeds = [], **kwargs):
     """A program whose `main` is in the Pia file `src`, which may import `deps`.
 
-    It is the module `<name>_main`, built by pia_library, linked as a
-    cc_binary. Other keyword arguments go to the cc_binary.
+    It is the module `<name>_main`, built by pia_library, with its whole
+    closure optimised as one unit by pia_link, linked as a cc_binary.
+    Other keyword arguments go to the cc_binary.
     """
     pia_library(
         name = name + "_main",
         src = src,
         deps = deps,
+        embeds = embeds,
+        tags = kwargs.get("tags", []),
+        target_compatible_with = kwargs.get("target_compatible_with", []),
+    )
+    pia_link(
+        name = name + "_linked",
+        deps = [":" + name + "_main"],
+        tags = kwargs.get("tags", []),
         target_compatible_with = kwargs.get("target_compatible_with", []),
     )
     cc_binary(
         name = name,
-        srcs = [":" + name + "_main"],
+        srcs = [":" + name + "_linked"],
+        **kwargs
+    )
+
+def _pia_test_harness_impl(ctx):
+    src = ctx.file.src
+    harness = ctx.actions.declare_file(ctx.label.name + ".c")
+    obj = ctx.actions.declare_file(ctx.label.name + ".o")
+    imported = [dep[PiaInfo].interfaces for dep in ctx.attr.deps]
+    args = ["--test", "--harness=" + harness.path, "--test-object=" + obj.path]
+    if ctx.attr.run_proved:
+        args.append("--run-proved")
+    args += _target_args(ctx)
+    args += ["--iface-path=" + d.path for d in imported]
+    args += ["--jobs=%d" % PIAC_JOBS, src.path]
+    ctx.actions.run(
+        executable = ctx.executable._piac,
+        arguments = args,
+        inputs = [src] + imported,
+        outputs = [harness, obj],
+        mnemonic = "PiaTest",
+        resource_set = _piac_resources,
+        progress_message = "Proving %s and writing its run cases" % src.short_path,
+    )
+    objects = depset([harness, obj], transitive = [dep[PiaInfo].objects for dep in ctx.attr.deps])
+    return [DefaultInfo(files = objects)]
+
+pia_test_harness = rule(
+    implementation = _pia_test_harness_impl,
+    doc = """The run cases of a Pia test file (ADR 0093): `piac --test` proves
+the file with its `@test` items, then writes `<name>.c`, the C harness, and
+`<name>.o`, the file compiled with a caller for each run case. Its outputs are those
+two and the object files of `deps` and the modules they import, which the
+callers call through the Pia calling convention, so a cc_binary or cc_test
+lists it in `srcs` with the C that defines the file's externs. pia_test
+does that and runs it; use this rule directly for a harness whose cases
+are meant to fail.
+""",
+    attrs = {
+        "src": attr.label(allow_single_file = [".pia", ".pia.md"], mandatory = True),
+        "deps": attr.label_list(providers = [PiaInfo]),
+        "run_proved": attr.bool(default = False),
+        "_linux": attr.label(default = "@platforms//os:linux"),
+        "_x86_64": attr.label(default = "@platforms//cpu:x86_64"),
+        "_piac": attr.label(
+            default = "//tools/piac",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+)
+
+def pia_test(name, src, deps = [], srcs = [], run_proved = False, **kwargs):
+    """Runs the generated cases of the Pia test file `src` (ADR 0093).
+
+    `src` imports `deps` (pia_library targets, Pia.Test.Gen's among them)
+    and calls `G.cases`, `G.examples` and the other generators in `@test`
+    items. piac proves it, and the test runs each run case: an extern's
+    rows, each example, and with `run_proved` each row of a proved
+    function, checking the ensures at run time on what the compiled code
+    returned. `srcs` are C sources or objects that define the file's
+    externs. Other keyword arguments go to the cc_test.
+    """
+    tags = kwargs.get("tags", [])
+    compatible = kwargs.get("target_compatible_with", [])
+    pia_test_harness(
+        name = name + "_harness",
+        src = src,
+        deps = deps,
+        run_proved = run_proved,
+        tags = tags,
+        target_compatible_with = compatible,
+    )
+    cc_test(
+        name = name,
+        srcs = [":" + name + "_harness"] + srcs,
         **kwargs
     )

@@ -11,7 +11,7 @@ it tags as an exploit.
 The bug is one subtraction whose operands were assumed to be in order.
 
 This page is a literate Pia file,
-[`docs/cases/zlib-gzip-extra.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/zlib-gzip-extra.pia.md).
+[`docs/cases/zlib-gzip-extra.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/zlib-gzip-extra.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -63,11 +63,11 @@ let copy_extra (extra : borrowed inout mutable [u8]) (have : u16) (chunk : [u8])
 
 ```console
 $ piac --verify extra.pia
-extra.pia:3:27: proved: '+' does not overflow usize [smt]
+extra.pia:3:27: proved: '+' does not overflow usize [presburger]
 extra.pia:3:66: failed: '-' does not overflow usize
   counterexample: len extra = 0, have = 61438, len chunk = 4101, result = -61438
 extra.pia:4:32: proved: '+' does not overflow usize [smt]
-extra.pia:4:40: proved: the index is within bounds [smt]
+extra.pia:4:40: proved: the index is within bounds [presburger]
 extra.pia:4:20: proved: the index is within bounds [smt]
 4 proved, 1 failed, 0 skipped
 ```
@@ -129,5 +129,5 @@ extra field will be one more copy that has to prove the same thing.
 [fix]: https://github.com/madler/zlib/commit/eff308af425b67093bab25f80f1ae950166bece1
 [fix2]: https://github.com/madler/zlib/commit/1eb7682f845ac9e9bf9ae35bbfb3bad5dacbd91d
 [curl]: https://github.com/curl/curl/issues/9271
-[inflate]: https://github.com/deanberris/pia-lang/blob/main/lib/Pia/Compress/Inflate.pia
-[zlib]: https://github.com/deanberris/pia-lang/blob/main/lib/Pia/Compress/Zlib.pia
+[inflate]: https://github.com/pia-language/pia-lang/blob/main/lib/Pia/Compress/Inflate.pia
+[zlib]: https://github.com/pia-language/pia-lang/blob/main/lib/Pia/Compress/Zlib.pia

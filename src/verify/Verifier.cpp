@@ -16,20 +16,6 @@
 #include <utility>
 
 #include "dialect/PiaDialect.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SetVector.h"
-#include "llvm/ADT/STLFunctionalExtras.h"
-#include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringExtras.h"
-#include "llvm/Config/llvm-config.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/Path.h"
-#include "llvm/Support/SHA256.h"
-#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -37,14 +23,36 @@
 #include "mlir/Dialect/SMT/IR/SMTOps.h"
 #include "mlir/Dialect/SMT/IR/SMTTypes.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/Iterators.h"
 #include "mlir/Target/SMTLIB/ExportSMTLIB.h"
 #include "sema/Sema.h"
 #include "transforms/ScalarizeRecords.h"
+#include "verify/Presburger.h"
 #include "verify/Strategy.h"
 #include "verify/Triggers.h"
 #include "z3++.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Config/llvm-config.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/Support/raw_ostream.h"
 
 namespace pia::verify {
+
+// Set on a module while it is verified with reachability probes (#685), so
+// every query of a function raises them and its goals keep their indices.
+constexpr llvm::StringLiteral kProbeArms = "pia.probe_arms";
 
 using contract::ObligationKind;
 using llvm::APInt;
@@ -73,11 +81,99 @@ constexpr unsigned kBoundWidth = 128;
 
 // The SMT-LIB sort of `real` (see Encoder::realType).
 constexpr llvm::StringLiteral kRealSort = "Real";
+// The SMT-LIB names of a recursive type's datatype (ADR 0047) and its
+// functions start with this, which no Pia name can: `rec` is a keyword.
+constexpr llvm::StringLiteral kRecPrefix = "rec.";
 
 // The SMT-LIB functions the encoder declares under their own names because
 // the smt dialect has no op for them (Encoder::interpreted).
 constexpr llvm::StringLiteral kInterpreted[] = {
     "+", "-", "*", "/", "<", "<=", ">", ">=", "to_real", "bv2int"};
+
+// Marks the declaration of a module's spec function in a query.
+constexpr llvm::StringLiteral kSpecFunAttr = "pia.spec_fun";
+
+// Every spec function of the module is declared for every query, but one
+// the query never applies is dropped before export. Z3's search depends on
+// what a query declares, so a function a library adds must not change the
+// cost of a proof that never uses it.
+void dropUnusedSpecFuns(mlir::Block &block) {
+  llvm::SmallVector<Operation *> dead;
+  for (Operation &op : block)
+    if (op.hasAttr(kSpecFunAttr) && op.use_empty())
+      dead.push_back(&op);
+  for (Operation *op : dead)
+    op->erase();
+}
+
+// The symbols of `text`, an SMT-LIB script: what lies between whitespace
+// and parentheses, with a `|quoted|` symbol taken whole.
+static void addSymbols(llvm::StringRef text, llvm::StringSet<> &out) {
+  size_t i = 0;
+  while (i < text.size()) {
+    char c = text[i];
+    if (c == '(' || c == ')' || llvm::isSpace(c)) {
+      ++i;
+      continue;
+    }
+    size_t start = i;
+    if (c == '|') {
+      size_t close = text.find('|', i + 1);
+      i = close == llvm::StringRef::npos ? text.size() : close + 1;
+    } else {
+      while (i < text.size() && text[i] != '(' && text[i] != ')' &&
+             !llvm::isSpace(text[i]))
+        ++i;
+    }
+    out.insert(text.slice(start, i));
+  }
+}
+
+// `script` without the declarations of Real-valued functions and constants
+// it never uses. The encoder declares every spec function of a module that
+// uses a theory, and the constants of facts a slice left out, and an unused
+// symbol of sort Real still makes Z3 treat a bit-vector goal as one over
+// reals: `real (c + 1) = real c + 1.0` on a usize cost 33.7M rlimit in
+// Pia.Float.Attention, which imports Pia.Float.Exp's theory, and 3k
+// without them.
+static std::string withoutUnusedSymbols(const std::string &script) {
+  static constexpr llvm::StringLiteral kDecls[] = {"(declare-fun ",
+                                                   "(declare-const "};
+  auto declPrefix = [](llvm::StringRef line) -> size_t {
+    for (llvm::StringRef d : kDecls)
+      if (line.starts_with(d))
+        return d.size();
+    return 0;
+  };
+  llvm::StringSet<> used;
+  llvm::SmallVector<llvm::StringRef> lines;
+  llvm::StringRef(script).split(lines, '\n');
+  for (llvm::StringRef line : lines)
+    if (!declPrefix(line))
+      addSymbols(line, used);
+  std::string out;
+  out.reserve(script.size());
+  for (size_t k = 0; k < lines.size(); ++k) {
+    llvm::StringRef line = lines[k];
+    if (size_t at = declPrefix(line)) {
+      llvm::StringRef rest = line.drop_front(at);
+      llvm::StringRef name = rest.starts_with("|")
+                                 ? rest.take_front(rest.find('|', 1) + 1)
+                                 : rest.take_until([](char c) {
+                                     return c == ' ' || c == '(' || c == ')';
+                                   });
+      // Only the Real ones: dropping an unused bit-vector or array
+      // declaration changes nothing they decide but Z3's search, which
+      // made Pia.Compress.Huffman 79% costlier.
+      if (!name.empty() && !used.count(name) && rest.contains(kRealSort))
+        continue;
+    }
+    out.append(line.begin(), line.end());
+    if (k + 1 < lines.size())
+      out.push_back('\n');
+  }
+  return out;
+}
 
 // The exported query with the declarations of interpreted functions and of
 // the Real sort removed, so that Z3 reads them as SMT-LIB's own.
@@ -89,14 +185,28 @@ std::string interpretedSMTLIB(const std::string &smtlib) {
     if (end == std::string::npos) end = smtlib.size();
     llvm::StringRef line(smtlib.data() + pos, end - pos);
     pos = end + 1;
-    if (line == ("(declare-sort " + kRealSort + " 0)").str()) continue;
+    // Every line is looked at, and most are assertions, so the declarations
+    // are matched without building a string per line: building them was
+    // half the time of exporting a query.
+    llvm::StringRef rest = line;
     bool drop = false;
-    for (llvm::StringRef f : kInterpreted)
-      if (line.starts_with(("(declare-fun " + f + " (").str())) drop = true;
+    if (rest.consume_front("(declare-sort ")) {
+      drop = (rest.starts_with(kRealSort) &&
+              rest.drop_front(kRealSort.size()) == " 0)") ||
+             rest.starts_with(kRecPrefix);
+    } else if (rest.consume_front("(declare-fun ")) {
+      // A datatype and its functions are declared together (withDatatypes).
+      drop = rest.starts_with(kRecPrefix);
+      for (llvm::StringRef f : kInterpreted)
+        if (rest.starts_with(f) && rest.drop_front(f.size()).starts_with(" ("))
+          drop = true;
+    } else if (rest.consume_front("(declare-const ")) {
+      drop = rest.starts_with(kRecPrefix);
+    }
     if (drop) continue;
     out.append(line.begin(), line.end()).push_back('\n');
   }
-  return out;
+  return withoutUnusedSymbols(out);
 }
 
 APInt bound(const APInt &v, unsigned width) { return v.sextOrTrunc(width); }
@@ -109,8 +219,12 @@ struct Goal {
   Operation *op;
   std::string claim;
   bool skipped = false;
-  std::string reason;          // why it was skipped
+  std::string reason = {};     // why it was skipped
   bool byIntervals = false;    // the operand types already prove it
+  // A reachability probe (#685): which arm of the `scf.if` at `op` (0 for
+  // then, 1 for else) the goal `false` stands at. Proving it shows the arm
+  // cannot run. It is never assumed, reported or counted.
+  int probeArm = -1;
 };
 
 std::string opSpelling(Operation *op) {
@@ -162,6 +276,12 @@ std::string shiftClaim(Operation *op) {
   return "the shift amount is less than " + std::to_string(shiftWidth(op));
 }
 
+// `i32 x` of a float: the claim of its goal (Encoder::floatFits).
+std::string floatFitsClaim(FloatToIntOp op) {
+  return "the float is a number that fits in " + sema::typeName(op.getType()) +
+         " when truncated";
+}
+
 bool isContractSink(Operation *op) {
   return mlir::isa<contract::RequiresOp, contract::EnsuresOp,
                    contract::InvariantOp, contract::DecreasesOp,
@@ -176,14 +296,24 @@ bool insideQuantifier(Operation *op) {
 }
 
 // A symbol as an SMT-LIB simple symbol: a concept's requirement in a
-// generic proof is `Function<f, t, bool>.apply`, and a comma or a space
-// would end it.
+// generic proof is `Function<f, t, bool>.apply`, and a generated theory
+// instance is `M.gen<f32, 4>.vec`; commas, spaces or quotes would end it.
 std::string smtSymbol(llvm::StringRef name) {
   std::string out;
   for (char c : name) {
     if (c == ' ') continue;
     // A function parameter's stand-in type, `p#type` (ADR 0044, step 6).
-    out += c == ',' ? '.' : c == '#' ? '!' : c == ':' ? '$' : c;
+    if (c == ',')
+      out += '.';
+    else if (c == '#')
+      out += '!';
+    else if (c == ':')
+      out += '$';
+    else if (std::isalnum(static_cast<unsigned char>(c)) ||
+             std::strchr("~!@$%^&*_-+=<>.?/", c))
+      out += c;
+    else
+      out += '_';
   }
   return out;
 }
@@ -212,8 +342,10 @@ bool contractOnly(mlir::func::FuncOp f) {
     return false;
   auto scalar = [](Type t) { return mlir::isa<IntType>(t) || t.isInteger(1); };
   if (!scalar(f.getFunctionType().getResult(0))) return false;
+  // A float parameter is its bits, as in pureScalar.
   for (Type t : f.getFunctionType().getInputs())
-    if (!scalar(t)) return false;
+    if (!scalar(t) && !mlir::isa<mlir::FloatType>(t))
+      return false;
   return true;
 }
 
@@ -228,16 +360,20 @@ bool pureScalar(mlir::func::FuncOp f, llvm::DenseMap<Operation *, bool> &memo) {
   // arbitrary value with the interface's contract, which is not a
   // definition (ADR 0039).
   if (!f || f.isExternal() || f->hasAttr(PiaDialect::getSpecAttrName()) ||
-      f->hasAttr(PiaDialect::getImportAttrName()) ||
-      f->hasAttr("pia.extern") ||
+      f->hasAttr(PiaDialect::getImportAttrName()) || f->hasAttr("pia.extern") ||
       f->hasAttr(PiaDialect::getAbstractAttrName()) ||
       f->hasAttr("pia.lemma") || f->hasAttr("pia.generic_eq") ||
+      f->hasAttr("pia.reference") || f->hasAttr("pia.proxy") ||
       f.getNumResults() != 1)
     return false;
   auto scalar = [](Type t) { return mlir::isa<IntType>(t) || t.isInteger(1); };
   if (!scalar(f.getFunctionType().getResult(0))) return false;
+  // A float parameter is its bits, a term like an integer's, so a test of
+  // floats such as `to_bits a = to_bits b` is a definition too.
   for (auto [i, t] : llvm::enumerate(f.getFunctionType().getInputs()))
-    if (!scalar(t) && !(i == 0 && closureParam(f, t))) return false;
+    if (!scalar(t) && !mlir::isa<mlir::FloatType>(t) &&
+        !(i == 0 && closureParam(f, t)))
+      return false;
   if (auto it = memo.find(f.getOperation()); it != memo.end())
     return it->second;
   memo[f.getOperation()] = false;  // a cycle is recursion
@@ -337,8 +473,13 @@ llvm::DenseSet<Operation *> specOps(mlir::func::FuncOp fn) {
   bool changed = true;
   while (changed) {
     changed = false;
-    fn.walk([&](Operation *op) {
-      if (spec.contains(op)) return;
+    // Users before what they use, so a chain of n ops, each used only by
+    // the next, settles in one round rather than n (#642). The rounds still
+    // run to the same fixed point, since each rule only adds.
+    fn.walk<mlir::WalkOrder::PostOrder, mlir::ReverseIterator>([&](Operation
+                                                                       *op) {
+      if (spec.contains(op))
+        return;
       bool isSpec = false;
       if (insideQuantifier(op)) {
         isSpec = true;
@@ -354,9 +495,11 @@ llvm::DenseSet<Operation *> specOps(mlir::func::FuncOp fn) {
         for (Value r : op->getResults())
           for (Operation *u : r.getUsers()) {
             anyUser = true;
-            if (!isContractSink(u) && !spec.contains(u)) isSpec = false;
+            if (!isContractSink(u) && !spec.contains(u))
+              isSpec = false;
           }
-        if (!anyUser) isSpec = false;
+        if (!anyUser)
+          isSpec = false;
         if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(op)) {
           // Only a pure `if` is a specification.
           ifOp.walk([&](Operation *inner) {
@@ -375,6 +518,117 @@ llvm::DenseSet<Operation *> specOps(mlir::func::FuncOp fn) {
 
 // The function at the heart of the verifier: a symbolic walk of one
 // function that encodes its ops in the smt dialect.
+// Whether `t` is, or holds, a value of a recursive type (ADR 0047).
+bool holdsRecursive(Type t) {
+  if (mlir::isa<RecType>(t)) return true;
+  if (auto a = mlir::dyn_cast<ArrayType>(t))
+    return holdsRecursive(a.getElementType());
+  if (auto sl = mlir::dyn_cast<SliceType>(t))
+    return holdsRecursive(sl.getElementType());
+  if (auto r = mlir::dyn_cast<RecordType>(t))
+    return llvm::any_of(r.getFieldTypes(), holdsRecursive);
+  return false;
+}
+
+// Whether a function takes, makes or returns a recursive value.
+bool touchesRecursive(mlir::func::FuncOp fn) {
+  auto ft = fn.getFunctionType();
+  if (llvm::any_of(ft.getInputs(), holdsRecursive) ||
+      llvm::any_of(ft.getResults(), holdsRecursive))
+    return true;
+  return fn
+      .walk([](Operation *op) {
+        for (Type t : op->getResultTypes())
+          if (holdsRecursive(t)) return mlir::WalkResult::interrupt();
+        for (Type t : op->getOperandTypes())
+          if (holdsRecursive(t)) return mlir::WalkResult::interrupt();
+        return mlir::WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
+// The buffers an op writes: a store's, a copy's destination, and those a
+// call passes as `out` or `inout`.
+llvm::SmallVector<Value> buffersWritten(mlir::ModuleOp module, Operation *op) {
+  llvm::SmallVector<Value> out;
+  if (auto st = mlir::dyn_cast<StoreOp>(op)) out.push_back(st.getBuffer());
+  if (auto cp = mlir::dyn_cast<CopyOp>(op)) out.push_back(cp.getDst());
+  if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
+    if (auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
+      for (unsigned i = 0; i < call.getNumOperands(); ++i) {
+        if (!mlir::isa<ArrayType, SliceType>(call.getOperand(i).getType()))
+          continue;
+        auto mods = callee.getArgAttrOfType<mlir::StringAttr>(
+            i, PiaDialect::getModifiersAttrName());
+        if (mods && (sema::hasModifier(mods.getValue(), "out") ||
+                     sema::hasModifier(mods.getValue(), "inout")))
+          out.push_back(call.getOperand(i));
+      }
+  return out;
+}
+
+// The proof sees a recursive value as a value (ADR 0047, section 3): a
+// buffer in its payload, such as a box's slot, holds what it held when
+// the value was built. That is what the memory holds while the buffer is
+// owned only by the value, which is why the function may not write a
+// buffer after building a value with it, nor write a buffer taken out of
+// one. Why a function does, or nothing.
+std::optional<std::string> recursiveAliasing(mlir::ModuleOp module,
+                                             mlir::func::FuncOp fn) {
+  llvm::SmallVector<RecMakeOp> makes;
+  fn.walk([&](RecMakeOp m) { makes.push_back(m); });
+  std::optional<std::string> why;
+  mlir::DominanceInfo dom(fn);
+  fn.walk([&](Operation *op) {
+    for (Value b : buffersWritten(module, op)) {
+      Value root = rootBuffer(b);
+      if (root.getDefiningOp<RecPayloadOp>()) {
+        why = "it writes a buffer taken out of a recursive value, which "
+              "the verifier sees as a value; write a copy instead";
+        return mlir::WalkResult::interrupt();
+      }
+      // A view of the buffer's storage counts as the buffer. A write in a
+      // loop that also builds the value comes after the value of an
+      // earlier iteration, even where it comes first in the body.
+      auto inSameLoop = [&](Operation *m) {
+        for (Operation *l = op->getParentOp(); l && l != fn.getOperation();
+             l = l->getParentOp())
+          if (mlir::isa<mlir::scf::ForOp, mlir::scf::WhileOp,
+                        mlir::scf::ParallelOp>(l) &&
+              l->isAncestor(m))
+            return true;
+        return false;
+      };
+      // A write comes first when it dominates the value's construction,
+      // or when it is nested in an op that comes before the construction
+      // in the construction's block, as a write in a loop that fills a
+      // buffer before the value is built from it.
+      auto before = [&](Operation *m) {
+        if (dom.properlyDominates(op, m))
+          return true;
+        // The innermost block that holds both: there, the op holding the
+        // write must come before the op holding the construction.
+        for (Operation *mm = m; mm && mm != fn.getOperation();
+             mm = mm->getParentOp())
+          if (Operation *a = mm->getBlock()->findAncestorOpInBlock(*op))
+            return a != mm && a->isBeforeInBlock(mm);
+        return false;
+      };
+      for (RecMakeOp m : makes)
+        if (llvm::any_of(m.getPayload(),
+                         [&](Value p) { return rootBuffer(p) == root; }) &&
+            (!before(m.getOperation()) || inSameLoop(m.getOperation()))) {
+          why = "it writes a buffer after building a recursive value "
+                "with it, which the verifier sees as the buffer's contents "
+                "when it was built";
+          return mlir::WalkResult::interrupt();
+        }
+    }
+    return mlir::WalkResult::advance();
+  });
+  return why;
+}
+
 class Encoder {
  public:
   // Lists the goals when `target` is negative; otherwise stops at goal
@@ -396,10 +650,68 @@ class Encoder {
     if (fn->hasAttr(PiaDialect::getLemmaAttrName()))
       if (auto a = fn->getAttrOfType<mlir::IntegerAttr>(PiaDialect::getFuelAttrName()))
         minFuel_ = static_cast<unsigned>(a.getInt());
+    // A float's real value (ADR 0038) costs real arithmetic in every query
+    // that sees a float operation, so the facts that give floats their real
+    // meaning are added only where some contract in the module asks for
+    // one with `to_real`. Other float code keeps the bit encoding alone.
+    module_.walk([&](ExactConvertOp c) {
+      if (!mlir::isa<mlir::FloatType>(c.getInput().getType()))
+        return mlir::WalkResult::advance();
+      floatReals_ = true;
+      return mlir::WalkResult::interrupt();
+    });
+    deviceFn_ = runsOnDevice(module, fn);
+  }
+
+  // Whether `fn` is called, directly or through other functions, from a
+  // loop placed on the GPU (ADR 0068, section 7). Such a function runs on
+  // the device as well as on the CPU, so its float operations are proved
+  // from what both guarantee (deviceOp).
+  static bool runsOnDevice(mlir::ModuleOp module, mlir::func::FuncOp fn) {
+    llvm::SmallVector<mlir::func::FuncOp> work;
+    llvm::DenseSet<Operation *> seen;
+    auto callees = [&](Operation *root) {
+      root->walk([&](mlir::func::CallOp call) {
+        auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+        if (callee && seen.insert(callee.getOperation()).second)
+          work.push_back(callee);
+      });
+    };
+    module.walk([&](mlir::scf::ForOp f) {
+      if (f->hasAttr("pia.place"))
+        callees(f.getOperation());
+    });
+    while (!work.empty()) {
+      mlir::func::FuncOp f = work.pop_back_val();
+      if (f == fn)
+        return true;
+      callees(f.getOperation());
+    }
+    return false;
+  }
+
+  // Whether the float operation `op` may run on the GPU: it is in a loop
+  // placed there, or in a function such a loop calls. The Apple GPU is not
+  // IEEE 754 at the bottom of the range. Measured on an M3 (tests/gpu's
+  // float_litmus), it rounds +, - and * to nearest like the CPU, but
+  // reads a subnormal operand as zero and gives zero for a subnormal
+  // result. So an operation that may run there gets its own function of
+  // the bits, and error facts that hold with or without the flushing
+  // (deviceSlack), which the CPU's operation meets too. A contract's
+  // float operations are IEEE's whatever the code around them does.
+  bool deviceOp(Operation *op) {
+    if (isGhostOp(op))
+      return false;
+    if (deviceFn_)
+      return true;
+    for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+      if (mlir::isa<mlir::scf::ForOp>(p) && p->hasAttr("pia.place"))
+        return true;
+    return false;
   }
 
   // The sort of a declared constant, so its model value can be read.
-  enum class Sort { BitVector, Bool, Int, Real, Uninterpreted };
+  enum class Sort { BitVector, Bool, Int, Real, Uninterpreted, F32, F64 };
 
   struct Decl {
     std::string exported;  // the SMT-LIB name
@@ -408,18 +720,57 @@ class Encoder {
   };
 
   void run() {
+    // Recursive values are datatypes (ADR 0047, step 2). Where their
+    // encoding does not hold, every goal of the function is unproved,
+    // which is a compile error unless --allow-unproved accepts it.
+    if (touchesRecursive(fn_)) {
+      std::optional<std::string> why = recursiveAliasing(module_, fn_);
+      if (!why && fn_->hasAttr("pia.generic_proof"))
+        why = "a generic's proof over recursive values is not supported "
+              "yet (ADR 0047)";
+      if (!why)
+        for (auto d : module_.getOps<DatatypeOp>())
+          if (const RecInfo *ri = recInfo(d.getSymName()); !ri || !ri->ok) {
+            why = "the payload of a constructor of '" +
+                  d.getSymName().str() + "' cannot be encoded yet";
+            break;
+          }
+      if (why) {
+        fn_.walk([&](Operation *op) {
+          for (auto &[kind, claim] : describe(op))
+            skipped(kind, op, claim, "not verified: " + *why);
+        });
+        return;
+      }
+    }
     declareSpecFunctions();
     mlir::Block &entry = fn_.getBody().front();
     for (unsigned i = 0; i < entry.getNumArguments(); ++i) declareParam(entry.getArgument(i), i);
+    recFacts_ = fn_.walk([&](Operation *op) {
+                     if (mlir::isa<RecMeasureOp>(op))
+                       return mlir::WalkResult::interrupt();
+                     if (auto c = mlir::dyn_cast<mlir::func::CallOp>(op);
+                         c && c.getCallee() == fn_.getSymName())
+                       return mlir::WalkResult::interrupt();
+                     return mlir::WalkResult::advance();
+                   }).wasInterrupted();
+    if (recFacts_)
+      for (mlir::BlockArgument a : entry.getArguments())
+        if (auto rt = mlir::dyn_cast<RecType>(a.getType()))
+          if (Value v = term(a)) recLeast(v, rt);
     entryArrays_ = arrays_;
     entryInner_ = innerLengths_;
     walkBlock(entry, nullptr);
   }
 
   bool reachedTarget() const { return done_; }
+  // The assertion of the target goal's negation, once it is reached.
+  mlir::smt::AssertOp goalAssertion() const { return goalAssert_; }
   // Whether a recursive spec function was left uninterpreted at its fuel.
   bool truncated() const { return truncated_; }
+  const std::set<std::string> &opaqueHidden() const { return opaqueHidden_; }
   void setVacuity(bool v) { vacuity_ = v; }
+  void setProbes(bool v) { probes_ = v; }
 
   // The consistency check of a trusted theory (ADR 0036): every axiom of
   // `theory`, and, by the relevance closure, the axioms of the theories
@@ -440,7 +791,12 @@ class Encoder {
   const std::vector<std::string> &sentAxioms() const { return sentAxioms_; }
   // The `assume`s the query asserts, as `assume file:line:col`.
   const std::vector<std::string> &sentAssumes() const { return sentAssumes_; }
+  const std::vector<std::string> &sentContracts() const {
+    return sentContracts_;
+  }
   const std::set<std::string> &sorts() const { return sorts_; }
+  // The declarations of the datatypes the query uses (ADR 0047).
+  std::string datatypeDecls() { return recDecls(); }
   bool usesTheories() const { return !theoryFuns_.empty(); }
 
   // The axioms a query gets (ADR 0036, "Build time"). With `all` unset,
@@ -541,12 +897,17 @@ class Encoder {
   Type sortOf(Type t) {
     if (mlir::isa<IntType, mlir::IndexType>(t)) return bvType();
     if (t.isInteger(1)) return boolType();
+    // A float is its IEEE bit pattern, a bit-vector of its own width
+    // (floatSemantics).
+    if (auto f = mlir::dyn_cast<mlir::FloatType>(t))
+      return mlir::smt::BitVectorType::get(ctx_, f.getWidth());
     if (mlir::isa<UnboundedIntType>(t)) return intType();
     if (mlir::isa<RealType>(t)) return realType();
     // A theory's sort is an uninterpreted SMT sort of the same name.
     if (auto so = mlir::dyn_cast<SortType>(t)) {
-      sorts_.insert(so.getName().str());
-      return mlir::smt::SortType::get(ctx_, so.getName());
+      std::string name = smtSymbol(so.getName());
+      sorts_.insert(name);
+      return mlir::smt::SortType::get(ctx_, name);
     }
     // A type parameter in a generic's proof (ADR 0043) is a record with no
     // fields, which ScalarizeRecords leaves there: an uninterpreted sort.
@@ -566,6 +927,18 @@ class Encoder {
         sorts_.insert(name);
         return mlir::smt::SortType::get(ctx_, name);
       }
+    // A recursive value is a datatype, declared with its constructors
+    // when the query is exported.
+    if (auto r = mlir::dyn_cast<RecType>(t)) {
+      recUsed_.insert(r.getName().str());
+      return mlir::smt::SortType::get(ctx_, recSort(r.getName()));
+    }
+    // A function reference (ADR 0071) is an address the proof never looks
+    // into: calls through it go to its proxy, whose contract is the arrow's.
+    if (mlir::isa<mlir::FunctionType>(t)) {
+      sorts_.insert("pia.fnref");
+      return mlir::smt::SortType::get(ctx_, "pia.fnref");
+    }
     if (auto a = mlir::dyn_cast<ArrayType>(t)) {
       Type e = sortOf(a.getElementType());
       return e ? mlir::smt::ArrayType::get(ctx_, bvType(), e) : Type();
@@ -575,6 +948,285 @@ class Encoder {
       return e ? mlir::smt::ArrayType::get(ctx_, bvType(), e) : Type();
     }
     return {};
+  }
+
+  // --- recursive types (ADR 0047) ----------------------------------------
+
+  // A datatype's constructor as SMT fields: a payload leaf is one field, a
+  // buffer leaf its contents and its length, and a buffer of slices also
+  // its elements' lengths.
+  struct RecCtor {
+    std::string name;                // the SMT constructor, rec.tree.Node
+    llvm::SmallVector<Type> leaves;  // the payload's leaves
+    llvm::SmallVector<Type> sorts;   // the fields' sorts
+    // For a field that holds a buffer, the buffer's array; null for other
+    // fields. Z3 does not decide datatypes whose constructors hold arrays
+    // well, so the field is a handle of an uninterpreted sort, rec.bufN,
+    // with `rec.bufN.of` the handle of an array and `rec.bufN.at` the
+    // array of a handle: the walk asserts `at (of a) = a` for each array
+    // it puts in a value. Datatypes are then plain, and the depth and size
+    // axioms, not Z3's own acyclicity, are what make them well founded.
+    llvm::SmallVector<Type> wide;
+    // Leaves that are the field buffers of one buffer of records, which
+    // share its length: each leaf's group, or -1.
+    llvm::SmallVector<int> group;
+  };
+
+  // The groups of `t`'s leaves, in the order transforms::recordLeaves
+  // gives them: the field buffers of a buffer of records are one group.
+  static void leafGroups(Type t, llvm::SmallVectorImpl<int> &out, int &next) {
+    auto elementRecord = [](Type b) -> RecordType {
+      if (auto a = mlir::dyn_cast<ArrayType>(b))
+        return mlir::dyn_cast<RecordType>(a.getElementType());
+      if (auto sl = mlir::dyn_cast<SliceType>(b))
+        return mlir::dyn_cast<RecordType>(sl.getElementType());
+      return {};
+    };
+    if (auto r = mlir::dyn_cast<RecordType>(t)) {
+      for (Type f : r.getFieldTypes())
+        leafGroups(f, out, next);
+      return;
+    }
+    if (RecordType r = elementRecord(t)) {
+      llvm::SmallVector<Type> fields;
+      transforms::recordLeaves(r, fields);
+      int g = next++;
+      for (size_t i = 0; i < fields.size(); ++i)
+        out.push_back(g);
+      return;
+    }
+    out.push_back(-1);
+  }
+  struct RecInfo {
+    std::string sort;  // rec.tree
+    std::vector<RecCtor> ctors;
+    std::set<std::string> holds;  // the datatypes its fields hold
+    bool ok = true;
+  };
+
+  static std::string recSort(llvm::StringRef name) {
+    return (kRecPrefix + smtSymbol(name)).str();
+  }
+
+  // The handle sort of buffers whose array is `wide`, one per array sort.
+  std::string bufSort(Type wide) {
+    auto it = llvm::find(bufSorts_, wide);
+    size_t n = it - bufSorts_.begin();
+    if (it == bufSorts_.end()) bufSorts_.push_back(wide);
+    return (kRecPrefix + "buf" + llvm::Twine(n)).str();
+  }
+
+  // The constructors of the datatype `name` at this query's width.
+  const RecInfo *recInfo(llvm::StringRef name) {
+    auto it = recs_.find(name.str());
+    if (it != recs_.end()) return &it->second;
+    DatatypeOp d;
+    for (auto op : module_.getOps<DatatypeOp>())
+      if (op.getSymName() == name) d = op;
+    if (!d) return nullptr;
+    // Working out the fields uses no datatype: the query still uses only
+    // those it did.
+    std::set<std::string> used = recUsed_;
+    RecInfo info;
+    info.sort = recSort(name);
+    for (auto [i, c] : llvm::enumerate(d.getCtors().getAsValueRange<mlir::StringAttr>())) {
+      RecCtor rc;
+      rc.name = info.sort + "." + smtSymbol(c);
+      if (Type p = d.payloadOf(i)) {
+        if (mlir::isa<RecordType>(p))
+          transforms::recordLeaves(p, rc.leaves);
+        else
+          rc.leaves.push_back(p);
+        int next = 0;
+        leafGroups(p, rc.group, next);
+      }
+      for (Type leaf : rc.leaves) {
+        std::set<std::string> before = recUsed_;
+        Type sort = sortOf(leaf);
+        for (const std::string &u : recUsed_)
+          if (!before.count(u)) info.holds.insert(u);
+        if (auto r = mlir::dyn_cast<RecType>(leaf))
+          info.holds.insert(r.getName().str());
+        if (auto r = recElement(leaf)) info.holds.insert(r.getName().str());
+        if (!sort) {
+          info.ok = false;
+          continue;
+        }
+        auto narrow = [&](Type wide) -> Type {
+          return mlir::smt::SortType::get(ctx_, bufSort(wide));
+        };
+        if (mlir::isa<ArrayType, SliceType>(leaf)) {
+          rc.sorts.push_back(narrow(sort));
+          rc.wide.push_back(sort);
+          rc.sorts.push_back(bvType());
+          rc.wide.push_back(Type());
+          if (holdsSlices(leaf)) {
+            Type lens = mlir::smt::ArrayType::get(ctx_, bvType(), bvType());
+            rc.sorts.push_back(narrow(lens));
+            rc.wide.push_back(lens);
+          }
+        } else {
+          rc.sorts.push_back(sort);
+          rc.wide.push_back(Type());
+        }
+      }
+      info.ctors.push_back(std::move(rc));
+    }
+    recUsed_ = std::move(used);
+    return &recs_.emplace(name.str(), std::move(info)).first->second;
+  }
+
+  static RecType recElement(Type t) {
+    if (auto a = mlir::dyn_cast<ArrayType>(t))
+      return mlir::dyn_cast<RecType>(a.getElementType());
+    if (auto sl = mlir::dyn_cast<SliceType>(t))
+      return mlir::dyn_cast<RecType>(sl.getElementType());
+    return {};
+  }
+
+  // A function of a datatype, declared once per query and replaced by the
+  // datatype's own declaration when the query is exported.
+  Value recApply(const std::string &name, llvm::ArrayRef<Value> args,
+                 Type range) {
+    if (args.empty()) {
+      auto it = interpreted_.find(name);
+      if (it != interpreted_.end()) return it->second;
+      OpBuilder::InsertionGuard guard(b_);
+      b_.setInsertionPointToStart(solverBlock_);
+      Value c = create<mlir::smt::DeclareFunOp>(range, b_.getStringAttr(name));
+      interpreted_[name] = c;
+      return c;
+    }
+    return apply(name, args, range);
+  }
+
+  // The constructor `ctor` of `t`, its position and its fields.
+  const RecCtor *recCtor(RecType t, llvm::StringRef ctor, unsigned &tag) {
+    const RecInfo *ri = recInfo(t.getName());
+    if (!ri || !ri->ok) return nullptr;
+    for (auto op : module_.getOps<DatatypeOp>())
+      if (op.getSymName() == t.getName())
+        if (auto k = op.tagOf(ctor)) {
+          tag = *k;
+          return &ri->ctors[*k];
+        }
+    return nullptr;
+  }
+
+  // `depth v` or `size v`: an Int, of which the query knows only the
+  // facts the walk asserts, all ground: a parameter's depth is at least 0
+  // and its size at least 1, and a component's are smaller than its
+  // holder's. That is what a measure needs, and true of every value,
+  // since datatypes are well founded. Ground facts keep a failed goal's
+  // query as quick as a proved one's; quantified axioms did not.
+  Value recMeasure(llvm::StringRef kind, Value v, RecType t) {
+    (kind == "size" ? recSize_ : recDepth_) = true;
+    return recApply(recSort(t.getName()) + "." + kind.str(), {v}, intType());
+  }
+
+  Value intCmp(mlir::smt::IntPredicate p, Value a, Value b) {
+    return create<mlir::smt::IntCmpOp>(boolType(), p, a, b);
+  }
+
+  // The facts that `child`, a component of `holder`, is smaller, when
+  // `cond` holds.
+  void recSmaller(Value child, RecType ct, Value holder, RecType ht,
+                  Value cond) {
+    using IP = mlir::smt::IntPredicate;
+    for (const char *kind : {"depth", "size"}) {
+      Value lt = intCmp(IP::lt, recMeasure(kind, child, ct),
+                        recMeasure(kind, holder, ht));
+      assertTerm(cond ? implies(cond, lt) : lt);
+    }
+  }
+
+  // A value's depth is at least 0 and its size at least 1.
+  void recLeast(Value v, RecType t) {
+    using IP = mlir::smt::IntPredicate;
+    assertTerm(intCmp(IP::ge, recMeasure("depth", v, t), intConst(APInt(64, 0))));
+    assertTerm(intCmp(IP::ge, recMeasure("size", v, t), intConst(APInt(64, 1))));
+  }
+
+  // The datatypes the query uses and those they hold, declared as one
+  // group, each with its tag function, and the measures it uses with
+  // their axioms. Empty when it uses none.
+  std::string recDecls() {
+    if (recUsed_.empty()) return "";
+    std::vector<std::string> order;
+    std::set<std::string> seen;
+    std::vector<std::string> work(recUsed_.begin(), recUsed_.end());
+    while (!work.empty()) {
+      std::string n = work.back();
+      work.pop_back();
+      if (!seen.insert(n).second) continue;
+      const RecInfo *ri = recInfo(n);
+      if (!ri) continue;
+      order.push_back(n);
+      for (const std::string &h : ri->holds) work.push_back(h);
+    }
+    std::sort(order.begin(), order.end());
+    std::string w = std::to_string(width_);
+    auto bvLit = [&](unsigned v) {
+      return "(_ bv" + std::to_string(v) + " " + w + ")";
+    };
+    // The buffer handles the fields of these datatypes use.
+    std::vector<Type> bufs;
+    for (const std::string &n : order)
+      for (const RecCtor &c : recs_.at(n).ctors)
+        for (Type wide : c.wide)
+          if (wide && !llvm::is_contained(bufs, wide)) bufs.push_back(wide);
+    std::string out;
+    for (Type wide : bufs)
+      out += "(declare-sort " + bufSort(wide) + " 0)\n";
+    out += "(declare-datatypes (";
+    for (const std::string &n : order) out += "(" + recSort(n) + " 0) ";
+    out += ") (";
+    for (const std::string &n : order) {
+      out += "(";
+      for (const RecCtor &c : recs_.at(n).ctors) {
+        out += "(" + c.name;
+        for (auto [k, so] : llvm::enumerate(c.sorts))
+          out += " (" + c.name + "." + std::to_string(k) + " " + sortText(so) + ")";
+        out += ")";
+      }
+      out += ")";
+    }
+    out += "))\n";
+    for (Type wide : bufs) {
+      std::string so = bufSort(wide), ws = sortText(wide);
+      out += "(declare-fun " + so + ".at (" + so + ") " + ws + ")\n";
+      out += "(declare-fun " + so + ".of (" + ws + ") " + so + ")\n";
+    }
+    for (const std::string &n : order) {
+      const RecInfo &ri = recs_.at(n);
+      std::string body = bvLit(ri.ctors.size() - 1);
+      for (size_t i = ri.ctors.size() - 1; i-- > 0;)
+        body = "(ite ((_ is " + ri.ctors[i].name + ") x) " + bvLit(i) + " " +
+               body + ")";
+      out += "(define-fun " + ri.sort + ".tag ((x " + ri.sort + ")) (_ BitVec " +
+             w + ") " + body + ")\n";
+    }
+    // The measures, whose facts the walk asserts (recSmaller).
+    for (const char *kind : {"depth", "size"}) {
+      if (std::string(kind) == "depth" ? !recDepth_ : !recSize_) continue;
+      for (const std::string &n : order)
+        out += "(declare-fun " + recs_.at(n).sort + "." + kind + " (" +
+               recs_.at(n).sort + ") Int)\n";
+    }
+    return out;
+  }
+
+  static std::string sortText(Type so) {
+    if (mlir::isa<mlir::smt::BoolType>(so)) return "Bool";
+    if (mlir::isa<mlir::smt::IntType>(so)) return "Int";
+    if (auto b = mlir::dyn_cast<mlir::smt::BitVectorType>(so))
+      return "(_ BitVec " + std::to_string(b.getWidth()) + ")";
+    if (auto a = mlir::dyn_cast<mlir::smt::ArrayType>(so))
+      return "(Array " + sortText(a.getDomainType()) + " " +
+             sortText(a.getRangeType()) + ")";
+    if (auto u = mlir::dyn_cast<mlir::smt::SortType>(so))
+      return u.getIdentifier().getValue().str();
+    return "Bool";
   }
 
   Value bv(const APInt &v) {
@@ -625,6 +1277,17 @@ class Encoder {
   Value inRange(Value t, IntType ty) {
     using P = mlir::smt::BVCmpPredicate;
     return andOf(cmp(P::sle, bv(ty.getLo()), t), cmp(P::sle, t, bv(ty.getHi())));
+  }
+
+  // A spec function's SMT name comes from its own symbol, `spec.M.f`, not
+  // the query's counter. Z3's search depends on the names in a query, so a
+  // counter would rename every later term whenever a module or an import
+  // gained a function, and change the cost of proofs that never use it.
+  std::string specSymbol(mlir::func::FuncOp f, size_t result) {
+    std::string name = "spec." + smtSymbol(f.getSymName());
+    if (result > 0)
+      name += "!" + std::to_string(result);
+    return name;
   }
 
   Value declare(Type sort, const std::string &display, bool record = true) {
@@ -734,6 +1397,9 @@ class Encoder {
     Type sort = sortOf(t);
     if (!sort) return std::nullopt;
     Value v = declare(sort, display, !display.empty());
+    // A float's counterexample value is read from its bits as a float.
+    if (!display.empty() && mlir::isa<mlir::FloatType>(t))
+      decls_.back().sort = t.isF32() ? Sort::F32 : Sort::F64;
     if (auto it = mlir::dyn_cast<IntType>(t)) assertTerm(inRange(v, it));
     if (mlir::isa<mlir::IndexType>(t)) assertTerm(inRange(v, indexRange()));
     return v;
@@ -745,6 +1411,14 @@ class Encoder {
   }
 
   // --- parameters and buffers ------------------------------------------
+
+  // A parameter's name, as the source spells it.
+  std::string argName(unsigned index) {
+    mlir::BlockArgument arg = fn_.getArgument(index);
+    if (auto n = mlir::dyn_cast<mlir::NameLoc>(arg.getLoc()))
+      return n.getName().str();
+    return "arg" + std::to_string(index);
+  }
 
   void declareParam(mlir::BlockArgument arg, unsigned index) {
     std::string name = "arg" + std::to_string(index);
@@ -834,6 +1508,19 @@ class Encoder {
       innerLengths_[root] = declare(innerLengths_[root].getType(), "", false);
   }
 
+  // Zero of an element's sort: a spec array may hold `int` or `bool` (ADR
+  // 0058), and a float array holds bit patterns of the float's width, whose
+  // zero is +0.0.
+  Value zeroOf(Type sort) {
+    if (mlir::isa<mlir::smt::IntType>(sort))
+      return intConst(APInt(64, 0));
+    if (mlir::isa<mlir::smt::BoolType>(sort))
+      return boolConst(false);
+    if (auto b = mlir::dyn_cast<mlir::smt::BitVectorType>(sort))
+      return create<mlir::smt::BVConstantOp>(APInt(b.getWidth(), 0));
+    return bv(0);
+  }
+
   // Element lengths with every element empty.
   Value emptyLengths() {
     return create<mlir::smt::ArrayBroadcastOp>(
@@ -868,22 +1555,33 @@ class Encoder {
     return assertTerm(implies(pathCondition(), t));
   }
 
+  // What a goal before the target assumes, when not its own term: an
+  // invariant on entry is proved with its loads' ranges as hypotheses but
+  // assumed as written, so the queries after it are the same as without.
+  Value assumeAs_;
+
   // Registers goal number `counter_`. In the listing walk it records the
   // goal; in a query it asserts the negation at the target and assumes
   // the goal everywhere before it.
-  void goal(ObligationKind kind, Operation *op, std::string claim,
-            Value term, bool byIntervals,
-            std::vector<std::pair<std::string, Value>> witnesses = {}) {
+  void goal(ObligationKind kind, Operation *op, std::string claim, Value term,
+            bool byIntervals,
+            std::vector<std::pair<std::string, Value>> witnesses = {},
+            int probeArm = -1) {
     int index = counter_++;
+    // A probe's `false` is what is asked, never what holds.
+    bool probe = probeArm >= 0;
     if (target_ < 0) {
       Goal g{kind, op, std::move(claim)};
       g.byIntervals = byIntervals;
+      g.probeArm = probeArm;
       goals_.push_back(std::move(g));
-      assume(term);
+      if (!probe)
+        assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     if (index != target_) {
-      assume(term);
+      if (!probe)
+        assume(assumeAs_ ? assumeAs_ : term);
       return;
     }
     for (auto &[label, value] : witnesses) {
@@ -974,6 +1672,8 @@ class Encoder {
       if (c.getOverflow() == OverflowMode::proof && !c.isWidening())
         out.push_back({ObligationKind::nooverflow,
                        "the value fits in " + sema::typeName(c.getType())});
+    if (auto c = mlir::dyn_cast<FloatToIntOp>(op))
+      out.push_back({ObligationKind::nooverflow, floatFitsClaim(c)});
     if (auto t = mlir::dyn_cast<ToIndexOp>(op))
       if (t.getInput().getType().isSigned())
         out.push_back({ObligationKind::nooverflow, "the index is not negative"});
@@ -996,8 +1696,11 @@ class Encoder {
       out.push_back({ObligationKind::assert_, "the assertion holds"});
     if (mlir::isa<contract::EnsuresOp>(op))
       out.push_back({ObligationKind::ensures, "the postcondition holds"});
-    if (auto o = mlir::dyn_cast<contract::ObligationOp>(op))
-      out.push_back({o.getKind(), "the obligation holds"});
+    if (auto o = mlir::dyn_cast<contract::ObligationOp>(op)) {
+      auto claim = o->getAttrOfType<mlir::StringAttr>("pia.claim");
+      out.push_back({o.getKind(),
+                     claim ? claim.getValue().str() : "the obligation holds"});
+    }
     if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
       if (auto callee = module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
         if (!callee.isExternal())
@@ -1136,9 +1839,27 @@ class Encoder {
 
   Value term(Value v) { return env_.lookup(v); }
 
+  // Whether `with name` reveals the function `sym`: the function itself,
+  // or an instance of it, `name<k>` in a generic proof or `name<u32>` at a
+  // type, since `with` names the generic and a body calls its instances.
+  static bool reveals(llvm::StringRef name, llvm::StringRef sym) {
+    return sym == name || (sym.starts_with(name) && sym.size() > name.size() &&
+                           sym[name.size()] == '<');
+  }
+
   // Encodes the ops of `block` in order. Returns false once the target
   // goal has been reached. `yields` receives an scf.yield's operands.
   bool walkBlock(mlir::Block &block, llvm::SmallVectorImpl<Value> *yields) {
+    // The reveals made in this block end with it (ADR 0063).
+    blockReveals_.push_back(0);
+    struct EndReveals {
+      Encoder &e;
+      ~EndReveals() {
+        for (unsigned i = 0; i < e.blockReveals_.back(); ++i)
+          e.revealed_.pop_back();
+        e.blockReveals_.pop_back();
+      }
+    } endReveals{*this};
     for (Operation &op : block) {
       if (auto y = mlir::dyn_cast<mlir::scf::YieldOp>(op)) {
         if (yields)
@@ -1163,6 +1884,55 @@ class Encoder {
     using P = mlir::smt::BVCmpPredicate;
     bool spec = spec_.contains(op);
 
+    // `with f` (ADR 0063): f's definition is a fact for its calls from
+    // here to the end of the scope, and for the calls met before.
+    if (auto r = mlir::dyn_cast<contract::RevealOp>(op)) {
+      llvm::StringRef name = r.getCallee();
+      // The end of `with f in e`.
+      if (r->hasAttr("pia.end")) {
+        auto at = llvm::find(llvm::reverse(revealed_), name);
+        if (at != revealed_.rend()) {
+          revealed_.erase(std::next(at).base());
+          if (!blockReveals_.empty() && blockReveals_.back() > 0)
+            --blockReveals_.back();
+        }
+        return true;
+      }
+      // `with f, g` reveals both before either unfolds, so that a call
+      // of g inside f's body, under a quantifier there, is unfolded too:
+      // only calls outside every quantifier wait for a later reveal.
+      if (skipReveals_.erase(op))
+        return true;
+      llvm::SmallVector<llvm::StringRef> names{name};
+      for (Operation *next = op->getNextNode(); next;
+           next = next->getNextNode()) {
+        auto more = mlir::dyn_cast<contract::RevealOp>(next);
+        if (!more || more->hasAttr("pia.end"))
+          break;
+        names.push_back(more.getCallee());
+        skipReveals_.insert(next);
+      }
+      if (blockReveals_.empty())
+        blockReveals_.push_back(0);
+      for (llvm::StringRef n : names) {
+        revealed_.push_back(n);
+        ++blockReveals_.back();
+      }
+      std::vector<Hidden> hidden = std::move(hiddenCalls_);
+      hiddenCalls_.clear();
+      for (Hidden &h : hidden) {
+        if (!llvm::any_of(names, [&](llvm::StringRef n) {
+              return reveals(n, h.callee.getSymName());
+            })) {
+          hiddenCalls_.push_back(std::move(h));
+          continue;
+        }
+        if (Value again = specCall(h.callee, h.k, h.args))
+          define(eq(h.app, again));
+      }
+      return true;
+    }
+
     if (mlir::isa<mlir::func::ReturnOp>(op)) return true;
 
     if (auto r = mlir::dyn_cast<contract::RequiresOp>(op)) {
@@ -1170,6 +1940,12 @@ class Encoder {
       return true;
     }
     if (auto a = mlir::dyn_cast<contract::AssumeOp>(op)) {
+      // A fact IRGen derives from the language's rules, such as that a box
+      // just made is full, is no premise anyone trusts.
+      if (a->hasAttr("pia.derived")) {
+        assume(term(a.getPredicate()));
+        return true;
+      }
       // An `assume` is trusted (ADR 0023). Its assertion is tracked like
       // an axiom's, `assume file:line:col`, so that the unsat core says
       // which goals rest on it; `#k` keeps two encodings of it apart.
@@ -1222,6 +1998,32 @@ class Encoder {
       derived_[cur] = {before, Value(), owner, iv};
       return true;
     }
+    if (auto h = mlir::dyn_cast<contract::HavocOthersOp>(op);
+        h && h->hasAttr("pia.lent")) {
+      // A loan whose lender a `@keeps` call may have written: its storage
+      // is kept, so its length stands, but every element is unknown (ADR
+      // 0103, step 2).
+      Value root = rootBuffer(h.getBuffer());
+      if (arrays_.count(root))
+        havocArray(root);
+      return true;
+    }
+    if (auto h = mlir::dyn_cast<contract::HavocOthersOp>(op);
+        h && h->hasAttr("pia.unless_ok")) {
+      // After a for loop placed on the GPU: every cell of a buffer it
+      // writes is unknown unless the run succeeded, `iv` (ADR 0068,
+      // section 5).
+      Value root = rootBuffer(h.getBuffer());
+      Value old = arrays_.lookup(root);
+      Value ok = term(h.getIv());
+      if (!old || !ok) {
+        havocArray(root);
+        return true;
+      }
+      Value fresh = declare(old.getType(), "", false);
+      setArray(root, ite(ok, old, fresh));
+      return true;
+    }
     if (auto h = mlir::dyn_cast<contract::HavocOthersOp>(op)) {
       // The cells of a spread's buffer that other iterations own take
       // unknown values (ADR 0060): forall c, if the iteration owns c,
@@ -1271,7 +2073,11 @@ class Encoder {
       return true;
     }
     if (auto o = mlir::dyn_cast<contract::ObligationOp>(op)) {
-      goal(o.getKind(), op, "the obligation holds", term(o.getGoal()), false);
+      // A cost bound's goal names its own claim (ADR 0062).
+      auto claim = o->getAttrOfType<mlir::StringAttr>("pia.claim");
+      goal(o.getKind(), op,
+           claim ? claim.getValue().str() : "the obligation holds",
+           term(o.getGoal()), false);
       return true;
     }
     // A measure is checked by the loop or the recursive call it belongs to.
@@ -1346,6 +2152,16 @@ class Encoder {
         }
         return true;
       }
+      // A fixed array stored into a buffer of them: its contents, or, if
+      // they are not known, any.
+      if (mlir::isa<ArrayType>(store.getValue().getType())) {
+        if (Value sv = calleeArray(store.getValue()))
+          setArray(root,
+                   create<mlir::smt::ArrayStoreOp>(arr.getType(), arr, at, sv));
+        else
+          havocArray(root);
+        return true;
+      }
       Value v = term(store.getValue());
       if (v) {
         Value stored =
@@ -1413,6 +2229,11 @@ class Encoder {
             goal(ObligationKind::nooverflow, op,
                  "the value fits in " + sema::typeName(cv.getType()),
                  inRange(x, cv.getType()), false, {{"value", x}});
+      }
+      if (auto fi = mlir::dyn_cast<FloatToIntOp>(op)) {
+        if (Value x = term(fi.getInput()))
+          goal(ObligationKind::nooverflow, op, floatFitsClaim(fi),
+               floatFits(x, fi.getInput().getType(), fi.getType()), false, {});
       }
       if (auto ti = mlir::dyn_cast<ToIndexOp>(op)) {
         if (ti.getInput().getType().isSigned())
@@ -1485,6 +2306,19 @@ class Encoder {
       return true;
     }
 
+    // The slice of every iteration's argument to a collective (ADR 0086):
+    // a fresh buffer, whose length and own cell IRGen's assumptions give.
+    if (auto g = mlir::dyn_cast<ForeignOp>(op); g && g->hasAttr("pia.gather")) {
+      Value r = g.getResult(0);
+      if (Type sort = sortOf(r.getType())) {
+        arrays_[r] = declare(sort, "", false);
+        Value len = declare(bvType(), "", false);
+        assertTerm(inRange(len, indexRange()));
+        lengths_[r] = len;
+      }
+      return true;
+    }
+
     // Everything else: compute the results from the operands.
     llvm::SmallVector<Value> operands;
     for (Value v : op->getOperands()) operands.push_back(term(v));
@@ -1494,6 +2328,65 @@ class Encoder {
       if (auto ld = mlir::dyn_cast<LoadOp>(op))
         if (auto it = mlir::dyn_cast<IntType>(ld.getType()))
           assertTerm(inRange(results[0], it));
+      // A payload's integers are in their ranges, and its buffers' lengths
+      // are lengths, as they were when the value was built.
+      // The field buffers of one buffer of records share its length.
+      if (auto pl = mlir::dyn_cast<RecPayloadOp>(op)) {
+        unsigned tag = 0;
+        if (const RecCtor *c =
+                recCtor(pl.getInput().getType(), pl.getCtor(), tag))
+          if (c->group.size() == pl.getNumResults())
+            for (unsigned a = 0; a < pl.getNumResults(); ++a)
+              for (unsigned b = a + 1; b < pl.getNumResults(); ++b)
+                if (c->group[a] >= 0 && c->group[a] == c->group[b]) {
+                  Value la = lengths_.lookup(pl.getResult(a));
+                  Value lb = lengths_.lookup(pl.getResult(b));
+                  if (la && lb)
+                    assertTerm(eq(la, lb));
+                  break;
+                }
+      }
+      if (auto pl = mlir::dyn_cast<RecPayloadOp>(op))
+        for (auto [r, t] : llvm::zip(pl.getResults(), results)) {
+          if (auto it = mlir::dyn_cast<IntType>(r.getType()))
+            assertTerm(inRange(t, it));
+          if (Value len = lengths_.lookup(r))
+            assertTerm(inRange(len, indexRange()));
+        }
+      if (auto tg = mlir::dyn_cast<RecTagOp>(op))
+        assertTerm(inRange(results[0], tg.getType()));
+      if (auto pl = mlir::dyn_cast<RecPayloadOp>(op); pl && recFacts_) {
+        RecType ht = pl.getInput().getType();
+        Value x = term(pl.getInput());
+        for (auto [r, t] : llvm::zip(pl.getResults(), results)) {
+          if (auto ct = mlir::dyn_cast<RecType>(r.getType())) {
+            if (x && t) recSmaller(t, ct, x, ht, Value());
+          } else if (recElement(r.getType()) && x) {
+            recHolder_[r] = {x, ht};
+          }
+        }
+      }
+      if (auto ld = mlir::dyn_cast<LoadOp>(op); ld && recFacts_)
+        if (auto ct = mlir::dyn_cast<RecType>(ld.getType())) {
+          Value root = rootBuffer(ld.getBuffer());
+          auto it = recHolder_.find(root);
+          Value at = elementIndex(ld.getBuffer(), operands[1], views_);
+          Value len = lengths_.lookup(root);
+          using P = mlir::smt::BVCmpPredicate;
+          if (it != recHolder_.end() && at && len && results[0])
+            recSmaller(results[0], ct, it->second.first, it->second.second,
+                       andOf(cmp(P::sge, at, bv(0)), cmp(P::slt, at, len)));
+        }
+      // A buffer put in a value is the array of its handle.
+      if (auto mk = mlir::dyn_cast<RecMakeOp>(op))
+        for (Value operand : mk.getPayload())
+          for (Value arr : {arrays_.lookup(operand), innerLengths_.lookup(operand)})
+            if (arr) {
+              std::string so = bufSort(arr.getType());
+              Value h = recApply(so + ".of", {arr},
+                                 mlir::smt::SortType::get(ctx_, so));
+              assertTerm(eq(recApply(so + ".at", {h}, arr.getType()), arr));
+            }
     } else {
       for (Value r : op->getResults())
         if (auto v = havoc(r.getType())) env_[r] = *v;
@@ -1698,8 +2591,84 @@ class Encoder {
 
   // A fresh array that holds a slice's elements, read from `root` at
   // `off`: what a callee sees as its parameter.
-  Value viewArray(Value root, Value off, Value len) {
+  // Whether a term is the bit-vector constant 0.
+  static bool isZeroBV(Value v) {
+    auto c = v ? v.getDefiningOp<mlir::smt::BVConstantOp>() : nullptr;
+    return c && c.getValue().getValue().isZero();
+  }
+
+  // Whether two terms are the same expression: the same value, or the
+  // same op with the same attributes over operands that are the same.
+  // Declarations are never the same, since each is a fresh constant.
+  static bool sameTerm(Value a, Value b, unsigned depth = 8) {
+    if (a == b)
+      return true;
+    if (!a || !b || depth == 0)
+      return false;
+    Operation *x = a.getDefiningOp(), *y = b.getDefiningOp();
+    if (!x || !y || x->getName() != y->getName() ||
+        x->getAttrDictionary() != y->getAttrDictionary() ||
+        x->getNumOperands() != y->getNumOperands() || x->getNumRegions() != 0 ||
+        y->getNumRegions() != 0 || mlir::isa<mlir::smt::DeclareFunOp>(x))
+      return false;
+    if (mlir::cast<mlir::OpResult>(a).getResultNumber() !=
+        mlir::cast<mlir::OpResult>(b).getResultNumber())
+      return false;
+    for (auto [p, q] : llvm::zip(x->getOperands(), y->getOperands()))
+      if (!sameTerm(p, q, depth - 1))
+        return false;
+    return true;
+  }
+
+  // Whether `inner` is `outer` or nested in it, so a value `outer` defined
+  // earlier may be used at the end of `inner`.
+  static bool encloses(mlir::Block *outer, mlir::Block *inner) {
+    for (mlir::Block *b = inner; b;) {
+      if (b == outer)
+        return true;
+      Operation *parent = b->getParentOp();
+      b = parent ? parent->getBlock() : nullptr;
+    }
+    return false;
+  }
+
+  // A view array made in a block, for the slice of `root` at `off` of
+  // `len` elements.
+  struct View {
+    mlir::Block *block;
+    Value root, off, len, array;
+    Operation *call; // the call it was made for, if any
+    bool spec;       // made for a contract or a spec function
+  };
+  std::vector<View> viewArrays_;
+  // The call whose arguments are being made, and whether it is in a
+  // contract or calls a spec function.
+  Operation *viewCall_ = nullptr;
+  bool viewSpec_ = false;
+
+  Value viewArray(Value root, Value off, Value len, bool reuse = false) {
     using P = mlir::smt::BVCmpPredicate;
+    // A view from 0 reads what its root does at each index below its
+    // length, and nothing else is read through it: it is the root. So
+    // `xs.[0 .. n]`, as an array is passed where a slice is wanted, is
+    // the same term in code and in a contract, and needs no fact, which a
+    // quantifier could not hold.
+    if (isZeroBV(off))
+      return root;
+    // A spec function applied to a view, `sum_r (w.[k .. k + n]) n` in a
+    // contract, and a call passed the same view share one array, as do a
+    // call's own precondition and postcondition, so a kernel's ensures
+    // about the slice it was passed is about the caller's slice too: two
+    // fresh arrays equal only element by element give a spec function two
+    // unrelated values. Two calls in code never share one: that made some
+    // code goals far costlier (Pia.Image.Gif.Encode's frame loop, +45%).
+    mlir::Block *block = b_.getInsertionBlock();
+    bool spec = reuse || viewSpec_;
+    for (const View &m : viewArrays_)
+      if ((spec || m.spec || (viewCall_ && m.call == viewCall_)) &&
+          encloses(m.block, block) && m.root == root && sameTerm(m.off, off) &&
+          sameTerm(m.len, len))
+        return m.array;
     Value v = declare(root.getType(), "", false);
     Type elem = mlir::cast<mlir::smt::ArrayType>(root.getType()).getRangeType();
     assertTerm(forallIndex([&](Value i) {
@@ -1709,6 +2678,7 @@ class Encoder {
                           elem, root, bvBin("add", off, i)));
       return implies(inside, same);
     }));
+    viewArrays_.push_back({block, root, off, len, v, viewCall_, spec});
     return v;
   }
 
@@ -1730,6 +2700,819 @@ class Encoder {
 
   // The value semantics shared by the forward walk and demand encoding.
   // Returns false for ops it does not model.
+  // f32 and f64 (M11) before ADR 0038's encoding: a float is its bit
+  // pattern, so a literal is exact and negation, which flips the sign bit,
+  // is too. IEEE equality and order are exact on the bits (floatOrder).
+  // Arithmetic and the conversion from an integer are uninterpreted
+  // functions of the bits: the same operands give the same result, as IEEE
+  // 754 promises, and nothing else is known, so a goal that needs their
+  // values fails rather than being proved wrongly. `to_bits` and
+  // `from_bits` are the bits themselves.
+  Value floatSemantics(Operation *op, llvm::ArrayRef<Value> in) {
+    Value r = floatBits(op, in);
+    if (r && mlir::isa<mlir::smt::BitVectorType>(r.getType()))
+      floatFacts(op, in, r);
+    return r;
+  }
+
+  Value floatBits(Operation *op, llvm::ArrayRef<Value> in) {
+    bool device = deviceOp(op);
+    auto name = [device](Type t, llvm::StringRef what) {
+      return ((t.isF32() ? "f32." : "f64.") +
+              llvm::Twine(device ? "gpu." : "") + what)
+          .str();
+    };
+    if (auto c = mlir::dyn_cast<mlir::arith::ConstantOp>(op)) {
+      auto f = mlir::dyn_cast<mlir::FloatAttr>(c.getValue());
+      if (!f)
+        return Value();
+      return create<mlir::smt::BVConstantOp>(f.getValue().bitcastToAPInt());
+    }
+    if (mlir::isa<mlir::arith::NegFOp>(op)) {
+      unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      Type t = mlir::smt::BitVectorType::get(ctx_, w);
+      // The device may flush a subnormal as it negates it.
+      if (device)
+        return apply(name(op->getResult(0).getType(), "neg"), {in[0]},
+                     sortOf(op->getResult(0).getType()));
+      Value sign = create<mlir::smt::BVConstantOp>(APInt::getSignMask(w));
+      return create<mlir::smt::BVXOrOp>(t, in[0], sign);
+    }
+    if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp,
+                  mlir::arith::DivFOp>(op)) {
+      Type t = op->getResult(0).getType();
+      llvm::StringRef what = mlir::isa<mlir::arith::AddFOp>(op)   ? "add"
+                             : mlir::isa<mlir::arith::SubFOp>(op) ? "sub"
+                             : mlir::isa<mlir::arith::MulFOp>(op) ? "mul"
+                                                                  : "div";
+      // Under `@fp(reassoc)` or `@fp(contract)` (ADR 0012) codegen may
+      // reorder this operation with its neighbours or fuse it into an FMA,
+      // so the same operands need not give the same bits as the strict
+      // operation a contract names: the result is any value of its type
+      // until ADR 0038's error encoding bounds it.
+      if (licensed(op))
+        return declare(sortOf(t), "", false);
+      return apply(name(t, what), {in[0], in[1]}, sortOf(t));
+    }
+    if (auto c = mlir::dyn_cast<mlir::arith::CmpFOp>(op)) {
+      using P = mlir::arith::CmpFPredicate;
+      using B = mlir::smt::BVCmpPredicate;
+      if (device)
+        return deviceOrder(c.getPredicate(), in[0], in[1]);
+      switch (c.getPredicate()) {
+      case P::OEQ:
+        return floatOrder(std::nullopt, in[0], in[1]);
+      case P::UNE:
+        return notOf(floatOrder(std::nullopt, in[0], in[1]));
+      case P::OLT:
+        return floatOrder(B::slt, in[0], in[1]);
+      case P::OLE:
+        return floatOrder(B::sle, in[0], in[1]);
+      case P::OGT:
+        return floatOrder(B::slt, in[1], in[0]);
+      case P::OGE:
+        return floatOrder(B::sle, in[1], in[0]);
+      default:
+        return Value();
+      }
+    }
+    // Widening is exact and narrowing rounds, but neither is modelled yet.
+    if (mlir::isa<mlir::arith::ExtFOp, mlir::arith::TruncFOp>(op)) {
+      Type t = op->getResult(0).getType();
+      return apply(name(t, t.isF32() ? "of_f64" : "of_f32"), {in[0]},
+                   sortOf(t));
+    }
+    if (mlir::isa<IntToFloatOp>(op)) {
+      Type t = op->getResult(0).getType();
+      return apply(name(t, "of_int"), {in[0]}, sortOf(t));
+    }
+    // The truncation is one function of the float, whatever the target;
+    // its goal proved it lies in the target's range, which is assumed here
+    // by reading any other value as the range's low end.
+    if (auto c = mlir::dyn_cast<FloatToIntOp>(op)) {
+      Type ft = c.getInput().getType();
+      Value r = apply(name(ft, "trunc"), {in[0]}, bvType());
+      return ite(inRange(r, c.getType()), r, bv(c.getType().getLo()));
+    }
+    // An unsigned integer of the float's width, held at the encoding's.
+    if (mlir::isa<ToBitsOp>(op)) {
+      unsigned w = op->getOperand(0).getType().getIntOrFloatBitWidth();
+      Value zeros = create<mlir::smt::BVConstantOp>(APInt(width_ - w, 0));
+      return create<mlir::smt::ConcatOp>(zeros, in[0]);
+    }
+    if (mlir::isa<FromBitsOp>(op)) {
+      unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      return create<mlir::smt::ExtractOp>(
+          mlir::smt::BitVectorType::get(ctx_, w), 0u, in[0]);
+    }
+    return Value();
+  }
+
+  // IEEE 754 order on bits. A NaN, whose exponent is all ones and whose
+  // fraction is not zero, is unordered. Every other float has a key, its
+  // magnitude with the sign of the float, and the floats are ordered as
+  // their keys are as signed integers: -0.0 and 0.0 both have key 0, and
+  // the infinities are the keys past the largest finite magnitude. With
+  // `p` empty, IEEE equality.
+  Value floatOrder(std::optional<mlir::smt::BVCmpPredicate> p, Value a,
+                   Value c) {
+    unsigned w = mlir::cast<mlir::smt::BitVectorType>(a.getType()).getWidth();
+    Value ordered = andOf(notOf(floatNaN(a, w)), notOf(floatNaN(c, w)));
+    Value ka = floatKey(a, w), kc = floatKey(c, w);
+    Value keys = p ? cmp(*p, ka, kc) : eq(ka, kc);
+    // On finite floats, IEEE order is the order of their real values.
+    if (floatReals_) {
+      using B = mlir::smt::BVCmpPredicate;
+      Value ra = floatToReal(a, w), rc = floatToReal(c, w);
+      Value reals = !p             ? eq(ra, rc)
+                    : *p == B::slt ? realLt(ra, rc)
+                                   : realLe(ra, rc);
+      define(implies(andOf(floatFinite(a, w), floatFinite(c, w)),
+                     eq(keys, reals)));
+    }
+    return andOf(ordered, keys);
+  }
+
+  // A comparison that may run on the GPU, which may read a subnormal
+  // operand as zero: a function of the bits that agrees with the order of
+  // the real values wherever they are at least two smallest normals
+  // apart, and is not known closer than that.
+  Value deviceOrder(mlir::arith::CmpFPredicate pred, Value a, Value c) {
+    using P = mlir::arith::CmpFPredicate;
+    unsigned w = mlir::cast<mlir::smt::BitVectorType>(a.getType()).getWidth();
+    const char *what;
+    switch (pred) {
+    case P::OEQ:
+      what = "eq";
+      break;
+    case P::UNE:
+      return notOf(deviceOrder(P::OEQ, a, c));
+    case P::OLT:
+      what = "lt";
+      break;
+    case P::OLE:
+      what = "le";
+      break;
+    case P::OGT:
+      return deviceOrder(P::OLT, c, a);
+    case P::OGE:
+      return deviceOrder(P::OLE, c, a);
+    default:
+      return Value();
+    }
+    Value r = apply((w == 32 ? "f32.gpu." : "f64.gpu.") + std::string(what),
+                    {a, c}, boolType());
+    if (!floatReals_)
+      return r;
+    Value ra = floatToReal(a, w), rc = floatToReal(c, w);
+    Value gap = realMul(realConst("2"), floatNormal(w));
+    Value pre = andOf(floatFinite(a, w), floatFinite(c, w));
+    if (pred == P::OEQ) {
+      define(implies(andOf(pre, r), realLt(realAbs(realSub(ra, rc)), gap)));
+      return r;
+    }
+    define(implies(andOf(pre, r), realLt(ra, realAdd(rc, gap))));
+    define(implies(andOf(pre, realLe(realAdd(ra, gap), rc)), r));
+    return r;
+  }
+
+  Value floatMagnitude(Value x, unsigned w) {
+    Type t = mlir::smt::BitVectorType::get(ctx_, w);
+    Value mask = create<mlir::smt::BVConstantOp>(APInt::getSignedMaxValue(w));
+    return create<mlir::smt::BVAndOp>(t, x, mask);
+  }
+
+  Value floatNaN(Value x, unsigned w) {
+    APInt inf =
+        w == 32 ? APInt(32, 0x7f800000u) : APInt(64, 0x7ff0000000000000ull);
+    return cmp(mlir::smt::BVCmpPredicate::ugt, floatMagnitude(x, w),
+               create<mlir::smt::BVConstantOp>(inf));
+  }
+
+  Value floatKey(Value x, unsigned w) {
+    Type t = mlir::smt::BitVectorType::get(ctx_, w);
+    Value mag = floatMagnitude(x, w);
+    Value sign = create<mlir::smt::BVConstantOp>(APInt::getSignMask(w));
+    return ite(cmp(mlir::smt::BVCmpPredicate::uge, x, sign),
+               create<mlir::smt::BVNegOp>(t, mag), mag);
+  }
+
+  // The goal of `i32 x` for a float x: not NaN, and lo - 1 < x < hi + 1 for
+  // the target's range [lo, hi], so that truncation lands in it. Each bound
+  // is a float: the nearest one inside the open interval when lo - 1 or
+  // hi + 1 is not a float itself, compared inclusively, and the bound
+  // itself, compared strictly, when it is.
+  Value floatFits(Value x, Type ft, IntType rt) {
+    const llvm::fltSemantics &sem =
+        mlir::cast<mlir::FloatType>(ft).getFloatSemantics();
+    APInt lo = bound(rt.getLo(), 192) - 1;
+    APInt hi = bound(rt.getHi(), 192) + 1;
+    llvm::APFloat flo(sem), fhi(sem);
+    bool loExact = flo.convertFromAPInt(lo, /*IsSigned=*/true,
+                                        llvm::APFloat::rmTowardPositive) ==
+                   llvm::APFloat::opOK;
+    bool hiExact = fhi.convertFromAPInt(hi, /*IsSigned=*/true,
+                                        llvm::APFloat::rmTowardNegative) ==
+                   llvm::APFloat::opOK;
+    using B = mlir::smt::BVCmpPredicate;
+    // IEEE order, which with floats as reals is also real order, so a
+    // bound on `to_real x` proves the goal.
+    Value kl = create<mlir::smt::BVConstantOp>(flo.bitcastToAPInt());
+    Value kh = create<mlir::smt::BVConstantOp>(fhi.bitcastToAPInt());
+    Value above = floatOrder(loExact ? B::slt : B::sle, kl, x);
+    Value below = floatOrder(hiExact ? B::slt : B::sle, x, kh);
+    return andOf(above, below);
+  }
+
+  // --- floats as reals (ADR 0038, steps 1 and 2) ------------------------
+  //
+  // A float is still its bits. Where a contract uses `to_real`, each float
+  // term also has a real value, an uninterpreted function of its bits,
+  // with facts that IEEE 754 guarantees: a finite float lies within the
+  // largest finite magnitude and has the sign of its key, IEEE order on
+  // finite floats is real order, and each correctly rounded operation
+  // lands within a relative error `eps t` of the exact result, plus the
+  // absolute error `tiny t` of the subnormal range. The error is written
+  // as `|r - e| <= eps * |e| + tiny`, not with a fresh δ per operation:
+  // the two say the same, and without products of δs a chain of
+  // operations stays a query Z3 decides in milliseconds. Z3's own FP
+  // theory would give to_real exactly, but a single order goal through it
+  // did not finish in minutes.
+
+  static unsigned floatPrecision(unsigned w) { return w == 32 ? 24 : 53; }
+  static unsigned floatBias(unsigned w) { return w == 32 ? 127 : 1023; }
+
+  // The rational a finite float's bits stand for, as `n` or `n/d`, or
+  // nothing for an infinity or NaN.
+  static std::optional<std::string> floatRational(const APInt &bits) {
+    unsigned w = bits.getBitWidth();
+    unsigned p = floatPrecision(w);
+    unsigned expBits = w - p;
+    APInt frac = bits.extractBits(p - 1, 0).zext(w + 1100);
+    uint64_t e = bits.extractBits(expBits, p - 1).getZExtValue();
+    bool negative = bits.isSignBitSet();
+    if (e == (1u << expBits) - 1)
+      return std::nullopt;
+    // value = m * 2^k
+    APInt m = frac;
+    int64_t k = 1 - int64_t(floatBias(w)) - int64_t(p - 1);
+    if (e != 0) {
+      m.setBit(p - 1);
+      k = int64_t(e) - int64_t(floatBias(w)) - int64_t(p - 1);
+    }
+    std::string sign = negative && !m.isZero() ? "-" : "";
+    if (m.isZero())
+      return std::string("0");
+    if (k >= 0)
+      return sign + llvm::toString(m.shl(unsigned(k)), 10, false);
+    unsigned z = std::min<unsigned>(m.countr_zero(), unsigned(-k));
+    m.lshrInPlace(z);
+    k += z;
+    if (k == 0)
+      return sign + llvm::toString(m, 10, false);
+    APInt d = APInt::getOneBitSet(m.getBitWidth(), unsigned(-k));
+    return sign + llvm::toString(m, 10, false) + "/" +
+           llvm::toString(d, 10, false);
+  }
+
+  Value realConst(llvm::StringRef text) {
+    if (text.consume_front("-"))
+      return realSub(realConst("0"), realConst(text));
+    return exactConst(text, /*real=*/true);
+  }
+  Value realAdd(Value a, Value c) { return apply("+", {a, c}, realType()); }
+  Value realSub(Value a, Value c) { return apply("-", {a, c}, realType()); }
+  Value realMul(Value a, Value c) { return apply("*", {a, c}, realType()); }
+  Value realDiv(Value a, Value c) { return apply("/", {a, c}, realType()); }
+  Value realLe(Value a, Value c) { return apply("<=", {a, c}, boolType()); }
+  Value realLt(Value a, Value c) { return apply("<", {a, c}, boolType()); }
+  Value realAbs(Value x) {
+    Value zero = realConst("0");
+    return ite(realLe(zero, x), x, realSub(zero, x));
+  }
+
+  // The unit roundoff 2^-p, half the smallest subnormal 2^-(bias + p - 1),
+  // and the largest finite magnitude, of a float width (`eps`, `tiny`).
+  Value floatEps(unsigned w) {
+    return realConst(
+        ("1/" + llvm::toString(APInt::getOneBitSet(64, floatPrecision(w)), 10,
+                               false)));
+  }
+  Value floatTiny(unsigned w) {
+    unsigned k = floatBias(w) + floatPrecision(w) - 1;
+    return realConst("1/" +
+                     llvm::toString(APInt::getOneBitSet(k + 1, k), 10, false));
+  }
+  // The smallest normal magnitude, 2^(1 - bias): below it the GPU may
+  // read a value as zero (deviceOp).
+  Value floatNormal(unsigned w) {
+    unsigned k = floatBias(w) - 1;
+    return realConst("1/" +
+                     llvm::toString(APInt::getOneBitSet(k + 1, k), 10, false));
+  }
+  // What flushing adds to the error of a sum or difference on the device:
+  // each operand may be off by a smallest normal, and so may the result,
+  // with room for the relative error of what the operands lost.
+  Value deviceSumSlack(unsigned w) {
+    return realMul(realConst("4"), floatNormal(w));
+  }
+  // And to a product of `a` and `c`: a flushed operand moves it by up to
+  // the other's magnitude times a smallest normal.
+  Value deviceProductSlack(Value a, Value c, unsigned w) {
+    return realMul(floatNormal(w),
+                   realAdd(realAdd(realAbs(a), realAbs(c)), realConst("2")));
+  }
+  Value floatMax(unsigned w) {
+    APInt bits =
+        w == 32 ? APInt(32, 0x7f7fffffu) : APInt(64, 0x7fefffffffffffffull);
+    return realConst(*floatRational(bits));
+  }
+
+  // The least magnitude that rounds to an infinity, the largest finite
+  // magnitude plus half its ulp: 2^128 - 2^103 for f32, 2^1024 - 2^970 for
+  // f64. An exact result below it is finite.
+  Value floatOverflow(unsigned w) {
+    unsigned p = floatPrecision(w);
+    unsigned shift = floatBias(w) - p;            // 103, 970
+    APInt m = APInt::getLowBitsSet(p + 2, p + 1); // 2^(p+1) - 1
+    return realConst(
+        llvm::toString(m.zext(p + 2 + shift).shl(shift), 10, false));
+  }
+
+  Value floatFinite(Value x, unsigned w) {
+    Type t = mlir::smt::BitVectorType::get(ctx_, w);
+    Value mask = create<mlir::smt::BVConstantOp>(
+        w == 32 ? APInt(32, 0x7f800000u) : APInt(64, 0x7ff0000000000000ull));
+    return notOf(eq(create<mlir::smt::BVAndOp>(t, x, mask), mask));
+  }
+
+  // `to_real x` of float bits `x` of width `w`.
+  Value floatToReal(Value x, unsigned w) {
+    if (quantifierDepth_ == 0)
+      if (Value r = floatReal_.lookup(x))
+        return r;
+    Value r;
+    if (auto c = x.getDefiningOp<mlir::smt::BVConstantOp>()) {
+      if (std::optional<std::string> q = floatRational(c.getValue().getValue()))
+        r = realConst(*q);
+    } else if (auto i = x.getDefiningOp<mlir::smt::IteOp>()) {
+      // A float chosen by a branch, `if v > 1.0 then 1.0 else v`, has the
+      // value of the float chosen, so a constant arm keeps its value.
+      r = ite(i.getCond(), floatToReal(i.getThenValue(), w),
+              floatToReal(i.getElseValue(), w));
+    } else if (auto n = x.getDefiningOp<mlir::smt::BVXOrOp>()) {
+      // Negation flips the sign bit (floatSemantics), and is exact.
+      auto k = n->getOperand(1).getDefiningOp<mlir::smt::BVConstantOp>();
+      if (k && k.getValue().getValue().isSignMask())
+        r = realSub(realConst("0"), floatToReal(n->getOperand(0), w));
+    }
+    if (!r) {
+      r = apply(w == 32 ? "f32.to_real" : "f64.to_real", {x}, realType());
+      using B = mlir::smt::BVCmpPredicate;
+      Value zero = realConst("0");
+      Value key = floatKey(x, w);
+      Value kzero = create<mlir::smt::BVConstantOp>(APInt(w, 0));
+      Value max = floatMax(w);
+      Value facts = andOf(realLe(realSub(zero, max), r), realLe(r, max));
+      facts = andOf(facts, eq(cmp(B::slt, key, kzero), realLt(r, zero)));
+      facts = andOf(facts, eq(eq(key, kzero), eq(r, zero)));
+      define(implies(floatFinite(x, w), facts));
+    }
+    if (quantifierDepth_ == 0)
+      floatReal_[x] = r;
+    return r;
+  }
+
+  // The value of a float made from bits (`from_bits u`) whose fraction is
+  // zero: a power of two, by its exponent field, so that code which builds
+  // 2^k from its exponent can prove what it built (#650). One fact per
+  // normal exponent, each a constant; other floats from bits keep the
+  // uninterpreted value with floatToReal's range facts.
+  void powerOfTwoFacts(Value x, unsigned w) {
+    if (quantifierDepth_ != 0)
+      return;
+    unsigned p = floatPrecision(w);
+    unsigned eb = w - p;
+    auto bvT = [&](unsigned n) {
+      return mlir::smt::BitVectorType::get(ctx_, n);
+    };
+    auto bvC = [&](unsigned n, uint64_t v) {
+      return create<mlir::smt::BVConstantOp>(APInt(n, v));
+    };
+    Value rv = floatToReal(x, w);
+    Value frac = create<mlir::smt::ExtractOp>(bvT(p - 1), 0u, x);
+    Value expo = create<mlir::smt::ExtractOp>(bvT(eb), p - 1, x);
+    Value sign = create<mlir::smt::ExtractOp>(bvT(1), w - 1, x);
+    Value fracZero = eq(frac, bvC(p - 1, 0));
+    Value negative = eq(sign, bvC(1, 1));
+    Value zero = realConst("0");
+    // 2^(E - bias) for a normal exponent field E: start from 2^-bias and
+    // multiply by 2^(2^i) for each set bit i. Each step is a fresh real,
+    // a constant times the last one, so the facts stay linear, and there
+    // are eb of them rather than one per exponent.
+    Value maxExp = bvC(eb, (uint64_t(1) << eb) - 1);
+    Value normal = andOf(notOf(eq(expo, bvC(eb, 0))), notOf(eq(expo, maxExp)));
+    auto pow2 = [](unsigned k) {
+      return llvm::toString(APInt::getOneBitSet(k + 1, k), 10, false);
+    };
+    Value v = realConst("1/" + pow2(floatBias(w)));
+    for (unsigned i = 0; i < eb; ++i) {
+      Value bit = create<mlir::smt::ExtractOp>(bvT(1), i, expo);
+      std::string q = pow2(1u << i);
+      // Named pia_pow2_*, so canIntBlast can keep the goal off
+      // int-blasting.
+      Value next = create<mlir::smt::DeclareFunOp>(
+          realType(),
+          b_.getStringAttr("pia_pow2_" + std::to_string(nextName_++)));
+      define(eq(next, ite(eq(bit, bvC(1, 1)), realMul(realConst(q), v), v)));
+      v = next;
+    }
+    define(implies(andOf(fracZero, normal),
+                   eq(rv, ite(negative, realSub(zero, v), v))));
+  }
+
+  // A correctly rounded result `r` of the exact real `e`, given `pre`,
+  // which says the operands are finite: within the error bound when `r`
+  // is finite, and finite when `|e|` is below the overflow threshold.
+  // On the device (deviceOp), `slack` is the absolute error in place of
+  // `tiny t`, and the operands it flushed may have moved the exact result
+  // by two smallest normals before it was rounded.
+  void roundingFacts(Value pre, Value e, Value r, unsigned w,
+                     bool subnormal = true, Value slack = Value()) {
+    Value err = realMul(floatEps(w), realAbs(e));
+    if (slack)
+      err = realAdd(err, slack);
+    else if (subnormal)
+      err = realAdd(err, floatTiny(w));
+    Value rr = floatToReal(r, w);
+    define(implies(andOf(pre, floatFinite(r, w)),
+                   realLe(realAbs(realSub(rr, e)), err)));
+    Value mag = realAbs(e);
+    if (slack)
+      mag = realAdd(mag, realMul(realConst("2"), floatNormal(w)));
+    define(
+        implies(andOf(pre, realLt(mag, floatOverflow(w))), floatFinite(r, w)));
+  }
+
+  // The facts of a float operation `op` with operands `in` and result
+  // `r`, when floats have real values.
+  // An operation under `@fp(reassoc)` or `@fp(contract)` (ADR 0012).
+  static mlir::arith::FastMathFlags fastMath(Operation *op) {
+    auto fm = op->getAttrOfType<mlir::arith::FastMathFlagsAttr>("fastmath");
+    return fm ? fm.getValue() : mlir::arith::FastMathFlags::none;
+  }
+  static bool licensed(Operation *op) {
+    return fastMath(op) != mlir::arith::FastMathFlags::none;
+  }
+  static bool hasReassoc(Operation *op) {
+    return mlir::arith::bitEnumContainsAll(fastMath(op),
+                                           mlir::arith::FastMathFlags::reassoc);
+  }
+  static bool hasContract(Operation *op) {
+    return mlir::arith::bitEnumContainsAll(
+        fastMath(op), mlir::arith::FastMathFlags::contract);
+  }
+
+  // Whether `op` is erased at runtime (contracts, spec-only real/int ops,
+  // lemma/spec calls, or pure ops feeding only ghost ops).
+  bool isGhostOp(Operation *op, unsigned depth = 6) {
+    if (!op)
+      return false;
+    if (isContractSink(op) || insideQuantifier(op))
+      return true;
+    if (op->getParentOfType<contract::InvariantOp>() ||
+        op->getParentOfType<contract::RequiresOp>() ||
+        op->getParentOfType<contract::EnsuresOp>() ||
+        op->getParentOfType<contract::AssertOp>() ||
+        op->getParentOfType<contract::AssumeOp>() ||
+        op->getParentOfType<contract::DecreasesOp>())
+      return true;
+    if (mlir::isa<ExactConvertOp, ExactAddOp, ExactSubOp, ExactMulOp,
+                  ExactDivOp, ExactCmpOp>(op))
+      return true;
+    if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
+      if (auto callee =
+              module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
+        if (callee->hasAttr("pia.lemma") || callee->hasAttr("pia.spec") ||
+            callee->hasAttr("pia.spec_from"))
+          return true;
+      return false;
+    }
+    if (depth == 0 || op->getNumResults() == 0)
+      return false;
+    // Pure value-only ops (e.g. ToBitsOp, pia.band/cmp in `finite`) whose every
+    // user is ghost are themselves ghost.
+    if (!mlir::isa<ToBitsOp, BAndOp, BOrOp, BXorOp, CmpOp, mlir::arith::AndIOp,
+                   mlir::arith::OrIOp, mlir::arith::CmpIOp,
+                   mlir::arith::XOrIOp>(op))
+      return false;
+    bool anyUse = false;
+    for (Value res : op->getResults()) {
+      for (Operation *user : res.getUsers()) {
+        anyUse = true;
+        if (!isGhostOp(user, depth - 1))
+          return false;
+      }
+    }
+    return anyUse;
+  }
+
+  // Whether `v` has at most one non-ghost user (`only`).
+  bool hasOnlyRuntimeUser(Value v, Operation *only) {
+    for (Operation *user : v.getUsers()) {
+      if (user == only || isGhostOp(user))
+        continue;
+      return false;
+    }
+    return true;
+  }
+
+  // Whether `mulOp` is isolated from other MulFOp/DivFOp ops so `@fp(reassoc)`
+  // cannot reassociate it across a product chain.
+  bool isIsolatedProduct(Operation *op) {
+    for (Value operand : op->getOperands())
+      if (Operation *def = operand.getDefiningOp())
+        if (mlir::isa<mlir::arith::MulFOp, mlir::arith::DivFOp>(def))
+          return false;
+    for (Operation *user : op->getResult(0).getUsers()) {
+      if (isGhostOp(user))
+        continue;
+      if (mlir::isa<mlir::arith::MulFOp, mlir::arith::DivFOp>(user))
+        return false;
+    }
+    return true;
+  }
+
+  void floatFacts(Operation *op, llvm::ArrayRef<Value> in, Value r) {
+    if (!floatReals_)
+      return;
+    if (mlir::isa<FromBitsOp>(op)) {
+      powerOfTwoFacts(r, op->getResult(0).getType().getIntOrFloatBitWidth());
+      return;
+    }
+    if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp,
+                  mlir::arith::DivFOp>(op)) {
+      unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      bool device = deviceOp(op);
+      // 1. Order-free `@fp(reassoc)` loop reduction (ADR 0038, step 4):
+      // Higham's order-free decomposition perturbs each term by up to
+      // gamma_k = 1.01 * k * eps (valid for 101 * k * eps <= 1) and checks
+      // finiteness via `n * |term|` so no reassociation can overflow.
+      if (auto it = reassocReductions_.find(op);
+          it != reassocReductions_.end() && quantifierDepth_ == 0) {
+        const ReassocReduction &red = it->second;
+        Value accVal = in[red.accIdx];
+        unsigned otherIdx = 1 - red.accIdx;
+        Value otherVal = in[otherIdx];
+        Value otherMlir = op->getOperand(otherIdx);
+        Value eTerm;
+        Value pre;
+        Value k = red.count;
+        Value tinyCoeff = realConst("1");
+        // The absolute error of one step: `tiny t` for each rounding, or
+        // on the device what flushing adds to the sum and to the product.
+        Value stepAbs = device ? deviceSumSlack(w) : floatTiny(w);
+        if (auto mulOp = otherMlir.getDefiningOp<mlir::arith::MulFOp>();
+            mulOp && hasContract(op) && hasContract(mulOp)) {
+          Value lhsT = env_.lookup(mulOp.getLhs());
+          Value rhsT = env_.lookup(mulOp.getRhs());
+          if (lhsT && rhsT) {
+            eTerm = realMul(floatToReal(lhsT, w), floatToReal(rhsT, w));
+            pre = andOf(floatFinite(accVal, w),
+                        andOf(floatFinite(lhsT, w), floatFinite(rhsT, w)));
+            k = realAdd(red.count, realConst("1"));
+            if (device)
+              stepAbs =
+                  realAdd(stepAbs, deviceProductSlack(floatToReal(lhsT, w),
+                                                      floatToReal(rhsT, w), w));
+            else
+              tinyCoeff = realConst("2");
+          }
+        }
+        if (!eTerm) {
+          eTerm = floatToReal(otherVal, w);
+          pre = andOf(floatFinite(accVal, w), floatFinite(otherVal, w));
+        }
+        Value eps = floatEps(w);
+        Value tiny = stepAbs;
+        Value g = realMul(realMul(realConst("101/100"), k), eps);
+        Value valid = realLe(g, realConst("1/100"));
+        Value onePlusG = realAdd(realConst("1"), g);
+        Value absTerm = realAbs(eTerm);
+        Value stepErr = realAdd(realMul(g, absTerm),
+                                realMul(tinyCoeff, realMul(onePlusG, tiny)));
+        Value exact = red.isSub ? realSub(floatToReal(accVal, w), eTerm)
+                                : realAdd(floatToReal(accVal, w), eTerm);
+        Value rr = floatToReal(r, w);
+        define(implies(andOf(pre, andOf(valid, floatFinite(r, w))),
+                       realLe(realAbs(realSub(rr, exact)), stepErr)));
+        Value totalBound = realAdd(
+            realMul(onePlusG, realMul(red.count, absTerm)),
+            realMul(tinyCoeff, realMul(red.count, realMul(onePlusG, tiny))));
+        define(implies(
+            andOf(pre, andOf(valid, realLt(totalBound, floatOverflow(w)))),
+            floatFinite(r, w)));
+        return;
+      }
+      // 2. Straight-line `@fp(reassoc)` ops:
+      if (hasReassoc(op)) {
+        if (mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(op) &&
+            quantifierDepth_ == 0) {
+          // Collect leaves of the maximal straight-line `@fp(reassoc)`
+          // additive tree rooted at `op`, counting `k` additions/subtractions.
+          struct Leaf {
+            Value smt;
+            bool neg;
+          };
+          llvm::SmallVector<Leaf> leaves;
+          unsigned kOps = 0;
+          bool ok = true;
+          std::function<void(Value, bool)> collect = [&](Value v, bool neg) {
+            if (!ok || leaves.size() > 64) {
+              ok = false;
+              return;
+            }
+            Operation *def = v.getDefiningOp();
+            if (def && def->getBlock() == op->getBlock() && hasReassoc(def) &&
+                !reassocReductions_.count(def) &&
+                mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(def)) {
+              ++kOps;
+              collect(def->getOperand(0), neg);
+              bool rhsNeg = mlir::isa<mlir::arith::SubFOp>(def) ? !neg : neg;
+              collect(def->getOperand(1), rhsNeg);
+              return;
+            }
+            Value smt = env_.lookup(v);
+            if (!smt) {
+              ok = false;
+              return;
+            }
+            leaves.push_back({smt, neg});
+          };
+          kOps = 1;
+          collect(op->getOperand(0), false);
+          collect(op->getOperand(1), mlir::isa<mlir::arith::SubFOp>(op));
+          if (ok && !leaves.empty() && kOps <= 64) {
+            Value pre = boolConst(true);
+            Value exact = realConst("0");
+            Value absSum = realConst("0");
+            for (const Leaf &lf : leaves) {
+              pre = andOf(pre, floatFinite(lf.smt, w));
+              Value rv = floatToReal(lf.smt, w);
+              exact = lf.neg ? realSub(exact, rv) : realAdd(exact, rv);
+              absSum = realAdd(absSum, realAbs(rv));
+            }
+            Value kReal = realConst(std::to_string(kOps));
+            Value g =
+                realMul(realConst("101/100"), realMul(kReal, floatEps(w)));
+            Value tiny = device ? deviceSumSlack(w) : floatTiny(w);
+            Value err =
+                realAdd(realMul(g, absSum),
+                        realMul(realConst("101/100"), realMul(kReal, tiny)));
+            Value rr = floatToReal(r, w);
+            define(implies(andOf(pre, floatFinite(r, w)),
+                           realLe(realAbs(realSub(rr, exact)), err)));
+            Value bound =
+                realAdd(realMul(realConst("101/100"), absSum),
+                        realMul(realConst(std::to_string(kOps + 1)), tiny));
+            define(implies(andOf(pre, realLt(bound, floatOverflow(w))),
+                           floatFinite(r, w)));
+          }
+          return;
+        }
+        if (mlir::isa<mlir::arith::MulFOp, mlir::arith::DivFOp>(op)) {
+          if (!isIsolatedProduct(op))
+            return;
+          // Fall through to single-op rounding below.
+        } else {
+          return;
+        }
+      }
+      // 3. `@fp(contract)` (FMA contraction without `reassoc`):
+      // When an operand of `+/-` is a contracted `MulFOp` that also has other
+      // runtime uses, its FMA-fused value may differ from the separately
+      // rounded product, so model the fused-or-unfused product with a fresh
+      // effective real `q_eff` within `eps * |a*b| + tiny` of `a*b`.
+      if (hasContract(op) && !hasReassoc(op) &&
+          mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(op) &&
+          quantifierDepth_ == 0) {
+        bool isSub = mlir::isa<mlir::arith::SubFOp>(op);
+        Value pre = andOf(floatFinite(in[0], w), floatFinite(in[1], w));
+        Value vals[2] = {floatToReal(in[0], w), floatToReal(in[1], w)};
+        for (unsigned idx = 0; idx < 2; ++idx) {
+          auto mulOp = op->getOperand(idx).getDefiningOp<mlir::arith::MulFOp>();
+          if (!mulOp || !hasContract(mulOp) ||
+              hasOnlyRuntimeUser(mulOp.getResult(), op))
+            continue;
+          Value lhsT = env_.lookup(mulOp.getLhs());
+          Value rhsT = env_.lookup(mulOp.getRhs());
+          if (!lhsT || !rhsT)
+            return;
+          Value prod = realMul(floatToReal(lhsT, w), floatToReal(rhsT, w));
+          Value qEff = declare(realType(), "", false);
+          Value pPre = andOf(floatFinite(lhsT, w), floatFinite(rhsT, w));
+          Value pErr =
+              realAdd(realMul(floatEps(w), realAbs(prod)),
+                      device ? deviceProductSlack(floatToReal(lhsT, w),
+                                                  floatToReal(rhsT, w), w)
+                             : floatTiny(w));
+          define(implies(pPre, realLe(realAbs(realSub(qEff, prod)), pErr)));
+          vals[idx] = qEff;
+          pre = andOf(pre, pPre);
+        }
+        Value e = isSub ? realSub(vals[0], vals[1]) : realAdd(vals[0], vals[1]);
+        roundingFacts(pre, e, r, w, true, device ? deviceSumSlack(w) : Value());
+        return;
+      }
+      Value a = floatToReal(in[0], w), c = floatToReal(in[1], w);
+      Value pre = andOf(floatFinite(in[0], w), floatFinite(in[1], w));
+      Value e;
+      Value slack;
+      if (mlir::isa<mlir::arith::AddFOp>(op)) {
+        e = realAdd(a, c);
+        slack = deviceSumSlack(w);
+      } else if (mlir::isa<mlir::arith::SubFOp>(op)) {
+        e = realSub(a, c);
+        slack = deviceSumSlack(w);
+      } else if (mlir::isa<mlir::arith::MulFOp>(op)) {
+        e = realMul(a, c);
+        slack = deviceProductSlack(a, c, w);
+      } else {
+        // The device's float model has no division (ADR 0068, section 7),
+        // so nothing is known of one that may run there.
+        if (device)
+          return;
+        pre = andOf(pre, notOf(eq(c, realConst("0"))));
+        e = realDiv(a, c);
+      }
+      roundingFacts(pre, e, r, w, true, device ? slack : Value());
+      return;
+    }
+    // Negation on the device is exact but for a flushed subnormal.
+    if (mlir::isa<mlir::arith::NegFOp>(op) && deviceOp(op)) {
+      unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      Value e = realSub(realConst("0"), floatToReal(in[0], w));
+      Value rr = floatToReal(r, w);
+      define(implies(floatFinite(in[0], w),
+                     andOf(floatFinite(r, w),
+                           realLe(realAbs(realSub(rr, e)), floatNormal(w)))));
+      return;
+    }
+    // An integer is always finite as a float (2^127 is below f32's
+    // largest), exact up to 2^p, and otherwise rounded like any result,
+    // with no subnormal term since it is 0 or at least 1.
+    if (mlir::isa<IntToFloatOp>(op)) {
+      unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+      Value e = toReal(bvToInt(in[0]));
+      Value rr = floatToReal(r, w);
+      define(floatFinite(r, w));
+      roundingFacts(boolConst(true), e, r, w, /*subnormal=*/false);
+      APInt exact = APInt::getOneBitSet(64, floatPrecision(w));
+      define(implies(
+          realLe(realAbs(e), realConst(llvm::toString(exact, 10, false))),
+          eq(rr, e)));
+      return;
+    }
+    if (mlir::isa<mlir::arith::ExtFOp>(op)) {
+      Value x = in[0];
+      define(implies(floatFinite(x, 32),
+                     andOf(floatFinite(r, 64),
+                           eq(floatToReal(r, 64), floatToReal(x, 32)))));
+      return;
+    }
+    if (mlir::isa<mlir::arith::TruncFOp>(op)) {
+      Value x = in[0];
+      roundingFacts(floatFinite(x, 64), floatToReal(x, 64), r, 32);
+      return;
+    }
+    // Truncation toward zero: the integer is within 1 of the float, on
+    // the same side of 0, and no further from 0. Its goal kept it in the
+    // target's range, where `r` is the truncation itself (floatBits);
+    // outside it the fact says nothing, so it stays sound after a failed
+    // goal.
+    if (auto c = mlir::dyn_cast<FloatToIntOp>(op)) {
+      unsigned w = c.getInput().getType().getIntOrFloatBitWidth();
+      Value t = r;
+      if (auto i = r.getDefiningOp<mlir::smt::IteOp>())
+        t = i.getThenValue();
+      Value x = floatToReal(in[0], w), n = toReal(bvToInt(t));
+      Value zero = realConst("0"), one = realConst("1");
+      Value up = andOf(realLe(n, x), realLt(x, realAdd(n, one)));
+      Value down = andOf(realLe(x, n), realLt(n, realAdd(x, one)));
+      define(implies(andOf(floatFinite(in[0], w), inRange(t, c.getType())),
+                     ite(realLe(zero, x), up, down)));
+      // A float strictly between lo - 1 and hi + 1 truncates into the
+      // range, as IEEE 754 says: the conversion goal proves that, and
+      // without this the truncation, an uninterpreted function, would be
+      // in range only when the goal had already said so in its terms.
+      define(
+          implies(andOf(floatFinite(in[0], w),
+                        floatFits(in[0], c.getInput().getType(), c.getType())),
+                  inRange(t, c.getType())));
+      return;
+    }
+  }
+
   bool semantics(Operation *op, llvm::ArrayRef<Value> in,
                  llvm::DenseMap<Value, Value> &arrays,
                  llvm::DenseMap<Value, Value> &lengths,
@@ -1743,6 +3526,84 @@ class Encoder {
         return false;
     if (auto c = mlir::dyn_cast<ConstantOp>(op)) {
       out.push_back(bv(c.getValue()));
+      return true;
+    }
+    // Recursive values (ADR 0047): a constructor applied to the payload's
+    // fields, a buffer as its contents and length; the tag; a payload's
+    // fields, read with the constructor's selectors.
+    if (auto mk = mlir::dyn_cast<RecMakeOp>(op)) {
+      unsigned tag = 0;
+      const RecCtor *c = recCtor(mk.getType(), mk.getCtor(), tag);
+      if (!c) return false;
+      llvm::SmallVector<Value> args;
+      for (auto [v, operand] : llvm::zip(in, op->getOperands())) {
+        Type t = operand.getType();
+        if (!mlir::isa<ArrayType, SliceType>(t)) {
+          args.push_back(v);
+          continue;
+        }
+        // A view of a buffer has no contents of its own to hold.
+        if (rootBuffer(operand) != operand) return false;
+        Value arr = arrays.lookup(operand), len = lengths.lookup(operand);
+        if (!arr || !len) return false;
+        args.push_back(arr);
+        args.push_back(len);
+        if (holdsSlices(t)) {
+          Value lens = inner ? inner->lookup(operand) : Value();
+          if (!lens) lens = innerLengths_.lookup(operand);
+          if (!lens) return false;
+          args.push_back(lens);
+        }
+      }
+      if (args.size() != c->sorts.size()) return false;
+      for (unsigned k = 0; k < args.size(); ++k) {
+        if (c->wide[k]) {
+          if (args[k].getType() != c->wide[k]) return false;
+          args[k] = recApply(bufSort(c->wide[k]) + ".of", {args[k]},
+                             c->sorts[k]);
+        }
+        if (args[k].getType() != c->sorts[k]) return false;
+      }
+      out.push_back(recApply(c->name, args, sortOf(mk.getType())));
+      return true;
+    }
+    if (auto tg = mlir::dyn_cast<RecTagOp>(op)) {
+      out.push_back(recApply(recSort(tg.getInput().getType().getName()) + ".tag",
+                             {in[0]}, bvType()));
+      return true;
+    }
+    if (auto pl = mlir::dyn_cast<RecPayloadOp>(op)) {
+      unsigned tag = 0;
+      const RecCtor *c = recCtor(pl.getInput().getType(), pl.getCtor(), tag);
+      if (!c || c->leaves.size() != pl.getNumResults()) return false;
+      unsigned k = 0;
+      auto field = [&](unsigned i) {
+        std::string sel = c->name + "." + std::to_string(i);
+        Value f = recApply(sel, {in[0]}, c->sorts[i]);
+        return c->wide[i] ? recApply(bufSort(c->wide[i]) + ".at", {f},
+                                     c->wide[i])
+                          : f;
+      };
+      for (auto [r, leaf] : llvm::zip(pl.getResults(), c->leaves)) {
+        if (mlir::isa<ArrayType, SliceType>(leaf)) {
+          arrays[r] = field(k);
+          lengths[r] = field(k + 1);
+          if (holdsSlices(leaf) && &arrays == &arrays_)
+            innerLengths_[r] = field(k + 2);
+          k += holdsSlices(leaf) ? 3 : 2;
+          out.push_back(bv(0));  // a placeholder: buffers are not terms
+          continue;
+        }
+        out.push_back(field(k++));
+      }
+      return true;
+    }
+    if (mlir::isa<RecEqOp>(op)) {
+      out.push_back(eq(in[0], in[1]));
+      return true;
+    }
+    if (auto m = mlir::dyn_cast<RecMeasureOp>(op)) {
+      out.push_back(recMeasure(m.getKind(), in[0], m.getInput().getType()));
       return true;
     }
     if (auto m = arithMode(op)) {
@@ -1796,6 +3657,10 @@ class Encoder {
       return true;
     }
     if (auto c = mlir::dyn_cast<ExactConvertOp>(op)) {
+      if (auto ft = mlir::dyn_cast<mlir::FloatType>(c.getInput().getType())) {
+        out.push_back(floatToReal(in[0], ft.getWidth()));
+        return true;
+      }
       Value x = in[0];
       // In code, a load assumes its element's range (verifyOp). In a spec
       // function's body, an element made exact is read through its range:
@@ -1848,7 +3713,21 @@ class Encoder {
         out.push_back(bv(0));  // a placeholder: buffers are not terms
         return true;
       }
-      out.push_back(create<mlir::smt::ArraySelectOp>(sort, arr, at));
+      // An element of a buffer of fixed arrays is an array, a value: its
+      // contents are the buffer's at that index, and its length its type's.
+      if (auto a = mlir::dyn_cast<ArrayType>(ld.getType())) {
+        arrays[ld.getResult()] =
+            create<mlir::smt::ArraySelectOp>(sort, arr, at);
+        lengths[ld.getResult()] = bv(static_cast<int64_t>(a.getLength()));
+        out.push_back(bv(0)); // a placeholder: buffers are not terms
+        return true;
+      }
+      Value x = create<mlir::smt::ArraySelectOp>(sort, arr, at);
+      if (auto it = mlir::dyn_cast<IntType>(ld.getType());
+          it && clampLoads_ && quantifierDepth_ == clampDepth_ &&
+          &arrays != &arrays_)
+        loadRanges_.push_back(inRange(x, it));
+      out.push_back(x);
       return true;
     }
     // An empty slice: no element can be read or written.
@@ -1874,12 +3753,36 @@ class Encoder {
     if (auto r = mlir::dyn_cast<RegionOp>(op)) {
       auto sort = mlir::dyn_cast_or_null<mlir::smt::ArrayType>(
           sortOf(r.getType()));
-      if (!sort) return false;
-      arrays[r.getResult()] =
-          create<mlir::smt::ArrayBroadcastOp>(sort, bv(0));
+      if (!sort)
+        return false;
+      Type es = sort.getRangeType();
+      Value zero = zeroOf(es);
+      arrays[r.getResult()] = create<mlir::smt::ArrayBroadcastOp>(sort, zero);
       lengths[r.getResult()] =
           bv(static_cast<int64_t>(r.getType().getLength()));
       out.push_back(bv(0));  // a placeholder: buffers are not terms
+      return true;
+    }
+    // A specification's computed array (ADR 0088, section 5): its
+    // elements stored into an array of zeros.
+    if (auto a = mlir::dyn_cast<ArrayOfOp>(op)) {
+      auto sort =
+          mlir::dyn_cast_or_null<mlir::smt::ArrayType>(sortOf(a.getType()));
+      if (!sort)
+        return false;
+      Type es = sort.getRangeType();
+      Value zero = zeroOf(es);
+      Value arr = create<mlir::smt::ArrayBroadcastOp>(sort, zero);
+      for (size_t i = 0; i < a.getElements().size(); ++i) {
+        if (i >= in.size() || !in[i])
+          return false;
+        arr = create<mlir::smt::ArrayStoreOp>(
+            sort, arr, bv(static_cast<int64_t>(i)), in[i]);
+      }
+      arrays[a.getResult()] = arr;
+      lengths[a.getResult()] =
+          bv(static_cast<int64_t>(a.getType().getLength()));
+      out.push_back(bv(0)); // a placeholder: buffers are not terms
       return true;
     }
     // Constant data: an array of its values, all known.
@@ -1898,6 +3801,29 @@ class Encoder {
       out.push_back(bv(0));  // a placeholder: buffers are not terms
       return true;
     }
+    // Embedded binary blob (ADR 0070): exact constant length, opaque u8
+    // contents. Every use of the same symbol shares one top-level SMT array
+    // so repeated reads at equal indices are equal, with zero per-byte axioms.
+    if (auto emb = mlir::dyn_cast<EmbedOp>(op)) {
+      Type sort = sortOf(emb.getType());
+      if (!sort)
+        return false;
+      llvm::StringRef sym = emb.getSymbol();
+      auto it = embedArrays_.find(sym);
+      Value arr;
+      if (it != embedArrays_.end()) {
+        arr = it->second;
+      } else {
+        OpBuilder::InsertionGuard guard(b_);
+        b_.setInsertionPointToStart(solverBlock_);
+        arr = declare(sort, "", false);
+        embedArrays_[sym] = arr;
+      }
+      arrays[emb.getResult()] = arr;
+      lengths[emb.getResult()] = bv(emb.getLength());
+      out.push_back(bv(0)); // a placeholder: buffers are not terms
+      return true;
+    }
     // A slice is its buffer's storage from an offset: its length and that
     // offset are tracked, and its elements are read and written in the
     // root buffer. The result term is a placeholder; buffers are not terms.
@@ -1909,6 +3835,10 @@ class Encoder {
       views[sl.getResult()] = base;
       lengths[sl.getResult()] = bvBin("sub", hi, lo);
       out.push_back(lo);
+      return true;
+    }
+    if (Value r = floatSemantics(op, in)) {
+      out.push_back(r);
       return true;
     }
     if (auto c = mlir::dyn_cast<mlir::arith::ConstantOp>(op)) {
@@ -1956,6 +3886,20 @@ class Encoder {
     return false;
   }
 
+  // Whether `c` tests a variant's tag, as a `match` arm or an error
+  // handler does (`#is v C`, which IRGen marks).
+  static bool isTagTest(Value c) {
+    Operation *op = c.getDefiningOp();
+    return op && op->hasAttr("pia.tag_test");
+  }
+
+  // A probe at the start of an arm (#685): the goal `false` under the
+  // arm's path condition, proved exactly when the arm cannot run.
+  void probeArm(mlir::scf::IfOp ifOp, int arm) {
+    goal(ObligationKind::assert_, ifOp.getOperation(), "the arm can run",
+         boolConst(false), false, {}, arm);
+  }
+
   bool stepIf(mlir::scf::IfOp ifOp) {
     Value c = term(ifOp.getCondition());
     if (!c) {
@@ -1977,9 +3921,17 @@ class Encoder {
                           ? std::pair{calleeArray(v), lengths_.lookup(v)}
                           : std::pair{Value(), Value()});
     };
+    // A statement `if` guards what its branches do; an `if` that yields a
+    // value is an expression, whose calls are terms on every path.
+    unsigned statement = ifOp.getNumResults() == 0 ? 1 : 0;
+    statementGuards_ += statement;
+    bool arms = probes_ && isTagTest(ifOp.getCondition());
     pc_.push_back(c);
+    if (arms)
+      probeArm(ifOp, 0);
     bool ok = walkBlock(ifOp.getThenRegion().front(), &thenYields);
     pc_.pop_back();
+    statementGuards_ -= statement;
     if (!ok) return false;
     buffers(ifOp.getThenRegion(), thenBufs);
     auto thenArrays = arrays_;
@@ -1987,9 +3939,13 @@ class Encoder {
     arrays_ = before;
     innerLengths_ = innerBefore;
     if (!ifOp.getElseRegion().empty()) {
+      statementGuards_ += statement;
       pc_.push_back(notOf(c));
+      if (arms)
+        probeArm(ifOp, 1);
       ok = walkBlock(ifOp.getElseRegion().front(), &elseYields);
       pc_.pop_back();
+      statementGuards_ -= statement;
       if (!ok) return false;
       buffers(ifOp.getElseRegion(), elseBufs);
     }
@@ -2089,6 +4045,13 @@ class Encoder {
     return std::nullopt;
   }
 
+  // Whether two functions are in one cycle of calls (markRecursiveGroups).
+  static bool sameRecursiveGroup(mlir::func::FuncOp a, mlir::func::FuncOp b) {
+    auto ga = a->getAttrOfType<mlir::IntegerAttr>("pia.recursive_group");
+    auto gb = b->getAttrOfType<mlir::IntegerAttr>("pia.recursive_group");
+    return ga && gb && ga.getInt() == gb.getInt();
+  }
+
   // A measure that is not negative now and smaller next time.
   Value decreasesTerm(Value now, Value next) {
     using P = mlir::smt::BVCmpPredicate;
@@ -2138,6 +4101,11 @@ class Encoder {
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
         for (unsigned i = 0; i < call.getNumOperands(); ++i)
           if (callWrites(call, i)) out.insert(rootBuffer(call.getOperand(i)));
+      // A collective in a loop of a spread's body lets the other
+      // iterations' writes in (ADR 0086), so the loop changes the buffer.
+      if (auto h = mlir::dyn_cast<contract::HavocOthersOp>(op);
+          h && !h->hasAttr("pia.from_start"))
+        out.insert(rootBuffer(h.getBuffer()));
     });
     llvm::SmallVector<Value> tracked;
     for (Value b : out)
@@ -2156,12 +4124,88 @@ class Encoder {
     return declare(boolType(), "", false);
   }
 
+  // A loop invariant to prove on entry. Its loads are terms of their own,
+  // with no range fact as a load in code has, so the goal assumes each
+  // element it reads is in its type's range, as any buffer a program can
+  // hold is: `wave.[0] >= 0` holds for a [u32]. Only outside quantifiers,
+  // where the read names no bound variable; the goal gains facts and loses
+  // none, so no invariant that proved stops proving. After an iteration
+  // the invariant assumed before it already bounds what it reads, and the
+  // extra facts made those goals cost more (Huffman.pia, +46%).
+  bool clampLoads_ = false;
+  int clampDepth_ = 0;
+  llvm::SmallVector<Value> loadRanges_;
+  Value demandInvariant(Value p, Demand &d, Value &plain) {
+    bool saved = clampLoads_;
+    int savedDepth = clampDepth_;
+    auto savedRanges = std::move(loadRanges_);
+    loadRanges_.clear();
+    clampLoads_ = true;
+    clampDepth_ = quantifierDepth_;
+    Value t = demandPredicate(p, d);
+    clampLoads_ = saved;
+    clampDepth_ = savedDepth;
+    plain = t;
+    if (t)
+      for (Value r : loadRanges_)
+        t = implies(r, t);
+    loadRanges_ = std::move(savedRanges);
+    return t;
+  }
+
+  // After a spread over lo .. hi: an iteration writes only the cells it
+  // owns, so every cell of a written buffer that no iteration of the range
+  // owns holds what it held before the loop. Without this, a spread over
+  // part of a buffer would lose the rest of it (ADR 0068, section 9). The
+  // spread's own HavocOthersOps at the start of the body name each written
+  // buffer and its owner array.
+  void keepUnowned(mlir::Block &body, Value lb, Value ub,
+                   const llvm::DenseMap<Value, Value> &before) {
+    using P = mlir::smt::BVCmpPredicate;
+    for (Operation &op : body) {
+      auto h = mlir::dyn_cast<contract::HavocOthersOp>(op);
+      if (!h || !h->hasAttr("pia.from_start"))
+        continue;
+      Value root = rootBuffer(h.getBuffer());
+      Value cur = arrays_.lookup(root), old = before.lookup(root);
+      Value len = lengths_.lookup(root);
+      Value owner =
+          h.getOwner() ? arrays_.lookup(rootBuffer(h.getOwner())) : Value();
+      if (!cur || !old || !len || (h.getOwner() && !owner))
+        continue;
+      auto at = mlir::cast<mlir::smt::ArrayType>(cur.getType());
+      assume(forallIndex([&](Value c) {
+        Value in = andOf(cmp(P::sge, c, bv(0)), cmp(P::slt, c, len));
+        Value who = c;
+        if (owner) {
+          auto ot = mlir::cast<mlir::smt::ArrayType>(owner.getType());
+          who = create<mlir::smt::ArraySelectOp>(ot.getRangeType(), owner, c);
+        }
+        Value owned = andOf(cmp(P::sle, lb, who), cmp(P::slt, who, ub));
+        return implies(
+            andOf(in, notOf(owned)),
+            eq(create<mlir::smt::ArraySelectOp>(at.getRangeType(), cur, c),
+               create<mlir::smt::ArraySelectOp>(at.getRangeType(), old, c)));
+      }));
+    }
+  }
+
   bool stepFor(mlir::scf::ForOp forOp) {
     using P = mlir::smt::BVCmpPredicate;
     Value lb = term(forOp.getLowerBound()), ub = term(forOp.getUpperBound());
     Value st = term(forOp.getStep());
     llvm::SmallVector<Value> inits;
-    for (Value v : forOp.getInitArgs()) inits.push_back(term(v));
+    // A buffer a loop carries, such as the memory of an allocator it
+    // passes on from call to call, has no term: it is tracked by its
+    // contents and length, which `at` reads from the value carried.
+    auto isBuffer = [](Value v) {
+      return mlir::isa<ArrayType, SliceType>(v.getType());
+    };
+    for (Value v : forOp.getInitArgs()) {
+      inits.push_back(term(v));
+      if (isBuffer(v) && arrays_.count(v) && lengths_.count(v))
+        inits.back() = bv(0); // a placeholder: buffers are not terms
+    }
     if (!lb || !ub || !st || llvm::is_contained(inits, Value()))
       return skipLoop(forOp);
     mlir::Block &body = *forOp.getBody();
@@ -2178,14 +4222,27 @@ class Encoder {
            notOf(eq(st, bv(0))), nonzero);
       if (done_) return false;
     }
-    // The values the body's arguments take at iteration `i`.
-    auto at = [&](Value i, llvm::ArrayRef<Value> carried) {
+    // The values the body's arguments take at iteration `i`: `carried`
+    // are their terms, and `from` the values they come from, whose
+    // buffers' contents and lengths a carried buffer has.
+    auto at = [&](Value i, llvm::ArrayRef<Value> carried,
+                  mlir::ValueRange from) {
       Demand d;
       d.values[forOp.getInductionVar()] = i;
-      for (auto [arg, v] : llvm::zip(forOp.getRegionIterArgs(), carried))
-        if (v) d.values[arg] = v;
       d.arrays = arrays_;
       d.lengths = lengths_;
+      for (auto [arg, v, src] :
+           llvm::zip(forOp.getRegionIterArgs(), carried, from)) {
+        if (isBuffer(arg)) {
+          if (Value a = arrays_.lookup(src))
+            d.arrays[arg] = a;
+          if (Value l = lengths_.lookup(src))
+            d.lengths[arg] = l;
+          continue;
+        }
+        if (v)
+          d.values[arg] = v;
+      }
       // `old` inside reads the memory on entry, as it does outside.
       d.oldArrays = entryArrays_;
       d.envOutside = forOp;
@@ -2193,9 +4250,13 @@ class Encoder {
     };
 
     for (auto inv : invariants) {
-      Demand d = at(lb, inits);
+      Demand d = at(lb, inits, forOp.getInitArgs());
+      Value plain;
+      Value t = demandInvariant(inv.getPredicate(), d, plain);
+      assumeAs_ = plain;
       goal(ObligationKind::invariant, inv, "the loop invariant holds on entry",
-           demandPredicate(inv.getPredicate(), d), false);
+           t, false);
+      assumeAs_ = {};
       if (done_) return false;
     }
 
@@ -2214,16 +4275,95 @@ class Encoder {
       iteration = andOf(iteration,
                         eq(bvBin("srem", bvBin("sub", i, lb), st), bv(0)));
     pc_.push_back(iteration);
+    ++statementGuards_;
     env_[forOp.getInductionVar()] = i;
     for (Value arg : forOp.getRegionIterArgs())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
+    // A carried buffer is a new one in an arbitrary iteration, whose
+    // contents and length the invariants say what they know of.
+    auto freshBuffer = [&](Value b) {
+      Type sort = sortOf(b.getType());
+      if (!sort)
+        return;
+      arrays_[b] = declare(sort, "", false);
+      Value len = declare(bvType(), "", false);
+      assertTerm(inRange(len, indexRange()));
+      lengths_[b] = len;
+      if (holdsSlices(b.getType()))
+        innerLengths_[b] = declare(
+            mlir::smt::ArrayType::get(ctx_, bvType(), bvType()), "", false);
+    };
+    for (Value arg : forOp.getRegionIterArgs())
+      if (isBuffer(arg))
+        freshBuffer(arg);
     havocBuffers(written);
+    // Recognize unit-step additive float reductions under `@fp(reassoc)`
+    // (ADR 0038, step 4): an f32/f64 iter_arg initialized to 0.0 whose only
+    // runtime use in the body is `s + term` (or `s - term`) yielded back.
+    auto savedReductions = reassocReductions_;
+    if (floatReals_ && stepConst && stepConst.value() == 1) {
+      Operation *termOp = body.getTerminator();
+      bool lbIsZero = false;
+      if (auto c = lb.getDefiningOp<mlir::smt::BVConstantOp>())
+        lbIsZero = c.getValue().getValue().isZero();
+      Value tripCount;
+      for (auto [idx, arg] : llvm::enumerate(forOp.getRegionIterArgs())) {
+        if (!mlir::isa<mlir::FloatType>(arg.getType()))
+          continue;
+        auto initC =
+            forOp.getInitArgs()[idx].getDefiningOp<mlir::arith::ConstantOp>();
+        if (!initC)
+          continue;
+        auto initF = mlir::dyn_cast<mlir::FloatAttr>(initC.getValue());
+        if (!initF || !initF.getValue().isZero())
+          continue;
+        if (idx >= termOp->getNumOperands())
+          continue;
+        Value yielded = termOp->getOperand(idx);
+        Operation *redOp = yielded.getDefiningOp();
+        if (!redOp || redOp->getBlock() != &body || !hasReassoc(redOp) ||
+            !mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(redOp))
+          continue;
+        unsigned accIdx = 2;
+        bool isSub = mlir::isa<mlir::arith::SubFOp>(redOp);
+        if (redOp->getOperand(0) == arg)
+          accIdx = 0;
+        else if (!isSub && redOp->getOperand(1) == arg)
+          accIdx = 1;
+        else
+          continue;
+        bool cleanArg = true;
+        for (mlir::OpOperand &u : arg.getUses()) {
+          if (u.getOwner() == redOp)
+            continue;
+          if (!isGhostOp(u.getOwner())) {
+            cleanArg = false;
+            break;
+          }
+        }
+        bool cleanYield = true;
+        for (mlir::OpOperand &u : yielded.getUses()) {
+          if (u.getOwner() == termOp && u.getOperandNumber() == idx)
+            continue;
+          if (!isGhostOp(u.getOwner())) {
+            cleanYield = false;
+            break;
+          }
+        }
+        if (cleanArg && cleanYield) {
+          if (!tripCount)
+            tripCount = toReal(bvToInt(lbIsZero ? ub : bvBin("sub", ub, lb)));
+          reassocReductions_[redOp] = {tripCount, accIdx, isSub};
+        }
+      }
+    }
     llvm::SmallVector<Value> yields;
     bool ok = walkBlock(body, &yields);
+    reassocReductions_ = std::move(savedReductions);
     if (ok) {
       Value next = bvBin("add", i, st);
       for (auto inv : invariants) {
-        Demand d = at(next, yields);
+        Demand d = at(next, yields, body.getTerminator()->getOperands());
         goal(ObligationKind::invariant, inv,
              "the loop invariant holds after each iteration",
              demandPredicate(inv.getPredicate(), d), false);
@@ -2231,21 +4371,26 @@ class Encoder {
       }
       for (auto m : measures) {
         if (done_) break;
-        Demand d = at(next, yields);
+        Demand d = at(next, yields, body.getTerminator()->getOperands());
         goal(ObligationKind::decreases, m, "the measure decreases",
              decreasesTerm(term(m.getMeasure()), demand(m.getMeasure(), d)),
              false);
       }
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: `i` has passed `ub` by less than one step, or the
     // loop never ran.
     arrays_ = beforeArrays;
     havocBuffers(written);
+    if (forOp->hasAttr("pia.spread"))
+      keepUnowned(body, lb, ub, beforeArrays);
     llvm::SmallVector<Value> results;
     for (Value r : forOp.getResults()) {
+      if (isBuffer(r))
+        freshBuffer(r);
       auto v = havoc(r.getType());
       if (v) env_[r] = *v;
       results.push_back(v ? *v : Value());
@@ -2257,8 +4402,29 @@ class Encoder {
                                     cmp(P::slt, bvBin("sub", exit, ub), st)),
                               eq(bvBin("srem", bvBin("sub", exit, lb), st),
                                  bv(0)))));
+    // With a step of one that is `exit = ub`, said outright in a function
+    // with a cost bound (ADR 0062): its bounds multiply loop variables, as
+    // in `spent iterations <= i * m`, and Z3 bit-blasts two products it
+    // cannot tell are equal rather than derive `exit = ub` first. Other
+    // functions keep the query they had.
+    if (stepConst && stepConst.value() == 1 &&
+        (fn_->hasAttr("pia.costs") || floatReals_)) {
+      // When the bounds' ranges say the loop cannot run backwards, as in
+      // `0..n`, it is `exit = ub` whether or not the loop ran, which Z3
+      // substitutes.
+      auto range = [](Value index) -> std::optional<Interval> {
+        if (auto t = index.getDefiningOp<ToIndexOp>())
+          return valueRange(t.getInput());
+        return std::nullopt;
+      };
+      auto lr = range(forOp.getLowerBound()), ur = range(forOp.getUpperBound());
+      if (lr && ur && ur->first.sge(lr->second))
+        assume(eq(exit, ub));
+      else
+        assume(implies(ran, eq(exit, ub)));
+    }
     for (auto inv : invariants) {
-      Demand d = at(exit, results);
+      Demand d = at(exit, results, forOp.getResults());
       if (Value p = demand(inv.getPredicate(), d)) assume(p);
     }
     return true;
@@ -2288,8 +4454,12 @@ class Encoder {
 
     for (auto inv : invariants) {
       Demand d = at(inits);
+      Value plain;
+      Value t = demandInvariant(inv.getPredicate(), d, plain);
+      assumeAs_ = plain;
       goal(ObligationKind::invariant, inv, "the loop invariant holds on entry",
-           demandPredicate(inv.getPredicate(), d), false);
+           t, false);
+      assumeAs_ = {};
       if (done_) return false;
     }
 
@@ -2298,6 +4468,7 @@ class Encoder {
     auto beforeArrays = arrays_;
     auto written = writtenBuffers(w);
     pc_.push_back(declare(boolType(), "", false));
+    ++statementGuards_;
     for (Value arg : before.getArguments())
       if (auto v = havoc(arg.getType())) env_[arg] = *v;
     havocBuffers(written);
@@ -2309,6 +4480,7 @@ class Encoder {
       llvm::SmallVector<Value> nows;
       for (auto m : measures) nows.push_back(term(m.getMeasure()));
       pc_.push_back(c);
+      ++statementGuards_;
       for (auto [k, arg] : llvm::enumerate(after.getArguments())) {
         Value v = k + 1 < passed.size() ? passed[k + 1] : Value();
         if (v)
@@ -2338,8 +4510,10 @@ class Encoder {
                   "it has no 'decreases' measure");
       }
       pc_.pop_back();
+      --statementGuards_;
     }
     pc_.pop_back();
+    --statementGuards_;
     if (!ok || done_) return false;
 
     // After the loop: the invariant holds and the condition is false, for
@@ -2435,6 +4609,21 @@ class Encoder {
       return true;
     }
     bool hasBody = callee && !callee.isExternal();
+    // The views this call's arguments make are shared by its own
+    // precondition and postcondition, and with contracts and spec
+    // functions over the same slice (viewArray).
+    struct ViewScope {
+      Encoder &e;
+      Operation *call;
+      bool spec;
+      ~ViewScope() {
+        e.viewCall_ = call;
+        e.viewSpec_ = spec;
+      }
+    } viewScope{*this, viewCall_, viewSpec_};
+    viewCall_ = call.getOperation();
+    viewSpec_ = spec_.contains(call.getOperation()) ||
+                (callee && callee->hasAttr(PiaDialect::getSpecAttrName()));
     // A call in a contract is needed only under its guard, so its
     // precondition is a goal, and its postconditions facts, only there.
     Value guard = spec_.contains(call.getOperation())
@@ -2466,9 +4655,33 @@ class Encoder {
         if (done_) return false;
       }
     }
+    // Without a measure, recursion on a recursive value is structural
+    // (ADR 0047, section 3): the call terminates when its first argument
+    // of a recursive type is a component of the parameter, of smaller
+    // depth, as a name a `match` binds below the top is.
+    std::optional<unsigned> structural;
     if (hasBody && callee == fn_ && !measureOf(fn_))
+      for (unsigned i = 0; i < fn_.getNumArguments(); ++i)
+        if (mlir::isa<RecType>(fn_.getArgument(i).getType())) {
+          structural = i;
+          break;
+        }
+    if (structural) {
+      auto rt = mlir::cast<RecType>(fn_.getArgument(*structural).getType());
+      Value now = term(fn_.getArgument(*structural));
+      Value next = term(call.getOperand(*structural));
+      Value t = now && next ? decreasesTerm(recMeasure("depth", now, rt),
+                                            recMeasure("depth", next, rt))
+                            : Value();
+      goal(ObligationKind::decreases, call,
+           "the recursion terminates: '" + argName(*structural) +
+               "' is smaller in each recursive call",
+           t ? t : declare(boolType(), "", false), false);
+      if (done_) return false;
+    } else if (hasBody && callee == fn_ && !measureOf(fn_)) {
       skipped(ObligationKind::decreases, call, "the recursion terminates",
               "'" + call.getCallee().str() + "' has no 'decreases' measure");
+    }
     if (hasBody && callee == fn_)
       if (auto m = measureOf(fn_)) {
         // Recursion terminates when each recursive call makes the measure
@@ -2480,6 +4693,32 @@ class Encoder {
              decreasesTerm(now, next), false);
         if (done_) return false;
       }
+    // Mutual recursion: the callee may call back into this function,
+    // so its contract can be assumed here only if the cycle ends. It does
+    // when every function in the cycle has a measure and each call within
+    // the cycle lands on a smaller one: the callee's measure at the
+    // arguments is below this function's at entry, and not negative.
+    if (hasBody && callee != fn_ && sameRecursiveGroup(fn_, callee)) {
+      auto mine = measureOf(fn_), theirs = measureOf(callee);
+      if (!mine || !theirs) {
+        std::string missing =
+            (!mine ? fn_.getSymName() : callee.getSymName()).str();
+        skipped(ObligationKind::decreases, call, "the recursion terminates",
+                "'" + fn_.getSymName().str() + "' and '" +
+                    callee.getSymName().str() + "' call each other, and '" +
+                    missing + "' has no 'decreases' measure");
+      } else {
+        Value now = term(mine->getMeasure());
+        Value next = demand(theirs->getMeasure(), pre);
+        goal(ObligationKind::decreases, call,
+             "the measure of '" + callee.getSymName().str() +
+                 "' at the call is below the measure of '" +
+                 fn_.getSymName().str() + "'",
+             decreasesTerm(now, next), false);
+        if (done_)
+          return false;
+      }
+    }
     for (Value r : call.getResults()) {
       // A buffer returned by value is a fresh array, with its length.
       if (mlir::isa<ArrayType, SliceType>(r.getType())) {
@@ -2516,17 +4755,39 @@ class Encoder {
     // and so is a pure function's, so a call in code and one in a contract
     // agree.
     if (hasBody && (isSpecFunction(callee) || definesValue(callee) ||
-                    contractOnly(callee)))
+                    contractOnly(callee))) {
       for (unsigned k = 0; k < call.getNumResults(); ++k) {
         Demand args = pre;
         Value app = specCall(callee, k, args);
         Value r = env_.lookup(call.getResult(k));
-        if (app && r) assume(eq(r, app));
+        // A fixed array result is its fresh array (ADR 0088, section 5).
+        if (mlir::isa<ArrayType>(call.getResult(k).getType()))
+          r = arrays_.lookup(call.getResult(k));
+        // Under `if`s that yield values only, on every path: the result is
+        // a fresh value only code on the call's path reads, and the
+        // application has its range everywhere. Guarded, a goal that adds
+        // up calls under `if`s would split cases over every guard before
+        // it saw that two such sums are the same terms. Under a statement
+        // `if` or a loop it stays guarded, as the branch's other facts are.
+        if (app && r && app.getType() == r.getType()) {
+          if (statementGuards_ == 0)
+            assertTerm(eq(r, app));
+          else
+            assume(eq(r, app));
+        }
       }
+    } else if (hasBody && !call->hasAttr("pia.unsafe") &&
+               isPureFunction(callee)) {
+      llvm::SmallVector<Value> results;
+      for (Value r : call.getResults())
+        results.push_back(env_.lookup(r));
+      bindPureCall(callee, pre, results, guard);
+    }
     for (unsigned i = 0; i < call.getNumOperands(); ++i) {
       Value actual = call.getOperand(i), root = rootBuffer(actual);
       if (callWrites(call, i) && chosen_.contains(root)) refuseChosenWrite(call);
       if (!callWrites(call, i) || !arrays_.count(root)) continue;
+      Value before = arrays_[root];
       Value off = views_.lookup(actual), len = lengths_.lookup(actual);
       if (actual != root && off && len) {
         setArray(root, writtenThrough(arrays_[root], off, len));
@@ -2535,6 +4796,12 @@ class Encoder {
       } else {
         havocArray(root);
       }
+      // A spec function with a footprint keeps its value across the call
+      // where the callee's ensures keep the footprint's cells.
+      Derived d;
+      d.old = before;
+      d.byCall = true;
+      derived_[arrays_[root]] = d;
     }
     if (!hasBody) return true;
     Demand post = pre;
@@ -2584,10 +4851,17 @@ class Encoder {
         post.values[formal] = result;
       }
     });
+    bool assumed = false;
     callee.walk([&](contract::EnsuresOp e) {
-      if (Value p = demand(e.getPredicate(), post))
+      if (Value p = demand(e.getPredicate(), post)) {
         assume(guard ? implies(guard, p) : p);
+        assumed = true;
+      }
     });
+    // What the query rests on beyond the function's own code (ADR 0098):
+    // a callee's contract is as good as the callee's proof.
+    if (assumed && !llvm::is_contained(sentContracts_, callee.getSymName()))
+      sentContracts_.push_back(callee.getSymName().str());
     return true;
   }
 
@@ -2650,6 +4924,257 @@ class Encoder {
            contractOnly(f);
   }
 
+  // Side-effect-free check matching sortOf(), so checking purity does not
+  // record unused sorts or datatypes in the query.
+  static bool canEncodeType(Type t) {
+    if (mlir::isa<IntType, mlir::IndexType, UnboundedIntType, RealType,
+                  SortType, RecType, mlir::FloatType, mlir::FunctionType>(t) ||
+        t.isInteger(1))
+      return true;
+    if (auto r = mlir::dyn_cast<RecordType>(t))
+      return r.getFieldTypes().empty();
+    if (auto a = mlir::dyn_cast<ArrayType>(t))
+      return canEncodeType(a.getElementType());
+    if (auto s = mlir::dyn_cast<SliceType>(t))
+      return canEncodeType(s.getElementType());
+    return false;
+  }
+
+  // An ordinary function in this module that takes no mutable, atomic or
+  // dynamic parameters, returns no buffers, and transitively performs no
+  // atomic, foreign, unsafe, address or imported side-effecting operations is
+  // deterministic: repeated calls on equal arguments return equal values
+  // (#375).
+  bool isPureFunction(mlir::func::FuncOp f) {
+    if (!f || f.isExternal() || f->hasAttr(PiaDialect::getLemmaAttrName()) ||
+        f->hasAttr(PiaDialect::getImportAttrName()) ||
+        f->hasAttr("pia.extern") || f->hasAttr("pia.proxy") ||
+        f->hasAttr("pia.generic_eq") || f->hasAttr("pia.out_result") ||
+        f.getNumResults() == 0)
+      return false;
+    if (f->hasAttr("pia.generic_proof") &&
+        !(fn_ && fn_->hasAttr("pia.generic_proof")))
+      return false;
+    if (auto m = f->getAttrOfType<mlir::StringAttr>("pia.model")) {
+      auto here = fn_->getAttrOfType<mlir::StringAttr>("pia.model");
+      if (!here)
+        here = fn_->getAttrOfType<mlir::StringAttr>("pia.target");
+      if (!here || here != m)
+        return false;
+    }
+    for (Type r : f.getFunctionType().getResults())
+      if (mlir::isa<ArrayType, SliceType>(r) || !canEncodeType(r))
+        return false;
+    for (unsigned i = 0; i < f.getNumArguments(); ++i) {
+      auto mods = f.getArgAttrOfType<mlir::StringAttr>(
+          i, PiaDialect::getModifiersAttrName());
+      if (mods && (sema::hasModifier(mods.getValue(), "out") ||
+                   sema::hasModifier(mods.getValue(), "inout") ||
+                   sema::hasModifier(mods.getValue(), "mutable")))
+        return false;
+      if (!canEncodeType(f.getFunctionType().getInput(i)))
+        return false;
+    }
+    if (auto it = pureFunction_.find(f.getOperation());
+        it != pureFunction_.end())
+      return it->second;
+    llvm::SmallVector<mlir::func::FuncOp> worklist{f};
+    llvm::DenseSet<Operation *> visited;
+    visited.insert(f.getOperation());
+    bool ok = true;
+    while (!worklist.empty() && ok) {
+      mlir::func::FuncOp cur = worklist.pop_back_val();
+      bool curTerminates =
+          measureOf(cur).has_value() ||
+          llvm::any_of(cur.getFunctionType().getInputs(),
+                       [](Type t) { return mlir::isa<RecType>(t); });
+      cur.walk([&](Operation *op) {
+        if (!ok)
+          return;
+        if (isAtomicOp(op) ||
+            mlir::isa<ForeignOp, ViewOp, ArbitraryOp, AddressOp, AtAddressOp>(
+                op)) {
+          ok = false;
+          return;
+        }
+        if (auto w = mlir::dyn_cast<mlir::scf::WhileOp>(op)) {
+          bool hasMeasure = false;
+          w.walk([&](contract::DecreasesOp) { hasMeasure = true; });
+          if (!hasMeasure)
+            ok = false;
+          return;
+        }
+        auto c = mlir::dyn_cast<mlir::func::CallOp>(op);
+        if (!c)
+          return;
+        if (c->hasAttr("pia.unsafe")) {
+          ok = false;
+          return;
+        }
+        mlir::func::FuncOp callee = calleeOf(c);
+        if (!callee) {
+          ok = false;
+          return;
+        }
+        if (callee == cur) {
+          if (!curTerminates)
+            ok = false;
+          return;
+        }
+        if (callee->hasAttr(PiaDialect::getLemmaAttrName()) ||
+            callee->hasAttr("pia.generic_eq") || isSpecFunction(callee) ||
+            isAbstract(callee) || contractOnly(callee))
+          return;
+        if (callee.isExternal() || callee->hasAttr("pia.extern") ||
+            callee->hasAttr("pia.proxy") ||
+            callee->hasAttr(PiaDialect::getImportAttrName())) {
+          ok = false;
+          return;
+        }
+        if (visited.insert(callee.getOperation()).second)
+          worklist.push_back(callee);
+      });
+    }
+    pureFunction_[f.getOperation()] = ok;
+    return ok;
+  }
+
+  bool flatSpecArgs(mlir::func::FuncOp callee, const Demand &args,
+                    llvm::SmallVectorImpl<Value> &flat) {
+    mlir::Block &entry = callee.getBody().front();
+    for (mlir::BlockArgument a : entry.getArguments()) {
+      if (mlir::isa<ArrayType, SliceType>(a.getType())) {
+        Value arr = args.arrays.lookup(a), len = args.lengths.lookup(a);
+        if (!arr || !len)
+          return false;
+        flat.append({arr, len});
+        // A buffer of slices: its elements' lengths too (ADR 0048), so
+        // calls with different ones are different applications.
+        if (holdsSlices(a.getType())) {
+          Value lens = args.inner.lookup(a);
+          if (!lens)
+            return false;
+          flat.push_back(lens);
+        }
+        continue;
+      }
+      Value v = args.values.lookup(a);
+      if (!v)
+        return false;
+      flat.push_back(v);
+    }
+    return true;
+  }
+
+  Value applySpecFun(mlir::func::FuncOp callee, unsigned k,
+                     llvm::ArrayRef<Value> flat) {
+    auto it = specFuns_.find(callee.getOperation());
+    if (it == specFuns_.end() || k >= it->second.size())
+      return Value();
+    Type rt = callee.getFunctionType().getResult(k);
+    Value fun = it->second[k];
+    return flat.empty() ? fun
+                        : create<mlir::smt::ApplyFuncOp>(
+                              sortOf(rt), fun, mlir::ValueRange(flat));
+  }
+
+  // Lazily declares one uninterpreted function per result for a pure function
+  // and promotes its recorded first call, so single calls add no SMT overhead
+  // (#375).
+  bool ensurePureSpecFun(mlir::func::FuncOp callee) {
+    if (specFuns_.count(callee.getOperation()))
+      return true;
+    if (!isPureFunction(callee))
+      return false;
+    {
+      OpBuilder::InsertionGuard guard(b_);
+      b_.setInsertionPointToStart(solverBlock_);
+      llvm::SmallVector<Type> domain;
+      for (Type t : callee.getFunctionType().getInputs()) {
+        Type sort = sortOf(t);
+        if (!sort)
+          return false;
+        domain.push_back(sort);
+        if (mlir::isa<ArrayType, SliceType>(t))
+          domain.push_back(bvType());
+        if (holdsSlices(t))
+          domain.push_back(mlir::smt::ArrayType::get(ctx_, bvType(), bvType()));
+      }
+      llvm::SmallVector<Value> funs;
+      for (Type r : callee.getFunctionType().getResults()) {
+        Type sort = sortOf(r);
+        if (!sort)
+          return false;
+        Type ft = domain.empty()
+                      ? sort
+                      : mlir::smt::SMTFuncType::get(ctx_, domain, sort);
+        funs.push_back(create<mlir::smt::DeclareFunOp>(
+            ft, b_.getStringAttr(specSymbol(callee, funs.size()))));
+      }
+      if (funs.empty())
+        return false;
+      specFuns_[callee.getOperation()] = std::move(funs);
+    }
+    if (auto it = firstPureCall_.find(callee.getOperation());
+        it != firstPureCall_.end()) {
+      FirstPureCall first = std::move(it->second);
+      firstPureCall_.erase(it);
+      OpBuilder::InsertionGuard guard(b_);
+      if (first.after)
+        b_.setInsertionPointAfter(first.after);
+      else
+        b_.setInsertionPointToEnd(solverBlock_);
+      emitPureCallEqs(callee, first.args, first.results, first.pc);
+    }
+    return true;
+  }
+
+  void emitPureCallEqs(mlir::func::FuncOp callee, const Demand &args,
+                       llvm::ArrayRef<Value> results,
+                       llvm::ArrayRef<Value> pc) {
+    llvm::SmallVector<Value> flat;
+    if (!flatSpecArgs(callee, args, flat))
+      return;
+    Value cond;
+    if (!pc.empty()) {
+      cond = pc[0];
+      for (size_t i = 1; i < pc.size(); ++i)
+        cond = andOf(cond, pc[i]);
+    }
+    for (unsigned k = 0; k < results.size(); ++k) {
+      if (!results[k])
+        continue;
+      Value app = applySpecFun(callee, k, flat);
+      if (!app)
+        continue;
+      Value fact = eq(results[k], app);
+      assertTerm(cond ? implies(cond, fact) : fact);
+    }
+  }
+
+  void bindPureCall(mlir::func::FuncOp callee, const Demand &args,
+                    llvm::ArrayRef<Value> results, Value guard) {
+    llvm::SmallVector<Value> pc(pc_.begin(), pc_.end());
+    if (guard)
+      pc.push_back(guard);
+    if (specFuns_.count(callee.getOperation())) {
+      emitPureCallEqs(callee, args, results, pc);
+      return;
+    }
+    if (!firstPureCall_.count(callee.getOperation())) {
+      FirstPureCall first;
+      first.args = args;
+      first.results.assign(results.begin(), results.end());
+      first.pc = std::move(pc);
+      first.after = solverBlock_->empty() ? nullptr : &solverBlock_->back();
+      firstPureCall_[callee.getOperation()] = std::move(first);
+      return;
+    }
+    if (!ensurePureSpecFun(callee))
+      return;
+    emitPureCallEqs(callee, args, results, pc);
+  }
+
   // An ordinary function whose body is a definition: one scalar result,
   // scalar parameters, and a body of arithmetic, comparisons and pure
   // `if`s, with no call, loop, buffer or abort. It always returns, with
@@ -2676,7 +5201,9 @@ class Encoder {
       return projectsValue(f);
     }
     for (auto [i, t] : llvm::enumerate(f.getFunctionType().getInputs()))
-      if (!scalar(t) && !(i == 0 && closureParam(f, t))) return false;
+      if (!scalar(t) && !mlir::isa<mlir::FloatType>(t) &&
+          !(i == 0 && closureParam(f, t)))
+        return false;
     return pureScalar(f, definesValue_);
   }
 
@@ -2792,7 +5319,9 @@ class Encoder {
           funs.push_back(create<mlir::smt::DeclareFunOp>(
               ft, b_.getStringAttr(smtSymbol(f.getSymName()))));
         else
-          funs.push_back(declare(ft, "", false));
+          funs.push_back(create<mlir::smt::DeclareFunOp>(
+              ft, b_.getStringAttr(specSymbol(f, funs.size()))));
+        funs.back().getDefiningOp()->setAttr(kSpecFunAttr, b_.getUnitAttr());
       }
       if (ok && !funs.empty()) specFuns_[f.getOperation()] = std::move(funs);
     }
@@ -2826,6 +5355,9 @@ class Encoder {
   // iteration; no owner for the identity).
   struct Derived {
     Value old, at, owner, iv;
+    // Written by a call, which says in its ensures which cells it kept:
+    // the frame holds where the two contents agree on the footprint.
+    bool byCall = false;
   };
   llvm::DenseMap<Value, Derived> derived_;
   // The buffers' contents before the spread being walked.
@@ -2874,7 +5406,16 @@ class Encoder {
                                lo));
       };
       Value outside;
-      if (from.at) {
+      if (from.byCall) {
+        auto at = mlir::cast<mlir::smt::ArrayType>(arr.getType());
+        outside = forallIndex([&](Value c) {
+          return implies(
+              inFoot(c),
+              eq(create<mlir::smt::ArraySelectOp>(at.getRangeType(), arr, c),
+                 create<mlir::smt::ArraySelectOp>(at.getRangeType(), from.old,
+                                                  c)));
+        });
+      } else if (from.at) {
         outside = notOf(inFoot(from.at));
       } else {
         outside = forallIndex([&](Value c) {
@@ -2902,32 +5443,16 @@ class Encoder {
   Value specCall(mlir::func::FuncOp callee, unsigned k, Demand &args) {
     auto it = specFuns_.find(callee.getOperation());
     if (it == specFuns_.end()) return Value();
+    size_t numFuns = it->second.size();
     noteTheoryUse(callee);
     mlir::Block &entry = callee.getBody().front();
     llvm::SmallVector<Value> flat;
-    for (mlir::BlockArgument a : entry.getArguments()) {
-      if (mlir::isa<ArrayType, SliceType>(a.getType())) {
-        Value arr = args.arrays.lookup(a), len = args.lengths.lookup(a);
-        if (!arr || !len) return Value();
-        flat.append({arr, len});
-        // A buffer of slices: its elements' lengths too (ADR 0048), so
-        // calls with different ones are different applications.
-        if (holdsSlices(a.getType())) {
-          Value lens = args.inner.lookup(a);
-          if (!lens) return Value();
-          flat.push_back(lens);
-        }
-      } else {
-        Value v = args.values.lookup(a);
-        if (!v) return Value();
-        flat.push_back(v);
-      }
-    }
+    if (!flatSpecArgs(callee, args, flat))
+      return Value();
     Type rt = callee.getFunctionType().getResult(k);
-    Value fun = it->second[k];
-    Value app = flat.empty() ? fun
-                             : create<mlir::smt::ApplyFuncOp>(sortOf(rt), fun,
-                                                              mlir::ValueRange(flat));
+    Value app = applySpecFun(callee, k, flat);
+    if (!app)
+      return Value();
     frameLink(callee, k, args, app);
     // A pure function's call is its body, where its precondition holds:
     // it has no recursion, so the body is a term, and a fact inside a
@@ -2966,11 +5491,29 @@ class Encoder {
       post.arrays = args.arrays;
       post.lengths = args.lengths;
       post.inner = args.inner;
-      callee.walk([&](mlir::func::ReturnOp ret) {
-        if (k < ret.getNumOperands()) post.values[ret.getOperand(k)] = app;
-      });
+      post.oldArrays = args.arrays;
+      post.oldInner = args.inner;
       Value pre = argsInRange(entry, args), facts = boolConst(true);
-      bool ok = callee.getNumResults() == 1;
+      callee.walk([&](mlir::func::ReturnOp ret) {
+        for (unsigned j = 0; j < ret.getNumOperands(); ++j) {
+          Value appJ = j == k ? app : applySpecFun(callee, j, flat);
+          if (!appJ)
+            continue;
+          if (j != k)
+            if (auto itJ = mlir::dyn_cast<IntType>(
+                    callee.getFunctionType().getResult(j)))
+              define(inRange(appJ, itJ));
+          if (auto prev = post.values.find(ret.getOperand(j));
+              prev != post.values.end()) {
+            if (prev->second)
+              facts = andOf(facts, eq(appJ, prev->second));
+            continue;
+          }
+          post.values[ret.getOperand(j)] = appJ;
+        }
+      });
+      bool ok =
+          callee.getNumResults() >= 1 && numFuns == callee.getNumResults();
       for (auto r : entry.getOps<contract::RequiresOp>()) {
         Value p = demand(r.getPredicate(), post);
         if (!p) ok = false;
@@ -2984,8 +5527,21 @@ class Encoder {
       ensuresStack_.pop_back();
       if (ok && unknowns_ == before) define(implies(pre, facts));
     }
-    // Its body is in its own module: the contract is all there is.
-    if (contractOnly(callee)) return app;
+    // Only spec functions unfold their body past here; an imported or
+    // ordinary pure function is known only by its contract (#375).
+    if (!isSpecFunction(callee))
+      return app;
+    // An @opaque function's definition is a fact only where a `reveal`
+    // asks for it (ADR 0063). A call met before the reveal gets it then.
+    if (callee->hasAttr("pia.opaque") &&
+        !llvm::any_of(revealed_, [&](llvm::StringRef r) {
+          return reveals(r, callee.getSymName());
+        })) {
+      opaqueHidden_.insert(callee.getSymName().str());
+      if (quantifierDepth_ == 0)
+        hiddenCalls_.push_back({callee, k, args, app});
+      return app;
+    }
     if (static_cast<unsigned>(llvm::count(specStack_, callee.getOperation())) >=
         std::max(fuelOf(callee), minFuel_)) {
       // Unfolded as far as the fuel allows: past here the function is
@@ -3004,7 +5560,12 @@ class Encoder {
     body.inner = args.inner;
     Value def;
     callee.walk([&](mlir::func::ReturnOp ret) {
-      if (k < ret.getNumOperands()) def = demand(ret.getOperand(k), body);
+      if (k >= ret.getNumOperands())
+        return;
+      def = demand(ret.getOperand(k), body);
+      // An array result is the array its body built, not the placeholder.
+      if (def && mlir::isa<ArrayType>(rt))
+        def = body.arrays.lookup(ret.getOperand(k));
     });
     Value pre = argsInRange(entry, args);
     for (auto r : entry.getOps<contract::RequiresOp>()) {
@@ -3022,6 +5583,10 @@ class Encoder {
   // A spec call met while demanding a contract.
   Value demandSpecCall(mlir::func::CallOp call, unsigned k, Demand &d) {
     mlir::func::FuncOp callee = calleeOf(call);
+    if (!callee || callee.isExternal())
+      return Value();
+    if (!specFuns_.count(callee.getOperation()) && !ensurePureSpecFun(callee))
+      return Value();
     mlir::Block &entry = callee.getBody().front();
     Demand args;
     for (unsigned i = 0; i < call.getNumOperands(); ++i) {
@@ -3051,9 +5616,10 @@ class Encoder {
           Value off = d.views.lookup(actual);
           if (!off) off = views_.lookup(actual);
           // A view needs a fact about a fresh array, which a quantifier
-          // cannot hold.
-          if (!off || quantifierDepth_ > 0) return Value();
-          arr = viewArray(arr, off, len);
+          // cannot hold, unless it starts at 0 and is its root.
+          if (!off || (quantifierDepth_ > 0 && !isZeroBV(off)))
+            return Value();
+          arr = viewArray(arr, off, len, /*reuse=*/true);
         }
         args.arrays[formal] = arr;
         args.lengths[formal] = len;
@@ -3075,15 +5641,31 @@ class Encoder {
         // An argument the spec body computed, `k - 1`, is exact, and may
         // be outside the parameter's type; a parameter, a load or a
         // constant is not.
-        if (Operation *def = actual.getDefiningOp())
-          if (!mlir::isa<LoadOp>(def) && !def->hasTrait<mlir::OpTrait::ConstantLike>())
-            args.computed.insert(formal);
+        // `old` of one of those is the same value as it was on entry.
+        Operation *def = actual.getDefiningOp();
+        while (auto o = mlir::dyn_cast_or_null<contract::OldOp>(def))
+          def = o.getOperand().getDefiningOp();
+        if (def && !mlir::isa<LoadOp>(def) &&
+            !def->hasTrait<mlir::OpTrait::ConstantLike>())
+          args.computed.insert(formal);
       }
     }
     return specCall(callee, k, args);
   }
 
   // --- demand encoding ---------------------------------------------------
+
+  // Under `old`, a call the walk has already stepped, with its contract
+  // assumed, is already that value when its postconditions do not read
+  // memory, so demanding it needs no uninterpreted function.
+  bool steppedOldCall(mlir::func::CallOp call, Value v, const Demand &d) {
+    if (!d.envForBlockArgs || !env_.lookup(v))
+      return false;
+    return llvm::none_of(
+               call.getOperandTypes(),
+               [](Type t) { return mlir::isa<ArrayType, SliceType>(t); }) ||
+           !ensuresReadMemory(calleeOf(call));
+  }
 
   Value demand(Value v, Demand &d) {
     if (Value t = d.values.lookup(v)) return t;
@@ -3140,10 +5722,21 @@ class Encoder {
       for (Value a : call.getOperands()) args.push_back(demand(a, d));
       result = abstractCall(calleeOf(call), args);
     } else if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op);
-               call && (isSpecFunction(calleeOf(call)) ||
-                        definesValue(calleeOf(call)) ||
-                        contractOnly(calleeOf(call)))) {
+               call && !call->hasAttr("pia.unsafe") &&
+               (isSpecFunction(calleeOf(call)) ||
+                definesValue(calleeOf(call)) || contractOnly(calleeOf(call)) ||
+                (isPureFunction(calleeOf(call)) &&
+                 !steppedOldCall(call, v, d)))) {
       result = demandSpecCall(call, mlir::cast<mlir::OpResult>(v).getResultNumber(), d);
+      // A fixed array returned by a spec function (ADR 0088, section 5):
+      // the call's term is the array, which indexing and later calls find
+      // among the arrays; the value is a placeholder, as for any buffer.
+      if (auto at = mlir::dyn_cast<ArrayType>(v.getType());
+          result && at && mlir::isa<mlir::smt::ArrayType>(result.getType())) {
+        d.arrays[v] = result;
+        d.lengths[v] = bv(static_cast<int64_t>(at.getLength()));
+        result = bv(0);
+      }
     } else {
       llvm::SmallVector<Value> operands;
       for (Value o : op->getOperands()) operands.push_back(demand(o, d));
@@ -3155,13 +5748,9 @@ class Encoder {
     // Under `old`, a call the walk has already stepped, with its contract
     // assumed, is that value: its operands are the entry values there too,
     // unless it reads a buffer, whose memory `old` reads from entry.
-    if (!result && d.envForBlockArgs)
+    if (!result)
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
-        if (llvm::none_of(call.getOperandTypes(),
-                          [](Type t) {
-                            return mlir::isa<ArrayType, SliceType>(t);
-                          }) ||
-            !ensuresReadMemory(calleeOf(call)))
+        if (steppedOldCall(call, v, d))
           result = env_.lookup(v);
     if (!result) {
       // A call or an op the verifier does not model: any value of its type.
@@ -3402,6 +5991,19 @@ class Encoder {
   }
   mlir::Block *solverBlock_;  // where interpreted functions are declared
   llvm::StringMap<Value> interpreted_;
+  llvm::StringMap<Value> embedArrays_;
+  // Recursive types (ADR 0047): each datatype's constructors at this
+  // query's width, those the query uses, and the measures it uses.
+  std::map<std::string, RecInfo> recs_;
+  std::set<std::string> recUsed_;
+  std::vector<Type> bufSorts_;
+  bool recSize_ = false, recDepth_ = false;
+  // Whether the walk asserts the measures' facts: in a function that
+  // recurses or measures a recursive value. And the buffers a payload
+  // holds, with the value holding them, for the facts about their
+  // elements.
+  bool recFacts_ = false;
+  llvm::DenseMap<Value, std::pair<Value, RecType>> recHolder_;
 
   llvm::DenseMap<Value, Value> env_;
   llvm::DenseMap<Value, Value> arrays_, lengths_, entryArrays_;
@@ -3420,10 +6022,37 @@ class Encoder {
   int counter_ = 0;
   int nextName_ = 0;
   int quantifierDepth_ = 0;
+  // Floats as reals (ADR 0038): on when a contract uses `to_real`, and the
+  // real value of each float term made outside a quantifier.
+  bool floatReals_ = false;
+  // Whether the function being proved is called from a loop placed on the
+  // GPU (runsOnDevice).
+  bool deviceFn_ = false;
+  llvm::DenseMap<Value, Value> floatReal_;
+  // Active `@fp(reassoc)` additive loop reductions (ADR 0038, step 4): maps
+  // each reduction AddFOp/SubFOp inside a unit-step `scf.for` to its trip
+  // count (as a real) and accumulator operand index.
+  struct ReassocReduction {
+    Value count;
+    unsigned accIdx = 0;
+    bool isSub = false;
+  };
+  llvm::DenseMap<Operation *, ReassocReduction> reassocReductions_;
   // Spec functions (ADR 0023, group 5): one uninterpreted function per
   // result, the definitions being unfolded, and definitions made inside a
   // quantifier, which it takes as hypotheses.
   llvm::DenseMap<Operation *, llvm::SmallVector<Value>> specFuns_;
+  // How many of pc_'s guards come from something other than an `if` that
+  // yields a value: a statement `if`, a loop or an iteration.
+  unsigned statementGuards_ = 0;
+  struct FirstPureCall {
+    Demand args;
+    llvm::SmallVector<Value> results;
+    llvm::SmallVector<Value> pc;
+    Operation *after = nullptr;
+  };
+  llvm::DenseMap<Operation *, FirstPureCall> firstPureCall_;
+  llvm::DenseMap<Operation *, bool> pureFunction_;
   llvm::SmallVector<Operation *> specStack_, ensuresStack_;
   std::vector<Value> pendingDefs_;
   unsigned unknowns_ = 0;  // values demand() could not encode
@@ -3436,8 +6065,26 @@ class Encoder {
   mlir::smt::AssertOp goalAssert_;
   std::vector<std::string> sentAxioms_;
   std::vector<std::string> sentAssumes_;
+  std::vector<std::string> sentContracts_; // callees whose ensures it assumed
   unsigned minFuel_ = 0;  // a lemma's @fuel (ADR 0036, tactics)
   bool truncated_ = false;  // an unfolding stopped at the fuel (#188)
+  // ADR 0063: the opaque functions revealed where the walk is, how many
+  // each open block revealed, the calls whose definition an opaque
+  // function kept out (for a later reveal), and the opaque functions a
+  // query used without their definition, for the hint.
+  llvm::SmallVector<llvm::StringRef> revealed_;
+  // The reveals of a `with f, g` met with its first one, and so done.
+  llvm::SmallPtrSet<Operation *, 4> skipReveals_;
+  llvm::SmallVector<unsigned> blockReveals_;
+  struct Hidden {
+    mlir::func::FuncOp callee;
+    unsigned k;
+    Demand args;
+    Value app;
+  };
+  std::vector<Hidden> hiddenCalls_;
+  std::set<std::string> opaqueHidden_;
+  bool probes_ = false;   // reachability probes on match arms (#685)
   bool vacuity_ = false;  // the target's hypotheses, without its negation
 };
 
@@ -3509,8 +6156,10 @@ struct Query {
   bool reached = false;
   bool theories = false;            // it applies a theory function
   bool truncated = false;           // an unfolding stopped at the fuel
+  std::set<std::string> opaque;     // opaque functions left unrevealed
   std::vector<std::string> axioms;  // the axioms it was given
   std::vector<std::string> assumes;  // the `assume`s it asserts
+  std::vector<std::string> contracts; // callees whose ensures it assumes
   // A generic's proof over sorts (ADR 0043): its axioms are requirement
   // contracts, proved at each type, so which ones a proof used is not
   // reported, and the query is solved once.
@@ -3522,6 +6171,11 @@ struct Query {
   // The query without assertion names, whose assertions Z3 lists in the
   // order they are written (named ones it may not), for tracking.
   std::string plain;
+  // The Presburger stage (ADR 0020): its translation of the query, which a
+  // solver thread searches before Z3, or, when the translation already
+  // decided it, the verdict.
+  std::shared_ptr<const presburger::Problem> fplProblem;
+  presburger::Result fpl;
 };
 
 // The theory axioms an assertion stands for: `Lip.residual_lip#2` is
@@ -3589,6 +6243,48 @@ std::string declareSorts(const std::string &smtlib,
   return smtlib.substr(0, at) + missing + smtlib.substr(at);
 }
 
+// A model's value for a counterexample. A recursive value (ADR 0047) is
+// its constructor and the payload's fields in order, `Node {_, 7, _}`,
+// where `_` is a buffer, whose contents the model does not list.
+std::string recValue(const z3::expr &e) {
+  if (e.is_app()) {
+    std::string name = e.decl().name().str();
+    if (llvm::StringRef(name).starts_with(kRecPrefix)) {
+      if (e.num_args() == 0 && name.find("!val!") != std::string::npos)
+        return "_";
+      if (e.get_sort().is_datatype()) {
+        std::string out = name.substr(name.rfind('.') + 1);
+        if (e.num_args() == 0) return out;
+        out += " {";
+        for (unsigned i = 0; i < e.num_args(); ++i)
+          out += (i ? ", " : "") + recValue(e.arg(i));
+        return out + "}";
+      }
+    }
+    if (e.is_numeral() && e.get_sort().is_bv()) {
+      // Two's complement at the query's width.
+      unsigned w = e.get_sort().bv_size();
+      APInt v(w, e.get_decimal_string(0), 10);
+      return llvm::toString(v, 10, /*Signed=*/true);
+    }
+  }
+  return e.to_string();
+}
+
+// The query with the declarations of its datatypes (ADR 0047) after its
+// sorts, which their fields may use, and before anything that uses them.
+std::string withDatatypes(const std::string &smtlib, const std::string &decls) {
+  if (decls.empty()) return smtlib;
+  size_t at = 0;
+  while (at < smtlib.size()) {
+    llvm::StringRef rest(smtlib.data() + at, smtlib.size() - at);
+    if (!rest.starts_with(";") && !rest.starts_with("(declare-sort ")) break;
+    size_t end = smtlib.find('\n', at);
+    at = end == std::string::npos ? smtlib.size() : end + 1;
+  }
+  return smtlib.substr(0, at) + decls + smtlib.substr(at);
+}
+
 // Each axiom's assertion as `(assert (! <fact> :named |T.a|))`: the
 // export cannot name an assertion, so the k-th top-level assert, counted
 // as the export prints them, gets the name its AssertOp carries.
@@ -3625,9 +6321,11 @@ std::string nameAxioms(const std::string &smtlib,
   return out;
 }
 
-Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
-                 int target, std::vector<Goal> &goals, bool allAxioms = false,
-                 bool vacuity = false) {
+Query buildQuery(
+    mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width, int target,
+    std::vector<Goal> &goals, bool allAxioms = false, bool vacuity = false,
+    bool presburgerStage = false,
+    const std::function<bool(const std::string &)> &known = nullptr) {
   mlir::MLIRContext *ctx = module.getContext();
   OpBuilder b(ctx);
   mlir::OwningOpRef<mlir::ModuleOp> scratch =
@@ -3644,6 +6342,10 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
   b.setInsertionPointToEnd(block);
   Encoder enc(module, fn, width, target, b, goals);
   enc.setVacuity(vacuity);
+  // Every query of a function raises the same goals, probes included, so
+  // a goal's index means the same in each (#685).
+  enc.setProbes(module->hasAttr(kProbeArms));
+
   enc.run();
   if (target >= 0) enc.addAxioms(allAxioms);
   b.setInsertionPointToEnd(block);
@@ -3658,9 +6360,11 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
   q.reached = enc.reachedTarget();
   q.theories = enc.usesTheories();
   q.truncated = enc.truncated();
+  q.opaque = enc.opaqueHidden();
   q.axioms = enc.sentAxioms();
   q.genericProof = fn->hasAttr("pia.generic_proof");
   q.assumes = enc.sentAssumes();
+  q.contracts = enc.sentContracts();
   if (target < 0) return q;
   std::map<unsigned, std::string> axiomNames;
   unsigned k = 0;
@@ -3672,6 +6376,7 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
@@ -3679,9 +6384,18 @@ Query buildQuery(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
     q.smtlib.clear();
   else {
     std::string text = interpretedSMTLIB(q.smtlib);
-    if (!axiomNames.empty()) q.plain = declareSorts(text, enc.sorts());
-    q.smtlib = declareSorts(nameAxioms(text, axiomNames), enc.sorts());
+    std::string recs = enc.datatypeDecls();
+    if (!axiomNames.empty())
+      q.plain = withDatatypes(declareSorts(text, enc.sorts()), recs);
+    q.smtlib = withDatatypes(
+        declareSorts(nameAxioms(text, axiomNames), enc.sorts()), recs);
   }
+  // Intervals, then Presburger, then SMT (ADR 0020): FPL reads the query
+  // while its block lives, and a goal it proves never reaches Z3. A goal
+  // whose answer the proof cache already holds (`known`) needs neither.
+  if (presburgerStage && !vacuity && q.reached && enc.goalAssertion() &&
+      !(known && !q.smtlib.empty() && known(q.smtlib)))
+    q.fplProblem = presburger::prepare(*block, enc.goalAssertion(), q.fpl);
   return q;
 }
 
@@ -3726,6 +6440,7 @@ Query buildTheoryQuery(mlir::ModuleOp module, mlir::func::FuncOp axiom,
     }
   q.axiomAsserts = axiomNames;
   q.asserts = k;
+  dropUnusedSpecFuns(*block);
   llvm::raw_string_ostream os(q.smtlib);
   mlir::smt::SMTEmissionOptions options;
   options.emitReset = false;
@@ -3780,21 +6495,24 @@ struct Job {
   bool autoSlice = false;  // in a function with a buffer of records
   // With theories: the query with every axiom of the theories it uses,
   // solved when the relevance closure's query is not proved (ADR 0036).
-  std::optional<Query> fallback;
-  std::string fallbackScript;
+  std::optional<Query> fallback = std::nullopt;
+  std::string fallbackScript = {};
   // The goal in the model's witness copy of its function: a counterexample
   // there is a real one, since the model meets the axioms.
-  std::optional<Query> witness;
-  std::string witnessScript, witnessModel;
+  std::optional<Query> witness = std::nullopt;
+  std::string witnessScript = {};
+  std::string witnessModel = {};
   unsigned witnessWidth = 0;
   // `@solver(...)`: the Z3 strategy every query of the goal is solved
   // with, or empty for Z3's default (ADR 0036).
-  std::string strategy;
+  std::string strategy = {};
 };
 
 // What one job did, summed into Stats once every thread has finished.
 struct JobStats {
   bool solved = false, cached = false, sliced = false, unsliced = false;
+  bool intBlasted = false;
+  bool presburger = false; // FPL proved it (ADR 0020)
   unsigned long long cost = 0;
 };
 
@@ -3904,13 +6622,19 @@ std::string cachePath(const Options &options, const std::string &key) {
 // second line `axioms <name>,...`: the unsat core (ADR 0036).
 bool cacheLookup(const Options &options, const std::string &key,
                  unsigned long long &cost,
-                 std::vector<std::string> *core = nullptr) {
+                 std::vector<std::string> *core = nullptr,
+                 bool *presburger = nullptr) {
   auto buf = llvm::MemoryBuffer::getFile(cachePath(options, key));
   if (!buf) return false;
   llvm::StringRef text = (*buf)->getBuffer().trim();
   if (!text.consume_front("proved ")) return false;
   auto [first, rest] = text.split('\n');
   if (first.trim().getAsInteger(10, cost)) return false;
+  // A goal the Presburger stage proved says so on its own line.
+  bool byFpl = rest.consume_front("by presburger");
+  rest = rest.ltrim();
+  if (presburger)
+    *presburger = byFpl;
   if (core && rest.consume_front("axioms ")) {
     llvm::SmallVector<llvm::StringRef> names;
     rest.trim().split(names, ',', -1, false);
@@ -3923,7 +6647,8 @@ bool cacheLookup(const Options &options, const std::string &key,
 // sharing a cache never see a partial entry.
 void cacheStore(const Options &options, const std::string &key,
                 unsigned long long cost,
-                const std::vector<std::string> *core = nullptr) {
+                const std::vector<std::string> *core = nullptr,
+                bool presburger = false) {
   std::string path = cachePath(options, key);
   if (llvm::sys::fs::create_directories(llvm::sys::path::parent_path(path)))
     return;
@@ -3934,6 +6659,8 @@ void cacheStore(const Options &options, const std::string &key,
   {
     llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
     os << "proved " << cost << "\n";
+    if (presburger)
+      os << "by presburger\n";
     if (core && !core->empty()) {
       os << "axioms ";
       for (size_t i = 0; i < core->size(); ++i)
@@ -3958,38 +6685,187 @@ unsigned long long rlimitCount(z3::solver &solver) {
 // reasoning it is for, and small beside the exact query it may save.
 constexpr unsigned long long kAbstractRlimit = 500000;
 
+// The budget of the int-blasting attempt in `solve` (ADR 0066). The
+// quantifier-free nonlinear goals of the benchmark take at most ~600k; 5M
+// leaves comfortable headroom while bounding how long a stalled goal can
+// spend before falling through to the bit-blaster (which also gives
+// counterexamples).
+constexpr unsigned long long kIntBlastRlimit = 5000000;
+
+// The wall-clock budget of the tracked solve that finds which axioms a
+// proof used (ADR 0036). It only refines a report, so giving up costs
+// nothing but precision: the goal then lists every axiom it was given. The
+// rlimit cannot bound it, since Z3 can grow its memory for minutes while
+// barely counting resources: tests/verify/size_classes.pia:105 took 203 s
+// and 9.7 GB tracked on Z3 5.4.1, against 2.7 s for the whole file
+// untracked, and swapped the 7 GB macOS runner for 24 minutes.
+constexpr unsigned kTrackedTimeoutMs = 10000;
+
+bool isSexprSpace(char c) {
+  return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
 // The end of the s-expression that starts at `at` in `s`.
 size_t sexprEnd(const std::string &s, size_t at) {
-  while (at < s.size() && s[at] == ' ') ++at;
-  if (at >= s.size()) return at;
+  while (at < s.size() && isSexprSpace(s[at]))
+    ++at;
+  if (at >= s.size())
+    return at;
   if (s[at] != '(') {
-    while (at < s.size() && s[at] != ' ' && s[at] != ')') ++at;
+    while (at < s.size() && !isSexprSpace(s[at]) && s[at] != ')')
+      ++at;
     return at;
   }
   int depth = 0;
   for (; at < s.size(); ++at) {
-    if (s[at] == '(') ++depth;
-    if (s[at] == ')' && --depth == 0) return at + 1;
+    if (s[at] == '(')
+      ++depth;
+    if (s[at] == ')' && --depth == 0)
+      return at + 1;
   }
   return at;
 }
 
+// Whether the operand of `script` that starts at `at` is a literal
+// (`#x...`, `#b...` or `(_ bvN w)`).
+bool literalAt(const std::string &script, size_t at) {
+  while (at < script.size() && isSexprSpace(script[at]))
+    ++at;
+  if (at >= script.size())
+    return false;
+  return script[at] == '#' || script.compare(at, 4, "(_ b") == 0;
+}
+
 // Whether `script` has a `bvsdiv` or `bvsrem` whose divisor is not a
-// literal (`#x...`, `#b...` or `(_ bvN w)`).
+// literal.
 bool dividesByVariable(const std::string &script) {
   for (const char *op : {"(bvsdiv ", "(bvsrem "}) {
     std::string f(op);
     for (size_t at = script.find(f); at != std::string::npos;
-         at = script.find(f, at + 1)) {
-      size_t second = sexprEnd(script, at + f.size());
-      while (second < script.size() && script[second] == ' ') ++second;
-      if (second >= script.size()) continue;
-      bool literal = script[second] == '#' ||
-                     script.compare(second, 4, "(_ b") == 0;
-      if (!literal) return true;
+         at = script.find(f, at + 1))
+      if (!literalAt(script, sexprEnd(script, at + f.size())))
+        return true;
+  }
+  return false;
+}
+
+// Whether the s-expression at `at` in `script` evaluates to a constant
+// bit-vector, using `constLets` for previously bound constant lets.
+// Recognises literals and pure BV ops over constants, so a linear product
+// such as `(max u32 + 1) * n` is not misclassified as nonlinear.
+bool isConstBVTerm(const std::string &script, size_t at,
+                   const std::unordered_set<std::string> &constLets) {
+  while (at < script.size() && isSexprSpace(script[at]))
+    ++at;
+  if (at >= script.size())
+    return false;
+  if (script[at] == '#' || script.compare(at, 4, "(_ b") == 0)
+    return true;
+  if (script[at] != '(') {
+    size_t end = sexprEnd(script, at);
+    return constLets.count(script.substr(at, end - at)) != 0;
+  }
+  size_t opStart = at + 1;
+  while (opStart < script.size() && isSexprSpace(script[opStart]))
+    ++opStart;
+  size_t opEnd = opStart;
+  while (opEnd < script.size() && !isSexprSpace(script[opEnd]) &&
+         script[opEnd] != ')' && script[opEnd] != '(')
+    ++opEnd;
+  llvm::StringRef op(script.data() + opStart, opEnd - opStart);
+  if (op != "bvneg" && op != "bvadd" && op != "bvsub" && op != "bvmul" &&
+      op != "bvsdiv" && op != "bvsrem" && op != "bvsmod" && op != "bvand" &&
+      op != "bvor" && op != "bvxor" && op != "bvshl" && op != "bvashr")
+    return false;
+  size_t end = sexprEnd(script, at);
+  size_t cur = opEnd;
+  bool anyArg = false;
+  while (cur < end) {
+    while (cur < end && isSexprSpace(script[cur]))
+      ++cur;
+    if (cur >= end || script[cur] == ')')
+      break;
+    if (!isConstBVTerm(script, cur, constLets))
+      return false;
+    anyArg = true;
+    cur = sexprEnd(script, cur);
+  }
+  return anyArg;
+}
+
+// Whether `script` is nonlinear: it multiplies two terms neither of which
+// is a constant, or divides by a term that is not one. Those are the goals
+// a bit-blasted multiplier or divider makes slow (ADR 0066).
+bool multipliesVariables(const std::string &script) {
+  std::unordered_set<std::string> constLets;
+  for (size_t i = 0; i < script.size(); ++i) {
+    if (script[i] != '(')
+      continue;
+    if (script.compare(i, 7, "(let ((") == 0) {
+      size_t nameStart = i + 7;
+      size_t nameEnd = sexprEnd(script, nameStart);
+      std::string name = script.substr(nameStart, nameEnd - nameStart);
+      if (isConstBVTerm(script, nameEnd, constLets))
+        constLets.insert(std::move(name));
+      else
+        constLets.erase(name);
+      continue;
+    }
+    if (script.compare(i, 8, "(bvsdiv ") == 0 ||
+        script.compare(i, 8, "(bvsrem ") == 0) {
+      size_t second = sexprEnd(script, i + 8);
+      if (!isConstBVTerm(script, second, constLets))
+        return true;
+      continue;
+    }
+    if (script.compare(i, 7, "(bvmul ") == 0) {
+      size_t first = i + 7;
+      if (isConstBVTerm(script, first, constLets))
+        continue;
+      if (!isConstBVTerm(script, sexprEnd(script, first), constLets))
+        return true;
     }
   }
   return false;
+}
+
+// Whether `script` is eligible for Z3's int-blasting solver (ADR 0066).
+// Quantified queries leave int-blasting incomplete and stall on quantified
+// definitions, so only quantifier-free nonlinear queries take this path,
+// and quantifier-free goals over floats' real values that convert integers.
+bool canIntBlast(const std::string &script) {
+  if (script.find("(forall") != std::string::npos ||
+      script.find("(exists") != std::string::npos ||
+      script.find("(lambda") != std::string::npos)
+    return false;
+  // A goal that compares the real value of an integer with reals, as a
+  // float error bound does with `real i` for a loop's index (ADR 0038),
+  // goes through bv2int, which bit-blasting decides only by blasting the
+  // integer, and int-blasting in milliseconds. Quantified goals of this
+  // kind are left to the bit-blaster: int-blasting them crashed piac when
+  // a sub-slice was passed to Pia.Float.Error.sum
+  // (tests/std/float_error_use.pia, `row_total`). Other goals over reals,
+  // such as Pia.Time's ratios, keep the solver they had.
+  //
+  // A goal with no reals at all that converts to `int`, as a spec over
+  // unbounded integers does (Pia.Math's f64 root, whose square needs 106
+  // bits), has the same trouble: `int r = 4 * int s + 1` on a u64 did not
+  // finish in two minutes under bit-blasting and is immediate int-blasted.
+  // Quantified ones stay with the bit-blaster here too: int-blasting
+  // tests/verify/spec_locals.pia's made it 14 times slower.
+  //
+  // A goal that uses the value of a power of two built by `from_bits`
+  // (the verifier's pia_pow2_ steps) is left to the bit-blaster: those
+  // facts read the exponent field bit by bit, int-blasting turns each bit
+  // into a division and a remainder, and it spent 33 s of its budget on
+  // Pia.Float.Exp's pow2neg, which the bit-blaster proves in 0.2 s (#650).
+  if (script.find("pia_pow2_") != std::string::npos)
+    return false;
+  bool converts = script.find("(bv2int ") != std::string::npos;
+  if (converts && (script.find(".to_real") != std::string::npos ||
+                   script.find("Real") == std::string::npos))
+    return true;
+  return multipliesVariables(script);
 }
 
 // `script` with signed division, remainder and multiplication as the
@@ -4070,10 +6946,17 @@ void solve(const Job &job, const Options &options, Outcome &out,
       return std::vector<std::string>(all.begin(), all.end());
     }
     if (std::unique_ptr<z3::solver> t = tracked(ctx, solved, query, p)) {
+      z3::params tp(ctx);
+      tp.set("timeout", std::min(options.timeoutMs, kTrackedTimeoutMs));
+      t->set(tp);
       unsigned long long before = rlimitCount(*t);
       z3::check_result r = t->check();
-      js.cost += rlimitCount(*t) - before;
-      if (r == z3::unsat) return coreAxioms(*t);
+      // Only a finished solve counts: what one that ran out of time spent
+      // depends on the machine, and cost must not (ADR 0032).
+      if (r == z3::unsat) {
+        js.cost += rlimitCount(*t) - before;
+        return coreAxioms(*t);
+      }
     }
     std::set<std::string> all(query.axioms.begin(), query.axioms.end());
     all.insert(query.assumes.begin(), query.assumes.end());
@@ -4179,6 +7062,54 @@ void solve(const Job &job, const Options &options, Outcome &out,
     } catch (const z3::exception &) {
     }
   }
+  // A quantifier-free nonlinear goal is next given to Z3's int-blasting
+  // solver (ADR 0066). Bit-blasting a 68- or 132-bit multiplier is what
+  // times out on goals such as `a <= b ==> a * c <= b * c`, while the same
+  // goal over integers is decided by nonlinear integer arithmetic in
+  // milliseconds. The translation is exact, both ways, so unsat is a proof.
+  // On sat or unknown the bit-blaster below decides as before, and gives the
+  // counterexample. Goals with a strategy of their own, theory axioms,
+  // assumptions or quantifiers are left to the bit-blaster.
+  if (last != &witness && options.intBlast && job.strategy.empty() &&
+      q.axioms.empty() && q.assumes.empty() && first == &full &&
+      canIntBlast(job.script))
+    try {
+      // In a context of its own, as for the abstract attempt above.
+      z3::context ictx;
+      // Ground applications of uninterpreted functions, such as opaque spec
+      // functions (ADR 0063), stall int-blasting, so Ackermann's reduction
+      // first replaces them with constants and the facts that equal
+      // arguments give equal results.
+      z3::solver blast =
+          (z3::tactic(ictx, "ackermannize_bv") & z3::tactic(ictx, "smt"))
+              .mk_solver();
+      z3::params ip(ictx);
+      ip.set("timeout", options.timeoutMs);
+      ip.set("rlimit", static_cast<unsigned>(
+                           options.rlimit ? std::min<unsigned long long>(
+                                                options.rlimit, kIntBlastRlimit)
+                                          : kIntBlastRlimit));
+      // 2 is int-blasting; the `smt` tactic is needed, since the default
+      // solver for bit-vectors runs the bit-blasting tactic first.
+      ip.set("smt.bv.solver", 2u);
+      blast.set(ip);
+      blast.from_string(job.script.c_str());
+      unsigned long long before = rlimitCount(blast);
+      z3::check_result r = blast.check();
+      unsigned long long now = rlimitCount(blast);
+      js.cost += now - before;
+      if (r == z3::unsat) {
+        js.intBlasted = true;
+        out.status = Status::Proved;
+        out.method = "smt";
+        if (options.reportCost)
+          out.cost = now - before;
+        if (!key.empty() && (options.trackAxioms || out.axiomsUsed.empty()))
+          cacheStore(options, key, now - before, &out.axiomsUsed);
+        return;
+      }
+    } catch (const z3::exception &) {
+    }
   if (last != &witness) try {
     unsigned long long before = rlimitCount(*first);
     result = first->check();
@@ -4265,7 +7196,14 @@ void solve(const Job &job, const Options &options, Outcome &out,
   }
   // A query that stopped unfolding a recursive spec function at its fuel
   // may fail only for want of fuel (#188).
-  if (answer->truncated)
+  if (!answer->opaque.empty()) {
+    // The source name: a symbol may carry its module or overload.
+    std::string f = *answer->opaque.begin();
+    // `with` names the generic, not the instance a goal called.
+    f = f.substr(0, f.find('<'));
+    out.hint =
+        "'" + f + "' is opaque here; 'with " + f + "' may prove it (ADR 0063)";
+  } else if (answer->truncated)
     out.hint = "a recursive spec function was unfolded only as far as its "
                "@fuel allows, so this goal may hold; raise @fuel on the "
                "function or the lemma, or prove the fact by induction in a "
@@ -4286,8 +7224,21 @@ void solve(const Job &job, const Options &options, Outcome &out,
       // `Lip.layer!val!0`; two names that differ are different values.
       for (unsigned i = 0; i < m.num_consts(); ++i)
         if (m.get_const_decl(i).name().str() == d.exported)
-          return m.get_const_interp(m.get_const_decl(i)).to_string();
+          return recValue(m.get_const_interp(m.get_const_decl(i)));
       return "any";
+    }
+    if (d.sort == Sort::F32 || d.sort == Sort::F64) {
+      // A float is its bits (Encoder::floatSemantics): read back as one.
+      bool f32 = d.sort == Sort::F32;
+      z3::expr v = m.eval(ctx.bv_const(name, f32 ? 32 : 64),
+                          /*model_completion=*/true);
+      uint64_t bits = 0;
+      if (!v.is_numeral_u64(bits))
+        return v.to_string();
+      llvm::APFloat x(f32 ? llvm::APFloat::IEEEsingle()
+                          : llvm::APFloat::IEEEdouble(),
+                      APInt(f32 ? 32 : 64, bits));
+      return sema::floatText(x);
     }
     z3::expr c = d.sort == Sort::Bool  ? ctx.bool_const(name)
                  : d.sort == Sort::Int  ? ctx.int_const(name)
@@ -4309,6 +7260,153 @@ void solve(const Job &job, const Options &options, Outcome &out,
     out.counterexample.push_back({d.display, value(d)});
   for (const Encoder::Decl &d : answer->witnesses)
     out.counterexample.push_back({d.display, value(d)});
+}
+
+// What a goal FPL proved may rest on: any `assume` its query asserts. FPL
+// reads no quantified axiom.
+std::vector<std::string> fplPremises(const Query &q) {
+  std::set<std::string> assumed(q.assumes.begin(), q.assumes.end());
+  return std::vector<std::string>(assumed.begin(), assumed.end());
+}
+
+// The Presburger stage, then Z3 (ADR 0020). With --presburger-check, Z3
+// solves a goal FPL proved as well, and a counterexample from Z3 fails it:
+// the two decision procedures must agree.
+void solveStaged(const Job &job, const Options &options, Outcome &out,
+                 JobStats &js) {
+  const Query &q = job.query;
+  // A goal whose query asserts an `assume` goes to Z3, whose unsat core
+  // says whether the proof rests on it (ADR 0098): FPL would have to
+  // report every `assume` it was given.
+  if (!q.assumes.empty() && options.trackAxioms) {
+    solve(job, options, out, js);
+    return;
+  }
+  // The proof cache first: a goal FPL proved before is proved again
+  // without the search, and one Z3 proved goes to Z3's own lookup.
+  std::string key;
+  if (!options.cacheDir.empty() && !options.presburgerCheck) {
+    key = goalHash(keyed(job.script, job.strategy), options);
+    unsigned long long cost = 0;
+    bool byFpl = false;
+    if (cacheLookup(options, key, cost, nullptr, &byFpl)) {
+      if (!byFpl) {
+        solve(job, options, out, js);
+        return;
+      }
+      js.cached = true;
+      out.status = Status::Proved;
+      out.method = "presburger";
+      out.cost = 0;
+      out.axiomsUsed = fplPremises(q);
+      return;
+    }
+  }
+  bool proved = q.fpl.kind == presburger::Result::Kind::Proved;
+  if (!proved && q.fplProblem)
+    proved = presburger::solve(*q.fplProblem).kind ==
+             presburger::Result::Kind::Proved;
+  if (!proved) {
+    solve(job, options, out, js);
+    return;
+  }
+  js.presburger = true;
+  if (options.presburgerCheck) {
+    solve(job, options, out, js);
+    if (out.status == Status::Failed && out.method == "counterexample") {
+      out.method = "Presburger proved it, but Z3 found a counterexample";
+      return;
+    }
+  }
+  out.status = Status::Proved;
+  out.method = "presburger";
+  out.cost = 0;
+  out.counterexample.clear();
+  out.axiomsUsed = fplPremises(q);
+  if (!key.empty())
+    cacheStore(options, key, 0, nullptr, /*presburger=*/true);
+}
+
+// An SMT goal listed by verifyModule whose queries are not encoded yet.
+struct PendingJob {
+  size_t job; // its index in the jobs
+  mlir::func::FuncOp fn;
+  size_t goal;
+  unsigned width;
+  // The same goal in the function's witness copy in a model, if any.
+  mlir::func::FuncOp witnessFn = nullptr;
+  int witnessGoal = -1;
+  unsigned witnessWidth = 0;
+};
+
+// Encodes each pending goal's queries into its job: the goal's own, the
+// one in the model's witness copy and the fallback with every axiom.
+// Each query is a pure function of the module, the function and the goal,
+// built in a scratch module of its own, so goals are encoded on --jobs
+// threads and the queries are the same as on one. The module is only
+// read; the one thing reading it may write, a block's cached order of its
+// ops (Operation::isBeforeInBlock), is computed for every block first.
+void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
+                std::vector<Job> &jobs, const Options &options) {
+  unsigned threads = options.jobs
+                         ? options.jobs
+                         : std::max(1u, std::thread::hardware_concurrency());
+  // The MLIR context's uniquers lock only when it is multi-threaded.
+  if (!module.getContext()->isMultithreadingEnabled())
+    threads = 1;
+  threads = std::min<size_t>(threads, pending.size());
+  if (threads > 1)
+    module->walk([](mlir::Block *block) { block->recomputeOpOrder(); });
+  auto encode = [&](const PendingJob &p) {
+    Job &job = jobs[p.job];
+    std::vector<Goal> unused;
+    // A goal the proof cache answers needs no Presburger translation.
+    auto known = [&](const std::string &smtlib) {
+      if (options.cacheDir.empty() || options.presburgerCheck)
+        return false;
+      std::string key =
+          goalHash(keyed(scriptOf(smtlib), job.strategy), options);
+      return llvm::sys::fs::exists(cachePath(options, key));
+    };
+    job.query = buildQuery(
+        module, p.fn, p.width, static_cast<int>(p.goal), unused,
+        /*allAxioms=*/false, /*vacuity=*/false, options.presburger, known);
+    job.script = scriptOf(job.query.smtlib);
+    if (!job.query.theories)
+      return;
+    if (p.witnessFn) {
+      std::vector<Goal> unused3;
+      Query wq = buildQuery(module, p.witnessFn, p.witnessWidth, p.witnessGoal,
+                            unused3);
+      if (!wq.smtlib.empty() && wq.reached) {
+        job.witnessScript = scriptOf(wq.smtlib);
+        job.witnessWidth = p.witnessWidth;
+        job.witnessModel =
+            p.witnessFn->getAttrOfType<mlir::StringAttr>("pia.model")
+                .getValue()
+                .str();
+        job.witness = std::move(wq);
+      }
+    }
+    std::vector<Goal> unused2;
+    Query all = buildQuery(module, p.fn, p.width, static_cast<int>(p.goal),
+                           unused2, /*allAxioms=*/true);
+    if (all.axioms.size() > job.query.axioms.size()) {
+      job.fallbackScript = scriptOf(all.smtlib);
+      job.fallback = std::move(all);
+    }
+  };
+  std::atomic<size_t> next{0};
+  auto worker = [&] {
+    for (size_t k; (k = next.fetch_add(1)) < pending.size();)
+      encode(pending[k]);
+  };
+  std::vector<std::thread> pool;
+  for (unsigned t = 1; t < threads; ++t)
+    pool.emplace_back(worker);
+  worker();
+  for (std::thread &t : pool)
+    t.join();
 }
 
 // Solves every job on a pool of threads. Each job writes only its own
@@ -4343,7 +7441,7 @@ unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
       size_t i = order[k];
       auto begin = std::chrono::steady_clock::now();
       Outcome &out = outcomes[jobs[i].outcome];
-      solve(jobs[i], options, out, js[i]);
+      solveStaged(jobs[i], options, out, js[i]);
       // A failed goal's cost is every query it took to find that it fails,
       // which the proved paths do not record for it.
       if (options.reportCost && out.status == Status::Failed && !out.cost)
@@ -4362,6 +7460,8 @@ unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
     st.cached += j.cached;
     st.sliced += j.sliced;
     st.unsliced += j.unsliced;
+    st.intBlasted += j.intBlasted;
+    st.presburger += j.presburger;
     st.cost += j.cost;
   }
   return threads;
@@ -4386,7 +7486,9 @@ bool selects(const std::string &spec, const std::string &where,
   }
   if (s.contains(':'))
     return where == spec || llvm::StringRef(where).starts_with(spec + ":");
-  return function == spec;
+  // An overload's symbol is its name and parameter types, as `sqrt(f32)`;
+  // its plain name selects every overload, and the symbol only that one.
+  return function == spec || llvm::StringRef(function).starts_with(spec + "(");
 }
 
 bool isContractGoal(contract::ObligationKind kind) {
@@ -4404,8 +7506,14 @@ bool isContractGoal(contract::ObligationKind kind) {
   }
 }
 
+// What a box's direct overload may cost to prove: a call it cannot be is
+// most often refuted at once, and one that needs more than this is left
+// to the descriptor, which is correct either way.
+constexpr unsigned kBoxDirectBudget = 2'000'000;
+
 mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
-                                     const Options &options) {
+                                     const Options &options,
+                                     std::vector<Dispatch> *dispatch) {
   struct Site {
     std::string fn;
     unsigned index;  // among the function's calls, in walk order
@@ -4443,8 +7551,16 @@ mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
     if (!target) return mlir::failure();
     unsigned width = encodingWidth(*copy, fn);
     std::string chosen;
+    bool boxDirect = false;
     for (size_t k = 0; k + 1 < s.candidates.size() && chosen.empty(); ++k) {
       target.setCallee(s.candidates[k]);
+      auto callee = copy->lookupSymbol<mlir::func::FuncOp>(s.candidates[k]);
+      bool direct = callee && callee->hasAttr("pia.box_direct");
+      boxDirect |= direct;
+      Options budget = o;
+      if (direct)
+        budget.rlimit =
+            o.rlimit ? std::min(o.rlimit, kBoxDirectBudget) : kBoxDirectBudget;
       std::vector<Goal> goals;
       buildQuery(*copy, fn, width, -1, goals);
       bool all = true;
@@ -4464,18 +7580,134 @@ mlir::LogicalResult resolveOverloads(mlir::ModuleOp module,
         job.strategy = strategyOf(fn);
         Outcome out;
         JobStats js;
-        solve(job, o, out, js);
+        solve(job, budget, out, js);
         all = out.status == Status::Proved;
       }
       if (all) chosen = s.candidates[k];
     }
-    if (chosen.empty()) chosen = s.candidates.back();
+    if (chosen.empty()) {
+      chosen = s.candidates.back();
+      auto caller = module.lookupSymbol<mlir::func::FuncOp>(s.fn);
+      auto allow = caller ? caller->getAttrOfType<mlir::ArrayAttr>("pia.allow")
+                          : nullptr;
+      bool allowed = false;
+      if (allow)
+        for (auto a : allow.getAsRange<mlir::StringAttr>())
+          allowed |= a.getValue() == "box_dispatch";
+      if (boxDirect && dispatch && !allowed)
+        dispatch->push_back({formatLoc(s.call.getLoc()), s.fn,
+                             llvm::StringRef(chosen).split('(').first.str()});
+    }
     target.setCallee(chosen);
     target->removeAttr("pia.overload_candidates");
     s.call.setCallee(chosen);
     s.call->removeAttr("pia.overload_candidates");
   }
   return mlir::success();
+}
+
+// A reachability probe (#685): the arm `arm` of the `scf.if` `op`, whose
+// goal `false` is number `goal` of `fn`.
+struct Probe {
+  mlir::func::FuncOp fn;
+  size_t goal;
+  unsigned width;
+  Operation *op;
+  int arm;
+};
+
+// What a probe may spend. An arm that cannot run is usually shown so
+// quickly; one that can may take a long search for a model, which is not
+// worth having, so `unknown` within the budget leaves the arm as it is.
+constexpr unsigned kProbeBudget = 20'000;
+
+// Solves each probe and marks each arm it shows cannot run on its `if`,
+// as `pia.dead_arms`, for codegen to drop (#685). A probe asks only for
+// the arm's path condition, under what its function's code, contracts and
+// earlier goals give, so it rests on those goals as codegen's `ends` fact
+// does; one whose query was given an `assume`, a theory axiom or a
+// contract with no proof behind it marks nothing.
+//
+// Each probe's query is as costly to build as a goal's, so the probes are
+// encoded and solved on --jobs threads, as the goals are (encodeJobs):
+// one at a time they took most of a large module's build. Each writes only
+// its own slot, so the arms marked are the same whatever the schedule.
+void probeArms(mlir::ModuleOp module, const std::vector<Probe> &probes,
+               const Options &options, Stats &st) {
+  if (probes.empty())
+    return;
+  // Whether each probe was asked, showed its arm cannot run, and its cost.
+  struct Result {
+    bool asked = false;
+    bool dead = false;
+    unsigned long long cost = 0;
+  };
+  std::vector<Result> results(probes.size());
+  auto probe = [&](const Probe &pr, Result &res) {
+    std::vector<Goal> unused;
+    Query q =
+        buildQuery(module, pr.fn, pr.width, static_cast<int>(pr.goal), unused);
+    if (q.smtlib.empty() || !q.reached || !q.assumes.empty() ||
+        !q.axioms.empty())
+      return;
+    for (const std::string &c : q.contracts) {
+      auto f = module.lookupSymbol<mlir::func::FuncOp>(c);
+      if (!f || f->hasAttr("pia.extern") ||
+          (f->hasAttr("pia.lower") && !f->hasAttr("pia.lower_proved")))
+        return;
+    }
+    res.asked = true;
+    z3::context ctx;
+    z3::params p(ctx);
+    p.set("timeout", options.timeoutMs);
+    unsigned budget = kProbeBudget;
+    if (options.rlimit)
+      budget = std::min(budget, options.rlimit);
+    p.set("rlimit", budget);
+    z3::solver s(ctx);
+    s.set(p);
+    try {
+      s.from_string(scriptOf(q.smtlib).c_str());
+      unsigned long long before = rlimitCount(s);
+      z3::check_result r = s.check();
+      res.cost = rlimitCount(s) - before;
+      res.dead = r == z3::unsat;
+    } catch (const z3::exception &) {
+    }
+  };
+  unsigned threads = options.jobs
+                         ? options.jobs
+                         : std::max(1u, std::thread::hardware_concurrency());
+  // The MLIR context's uniquers lock only when it is multi-threaded.
+  if (!module.getContext()->isMultithreadingEnabled())
+    threads = 1;
+  threads = std::min<size_t>(threads, probes.size());
+  if (threads > 1)
+    module->walk([](mlir::Block *block) { block->recomputeOpOrder(); });
+  std::atomic<size_t> next{0};
+  auto worker = [&] {
+    for (size_t k; (k = next.fetch_add(1)) < probes.size();)
+      probe(probes[k], results[k]);
+  };
+  std::vector<std::thread> pool;
+  for (unsigned t = 1; t < threads; ++t)
+    pool.emplace_back(worker);
+  worker();
+  for (std::thread &t : pool)
+    t.join();
+  llvm::DenseMap<Operation *, llvm::SmallVector<int64_t, 2>> dead;
+  for (size_t k = 0; k < probes.size(); ++k) {
+    const Result &res = results[k];
+    st.probes += res.asked;
+    st.probeCost += res.cost;
+    if (!res.dead)
+      continue;
+    ++st.deadArms;
+    dead[probes[k].op].push_back(probes[k].arm);
+  }
+  for (auto &[op, arms] : dead)
+    op->setAttr("pia.dead_arms",
+                mlir::DenseI64ArrayAttr::get(module.getContext(), arms));
 }
 
 // `--check-vacuity` (ADR 0036, step 7): a goal proved with a trusted
@@ -4615,7 +7847,13 @@ static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
   auto proof = module.lookupSymbol<mlir::func::FuncOp>("definition of " + generic);
   if (!proof) return false;
   llvm::SmallVector<mlir::func::CallOp> mine, theirs;
-  inst.walk([&](mlir::func::CallOp c) { mine.push_back(c); });
+  // Where the proof has `=` on a stand-in, the instance at a record calls
+  // the record's derived equality, which is the same relation.
+  inst.walk([&](mlir::func::CallOp c) {
+    auto callee = module.lookupSymbol<mlir::func::FuncOp>(c.getCallee());
+    if (!callee || !callee->hasAttr("pia.structural_eq"))
+      mine.push_back(c);
+  });
   proof.walk([&](mlir::func::CallOp c) {
     auto callee = module.lookupSymbol<mlir::func::FuncOp>(c.getCallee());
     if (!callee || !callee->hasAttr("pia.generic_eq")) theirs.push_back(c);
@@ -4657,6 +7895,90 @@ static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
   return true;
 }
 
+// Marks each function in a cycle of two or more functions that call each
+// other with `pia.recursive_group`, one number per cycle (a strongly
+// connected component of the call graph). A call is taken on its callee's
+// contract, and a cycle of calls that each assume the next one's contract
+// proves anything, `ensures false` included, unless something shows the
+// cycle ends; so a call within a group is a termination goal. Calls
+// in contracts count, since a lemma or a contract may run the cycle.
+// Imported functions are only contracts here, and imports form a DAG, so
+// a cycle never leaves the module.
+static void markRecursiveGroups(mlir::ModuleOp module) {
+  llvm::SmallVector<mlir::func::FuncOp> fns;
+  llvm::DenseMap<Operation *, unsigned> index;
+  for (auto fn : module.getOps<mlir::func::FuncOp>()) {
+    fn->removeAttr("pia.recursive_group");
+    if (fn.isExternal() || fn->hasAttr(PiaDialect::getImportAttrName()))
+      continue;
+    index[fn.getOperation()] = fns.size();
+    fns.push_back(fn);
+  }
+  std::vector<llvm::SmallVector<unsigned>> edges(fns.size());
+  llvm::DenseMap<mlir::StringAttr, Operation *> byName;
+  for (auto fn : fns)
+    byName[fn.getSymNameAttr()] = fn.getOperation();
+  for (unsigned i = 0; i < fns.size(); ++i)
+    fns[i].walk([&](mlir::func::CallOp c) {
+      auto hit = byName.find(c.getCalleeAttr().getAttr());
+      if (hit != byName.end())
+        edges[i].push_back(index[hit->second]);
+    });
+  // Tarjan's algorithm, iterative so a long chain of calls cannot exhaust
+  // the stack.
+  constexpr unsigned unseen = ~0u;
+  std::vector<unsigned> order(fns.size(), unseen), low(fns.size(), 0);
+  std::vector<bool> onStack(fns.size(), false);
+  std::vector<unsigned> stack;
+  unsigned next = 0;
+  int64_t group = 0;
+  OpBuilder b(module.getContext());
+  for (unsigned root = 0; root < fns.size(); ++root) {
+    if (order[root] != unseen)
+      continue;
+    std::vector<std::pair<unsigned, unsigned>> work{{root, 0}};
+    order[root] = low[root] = next++;
+    stack.push_back(root);
+    onStack[root] = true;
+    while (!work.empty()) {
+      unsigned v = work.back().first;
+      if (work.back().second < edges[v].size()) {
+        unsigned w = edges[v][work.back().second++];
+        if (order[w] == unseen) {
+          order[w] = low[w] = next++;
+          stack.push_back(w);
+          onStack[w] = true;
+          work.push_back({w, 0});
+        } else if (onStack[w]) {
+          low[v] = std::min(low[v], order[w]);
+        }
+        continue;
+      }
+      unsigned done = v;
+      work.pop_back();
+      if (!work.empty())
+        low[work.back().first] = std::min(low[work.back().first], low[done]);
+      if (low[done] != order[done])
+        continue;
+      llvm::SmallVector<unsigned> members;
+      unsigned w;
+      do {
+        w = stack.back();
+        stack.pop_back();
+        onStack[w] = false;
+        members.push_back(w);
+      } while (w != done);
+      // A function that only calls itself is direct recursion, which
+      // stepCall already checks.
+      if (members.size() < 2)
+        continue;
+      for (unsigned m : members)
+        fns[m]->setAttr("pia.recursive_group", b.getI64IntegerAttr(group));
+      ++group;
+    }
+  }
+}
+
 std::vector<Outcome> verifyModule(mlir::ModuleOp module,
                                   const Options &options, Stats *stats) {
   auto start = std::chrono::steady_clock::now();
@@ -4664,8 +7986,9 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   module.getContext()->loadDialect<mlir::smt::SMTDialect>();
   // The encoding has no records: each record value becomes its fields.
   (void)transforms::scalarizeRecords(module);
-  // Encoding uses the module's MLIR context, so it runs on this thread;
-  // only solving is parallel.
+  markRecursiveGroups(module);
+  // Goals are listed on this thread, function by function; their queries
+  // are encoded and solved on --jobs threads (encodeJobs, solveAll).
   std::vector<Outcome> outcomes;
   std::vector<Operation *> opOf;  // the op that raised each outcome
   llvm::DenseSet<Operation *> partial;  // ops with an unselected goal
@@ -4678,12 +8001,52 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     unsigned width;
   };
   std::vector<Proof> proofs;
+  std::vector<Probe> probes;
+  if (options.probeArms)
+    module->setAttr(kProbeArms, mlir::UnitAttr::get(module.getContext()));
   // Each function's witness copy in a model (ADR 0036), and its goals.
   std::map<std::string, mlir::func::FuncOp> witnessOf;
   for (auto fn : module.getOps<mlir::func::FuncOp>())
     if (auto w = fn->getAttrOfType<mlir::StringAttr>("pia.witness_of"))
       witnessOf[w.getValue().str()] = fn;
   std::map<Operation *, std::vector<Goal>> witnessGoals;
+  // The SMT goals listed but not yet encoded, each with its job.
+  std::vector<PendingJob> pending;
+  // Encodes the pending goals' queries in parallel, then, in the order
+  // they were listed, does what the encoding used to do inline: the
+  // outcomes' axioms and premises, --dump-smt and the vacuity list. So
+  // the output is the same whatever the number of threads.
+  auto encodePending = [&]() {
+    if (pending.empty())
+      return;
+    encodeJobs(module, pending, jobs, options);
+    for (const PendingJob &p : pending) {
+      Job &job = jobs[p.job];
+      Outcome &out = outcomes[job.outcome];
+      if (options.dumpSmt && !job.query.smtlib.empty())
+        llvm::errs() << "; " << out.where << ": " << out.claim << "\n"
+                     << withStrategy(job.query.smtlib, job.strategy) << "\n";
+      out.axioms = job.query.axioms;
+      // Everything the query was given that a proof may have used,
+      // whatever its unsat core says: an earlier goal of the function,
+      // assumed untracked, can stand in for any of them (ADR 0098).
+      out.premises = job.query.assumes;
+      for (const std::string &c : job.query.contracts)
+        out.premises.push_back("contract " + c);
+      if (options.dumpSmt && job.witness)
+        llvm::errs() << "; " << out.where << ": " << out.claim
+                     << " (in the model '" << job.witnessModel << "')\n"
+                     << withStrategy(job.witness->smtlib, job.strategy) << "\n";
+      if (options.dumpSmt && job.fallback && !job.fallback->smtlib.empty())
+        llvm::errs() << "; " << out.where << ": " << out.claim
+                     << " (fallback, every axiom)\n"
+                     << withStrategy(job.fallback->smtlib, job.strategy)
+                     << "\n";
+      if (options.checkVacuity)
+        proofs.push_back({job.outcome, p.fn, p.goal, p.width});
+    }
+    pending.clear();
+  };
   // A trusted theory, one with axioms and no model, is checked for
   // consistency once (ADR 0036): are its axioms satisfiable?
   if (options.only.empty()) {
@@ -4751,6 +8114,26 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       st.theories.push_back(std::move(c));
     }
   }
+  // A generic made at another generic proof's stand-ins is its own proof
+  // over sorts with the sorts renamed, when it has one: proved by it, like
+  // a higher-order function's specialisation (#714). The proof that made
+  // it then holds only if that one does (settleGenerics). Without one, it
+  // is proved here as part of the proof that made it. So is a recursive
+  // one: its termination goals are at its own calls of itself, which only
+  // this copy makes, so it is not taken as proved by another.
+  for (auto fn : module.getOps<mlir::func::FuncOp>())
+    if (auto g = fn->getAttrOfType<mlir::StringAttr>("pia.stand_in_of"))
+      if (!fn->hasAttr("pia.recursive_group") &&
+          !fn.walk([&](mlir::func::CallOp c) {
+               return c.getCallee() == fn.getSymName()
+                          ? mlir::WalkResult::interrupt()
+                          : mlir::WalkResult::advance();
+             }).wasInterrupted())
+        if (auto d = module.lookupSymbol<mlir::func::FuncOp>(
+                ("definition of " + g.getValue()).str());
+            d && !d.isExternal() &&
+            d->getAttrOfType<mlir::StringAttr>("pia.generic_proof") == g)
+          fn->setAttr("pia.proved_by", g);
   // ADR 0043: generics' proofs over sorts are solved first, and an instance
   // of a generic whose proof all held is discharged by it (step 2).
   std::vector<mlir::func::FuncOp> fnOrder;
@@ -4762,6 +8145,7 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
   std::set<std::string> provedOnce;
   unsigned threads = 0;
   auto settleGenerics = [&]() {
+    encodePending();
     if (!jobs.empty()) {
       threads = std::max(threads, solveAll(jobs, outcomes, options, st));
       jobs.clear();
@@ -4773,11 +8157,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
             !fnOrder[k]->hasAttr(PiaDialect::getAxiomAttrName()))
           held.try_emplace(g.getValue().str(), true);
     for (const Outcome &o : outcomes) {
-      if (!o.generic) continue;
+      if (!o.generic)
+        continue;
       auto f = module.lookupSymbol<mlir::func::FuncOp>(o.function);
-      if (!f) continue;
+      if (!f)
+        continue;
       if (auto g = f->getAttrOfType<mlir::StringAttr>("pia.generic_proof"))
-        if (o.status != Status::Proved) held[g.getValue().str()] = false;
+        if (o.status != Status::Proved)
+          held[g.getValue().str()] = false;
     }
     for (Operation *op : partial)
       if (auto f = op->getParentOfType<mlir::func::FuncOp>())
@@ -4791,11 +8178,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       for (size_t k = 0; k < firstPass; ++k) {
         auto by = fnOrder[k]->getAttrOfType<mlir::StringAttr>("pia.proved_by");
         auto g = fnOrder[k]->getAttrOfType<mlir::StringAttr>("pia.generic_proof");
-        if (!by || !g) continue;
+        if (!by || !g)
+          continue;
         auto dep = held.find(by.getValue().str());
         auto own = held.find(g.getValue().str());
-        if (own == held.end() || !own->second) continue;
-        if (dep != held.end() && dep->second) continue;
+        if (own == held.end() || !own->second)
+          continue;
+        if (dep != held.end() && dep->second)
+          continue;
         own->second = false;
         changed = true;
         llvm::StringRef name = g.getValue(), on = by.getValue();
@@ -4808,7 +8198,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       }
     }
     for (auto &[g, ok] : held)
-      if (ok) provedOnce.insert(g);
+      if (ok)
+        provedOnce.insert(g);
     // A higher-order function's proved-once copy, `f#proof` (ADR 0044,
     // step 6), is only a way to share its specialisations' proofs: when it
     // does not hold, its goals are dropped, and each specialisation is
@@ -4835,7 +8226,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
                  (outcomes[i].status == Status::Failed ? "false or unknown"
                                                        : "unchecked")});
       }
-      if (drop) continue;
+      if (drop)
+        continue;
       keptOutcomes.push_back(std::move(outcomes[i]));
       keptOps.push_back(opOf[i]);
     }
@@ -4848,8 +8240,12 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     // An imported function is proved by its own module (ADR 0039).
     if (fn.isExternal() || fn->hasAttr(PiaDialect::getImportAttrName()))
       continue;
-    // A foreign function's contract is trusted, not proved (#55).
-    if (fn->hasAttr("pia.extern")) continue;
+    // A foreign function's contract is trusted, not proved (#55). So is a
+    // mutable function reference's proxy: every function the reference
+    // can hold was checked against the proxy's contract where it was
+    // bound (ADR 0071).
+    if (fn->hasAttr("pia.extern") || fn->hasAttr("pia.proxy"))
+      continue;
     // A spec function from another module's interface is proved there.
     if (fn->hasAttr("pia.spec_from")) continue;
     // A witness copy only explains another function's failures.
@@ -4858,10 +8254,48 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     // is proved by that proof (settleGenerics).
     if (fn->hasAttr("pia.proved_by")) continue;
     // An imported generic's proof was made by its module (ADR 0043).
-    if (fn->hasAttr("pia.generic_imported")) continue;
+    if (fn->hasAttr("pia.generic_imported"))
+      continue;
     // A law or requirement contract of an imported concept, at a type of
     // its module, was proved by that module (ADR 0039, step 6).
     if (fn->hasAttr("pia.certified")) continue;
+    // A lemma proved in Lean is proved by its receipt, which `piac`
+    // checked against the statement it has now (ADR 0061).
+    if (auto theorem = fn->getAttrOfType<mlir::StringAttr>("pia.lean")) {
+      std::string lemma =
+          fn->getAttrOfType<mlir::StringAttr>("pia.lean_lemma").str();
+      Outcome out;
+      out.kind = contract::ObligationKind::ensures;
+      out.where = formatLoc(fn.getLoc());
+      out.function = fn.getSymName().str();
+      out.claim =
+          "the Lean theorem '" + theorem.str() + "' proves '" + lemma + "'";
+      auto proof = options.leanProofs.find(lemma);
+      if (proof != options.leanProofs.end() && proof->second.proved) {
+        out.status = Status::Proved;
+        out.method = "lean";
+      } else {
+        out.status = Status::Failed;
+        out.method = proof == options.leanProofs.end() ? "no receipt"
+                                                       : proof->second.why;
+        out.hint = proof == options.leanProofs.end()
+                       ? "build its pia_lean_proof target and pass the "
+                         "receipt with --lean-receipt=<file>"
+                       : proof->second.hint;
+      }
+      if (!options.only.empty() &&
+          std::none_of(options.only.begin(), options.only.end(),
+                       [&](const std::string &spec) {
+                         return selects(spec, out.where, out.function);
+                       })) {
+        ++st.unselected;
+        continue;
+      }
+      ++st.goals;
+      opOf.push_back(fn.getOperation());
+      outcomes.push_back(std::move(out));
+      continue;
+    }
     // An axiom is not proved: without a model it is trusted (ADR 0036).
     if (fn->hasAttr(PiaDialect::getAxiomAttrName())) {
       std::vector<std::string> texts;
@@ -4902,6 +8336,12 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     buildQuery(module, fn, width, -1, goals);
     for (size_t i = 0; i < goals.size(); ++i) {
       Goal &g = goals[i];
+      // A probe is solved after the proofs, on its own budget, and only
+      // marks its arm: it is not an outcome (#685).
+      if (g.probeArm >= 0) {
+        probes.push_back({fn, i, width, g.op, g.probeArm});
+        continue;
+      }
       Outcome out;
       out.kind = g.kind;
       out.where = formatLoc(g.op->getLoc());
@@ -4927,71 +8367,46 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         out.status = Status::Proved;
         out.method = "intervals";
       } else {
-        std::vector<Goal> unused;
-        Job job{outcomes.size(),
-                buildQuery(module, fn, width, static_cast<int>(i), unused),
-                width, ""};
-        job.script = scriptOf(job.query.smtlib);
+        // The goal's queries are encoded later, with the other goals',
+        // on --jobs threads (encodePending). Only what needs this walk's
+        // shared state is found here: the goal in the witness copy.
+        PendingJob p{jobs.size(), fn, i, width};
+        if (auto w = witnessOf.find(fn.getSymName().str());
+            w != witnessOf.end()) {
+          mlir::func::FuncOp wf = w->second;
+          auto &wgoals = witnessGoals[wf.getOperation()];
+          unsigned wwidth = encodingWidth(module, wf);
+          if (wgoals.empty())
+            buildQuery(module, wf, wwidth, -1, wgoals);
+          for (size_t k = 0; k < wgoals.size(); ++k)
+            if (wgoals[k].kind == g.kind && !wgoals[k].skipped &&
+                wgoals[k].probeArm == g.probeArm &&
+                wgoals[k].op->getLoc() == g.op->getLoc()) {
+              p.witnessFn = wf;
+              p.witnessGoal = static_cast<int>(k);
+              p.witnessWidth = wwidth;
+              break;
+            }
+        }
+        Job job{outcomes.size(), Query{}, width, ""};
         job.autoSlice = fn->hasAttr(PiaDialect::getRecordBuffersAttrName());
         job.strategy = strategyOf(fn);
-        if (options.dumpSmt && !job.query.smtlib.empty())
-          llvm::errs() << "; " << out.where << ": " << out.claim << "\n"
-                       << withStrategy(job.query.smtlib, job.strategy) << "\n";
-        out.axioms = job.query.axioms;
-        if (job.query.theories)
-          if (auto w = witnessOf.find(fn.getSymName().str());
-              w != witnessOf.end()) {
-            mlir::func::FuncOp wf = w->second;
-            auto &wgoals = witnessGoals[wf.getOperation()];
-            unsigned wwidth = encodingWidth(module, wf);
-            if (wgoals.empty()) buildQuery(module, wf, wwidth, -1, wgoals);
-            for (size_t k = 0; k < wgoals.size(); ++k)
-              if (wgoals[k].kind == g.kind && !wgoals[k].skipped &&
-                  wgoals[k].op->getLoc() == g.op->getLoc()) {
-                std::vector<Goal> unused3;
-                Query wq = buildQuery(module, wf, wwidth, static_cast<int>(k),
-                                      unused3);
-                if (wq.smtlib.empty() || !wq.reached) break;
-                job.witnessScript = scriptOf(wq.smtlib);
-                job.witnessWidth = wwidth;
-                job.witnessModel =
-                    wf->getAttrOfType<mlir::StringAttr>("pia.model").getValue().str();
-                if (options.dumpSmt)
-                  llvm::errs() << "; " << out.where << ": " << out.claim
-                               << " (in the model '" << job.witnessModel
-                               << "')\n" << withStrategy(wq.smtlib, job.strategy) << "\n";
-                job.witness = std::move(wq);
-                break;
-              }
-          }
-        if (job.query.theories) {
-          std::vector<Goal> unused2;
-          Query all = buildQuery(module, fn, width, static_cast<int>(i),
-                                 unused2, /*allAxioms=*/true);
-          if (all.axioms.size() > job.query.axioms.size()) {
-            job.fallbackScript = scriptOf(all.smtlib);
-            if (options.dumpSmt && !all.smtlib.empty())
-              llvm::errs() << "; " << out.where << ": " << out.claim
-                           << " (fallback, every axiom)\n"
-                           << withStrategy(all.smtlib, job.strategy) << "\n";
-            job.fallback = std::move(all);
-          }
-        }
-        if (options.checkVacuity)
-          proofs.push_back({outcomes.size(), fn, i, width});
         jobs.push_back(std::move(job));
+        pending.push_back(p);
       }
       opOf.push_back(g.op);
       outcomes.push_back(std::move(out));
     }
   }
   if (firstPass == fnOrder.size()) settleGenerics();
+  encodePending();
   st.encodeMs = msSince(start);
   auto solving = std::chrono::steady_clock::now();
   st.threads = std::max(threads, solveAll(jobs, outcomes, options, st));
   st.solveMs = msSince(solving);
   for (const Outcome &o : outcomes) {
-    bool smt = o.method != "intervals" && o.status != Status::Skipped;
+    bool smt = o.method != "intervals" && o.method != "presburger" &&
+               o.status != Status::Skipped;
     if (isContractGoal(o.kind)) {
       ++st.contractGoals;
       st.contractSmt += smt;
@@ -5002,24 +8417,71 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       st.typeCost += o.cost;
     }
   }
+  // A generated test case that fails says what its failure means
+  // (ADR 0056): for a specification check, that the contract cannot be met.
+  for (size_t i = 0; i < outcomes.size(); ++i) {
+    if (outcomes[i].status != Status::Failed)
+      continue;
+    auto fn = opOf[i]->getParentOfType<mlir::func::FuncOp>();
+    if (!fn)
+      fn = mlir::dyn_cast<mlir::func::FuncOp>(opOf[i]);
+    if (!fn)
+      continue;
+    if (auto h = fn->getAttrOfType<mlir::StringAttr>("pia.case_failure"))
+      outcomes[i].hint = h.getValue().str();
+  }
   if (options.checkVacuity) checkVacuity(module, proofs, outcomes, opOf, options, st);
+  probeArms(module, probes, options, st);
+  module->removeAttr(kProbeArms);
   // Per op: whether every goal it raises holds, and how.
-  llvm::DenseMap<Operation *, std::pair<bool, bool>> proved;  // all, smt
+  // The strongest engine an op's goals needed: intervals, then Presburger,
+  // then SMT (ADR 0020).
+  enum Engine { Intervals, Presburger, Smt };
+  struct OpState {
+    bool all = true;
+    Engine engine = Intervals;
+  };
+  llvm::DenseMap<Operation *, OpState> proved;
   llvm::SmallVector<Operation *> order;
   for (size_t i = 0; i < outcomes.size(); ++i) {
-    auto [it, fresh] =
-        proved.try_emplace(opOf[i], std::make_pair(true, false));
+    auto [it, fresh] = proved.try_emplace(opOf[i], OpState{});
     if (fresh) order.push_back(opOf[i]);
-    if (outcomes[i].status != Status::Proved) it->second.first = false;
-    if (outcomes[i].method == "smt") it->second.second = true;
+    if (outcomes[i].status != Status::Proved)
+      it->second.all = false;
+    if (outcomes[i].method == "smt")
+      it->second.engine = Smt;
+    if (outcomes[i].method == "presburger")
+      it->second.engine = std::max(it->second.engine, Presburger);
   }
+  // Each op that raised a goal also gets its stable id (ADR 0079, section
+  // 5; ADR 0098): its index among its function's goal ops, in the order
+  // they were raised, so a fact can name the goals it rests on.
+  llvm::DenseMap<Operation *, int64_t> goalIndex;
+  llvm::DenseMap<Operation *, llvm::SmallVector<size_t>> outcomesOf;
+  for (size_t i = 0; i < outcomes.size(); ++i)
+    outcomesOf[opOf[i]].push_back(i);
   for (Operation *op : order) {
-    auto state = proved.lookup(op);
-    if (state.first && !partial.contains(op))
-      op->setAttr("pia.proved",
-                  mlir::StringAttr::get(module.getContext(),
-                                        state.second ? "smt" : "intervals"));
+    Operation *fn = mlir::isa<mlir::func::FuncOp>(op)
+                        ? op
+                        : op->getParentOfType<mlir::func::FuncOp>();
+    int64_t index = goalIndex[fn]++;
+    for (size_t i : outcomesOf.lookup(op))
+      outcomes[i].goal = op == fn ? -1 : index;
+    if (op != fn)
+      op->setAttr("pia.goal",
+                  mlir::IntegerAttr::get(
+                      mlir::IntegerType::get(module.getContext(), 64), index));
+    OpState state = proved.lookup(op);
+    static const char *const kEngine[] = {"intervals", "presburger", "smt"};
+    if (state.all && !partial.contains(op))
+      op->setAttr("pia.proved", mlir::StringAttr::get(module.getContext(),
+                                                      kEngine[state.engine]));
   }
+  for (Operation *op : partial)
+    if (!op->hasAttr("pia.goal") && !mlir::isa<mlir::func::FuncOp>(op))
+      op->setAttr("pia.goal",
+                  mlir::IntegerAttr::get(
+                      mlir::IntegerType::get(module.getContext(), 64), -1));
   // ADR 0043: the goals proved over sorts, and the generics proved only at
   // their instances.
   for (const Outcome &o : outcomes)
@@ -5034,6 +8496,110 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     }
   if (stats) *stats = st;
   return outcomes;
+}
+
+void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
+                   const std::set<std::string> &trustedFunctions) {
+  mlir::MLIRContext *ctx = module.getContext();
+  // The proofs of each generic, by the name its instances give it.
+  std::map<std::string, std::vector<std::string>> proofsOf;
+  for (auto f : module.getOps<mlir::func::FuncOp>())
+    if (auto g = f->getAttrOfType<mlir::StringAttr>("pia.generic_proof"))
+      proofsOf[g.getValue().str()].push_back(f.getSymName().str());
+  // Functions some proof of which rests on a trusted item, to a fixpoint:
+  // a contract is as good as the proof behind it.
+  std::set<std::string> trusted;
+  std::vector<std::set<std::string>> items(outcomes.size());
+  auto itemsOf = [&](const Outcome &o) {
+    std::set<std::string> out;
+    for (const std::string &a : o.axioms)
+      if (auto f = module.lookupSymbol<mlir::func::FuncOp>(a))
+        if (f->hasAttr(PiaDialect::getAxiomAttrName()) &&
+            !f->hasAttr("pia.modelled"))
+          out.insert("the axiom '" + a + "'");
+    for (const std::string &p : o.premises) {
+      llvm::StringRef r(p);
+      if (r.starts_with("assume ")) {
+        out.insert("the '" + r.split('#').first.str() + "'");
+        continue;
+      }
+      if (!r.consume_front("contract "))
+        continue;
+      std::string callee = r.str();
+      auto f = module.lookupSymbol<mlir::func::FuncOp>(callee);
+      if (f && f->hasAttr("pia.extern"))
+        out.insert("the contract of the extern '" + callee + "'");
+      // A lowering not proved to refine its body (ADR 0065, section 3).
+      else if (trustedFunctions.count(callee) ||
+               (f && f->hasAttr("pia.lower") &&
+                !f->hasAttr("pia.lower_proved")))
+        out.insert("the lowering of '" + callee + "'");
+      else if (trusted.count(callee))
+        out.insert("the contract of '" + callee + "'");
+      // An import whose interface marks it trusted in its own module.
+      else if (f && f->hasAttr("pia.trusted_contract"))
+        out.insert("the contract of '" + callee + "', trusted in its module");
+    }
+    // An instance discharged by a generic's proof is as good as that proof.
+    if (o.goal < 0)
+      if (auto f = module.lookupSymbol<mlir::func::FuncOp>(o.function))
+        if (auto inst = f->getAttrOfType<mlir::StringAttr>("pia.instance_of"))
+          for (const std::string &g : proofsOf[inst.getValue().str()])
+            if (trusted.count(g))
+              out.insert("the generic proof of '" + inst.getValue().str() +
+                         "'");
+    return out;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (size_t i = 0; i < outcomes.size(); ++i) {
+      if (outcomes[i].status != Status::Proved)
+        continue;
+      items[i] = itemsOf(outcomes[i]);
+      if (!items[i].empty() && trusted.insert(outcomes[i].function).second)
+        changed = true;
+    }
+  }
+  // Each goal op, and each function with a trusted goal about it as a
+  // whole, lists the trusted items its proofs may rest on.
+  std::map<std::string, llvm::DenseMap<int64_t, Operation *>> ops;
+  auto opFor = [&](const Outcome &o) -> Operation * {
+    auto f = module.lookupSymbol<mlir::func::FuncOp>(o.function);
+    if (!f)
+      return nullptr;
+    if (o.goal < 0)
+      return f;
+    auto inserted = ops.try_emplace(o.function);
+    llvm::DenseMap<int64_t, Operation *> &byGoal = inserted.first->second;
+    if (inserted.second)
+      f.walk([&](Operation *op) {
+        if (auto g = op->getAttrOfType<mlir::IntegerAttr>("pia.goal"))
+          byGoal[g.getInt()] = op;
+      });
+    return byGoal.lookup(o.goal);
+  };
+  for (size_t i = 0; i < outcomes.size(); ++i) {
+    if (items[i].empty())
+      continue;
+    Operation *op = opFor(outcomes[i]);
+    if (!op)
+      continue;
+    std::set<std::string> all = items[i];
+    if (auto old = op->getAttrOfType<mlir::ArrayAttr>("pia.trusted"))
+      for (mlir::Attribute a : old)
+        all.insert(mlir::cast<mlir::StringAttr>(a).str());
+    llvm::SmallVector<mlir::Attribute> list;
+    for (const std::string &t : all)
+      list.push_back(mlir::StringAttr::get(ctx, t));
+    op->setAttr("pia.trusted", mlir::ArrayAttr::get(ctx, list));
+  }
+}
+
+std::string solverVersion() {
+  unsigned major = 0, minor = 0, build = 0, revision = 0;
+  Z3_get_version(&major, &minor, &build, &revision);
+  return std::to_string(major) + "." + std::to_string(minor) + "." +
+         std::to_string(build);
 }
 
 }  // namespace pia::verify

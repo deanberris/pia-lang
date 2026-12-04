@@ -18,24 +18,29 @@ const char *tokenKindName(TokenKind kind) {
   return "?";
 }
 
+void printDiagnostic(std::ostream &os, const Diagnostic &d,
+                     std::string_view severity, std::string_view filename,
+                     std::string_view source) {
+  os << filename << ":" << d.loc.line << ":" << d.loc.column << ": " << severity
+     << ": " << d.message << "\n";
+  size_t start = d.loc.offset;
+  while (start > 0 && start <= source.size() && source[start - 1] != '\n')
+    --start;
+  size_t end = source.find('\n', start);
+  if (end == std::string_view::npos)
+    end = source.size();
+  if (start > source.size())
+    return;
+  os << "  " << source.substr(start, end - start) << "\n  ";
+  for (uint32_t i = 1; i < d.loc.column; ++i)
+    os << ' ';
+  os << "^\n";
+}
+
 void Diagnostics::print(std::ostream &os, std::string_view filename,
                         std::string_view source) const {
-  for (const Diagnostic &d : errors_) {
-    os << filename << ":" << d.loc.line << ":" << d.loc.column
-       << ": error: " << d.message << "\n";
-    size_t start = d.loc.offset;
-    while (start > 0 && start <= source.size() && source[start - 1] != '\n')
-      --start;
-    size_t end = source.find('\n', start);
-    if (end == std::string_view::npos)
-      end = source.size();
-    if (start <= source.size()) {
-      os << "  " << source.substr(start, end - start) << "\n  ";
-      for (uint32_t i = 1; i < d.loc.column; ++i)
-        os << ' ';
-      os << "^\n";
-    }
-  }
+  for (const Diagnostic &d : errors_)
+    printDiagnostic(os, d, "error", filename, source);
 }
 
 namespace {
@@ -461,6 +466,12 @@ private:
   bool startsItem(TokenKind kind, std::string_view text) const {
     if (isItemStarter(kind))
       return true;
+    // `@test item` marks an item for test mode (ADR 0093), and `@comptime
+    // item` in an interface artifact one that compile-time calls compile
+    // (ADR 0097). Other attributes at column 1 continue the item above, as
+    // `@allow(...)` may.
+    if (kind == TokenKind::Attr && (text == "@test" || text == "@comptime"))
+      return true;
     if (!cells_)
       return false;
     if (isCellStarter(kind))
@@ -728,6 +739,15 @@ private:
         advance();
         push(TokenKind::Dot, start);
       }
+      return;
+    }
+
+    // `≈` is another spelling of `~=` (ADR 0038, section 1).
+    if (src_.substr(pos_, 3) == "\xE2\x89\x88") {
+      advance();
+      advance();
+      advance();
+      push(TokenKind::Op, start);
       return;
     }
 

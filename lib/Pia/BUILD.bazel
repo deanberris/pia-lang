@@ -1,3 +1,4 @@
+load("//tools/lean:lean.bzl", "pia_lean_proof")
 load("//tools/piac:pia.bzl", "pia_library")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
 
@@ -7,13 +8,80 @@ load("//tools/piac:targets.bzl", "PIA_TARGETS")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "Exec.pia",
     "Fn.pia",
+    "Gpu.pia",
+    "Linalg.pia",
+    "Math.pia",
+    "Par.pia",
+    "Scalar.pia",
+    "Simd.pia",
     "Time.pia",
+    "Wrap.pia",
 ])
 
 pia_library(
     name = "fn",
     src = "Fn.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Linalg (ADR 0090, step 2): matmul, plus and fill over row-major
+# buffers with their extents as arguments, proved once for every shape.
+# tests/std/linalg.pia checks its goals, linalg_use.pia calls it through
+# its interface, and linalg_grid.pia wraps it in a shape-typed grid
+# lowered to linalg.
+pia_library(
+    name = "linalg",
+    src = "Linalg.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Scalar (ADR 0091, step 1): the theory Fold, a fold of steps that a
+# dot product, a matmul cell and a reduction share, with models for i32,
+# i8 into i32 and f32, and the k-split proved once over the theory.
+# tests/std/scalar.pia checks its goals and scalar_use.pia tiles a fold
+# through its interface.
+pia_library(
+    name = "scalar",
+    src = "Scalar.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Math (#487): sqrt, proved correctly rounded over the bits and
+# lowered to math.sqrt (ADR 0078). tests/std/math.pia checks its goals and
+# lowering; tests/std:math_sqrt_test runs it against C's sqrtf.
+pia_library(
+    name = "math",
+    src = "Math.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Exec (ADR 0106, steps 1 and 3): senders, receivers and schedulers,
+# and fork/join over a proved monoid. tests/std/exec.pia checks its goal
+# report and tests/std/exec_edges.pia proves an importer's instances.
+pia_library(
+    name = "exec",
+    src = "Exec.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Par (ADR 0086): the collectives of a spread, as @collective
+# functions over every iteration's argument; tests/std/par.pia proves them
+# and an importer's spreads.
+pia_library(
+    name = "par",
+    src = "Par.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Simd (ADR 0087, step 2): `simd t k` and its ops, each with a Pia
+# body and a trusted @lower to MLIR `vector`. tests/std/simd.pia proves an
+# importer's instances and checks NEON and AVX output; tests/std:simd_run_test
+# runs them against C.
+pia_library(
+    name = "simd",
+    src = "Simd.pia",
     target_compatible_with = PIA_TARGETS,
 )
 
@@ -27,4 +95,31 @@ pia_library(
     src = "Time.pia",
     target_compatible_with = PIA_TARGETS,
     deps = ["//lib/Pia/Core:ratio"],
+)
+
+# Pia.Gpu (ADR 0068): devices, buffers, libraries and synchronous dispatch,
+# over the Metal shim in //src/runtime/metal, whose calls it declares as
+# trusted externs. A program that uses it links that shim.
+pia_library(
+    name = "gpu",
+    src = "Gpu.pia",
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Wrap (ADR 0091, step 1): the ring laws of i32 wrapping arithmetic,
+# proved in Lean: wrap_proof checks WrapProofs.lean with Mathlib against
+# `piac --emit=lean` of Wrap.pia. tests/std/wrap.pia checks its goals and
+# wrap_use.pia reorders a sum with them through its interface.
+pia_lean_proof(
+    name = "wrap_proof",
+    src = "Wrap.pia",
+    mathlib = "@mathlib//:oleans",
+    proofs = "WrapProofs.lean",
+)
+
+pia_library(
+    name = "wrap",
+    src = "Wrap.pia",
+    lean_receipts = [":wrap_proof"],
+    target_compatible_with = PIA_TARGETS,
 )

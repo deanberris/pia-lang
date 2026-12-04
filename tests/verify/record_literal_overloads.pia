@@ -1,0 +1,27 @@
+(* A record literal passed to an overloaded function, when no one record
+   type has exactly its fields, takes the type of the parameter it goes
+   to, once the other arguments have chosen it: so `update m k { val = v }`
+   and `update m k { key = k2; val = v }` call different overloads, each
+   over a generic record (ADR 0103).
+// RUN: piac --verify --no-lint %s | FileCheck %s
+*)
+
+let just = let (v : type) => type { val : v }
+let both = let (k : type) (v : type) => type { key : k; val : v }
+
+let pair = let (k : type) (v : type) => type { first : k; second : v }
+
+(* The pair's types choose the literal's: nothing is deduced from it. *)
+let update (k : type) (v : type) (p : pair k v) (e : just v) : v = e.val
+let update (k : type) (v : type) (p : pair k v) (e : both k v) : k = e.key
+
+let pick (a : u64) (b : u32) : u64
+  ensures result = a
+= let p : pair u32 u64 = { first = b; second = a } in
+  let y : u64 = update p { val = a } in
+  let z : u32 = update p { key = b; val = a } in
+  if z = b then y else a
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

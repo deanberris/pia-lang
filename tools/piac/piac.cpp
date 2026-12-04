@@ -7,10 +7,37 @@
 //   piac --emit=obj -o f.o f.pia    verify, then compile to an object (M6)
 //   piac --emit=asm|llvm|core ...   the same, stopping at assembly, LLVM IR
 //                                   or the core MLIR dialects
+//   piac --emit=msl file.pia        the same, printing the Metal Shading
+//                                   Language of each spread placed on the
+//                                   GPU instead of compiling it for Metal
+//   piac --report=FILE ...          with --emit=obj|asm|llvm|core or
+//                                   --verify, also write the goal report
+//                                   to FILE, as --verify prints it, so a
+//                                   test can read the proof a build did
+//                                   instead of proving the module again
+//   piac --test file.pia            --verify with the file's @test items,
+//                                   then compile the file with a caller
+//                                   for each generated run case (an
+//                                   extern's rows, G.examples, and with
+//                                   --run-proved a proved function's rows)
+//                                   and check their ensures at run time
+//                                   (ADR 0093): the C harness is built
+//                                   with $CC and the --test-link=FILE
+//                                   sources or objects, or only written to
+//                                   --harness=FILE with the object to
+//                                   --test-object=FILE; --dump-cases lists
+//                                   the cases and their inputs; --seed=N
+//                                   mixes N into every sampled row's seed
 //   piac --allow-unproved=SPEC ...  let --verify and codegen accept unproved
 //                                   obligations:
 //                                   all of them in function SPEC, or the ones
 //                                   at SPEC = file:line or file:line:col
+//   piac --optimise-from=trusted    let codegen also use facts whose
+//                                   proofs rest on a trusted item (an
+//                                   extern's contract, an `assume`, an
+//                                   unmodelled axiom), each listed in the
+//                                   trust report; =proved, the default,
+//                                   uses only proved facts (ADR 0098)
 //   piac --solver-timeout=MS ...    give Z3 MS milliseconds per obligation
 //                                   (default 600000, a safety net only)
 //   piac --solver-rlimit=N ...      give Z3 a deterministic resource limit
@@ -20,8 +47,9 @@
 //                                   goal's Z3 resource count
 //   piac --goal-times file.pia      --verify, also printing how long each
 //                                   proved goal took to solve, in ms
-//   piac --jobs=N ...               solve goals on N threads (default: one
-//                                   per core; the report is the same)
+//   piac --jobs=N ...               solve goals on N threads (default:
+//                                   $PIA_JOBS if set, else one per core;
+//                                   the report is the same)
 //   piac --verify-only=SPEC ...     --verify only the goals SPEC selects: a
 //                                   function, a module (file.pia) or a
 //                                   location file:line[:col]; repeatable
@@ -33,6 +61,12 @@
 //                                   a buffer of records, and only when
 //                                   that drops a declaration)
 //   piac --no-slice ...             always solve each goal's full query
+//   piac --no-int-blast ...         bit-blast every goal, nonlinear ones
+//                                   too (ADR 0066)
+//   piac --no-presburger ...        send affine goals to Z3 too, instead
+//                                   of deciding them with FPL (ADR 0020)
+//   piac --presburger-check ...     solve the goals FPL proves with Z3 as
+//                                   well, failing any Z3 refutes (tests)
 //   piac --verify-stats ...         print a summary of the proof work, and
 //                                   how long it took, to stderr; with
 //                                   theories, each axiom's triggers and the
@@ -43,6 +77,10 @@
 //                                   such theory's consistency check
 //   piac --trust-report --why ...   also list, for each trusted axiom, the
 //                                   goals whose proofs used it
+//   piac --lower=off ...            compile each function marked @lower
+//                                   from its Pia body, not its MLIR form,
+//                                   for differential tests (ADR 0065);
+//                                   --lower=on, the default, uses the MLIR
 //   piac --check-vacuity ...        with --verify, solve each goal proved
 //                                   with a trusted axiom or an `assume`
 //                                   again without its negation, and fail
@@ -58,9 +96,23 @@
 //                                   count is N or more (default 10% of the
 //                                   rlimit); 0 turns the warning off
 //   piac --target=<triple> --cpu=<name> -O<n>   code generation options
+//   piac -g ...                     DWARF debug info: a line for each
+//                                   instruction (#658, docs/codegen.md)
+//   piac --version                  print piac's version, the Pia ABI
+//                                   version and the solver's (ADR 0073)
+//   piac migrate [--from=V] [--check] file...
+//                                   rewrite old forms to new ones and list
+//                                   what needs a person, then prove each
+//                                   rewritten file (ADR 0073, section 5)
 //   piac --dump-ast file.pia        print the syntax tree
 //   piac --dump-expanded file.pia   print it after metaprograms run (M7)
 //   piac --meta-cycles=N ...        cap metaprogram expansion at N passes
+//   piac --meta-stats ...           print each metaprogram's runs, steps
+//                                   and time to stderr (ADR 0097)
+//   piac --stats=<file> ...         write each phase's time, the IR and goal
+//                                   counts and peak RSS as JSON (ADR 0099)
+//   piac --meta-memory=MiB ...      the arena a compile-time call that
+//                                   allocates gets (default 256)
 //   piac --dump-tokens file.pia     print the token stream
 //   piac --check file.pia           parse and report errors only
 //   piac --fragment=contracts ...   parse a file of contract clauses
@@ -76,34 +128,61 @@
 // (README, "Front end without Bazel").
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "Stats.h"
+#include "TestMode.h"
+#include "TestRun.h"
 #include "meta/Expand.h"
+#include "migrate/Migrate.h"
+#include "syntax/Embeds.h"
 #include "syntax/Interfaces.h"
+#include "syntax/Lean.h"
 #include "syntax/Lexer.h"
 #include "syntax/Lint.h"
 #include "syntax/Parser.h"
 #include "syntax/Syntax.h"
+#include "version/Version.h"
 
 #ifndef PIA_NO_MLIR
+#include "Refine.h"
+#include "cert/Advisory.h"
 #include "cert/Certificate.h"
 #include "codegen/Codegen.h"
+#include "codegen/Lowerings.h"
+#include "comptime/Comptime.h"
 #include "dialect/PiaDialect.h"
+#include "gpu/Place.h"
+#include "gpu/Spirv.h"
 #include "irgen/IRGen.h"
+#include "irgen/Target.h"
+#include "irgen/Theories.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Parser/Parser.h"
 #include "verify/Verifier.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Program.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 #endif
 
@@ -113,27 +192,252 @@ int usage() {
   std::cerr
       << "usage: piac (--verify | --emit=mlir | --dump-ast | "
          "--dump-expanded | --dump-tokens | --check) "
-         "[--fragment=contracts] [--meta-cycles=N]\n"
+         "[--fragment=contracts] [--meta-cycles=N] [--meta-stats] "
+         "[--meta-memory=MiB]\n"
          "             [--literate] [--comments] [--solver-timeout=<ms>]\n"
          "             [--solver-rlimit=<n>] [--solver-cost] [--goal-times] "
          "[--jobs=<n>]\n"
          "             "
          "[--verify-only=<function>|<file.pia>|<file:line[:col]>]...\n"
          "             [--proof-cache=<dir>] [--slice | --no-slice] "
-         "[--verify-stats] [--trust-report [--why]] [--check-vacuity]\n"
+         "[--no-int-blast] [--no-presburger] [--presburger-check] "
+         "[--verify-stats] [--stats=<file>] [--trust-report [--why]] "
+         "[--check-vacuity]\n"
          "             [--explain-overloads=<file:line>]\n"
          "             [--no-lint[=<name>]]... [--costly-goal=<n>]\n"
          "             [--allow-unproved=<function>|<file:line[:col]>]... "
-         "<file.pia>\n"
+         "[--lean-receipt=<file>]...\n"
+         "             [--report=<file>] <file.pia>\n"
+         "       piac --test [--run-proved] [--dump-cases] [--seed=N] "
+         "[--harness=<out.c> --test-object=<out.o>]\n"
+         "             [--test-link=<file.c|file.o>]... <file.pia>, with "
+         "--verify's options\n"
+         "       piac --version [--advisories=<dir>]...\n"
+         "       piac migrate [--from=<version>] [--check] <file>...\n"
          "       piac --emit=interface -o <dir> <file.pia>\n"
-         "       piac --emit=(obj|asm|llvm|core) [-o <out>] "
-         "[--target=<triple>] [--cpu=<name>] [-O<n>]\n"
-         "             [--allow-unproved=<function>|<file:line[:col]>]... "
-         "<file.pia>\n"
+         "       piac --emit=lean [-o <Statements.lean>] <file.pia>\n"
+         "       piac --emit=spirv -o <out.spv> <file.mlir>\n"
+         "       piac --link [--emit=asm] -o <out.o> [--target=<triple>] "
+         "[--cpu=<name>] [-O<n>] [-g] <module.bc>...\n"
+         "       piac --emit=(obj|bc|asm|llvm|core|msl) [-o <out>] "
+         "[--target=<triple>] [--cpu=<name>] [-O<n>] [-g] [--lower=on|off]\n"
+         "             [--optimise-from=proved|trusted] "
+         "[--allow-unproved=<function>|<file:line[:col]>]... "
+         "[--report=<file>] [--bitcode=<out.bc>] <file.pia>\n"
          "       Every mode but --emit=interface takes "
-         "[--iface-path=<dir>]...\n";
+         "[--iface-path=<dir>]... [--embed-path=<dir>]... "
+         "[--embed=<logical>=<path>]... [--advisories=<dir>]...\n";
   return 2;
 }
+
+#ifndef PIA_NO_MLIR
+// Parses an MLIR file holding a gpu.module, lowers it to SPIR-V and writes
+// the binary to `output`.
+int emitSpirv(const std::string &file, const std::string &output) {
+  mlir::DialectRegistry registry;
+  pia::gpu::registerDialects(registry);
+  mlir::MLIRContext ctx(registry);
+  auto buffer = llvm::MemoryBuffer::getFile(file);
+  if (!buffer) {
+    std::cerr << file << ": " << buffer.getError().message() << "\n";
+    return 1;
+  }
+  llvm::SourceMgr sm;
+  sm.AddNewSourceBuffer(std::move(*buffer), llvm::SMLoc());
+  mlir::SourceMgrDiagnosticHandler diagnostics(sm, &ctx);
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      mlir::parseSourceFile<mlir::ModuleOp>(sm, &ctx);
+  if (!module)
+    return 1;
+  if (mlir::failed(pia::gpu::lowerToSpirv(*module)))
+    return 1;
+  llvm::SmallVector<uint32_t> binary;
+  if (mlir::failed(pia::gpu::serializeSpirv(*module, binary)))
+    return 1;
+  std::error_code ec;
+  llvm::raw_fd_ostream out(output, ec, llvm::sys::fs::OF_None);
+  if (ec) {
+    std::cerr << output << ": " << ec.message() << "\n";
+    return 1;
+  }
+  out.write(reinterpret_cast<const char *>(binary.data()),
+            binary.size() * sizeof(uint32_t));
+  return 0;
+}
+#endif
+
+#ifndef PIA_NO_MLIR
+// --- lemmas proved in Lean (ADR 0061) -------------------------------------
+
+// The statement hash: the SHA-256 of a statement's Lean text and of the
+// definitions it uses, in hex.
+std::string statementHash(const std::string &text) {
+  std::array<uint8_t, 32> digest = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
+      reinterpret_cast<const uint8_t *>(text.data()), text.size()));
+  return llvm::toHex(digest, /*LowerCase=*/true);
+}
+
+// The Lean namespace of a file's statements: its module, or else its file
+// name, as in `Pia.Drop` or `gauss`.
+std::string leanNamespace(const pia::syntax::Node &tree,
+                          const std::string &file) {
+  if (!tree.kids.empty() &&
+      tree.kids[0]->kind == pia::syntax::NodeKind::ModuleHeader)
+    return tree.kids[0]->text;
+  std::string base = file.substr(file.find_last_of('/') + 1);
+  base = base.substr(0, base.find('.'));
+  std::string ns;
+  for (char c : base)
+    ns += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+  if (ns.empty() || std::isdigit(static_cast<unsigned char>(ns[0])))
+    ns = "Pia_" + ns;
+  return ns;
+}
+
+// `piac --emit=lean`'s file: a header naming each statement with its hash,
+// which the receipt writer copies, then the definitions.
+std::string leanFileText(const pia::syntax::LeanFile &lean,
+                         const std::string &file) {
+  // Mathlib's ℝ for `real` (ADR 0061); an import comes before anything.
+  std::string out = lean.real ? "import Mathlib.Basic.Real.Basic\n\n" : "";
+  out +=
+      "-- The statements of the lemmas of " + file +
+      " proved in Lean, written by\n"
+      "-- `piac --emit=lean` (ADR 0061). Do not edit: a receipt names each\n"
+      "-- statement by the SHA-256 of its text and the definitions it uses.\n";
+  for (const pia::syntax::LeanStatement &s : lean.statements)
+    out += "-- pia-lean-statement " + s.lemma + " " + s.theorem + " " +
+           statementHash(s.closure) + "\n";
+  return out + "set_option linter.unusedVariables false\n\n" + lean.text;
+}
+
+// A receipt, which the pia_lean_proof rule writes once Lean has checked a
+// proof: `key value` lines, one receipt per `pia-lean-receipt 1` line.
+struct LeanReceipt {
+  std::string lemma, statement, theorem, toolchain;
+  std::vector<std::string> axioms;
+};
+
+bool readReceipts(const std::string &path, std::vector<LeanReceipt> &out) {
+  std::ifstream in(path);
+  if (!in) {
+    std::cerr << "piac: cannot open the Lean receipt " << path << "\n";
+    return false;
+  }
+  std::string line;
+  bool any = false;
+  while (std::getline(in, line)) {
+    std::istringstream words(line);
+    std::string key;
+    if (!(words >> key) || key[0] == '#')
+      continue;
+    if (key == "pia-lean-receipt") {
+      std::string version;
+      words >> version;
+      if (version != "1") {
+        std::cerr << "piac: " << path << ": a Lean receipt of version '"
+                  << version << "', and this piac reads version 1\n";
+        return false;
+      }
+      out.emplace_back();
+      any = true;
+      continue;
+    }
+    if (!any) {
+      std::cerr << "piac: " << path << " is not a Lean receipt\n";
+      return false;
+    }
+    LeanReceipt &r = out.back();
+    std::string value;
+    if (key == "axioms") {
+      while (words >> value)
+        r.axioms.push_back(value);
+      continue;
+    }
+    words >> value;
+    if (key == "lemma")
+      r.lemma = value;
+    else if (key == "statement")
+      r.statement = value;
+    else if (key == "theorem")
+      r.theorem = value;
+    else if (key == "toolchain")
+      r.toolchain = value;
+  }
+  return true;
+}
+
+// Whether a Lean axiom is one that `native_decide` adds, trusting Lean's
+// compiler: `Lean.ofReduceBool` and `Lean.trustCompiler`, and, from Lean
+// 4.36, one per use named after the theorem,
+// `T._native.native_decide.ax_1_1`.
+bool trustsCompiler(const std::string &axiom) {
+  return axiom == "Lean.ofReduceBool" || axiom == "Lean.trustCompiler" ||
+         axiom.find("._native.native_decide.") != std::string::npos;
+}
+
+// Whether each lemma's receipt proves the statement it has now. A receipt
+// for an older statement is stale, so its goal fails, as ADR 0061 says.
+// `trusted` is whether the file is `@trusted`, which a proof that trusts
+// Lean's compiler needs.
+std::map<std::string, pia::verify::Options::LeanProof>
+checkLean(const pia::syntax::LeanFile &lean,
+          const std::vector<LeanReceipt> &receipts, bool trusted) {
+  std::map<std::string, pia::verify::Options::LeanProof> out;
+  for (const pia::syntax::LeanStatement &s : lean.statements) {
+    std::string hash = statementHash(s.closure);
+    const LeanReceipt *best = nullptr;
+    for (const LeanReceipt &r : receipts)
+      if (r.lemma == s.lemma &&
+          (!best || (r.statement == hash && r.theorem == s.theorem)))
+        best = &r;
+    if (!best)
+      continue;
+    pia::verify::Options::LeanProof &p = out[s.lemma];
+    p.theorem = best->theorem;
+    p.statement = best->statement;
+    p.toolchain = best->toolchain;
+    p.axioms = best->axioms;
+    if (best->theorem != s.theorem) {
+      p.why = "receipt for another theorem";
+      p.hint = "the receipt is for the Lean theorem '" + best->theorem +
+               "', and the lemma names '" + s.theorem + "'";
+    } else if (best->statement != hash) {
+      p.why = "stale receipt";
+      p.hint = "the statement or a definition it uses changed since the "
+               "proof was checked; build its pia_lean_proof target again";
+    } else {
+      // Lean's own axioms, and those of `native_decide`, which trusts the
+      // compiler. Anything else, `sorryAx` above all, proves nothing.
+      // `native_decide` trusts that Lean's compiler evaluates the decision
+      // procedure correctly, which is trust like an `assume`'s: only a
+      // `@trusted` file may rely on it (ADR 0061, section 4).
+      static const std::set<std::string> allowed = {
+          "propext", "Classical.choice", "Quot.sound"};
+      for (const std::string &x : best->axioms) {
+        if (allowed.count(x))
+          continue;
+        if (!trustsCompiler(x)) {
+          p.why = "axiom " + x;
+          p.hint = "the Lean proof depends on the axiom '" + x +
+                   "', so it proves nothing";
+          break;
+        }
+        p.trustsCompiler = true;
+        if (!trusted) {
+          p.why = "native_decide";
+          p.hint = "the Lean proof uses native_decide, which trusts Lean's "
+                   "compiler; prove it with decide, or mark the file "
+                   "@trusted to list the trust in its certificate";
+          break;
+        }
+      }
+      p.proved = p.why.empty();
+    }
+  }
+  return out;
+}
+#endif
 
 // Which lints are on: all but those --no-lint names, or none.
 struct LintSwitch {
@@ -207,6 +511,22 @@ bool report(const std::vector<pia::verify::Outcome> &outcomes, std::ostream &os,
   return failed > 0;
 }
 
+// `--report=<file>`: the report --verify prints, written to `path`.
+// pia_library keeps it as an output, so a test checks the goals the build
+// proved without proving the module a second time. Returns whether it was
+// written.
+bool writeReport(const std::string &path,
+                 const std::vector<pia::verify::Outcome> &outcomes,
+                 const pia::verify::Stats &stats) {
+  std::ofstream out(path, std::ios::binary);
+  report(outcomes, out, false, &stats);
+  out.close();
+  if (out)
+    return true;
+  std::cerr << "piac: cannot write " << path << "\n";
+  return false;
+}
+
 // Whether `--allow-unproved=spec` accepts the unproved obligation `o`: a
 // spec without ':' names a function, and one with ':' is a location,
 // "file:line" (any column) or "file:line:col".
@@ -274,6 +594,64 @@ std::string obligations(size_t n) {
   return std::to_string(n) + (n == 1 ? " obligation" : " obligations");
 }
 
+// Whether the box_dispatch lint is on (ADR 0046, 2026-11-30): set once
+// from the lint switches, before anything is compiled.
+bool gBoxDispatchLint = true;
+
+// The functions this module's interfaces export without `@trusted`, whose
+// contracts importers optimise from as proved (ADR 0098, section 5).
+std::set<std::string> gProvedExports;
+
+// Refuses to compile a module one of whose interfaces exports a function
+// as proved when the verifier found its proof resting on a trusted item:
+// the interface was written before proving, from the source, and must
+// never claim more than the proof gives. trustedContracts is written to be
+// conservative, so this is a check of piac itself.
+bool checkExportMarks(mlir::ModuleOp module) {
+  bool ok = true;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    llvm::StringRef name = f.getSymName().split('(').first;
+    if (!gProvedExports.count(name.str()))
+      continue;
+    mlir::ArrayAttr items = f->getAttrOfType<mlir::ArrayAttr>("pia.trusted");
+    f.walk([&](mlir::Operation *op) {
+      if (!items)
+        items = op->getAttrOfType<mlir::ArrayAttr>("pia.trusted");
+    });
+    if (!items || items.empty())
+      continue;
+    std::cerr << pia::verify::formatLoc(f.getLoc()) << ": error: the "
+              << "interface exports '" << name.str()
+              << "' as proved, but its proof rests on "
+              << mlir::cast<mlir::StringAttr>(items[0]).str()
+              << " (a piac bug: its interface should mark it @trusted)\n";
+    ok = false;
+  }
+  return ok;
+}
+
+// Chooses between overloads told apart by their preconditions, and warns
+// at each call through a box whose type is not proved, since it costs a
+// load and an indirect call where a proved one costs nothing.
+bool chooseOverloads(mlir::ModuleOp module,
+                     const pia::verify::Options &options) {
+  std::vector<pia::verify::Dispatch> dispatch;
+  if (mlir::failed(pia::verify::resolveOverloads(module, options, &dispatch)))
+    return false;
+  if (gBoxDispatchLint)
+    for (const pia::verify::Dispatch &d : dispatch)
+      std::cerr << d.where << ": warning: '" << d.function << "' calls '"
+                << d.callee
+                << "' through a box whose type is not proved here, so the "
+                   "call loads its entry from the box's descriptor; state "
+                   "'is<t> b' in the contract, narrow it with 'if is<t> b "
+                   "then ...', or use generic code if the types are known "
+                   "when compiling, and mark the function "
+                   "'@allow(box_dispatch)' where it must be polymorphic at "
+                   "run time [box_dispatch]\n";
+  return true;
+}
+
 // Verifies, then compiles to `mode`'s output. Code is generated only when
 // every obligation is proved. A failed one stops it with the verifier's
 // report. So does an unproved one (v0 skips some, such as those in loops;
@@ -281,19 +659,19 @@ std::string obligations(size_t n) {
 // One line, `verify-stats: key=value ...`, that tools/bench reads.
 void printStats(const pia::verify::Stats &st) {
   std::cerr << "verify-stats: goals=" << st.goals
-            << " unselected=" << st.unselected
-            << " intervals=" << st.intervals << " skipped=" << st.skipped
-            << " solved=" << st.solved << " cached=" << st.cached
-            << " sliced=" << st.sliced << " unsliced=" << st.unsliced
-            << " threads=" << st.threads << " cost=" << st.cost
+            << " unselected=" << st.unselected << " intervals=" << st.intervals
+            << " skipped=" << st.skipped << " solved=" << st.solved
+            << " cached=" << st.cached << " sliced=" << st.sliced
+            << " unsliced=" << st.unsliced << " threads=" << st.threads
+            << " cost=" << st.cost
             << " encode_ms=" << static_cast<long long>(st.encodeMs)
             << " solve_ms=" << static_cast<long long>(st.solveMs)
             << " type=" << st.typeGoals << " type_smt=" << st.typeSmt
-            << " type_cost=" << st.typeCost
-            << " contract=" << st.contractGoals
+            << " type_cost=" << st.typeCost << " contract=" << st.contractGoals
             << " contract_smt=" << st.contractSmt
             << " contract_cost=" << st.contractCost
             << " generic=" << st.genericGoals << " instances=" << st.instances
+            << " intblast=" << st.intBlasted << " presburger=" << st.presburger
             << "\n";
   // Theories (ADR 0036): each axiom's triggers. Their own prefix keeps the
   // line above the only `verify-stats:` line.
@@ -302,6 +680,10 @@ void printStats(const pia::verify::Stats &st) {
     std::cerr << "verify-stats-vacuity: checks=" << st.vacuityChecks
               << " vacuous=" << st.vacuous << " unknown=" << st.vacuityUnknown
               << " cost=" << st.vacuityCost << "\n";
+  // The reachability probes on match arms (#685), likewise.
+  if (st.probes)
+    std::cerr << "verify-stats-probes: probes=" << st.probes
+              << " dead=" << st.deadArms << " cost=" << st.probeCost << "\n";
   for (const auto &[axiom, triggers] : st.triggers) {
     std::cerr << "verify-stats-axiom: " << axiom << " triggers=";
     for (size_t i = 0; i < triggers.size(); ++i)
@@ -331,10 +713,31 @@ void printGoalAxioms(const std::vector<pia::verify::Outcome> &outcomes) {
 // `--trust-report`: what the program's proofs rest on without proof: the
 // axioms of theories with no model (ADR 0036), with each such theory's
 // consistency check, foreign functions' contracts, `unsafe` calls (#55)
-// and `assume`s (ADR 0023).
-void printTrustReport(mlir::ModuleOp module, const pia::verify::Stats &stats,
-                      const std::vector<pia::verify::Outcome> &outcomes,
-                      bool why, std::ostream &os) {
+// and `assume`s (ADR 0023). Lemmas proved in Lean are not trusted, but
+// they rest on Lean and on piac's translation, so they have a section of
+// their own (ADR 0061, section 4).
+// Whether the refinement goal of `l` was stated and every goal of it was
+// proved, so the lowering is not a trusted item (ADR 0065, section 3).
+bool loweringProved(const pia::codegen::Lowering &l,
+                    const std::vector<pia::verify::Outcome> &outcomes) {
+  std::string prefix =
+      "the lowering of '" + l.function + "' meets its contract: ";
+  bool stated = false;
+  for (const pia::verify::Outcome &o : outcomes) {
+    if (!llvm::StringRef(o.claim).starts_with(prefix))
+      continue;
+    if (o.status != pia::verify::Status::Proved)
+      return false;
+    stated = true;
+  }
+  return stated;
+}
+
+void printTrustReport(
+    mlir::ModuleOp module, const pia::verify::Stats &stats,
+    const std::vector<pia::verify::Outcome> &outcomes,
+    const std::map<std::string, pia::verify::Options::LeanProof> &leanProofs,
+    bool why, bool lower, bool trustedFacts, std::ostream &os) {
   // Each trusted theory's consistency check.
   std::map<std::string, const pia::verify::TheoryCheck *> checks;
   for (const pia::verify::TheoryCheck &c : stats.theories) {
@@ -364,6 +767,25 @@ void printTrustReport(mlir::ModuleOp module, const pia::verify::Stats &stats,
   for (const pia::verify::Outcome &o : outcomes)
     if (o.status == pia::verify::Status::Proved)
       behind[o.function].insert(o.axiomsUsed.begin(), o.axiomsUsed.end());
+  // A lemma proved in Lean is behind its callers as `lean <lemma>`, and,
+  // if its proof trusts Lean's compiler, as `native_decide <lemma>` too.
+  // Its own goal is that its receipt checks, which rests on nothing.
+  std::vector<
+      std::pair<mlir::func::FuncOp, const pia::verify::Options::LeanProof *>>
+      leanFacts;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    auto lemma = f->getAttrOfType<mlir::StringAttr>("pia.lean_lemma");
+    if (!lemma)
+      continue;
+    auto it = leanProofs.find(lemma.getValue().str());
+    if (it == leanProofs.end() || !it->second.proved)
+      continue;
+    leanFacts.push_back({f, &it->second});
+    std::string name = f.getSymName().str();
+    behind[name].insert("lean " + name);
+    if (it->second.trustsCompiler)
+      behind[name].insert("native_decide " + name);
+  }
   std::map<std::string, std::set<std::string>> calls;
   for (auto f : module.getOps<mlir::func::FuncOp>())
     f.walk([&](mlir::func::CallOp c) {
@@ -400,6 +822,42 @@ void printTrustReport(mlir::ModuleOp module, const pia::verify::Stats &stats,
   };
   unsigned n = 0, assumes = 0;
   std::set<std::string> trustedAxioms;  // and `assume file:line:col`
+  // A lowering's MLIR is trusted to do what the proved body does (ADR
+  // 0065, step 1). Its text is known once codegen has spliced in the core
+  // types, so this compiles a copy of the module that far. With
+  // --lower=off no lowering is used, so none is trusted.
+  if (lower) {
+    mlir::FailureOr<std::vector<pia::codegen::Lowering>> lowerings =
+        pia::codegen::describeLowerings(module);
+    if (mlir::failed(lowerings)) {
+      os << "piac: the lowerings could not be compiled, so their trusted "
+            "items are not listed\n";
+    } else {
+      for (const pia::codegen::Lowering &l : *lowerings) {
+        if (loweringProved(l, outcomes)) {
+          os << l.where << ": proved: the lowering of '" << l.function
+             << "' to MLIR meets its contract (sha256 " << l.hash << ")\n";
+          continue;
+        }
+        os << l.where << ": trusted: the lowering of '" << l.function
+           << "' to MLIR (";
+        for (size_t i = 0; i < l.ops.size(); ++i)
+          os << (i ? ", " : "") << l.ops[i];
+        os << "; sha256 " << l.hash << ")\n";
+        ++n;
+      }
+    }
+  }
+  // Float code placed on the GPU is proved from the device's float
+  // model, which the litmus battery measures on each GPU family and
+  // nothing proves (ADR 0068, section 7).
+  for (mlir::Location loop : pia::gpu::placedFloatLoops(module)) {
+    os << pia::verify::formatLoc(loop)
+       << ": trusted: the GPU's float model, for the floats of this placed "
+          "loop (f32 +, - and * rounded to nearest, subnormals read or "
+          "returned as zero; ADR 0068, section 7)\n";
+    ++n;
+  }
   for (auto f : module.getOps<mlir::func::FuncOp>()) {
     if (auto sym = f->getAttrOfType<mlir::StringAttr>("pia.extern")) {
       os << pia::verify::formatLoc(f.getLoc())
@@ -408,6 +866,13 @@ void printTrustReport(mlir::ModuleOp module, const pia::verify::Stats &stats,
          << "')\n";
       ++n;
     }
+    // A function reference across the C boundary (ADR 0071, step 3).
+    if (auto refs = f->getAttrOfType<mlir::ArrayAttr>("pia.trusted_references"))
+      for (auto what : refs.getAsRange<mlir::StringAttr>()) {
+        os << pia::verify::formatLoc(f.getLoc())
+           << ": trusted: " << what.getValue().str() << "\n";
+        ++n;
+      }
     f.walk([&](mlir::func::CallOp c) {
       if (!c->hasAttr("pia.unsafe")) return;
       os << pia::verify::formatLoc(c.getLoc()) << ": trusted: the unsafe call "
@@ -431,6 +896,23 @@ void printTrustReport(mlir::ModuleOp module, const pia::verify::Stats &stats,
       if (why) usedBy(name);
       ++n;
     });
+    // A Lean proof by `native_decide` trusts that Lean's compiler runs
+    // the decision procedure correctly, as an `assume` is trusted.
+    if (auto lemma = f->getAttrOfType<mlir::StringAttr>("pia.lean_lemma")) {
+      auto it = leanProofs.find(lemma.getValue().str());
+      if (it != leanProofs.end() && it->second.proved &&
+          it->second.trustsCompiler) {
+        std::string name = "native_decide " + f.getSymName().str();
+        trustedAxioms.insert(name);
+        os << pia::verify::formatLoc(f.getLoc())
+           << ": trusted: Lean's compiler, which native_decide runs in the "
+              "Lean proof of '"
+           << lemma.getValue().str() << "'\n";
+        if (why)
+          usedBy(name);
+        ++n;
+      }
+    }
     if (!f->hasAttr(pia::PiaDialect::getAxiomAttrName())) continue;
     // A theory with a model is proved consistent by it: nothing trusted.
     if (f->hasAttr("pia.modelled")) continue;
@@ -445,6 +927,57 @@ void printTrustReport(mlir::ModuleOp module, const pia::verify::Stats &stats,
     ++n;
   }
   os << n << (n == 1 ? " trusted item\n" : " trusted items\n");
+  // The facts the optimiser could use whose goals rest on a trusted item,
+  // which only --optimise-from=trusted lets it use (ADR 0098, section 2).
+  // They are worked out on a copy, since codegen resolves them again.
+  {
+    mlir::OwningOpRef<mlir::ModuleOp> copy(module.clone());
+    pia::verify::classifyTrust(*copy, outcomes);
+    pia::codegen::resolveFacts(*copy, trustedFacts);
+    unsigned facts = 0;
+    if (auto list =
+            (*copy)->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts"))
+      for (auto e : list.getAsRange<mlir::DictionaryAttr>()) {
+        auto cls = e.getAs<mlir::StringAttr>("class");
+        if (!cls || cls.getValue() != "trusted")
+          continue;
+        os << pia::verify::formatLoc(mlir::cast<mlir::Location>(e.get("loc")))
+           << ": trusted fact: '"
+           << e.getAs<mlir::StringAttr>("kind").getValue().str() << "'";
+        if (auto name = e.getAs<mlir::StringAttr>("name"))
+          os << " of '" << name.getValue().str() << "'";
+        os << " in '" << e.getAs<mlir::StringAttr>("function").getValue().str()
+           << "' rests on ";
+        auto items = e.getAs<mlir::ArrayAttr>("trusted");
+        for (size_t i = 0; items && i < items.size(); ++i)
+          os << (i ? ", " : "")
+             << mlir::cast<mlir::StringAttr>(items[i]).getValue().str();
+        os << (trustedFacts ? "; used, by --optimise-from=trusted\n"
+                            : "; not used without --optimise-from=trusted\n");
+        ++facts;
+      }
+    if (facts)
+      os << facts << (facts == 1 ? " fact rests" : " facts rest")
+         << " on a trusted item\n";
+  }
+  for (auto [f, p] : leanFacts) {
+    os << pia::verify::formatLoc(f.getLoc()) << ": lean: '"
+       << f->getAttrOfType<mlir::StringAttr>("pia.lean_lemma").getValue().str()
+       << "', proved by the Lean theorem '" << p->theorem << "' ("
+       << p->toolchain << "; axioms";
+    for (const std::string &a : p->axioms)
+      os << " " << a;
+    os << (p->axioms.empty() ? " none" : "") << "; statement sha256 "
+       << p->statement << ")\n";
+    if (why)
+      usedBy("lean " + f.getSymName().str());
+  }
+  if (!leanFacts.empty())
+    os << leanFacts.size()
+       << (leanFacts.size() == 1 ? " lemma proved in Lean, which rests"
+                                 : " lemmas proved in Lean, which rest")
+       << " on Lean's kernel and on piac's translation of the statement "
+          "into Lean\n";
   if (why) {
     // A goal that used no trusted axiom is fully proved, whatever its
     // file trusts.
@@ -461,60 +994,190 @@ void printTrustReport(mlir::ModuleOp module, const pia::verify::Stats &stats,
     os << resting << " of " << proved << " proved goals rest on a trusted "
        << (assumes ? "axiom or 'assume'" : "axiom") << "; the other "
        << (proved - resting) << " are fully proved\n";
+    if (!leanFacts.empty()) {
+      unsigned onLean = 0;
+      for (const pia::verify::Outcome &o : outcomes) {
+        if (o.status != pia::verify::Status::Proved)
+          continue;
+        for (const std::string &a : restsOn(o))
+          if (a.rfind("lean ", 0) == 0) {
+            ++onLean;
+            break;
+          }
+      }
+      os << onLean << " of " << proved
+         << " proved goals use a lemma proved in Lean\n";
+    }
   }
 }
 
-int compile(mlir::ModuleOp module, const std::string &mode,
-            const std::string &output, const pia::codegen::Options &options,
-            const std::vector<std::string> &allowUnproved,
-            const pia::verify::Options &verifyOptions, bool verifyStats) {
-  using pia::verify::Outcome;
-  using pia::verify::Status;
-  pia::verify::Stats stats;
-  if (mlir::failed(pia::verify::resolveOverloads(module, verifyOptions))) {
-    std::cerr << "piac: internal error: cannot choose between overloads\n";
-    return 1;
+// The proof engines that discharged at least one goal, for the
+// certificate's `engines` line (ADR 0073), in a fixed order: interval
+// analysis, Z3, int-blasting, the proof cache, a generic's proof over sorts
+// standing for its instances (ADR 0043), Lean, then each library theory
+// whose axioms a proof used.
+std::vector<std::string>
+proofEngines(const std::vector<pia::verify::Outcome> &outcomes,
+             const pia::verify::Stats &stats, bool lean) {
+  bool intervals = false, presburger = false, smt = false, generic = false;
+  std::set<std::string> theories;
+  for (const pia::verify::Outcome &o : outcomes) {
+    if (o.status != pia::verify::Status::Proved)
+      continue;
+    intervals |= o.method == "intervals";
+    presburger |= o.method == "presburger";
+    smt |= o.method == "smt";
+    generic |= o.method == "generic";
+    lean |= o.method == "lean";
+    // A theory's axiom is named `Theory.axiom`, so its theory is what
+    // precedes the last dot. The list also holds other facts, such as an
+    // `assume` named by its location, which are not engines.
+    for (const std::string &axiom : o.axiomsUsed) {
+      bool name =
+          !axiom.empty() && std::all_of(axiom.begin(), axiom.end(), [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
+                   c == '.' || c == '\'';
+          });
+      size_t dot = axiom.rfind('.');
+      if (name && dot != std::string::npos && dot > 0)
+        theories.insert(axiom.substr(0, dot));
+    }
   }
-  std::vector<Outcome> outcomes =
-      pia::verify::verifyModule(module, verifyOptions, &stats);
-  if (verifyStats) {
-    printStats(stats);
-    printGoalAxioms(outcomes);
-  }
-  bool failed = false;
-  for (const Outcome &o : outcomes) failed |= o.status == Status::Failed;
-  if (failed) {
-    report(outcomes, std::cerr, false, &stats);
-    return 1;
-  }
-  size_t allowed = 0;
-  std::vector<const Outcome *> unproved =
-      unaccepted(outcomes, allowUnproved, allowed);
-  if (!unproved.empty()) {
-    for (const Outcome *o : unproved)
-      std::cerr << o->where << ": unproved: " << o->claim << " ["
-                << o->method << "] in '" << o->function << "'\n";
-    std::cerr << "piac: error: " << obligations(unproved.size())
-              << " not proved, so no code was generated\n"
-              << "piac: note: prove "
-              << (unproved.size() == 1 ? "it" : "them")
-              << ", or accept specific ones with "
-                 "--allow-unproved=<function> or "
-                 "--allow-unproved=<file:line[:col]>\n";
-    return 1;
-  }
-  if (allowed > 0)
-    std::cerr << "piac: warning: " << obligations(allowed)
-              << " not proved, accepted by --allow-unproved; see "
-                 "piac --verify\n";
+  std::vector<std::string> engines;
+  if (intervals)
+    engines.push_back("intervals");
+  if (presburger)
+    engines.push_back("presburger");
+  if (smt && stats.solved > 0)
+    engines.push_back("z3");
+  if (stats.intBlasted > 0)
+    engines.push_back("int-blast");
+  if (stats.cached > 0)
+    engines.push_back("proof-cache");
+  if (generic)
+    engines.push_back("generic");
+  if (lean)
+    engines.push_back("lean");
+  for (const std::string &t : theories)
+    engines.push_back("theory:" + t);
+  return engines;
+}
 
+// Proves the refinement goals of a module's lowerings (ADR 0065,
+// section 3), adding their outcomes and statistics. False when they could
+// not be stated.
+using Refiner = std::function<bool(mlir::ModuleOp, pia::verify::Stats &,
+                                   std::vector<pia::verify::Outcome> &)>;
+
+// Compiles a proved module to `mode`'s output, `output`. `outcomes` and
+// `stats` are its proof's, which the certificate records.
+// The counts `--stats` gates on (ADR 0099): they move only when the IR
+// does, so a pass that makes more of it shows up whatever the machine.
+uint64_t countOps(mlir::ModuleOp module) {
+  uint64_t n = 0;
+  module.walk([&](mlir::Operation *) { ++n; });
+  return n;
+}
+
+uint64_t countInstructions(const llvm::Module &module) {
+  uint64_t n = 0;
+  for (const llvm::Function &f : module)
+    n += f.getInstructionCount();
+  return n;
+}
+
+void recordVerify(const pia::verify::Stats &st) {
+  namespace stats = pia::piac::stats;
+  stats::count("goals", st.goals);
+  stats::count("solved", st.solved);
+  stats::count("cached", st.cached);
+  stats::count("solver_cost", st.cost);
+  stats::count("encode_ms", static_cast<uint64_t>(st.encodeMs));
+  stats::count("solve_ms", static_cast<uint64_t>(st.solveMs));
+}
+
+int generateCode(mlir::ModuleOp module, const std::string &mode,
+                 const std::string &output, pia::codegen::Options options,
+                 const pia::verify::Options &verifyOptions, bool lower,
+                 const std::vector<pia::verify::Outcome> &outcomes,
+                 const pia::verify::Stats &stats) {
+  // Only facts whose goals were proved reach LLVM, and with
+  // --optimise-from=trusted those that rest on a trusted item (ADR 0098).
+  pia::verify::classifyTrust(module, outcomes);
+  if (!checkExportMarks(module))
+    return 1;
+  pia::codegen::resolveFacts(module, options.trustedFacts);
   pia::codegen::eraseContracts(module);
+  // `--emit=msl` stops each placed spread at its Metal source, which needs
+  // no Metal toolchain, so the GPU lowering can be read and tested on any
+  // host (ADR 0068, section 6).
+  std::string msl;
+  if (mode == "--emit=msl")
+    pia::gpu::collectMsl(&msl);
+  std::optional<pia::piac::stats::Phase> lowerPhase;
+  lowerPhase.emplace("lower");
   if (mlir::failed(pia::codegen::lowerToCore(module))) return 1;
+  if (mode == "--emit=msl") {
+    pia::gpu::collectMsl(nullptr);
+    std::error_code mslError;
+    llvm::raw_fd_ostream mslOut(output.empty() ? "-" : output, mslError,
+                                llvm::sys::fs::OF_Text);
+    if (mslError) {
+      std::cerr << "piac: cannot write " << output << ": " << mslError.message()
+                << "\n";
+      return 2;
+    }
+    mslOut << msl;
+    return 0;
+  }
+  // Each lowering replaces a proved body with MLIR nothing proved, so the
+  // certificate lists it as a trusted item (ADR 0065, docs/abi.md).
+  std::vector<pia::codegen::Lowering> lowerings;
+  if (mlir::failed(pia::codegen::applyLowerings(module, lower, &lowerings)))
+    return 1;
+  lowerPhase.reset();
+  pia::piac::stats::count("mlir_ops_core", countOps(module));
+  // A lemma proved in Lean is listed with its receipt (ADR 0061, section
+  // 4), and one whose proof trusts Lean's compiler is a trusted item too.
+  bool anyLean = false;
+  for (const auto &[lemma, p] : verifyOptions.leanProofs)
+    anyLean |= p.proved;
+  // The certificate also names the proof engines that discharged a goal,
+  // so an advisory against one engine revokes only what it proved (ADR
+  // 0073).
+  if (!options.certificate.empty()) {
+    std::string error;
+    std::optional<pia::cert::Certificate> cert =
+        pia::cert::decode(options.certificate, error);
+    if (!cert) {
+      std::cerr << "piac: internal error: " << error << "\n";
+      return 1;
+    }
+    for (const pia::codegen::Lowering &l : lowerings)
+      if (!loweringProved(l, outcomes))
+        cert->trusted.push_back({"lowering", l.function, l.hash, l.ops});
+    for (const auto &[lemma, p] : verifyOptions.leanProofs) {
+      if (!p.proved)
+        continue;
+      cert->lean.push_back(
+          {lemma, p.statement, p.theorem, p.toolchain, p.axioms});
+      if (!p.trustsCompiler)
+        continue;
+      std::vector<std::string> compiler;
+      for (const std::string &a : p.axioms)
+        if (trustsCompiler(a))
+          compiler.push_back(a);
+      cert->trusted.push_back({"native_decide", lemma, p.statement, compiler});
+    }
+    cert->engines = proofEngines(outcomes, stats, anyLean);
+    options.certificate = pia::cert::encode(*cert);
+  }
 
   std::error_code ec;
   llvm::raw_fd_ostream out(output.empty() ? "-" : output, ec,
-                           mode == "--emit=obj" ? llvm::sys::fs::OF_None
-                                                : llvm::sys::fs::OF_Text);
+                           mode == "--emit=obj" || mode == "--emit=bc"
+                               ? llvm::sys::fs::OF_None
+                               : llvm::sys::fs::OF_Text);
   if (ec) {
     std::cerr << "piac: cannot write " << output << ": " << ec.message()
               << "\n";
@@ -525,12 +1188,33 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     return 0;
   }
   // Only what a module exports gets a C entry point (ADR 0039).
-  if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true)))
+  // At -O1 and above, a lowering's linalg ops are vectorised in MLIR at the
+  // target's width.
+  unsigned vectorBits = 0;
+  if (options.optLevel > 0)
+    if (std::optional<int64_t> bits =
+            pia::irgen::targetModelValue(options.triple, "vector_bits"))
+      vectorBits = unsigned(*bits);
+  unsigned maskedBits = 0;
+  if (vectorBits)
+    if (std::optional<int64_t> bits =
+            pia::irgen::targetModelValue(options.triple, "masked_bits"))
+      maskedBits = unsigned(*bits);
+  std::optional<pia::piac::stats::Phase> llvmPhase;
+  llvmPhase.emplace("llvm");
+  if (mlir::failed(pia::codegen::lowerToLLVM(module, /*exportsOnly=*/true,
+                                             options.optLevel, vectorBits,
+                                             maskedBits, options.debugInfo)))
     return 1;
   llvm::LLVMContext llvmCtx;
   std::string error;
   std::unique_ptr<llvm::Module> llvmModule =
-      pia::codegen::translate(module, llvmCtx, options, error);
+      pia::codegen::translate(module, llvmCtx, options, error,
+                              /*optimise=*/mode != "--emit=bc");
+  llvmPhase.reset();
+  if (llvmModule)
+    pia::piac::stats::count("llvm_ir_instructions",
+                            countInstructions(*llvmModule));
   if (!llvmModule) {
     std::cerr << "piac: " << error << "\n";
     return 1;
@@ -539,8 +1223,315 @@ int compile(mlir::ModuleOp module, const std::string &mode,
     llvmModule->print(out, nullptr);
     return 0;
   }
-  if (!pia::codegen::emitObject(*llvmModule, options, out, error,
-                                mode == "--emit=asm")) {
+  // ThinLTO bitcode for a C or C++ link with `-flto=thin` (#490).
+  if (mode == "--emit=bc") {
+    pia::piac::stats::Phase phase("emit");
+    if (!pia::codegen::writeThinLTOBitcode(*llvmModule, options, out, error)) {
+      std::cerr << "piac: " << error << "\n";
+      return 1;
+    }
+    return 0;
+  }
+  // The bitcode `piac --link` optimises with the program's other modules is
+  // the unoptimised IR: inlining across modules comes before vectorising.
+  if (!options.bitcode.empty()) {
+    llvm::LLVMContext bitcodeCtx;
+    std::unique_ptr<llvm::Module> unoptimised = pia::codegen::translate(
+        module, bitcodeCtx, options, error, /*optimise=*/false);
+    if (!unoptimised ||
+        !pia::codegen::writeBitcode(*unoptimised, options.bitcode, error)) {
+      std::cerr << "piac: " << error << "\n";
+      return 1;
+    }
+  }
+  {
+    pia::piac::stats::Phase phase("emit");
+    if (!pia::codegen::emitObject(*llvmModule, options, out, error,
+                                  mode == "--emit=asm")) {
+      std::cerr << "piac: " << error << "\n";
+      return 1;
+    }
+  }
+  pia::piac::stats::count("object_bytes", out.tell());
+  return 0;
+}
+
+int compile(mlir::ModuleOp module, const std::string &mode,
+            const std::string &output, pia::codegen::Options options,
+            const std::vector<std::string> &allowUnproved,
+            const pia::verify::Options &verifyOptions, bool verifyStats,
+            bool lower, const std::string &reportPath, const Refiner &refine) {
+  using pia::verify::Outcome;
+  using pia::verify::Status;
+  pia::verify::Stats stats;
+  if (!chooseOverloads(module, verifyOptions)) {
+    std::cerr << "piac: internal error: cannot choose between overloads\n";
+    return 1;
+  }
+  // A lowering's MLIR is checked before anything is proved (ADR 0065).
+  if (mlir::failed(pia::codegen::checkLowerings(module)))
+    return 1;
+  std::vector<Outcome> outcomes;
+  {
+    pia::piac::stats::Phase phase("verify");
+    outcomes = pia::verify::verifyModule(module, verifyOptions, &stats);
+    if (!refine(module, stats, outcomes))
+      return 1;
+  }
+  recordVerify(stats);
+  if (verifyStats) {
+    printStats(stats);
+    printGoalAxioms(outcomes);
+  }
+  // Written before any failure returns, so a failed build still says why.
+  if (!reportPath.empty() && !writeReport(reportPath, outcomes, stats))
+    return 2;
+  bool failed = false;
+  for (const Outcome &o : outcomes)
+    failed |= o.status == Status::Failed;
+  if (failed) {
+    report(outcomes, std::cerr, false, &stats);
+    return 1;
+  }
+  size_t allowed = 0;
+  std::vector<const Outcome *> unproved =
+      unaccepted(outcomes, allowUnproved, allowed);
+  if (!unproved.empty()) {
+    for (const Outcome *o : unproved)
+      std::cerr << o->where << ": unproved: " << o->claim << " [" << o->method
+                << "] in '" << o->function << "'\n";
+    std::cerr << "piac: error: " << obligations(unproved.size())
+              << " not proved, so no code was generated\n"
+              << "piac: note: prove " << (unproved.size() == 1 ? "it" : "them")
+              << ", or accept specific ones with "
+                 "--allow-unproved=<function> or "
+                 "--allow-unproved=<file:line[:col]>\n";
+    return 1;
+  }
+  if (allowed > 0) {
+    std::cerr << "piac: warning: " << obligations(allowed)
+              << " not proved, accepted by --allow-unproved; see "
+                 "piac --verify\n";
+  }
+
+  return generateCode(module, mode, output, std::move(options), verifyOptions,
+                      lower, outcomes, stats);
+}
+#endif
+
+}  // namespace
+
+#ifndef PIA_NO_MLIR
+// The advisories piac checks itself against (ADR 0073): those compiled in,
+// and those in each `--advisories=<dir>`. False, with a message printed,
+// when a directory cannot be read.
+bool loadAdvisories(int argc, char **argv,
+                    std::vector<pia::cert::Advisory> &out) {
+  out = pia::cert::builtinAdvisories();
+  for (int i = 1; i < argc; ++i) {
+    std::string_view arg = argv[i];
+    if (arg.rfind("--advisories=", 0) != 0)
+      continue;
+    std::string error;
+    if (!pia::cert::readAdvisories(std::string(arg.substr(13)), out, error)) {
+      std::cerr << "piac: " << error << "\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+// What this piac writes into a certificate about itself, with its solver
+// alone when `solverOnly`: a solver advisory makes the proof cache's
+// answers untrustworthy, a piac one does not (ADR 0073, section 3).
+pia::cert::Certificate toolchain(bool solverOnly) {
+  pia::cert::Certificate self;
+  if (!solverOnly)
+    self.prover = std::string(pia::version::prover());
+  self.solvers.push_back({"z3", pia::verify::solverVersion()});
+  return self;
+}
+#endif
+
+// `piac --version`: what a certificate records about the compiler, and the
+// advisories that revoke this piac or its Z3.
+int printVersion(int argc, char **argv) {
+  std::cout << "piac " << pia::version::prover() << "\n";
+#ifndef PIA_NO_MLIR
+  std::cout << "Pia ABI " << pia::cert::kAbiVersion << "\n";
+  std::cout << "z3 " << pia::verify::solverVersion() << "\n";
+  std::vector<pia::cert::Advisory> advisories;
+  if (!loadAdvisories(argc, argv, advisories))
+    return 2;
+  for (const pia::cert::Advisory *a :
+       pia::cert::revoking(toolchain(false), advisories))
+    std::cout << "revoked by " << a->id << ": " << a->summary << "\n";
+#endif
+  return 0;
+}
+
+// `piac migrate [--from=<version>] [--check] <file>...` (ADR 0073, section
+// 5): applies the rewrites of every migration rule introduced after
+// `--from` (every rule without it), in place and until none applies, then
+// proves each file it changed. A rule's suggestion, which needs a person,
+// is listed as `file:line:col: [rule] message`. With --check nothing is
+// written, and a rewrite that would apply fails the run; suggestions do
+// not, since only a person can tell whether one applies. Other `--` flags,
+// such as --iface-path, are passed to the proof.
+int migrateMain(int argc, char **argv) {
+  std::string from;
+  bool check = false;
+  std::vector<std::string> files, passed;
+  bool sawCommand = false;
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    // Flags may come before the command, since wrappers such as
+    // tests/lit/run_lit.sh put --target and --cpu first.
+    if (!sawCommand && arg == "migrate")
+      sawCommand = true;
+    else if (arg.rfind("--from=", 0) == 0)
+      from = arg.substr(7);
+    else if (arg == "--check")
+      check = true;
+    else if (arg.rfind("--", 0) == 0)
+      passed.push_back(arg);
+    else
+      files.push_back(arg);
+  }
+  if (files.empty())
+    return usage();
+  bool pending = false, failed = false;
+  for (const std::string &file : files) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) {
+      std::cerr << "piac: cannot open " << file << "\n";
+      return 2;
+    }
+    std::stringstream buf;
+    buf << in.rdbuf();
+    const std::string original = buf.str();
+    bool literate = pia::syntax::isLiterateFileName(file);
+    std::string source = original;
+    size_t rewrites = 0;
+    std::vector<pia::syntax::Lint> found;
+    // Each pass parses again, so a rewrite that makes room for another, or
+    // overlaps one, is applied on the next. Rewrites are idempotent, so
+    // this ends; the cap only guards against a rule that is not.
+    for (int pass = 0; pass < 16; ++pass) {
+      pia::syntax::Diagnostics diags;
+      pia::syntax::NodePtr tree =
+          pia::syntax::parseProgram(source, diags, literate);
+      if (diags.hasErrors()) {
+        diags.print(std::cerr, file, source);
+        return 1;
+      }
+      found = pia::migrate::find(*tree, source, from, /*builds=*/false);
+      if (check)
+        break;
+      size_t applied = 0;
+      std::string next = pia::migrate::apply(source, found, applied);
+      if (applied == 0)
+        break;
+      rewrites += applied;
+      source = std::move(next);
+    }
+    for (const pia::syntax::Lint &l : found) {
+      bool rewrite = !l.edits.empty() && l.preferred;
+      pending |= rewrite;
+      std::cout << file << ":" << l.loc.line << ":" << l.loc.column << ": ["
+                << l.name << "] " << l.message;
+      if (rewrite)
+        std::cout << " (piac migrate rewrites it)";
+      else if (!l.fixTitle.empty())
+        std::cout << " (quick fix: " << l.fixTitle << ")";
+      std::cout << "\n";
+    }
+    if (check || source == original)
+      continue;
+    std::ofstream out(file, std::ios::binary);
+    out << source;
+    if (!out) {
+      std::cerr << "piac: cannot write " << file << "\n";
+      return 2;
+    }
+    std::cout << file << ": " << rewrites
+              << (rewrites == 1 ? " rewrite" : " rewrites") << "\n";
+#ifndef PIA_NO_MLIR
+    // A rewrite is checked by proof, not trusted (ADR 0073, section 5).
+    // The proof runs this same piac, found the way the driver finds
+    // itself, since argv[0] may be a bare name from PATH.
+    std::string self = llvm::sys::fs::getMainExecutable(
+        argv[0], reinterpret_cast<void *>(&migrateMain));
+    std::vector<llvm::StringRef> args = {self, "--verify"};
+    for (const std::string &p : passed)
+      args.push_back(p);
+    args.push_back(file);
+    std::string error;
+    int status =
+        llvm::sys::ExecuteAndWait(self, args, std::nullopt, {}, 0, 0, &error);
+    if (status != 0) {
+      std::cerr << "piac: " << file
+                << " does not prove after migrating it; see above\n";
+      failed = true;
+    }
+#endif
+  }
+  if (check && pending)
+    return 1;
+  return failed ? 1 : 0;
+}
+
+#ifndef PIA_NO_MLIR
+// `piac --link -o <out.o> <a.bc> <b.bc> ...`: links the bitcode that
+// `--emit=obj --bitcode=` wrote for each of a program's Pia modules, and
+// optimises and compiles it as one unit (ADR 0076, step 6). It proves
+// nothing: each module was proved when it was compiled, and the
+// certificates and witness symbols it carries still check the link.
+int linkMain(int argc, char **argv) {
+  pia::codegen::Options options;
+  std::string output;
+  std::vector<std::string> inputs;
+  bool assembly = false;
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    // Each module's bitcode carries its own debug info from `piac -g`.
+    if (arg == "--link" || arg == "-g")
+      continue;
+    if (arg == "-o" && i + 1 < argc)
+      output = argv[++i];
+    else if (arg == "--emit=asm")
+      assembly = true;
+    else if (arg.rfind("--target=", 0) == 0)
+      options.triple = arg.substr(9);
+    else if (arg.rfind("--cpu=", 0) == 0)
+      options.cpu = arg.substr(6);
+    else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
+             arg[2] <= '3')
+      options.optLevel = arg[2] - '0';
+    else if (!arg.empty() && arg[0] == '-')
+      return usage();
+    else
+      inputs.push_back(arg);
+  }
+  if (output.empty() || inputs.empty())
+    return usage();
+  llvm::LLVMContext llvmCtx;
+  std::string error;
+  std::unique_ptr<llvm::Module> unit =
+      pia::codegen::linkBitcode(inputs, llvmCtx, options, error);
+  if (!unit) {
+    std::cerr << "piac: " << error << "\n";
+    return 1;
+  }
+  std::error_code ec;
+  llvm::raw_fd_ostream out(
+      output, ec, assembly ? llvm::sys::fs::OF_Text : llvm::sys::fs::OF_None);
+  if (ec) {
+    std::cerr << "piac: cannot write " << output << ": " << ec.message()
+              << "\n";
+    return 2;
+  }
+  if (!pia::codegen::emitObject(*unit, options, out, error, assembly)) {
     std::cerr << "piac: " << error << "\n";
     return 1;
   }
@@ -548,15 +1539,39 @@ int compile(mlir::ModuleOp module, const std::string &mode,
 }
 #endif
 
-}  // namespace
-
 int main(int argc, char **argv) {
+  // The command is the first argument that is not a flag.
+  for (int i = 1; i < argc; ++i) {
+    std::string_view arg = argv[i];
+    if (arg.rfind("-", 0) == 0)
+      continue;
+    if (arg == "migrate")
+      return migrateMain(argc, argv);
+    break;
+  }
+  // Anywhere on the line, since wrappers (tests/lit/run_lit.sh) add
+  // --target and --cpu to every call.
+  for (int i = 1; i < argc; ++i)
+    if (std::string_view(argv[i]) == "--version")
+      return printVersion(argc, argv);
+#ifndef PIA_NO_MLIR
+  for (int i = 1; i < argc; ++i)
+    if (std::string_view(argv[i]) == "--link")
+      return linkMain(argc, argv);
+#endif
   std::string mode, file, output;
+  std::string reportPath; // --report: where to write the goal report too
   std::vector<std::string> allowUnproved;
   std::vector<std::string> ifacePaths;
+  pia::syntax::EmbedOptions embedOptions;
   bool contracts = false, verify = false, dumpSmt = false;
   bool literate = false, showComments = false;
   pia::meta::Options meta;
+  bool metaStats = false;
+  // The arena a compile-time call that allocates gets (ADR 0097).
+  uint64_t metaMemoryMiB = 256;
+  pia::meta::MetaStats metaStatsSink;
+  std::string statsPath; // --stats: where to write what this run cost
   // Whether a goal is proved must not depend on load: since goals are
   // solved on every core, a wall-clock limit would turn proofs into
   // timeouts on a busy machine. So the deterministic rlimit decides, as in
@@ -568,11 +1583,20 @@ int main(int argc, char **argv) {
   bool goalTimes = false;
   unsigned jobs = 0;  // 0: one per core
   std::vector<std::string> verifyOnly;
+  // Test mode (ADR 0093): `@test` items kept, and run cases checked by a C
+  // harness that calls them through the file's object (TestRun.h).
+  pia::testmode::RunOptions test;
+  std::vector<pia::testmode::RunCase> runCases;
+  std::vector<std::string> leanReceipts;
   std::string proofCache;
   int slice = 0;  // 0 automatic, 1 --slice, -1 --no-slice
+  bool intBlast = true; // --no-int-blast turns it off (ADR 0066)
+  bool presburger = true;       // --no-presburger turns it off (ADR 0020)
+  bool presburgerCheck = false; // --presburger-check: Z3 checks FPL's proofs
   bool verifyStats = false;
   bool checkVacuity = false;
   bool trustReport = false;
+  bool lower = true; // --lower=off compiles lowered functions' bodies
   bool trustWhy = false;
   std::string explainFile;
   unsigned explainLine = 0;
@@ -580,29 +1604,57 @@ int main(int argc, char **argv) {
   long long costlyGoal = -1;  // -1: 10% of the rlimit
 #ifndef PIA_NO_MLIR
   pia::codegen::Options cg;
+  bool namedMachine = false; // --target or --cpu
 #endif
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--dump-ast" || arg == "--dump-expanded" ||
-        arg == "--dump-tokens" || arg == "--check" ||
-        arg == "--emit=mlir" || arg == "--emit=core" || arg == "--emit=llvm" ||
-        arg == "--emit=asm" || arg == "--emit=obj" ||
-        arg == "--emit=interface")
+        arg == "--dump-tokens" || arg == "--check" || arg == "--emit=mlir" ||
+        arg == "--emit=core" || arg == "--emit=llvm" || arg == "--emit=asm" ||
+        arg == "--emit=obj" || arg == "--emit=bc" ||
+        arg == "--emit=interface" || arg == "--emit=msl" ||
+        arg == "--emit=spirv" || arg == "--emit=lean")
       mode = arg;
-    else if (arg.rfind("--iface-path=", 0) == 0) {
+    else if (arg.rfind("--lean-receipt=", 0) == 0) {
+      if (arg.size() == 15)
+        return usage();
+      leanReceipts.push_back(arg.substr(15));
+    } else if (arg.rfind("--iface-path=", 0) == 0) {
       if (arg.size() == 13) return usage();
       ifacePaths.push_back(arg.substr(13));
-    }
-    else if (arg == "-o" && i + 1 < argc)
+    } else if (bool badEmbed = false;
+               pia::syntax::parseEmbedFlag(arg, embedOptions, badEmbed) ||
+               badEmbed) {
+      if (badEmbed)
+        return usage();
+    } else if (arg.rfind("--report=", 0) == 0) {
+      if (arg.size() == 9)
+        return usage();
+      reportPath = arg.substr(9);
+#ifndef PIA_NO_MLIR
+    } else if (arg.rfind("--bitcode=", 0) == 0) {
+      if (arg.size() == 10)
+        return usage();
+      cg.bitcode = arg.substr(10);
+#endif
+    } else if (arg == "-o" && i + 1 < argc)
       output = argv[++i];
 #ifndef PIA_NO_MLIR
-    else if (arg.rfind("--target=", 0) == 0)
+    else if (arg.rfind("--target=", 0) == 0) {
       cg.triple = arg.substr(9);
-    else if (arg.rfind("--cpu=", 0) == 0)
+      namedMachine = true;
+    } else if (arg.rfind("--cpu=", 0) == 0) {
       cg.cpu = arg.substr(6);
-    else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
-             arg[2] <= '3')
+      namedMachine = true;
+    } else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
+               arg[2] <= '3')
       cg.optLevel = arg[2] - '0';
+    else if (arg == "-g")
+      cg.debugInfo = true;
+    else if (arg == "--optimise-from=proved")
+      cg.trustedFacts = false;
+    else if (arg == "--optimise-from=trusted")
+      cg.trustedFacts = true;
 #endif
     else if (arg.rfind("--allow-unproved=", 0) == 0) {
       if (arg.size() == 17) return usage();
@@ -642,20 +1694,31 @@ int main(int argc, char **argv) {
       verifyOnly.push_back(arg.substr(14));
       verify = true;
     }
-    else if (arg.rfind("--proof-cache=", 0) == 0) {
+    // Read by loadAdvisories, which sees every argument.
+    else if (arg.rfind("--advisories=", 0) == 0) {
+      if (arg.size() == 13)
+        return usage();
+    } else if (arg.rfind("--proof-cache=", 0) == 0) {
       if (arg.size() == 14) return usage();
       proofCache = arg.substr(14);
-    }
-    else if (arg == "--slice")
+    } else if (arg == "--slice")
       slice = 1;
     else if (arg == "--no-slice")
       slice = -1;
+    else if (arg == "--no-int-blast")
+      intBlast = false;
+    else if (arg == "--no-presburger")
+      presburger = false;
+    else if (arg == "--presburger-check")
+      presburgerCheck = true;
     else if (arg == "--verify-stats")
       verifyStats = true;
     else if (arg == "--check-vacuity")
       verify = checkVacuity = true;
     else if (arg == "--trust-report")
       trustReport = true;
+    else if (arg == "--lower=on" || arg == "--lower=off")
+      lower = arg == "--lower=on";
     else if (arg == "--why")
       trustWhy = true;
     else if (arg.rfind("--explain-overloads=", 0) == 0) {
@@ -670,7 +1733,7 @@ int main(int argc, char **argv) {
       explainLine = static_cast<unsigned>(line);
     }
     else if (arg == "--no-lint")
-      lints.all = false;
+      lints.all = gBoxDispatchLint = false;
     else if (arg.rfind("--no-lint=", 0) == 0) {
       std::string name = arg.substr(10);
       bool known = false;
@@ -680,6 +1743,8 @@ int main(int argc, char **argv) {
         return usage();
       }
       lints.off.push_back(name);
+      if (name == "box_dispatch")
+        gBoxDispatchLint = false;
     }
     else if (arg.rfind("--costly-goal=", 0) == 0) {
       char *end = nullptr;
@@ -691,6 +1756,8 @@ int main(int argc, char **argv) {
       verify = solverCost = true;
     else if (arg == "--goal-times")
       verify = goalTimes = true;
+    else if (pia::testmode::parseFlag(arg, test))
+      verify |= test.enabled;
     else if (arg == "--verify")
       verify = true;
     else if (arg == "--dump-smt")
@@ -701,13 +1768,30 @@ int main(int argc, char **argv) {
       literate = true;
     else if (arg == "--comments")
       showComments = true;
-    else if (arg.rfind("--meta-cycles=", 0) == 0) {
+    else if (arg == "--meta-stats")
+      metaStats = true;
+    else if (arg.rfind("--stats=", 0) == 0 && arg.size() > 8)
+      statsPath = arg.substr(8);
+    else if (arg.rfind("--meta-memory=", 0) == 0) {
+      char *end = nullptr;
+      long long n = std::strtoll(arg.c_str() + 14, &end, 10);
+      if (*end != '\0' || n < 1 || n > (1LL << 20))
+        return usage();
+      metaMemoryMiB = static_cast<uint64_t>(n);
+    } else if (arg.rfind("--seed=", 0) == 0) {
+      // Mixed into every seed the test generators sample with (ADR 0093,
+      // section 4), so CI can explore with the run's number.
+      char *end = nullptr;
+      unsigned long long n = std::strtoull(arg.c_str() + 7, &end, 10);
+      if (*end != '\0' || arg.size() == 7)
+        return usage();
+      meta.testSeed = static_cast<uint64_t>(n);
+    } else if (arg.rfind("--meta-cycles=", 0) == 0) {
       char *end = nullptr;
       long n = std::strtol(arg.c_str() + 14, &end, 10);
       if (*end != '\0' || n < 0) return usage();
       meta.maxCycles = static_cast<unsigned>(n);
-    }
-    else if (!arg.empty() && arg[0] == '-')
+    } else if (!arg.empty() && arg[0] == '-')
       return usage();
     else if (!file.empty()) {
       // A second input would silently replace the first, and an argument
@@ -730,27 +1814,75 @@ int main(int argc, char **argv) {
     } else
       file = arg;
   }
+  // From here every return writes the --stats file, failed runs included:
+  // a run that ran out of memory or steps is when the numbers matter.
+  pia::piac::stats::Writer statsWriter;
+  if (!statsPath.empty())
+    pia::piac::stats::enable(statsPath);
   if (verify && mode.empty()) mode = "--verify";
   if (verify && mode != "--verify" && mode != "--emit=mlir") return usage();
   if (mode.empty() || file.empty()) return usage();
+#ifndef PIA_NO_MLIR
+  // A hand-written gpu.module, lowered to a SPIR-V binary (ADR 0068, step
+  // 1). Step 3 makes the gpu.module from @place(gpu) spreads.
+  if (mode == "--emit=spirv") {
+    if (output.empty() || verify)
+      return usage();
+    return emitSpirv(file, output);
+  }
+#endif
   if (pia::syntax::isLiterateFileName(file)) literate = true;
   if (showComments && mode != "--dump-ast" && mode != "--dump-expanded")
     return usage();
   if (literate && contracts) return usage();
+  // Only Apple targets have a GPU backend, Metal; on any other a placed
+  // spread is the error Gpu_unavailable (ADR 0068, section 5).
+  // With no --target or --cpu, piac builds for the machine it runs on, as
+  // people expect; naming a target or a CPU is how to cross-compile or
+  // build for an older machine (Dean, 2026-11-30).
+  if (!namedMachine)
+    cg.cpu = pia::codegen::hostCpu();
+  pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
-                 mode == "--emit=asm" || mode == "--emit=obj";
+                 mode == "--emit=asm" || mode == "--emit=obj" ||
+                 mode == "--emit=bc" || mode == "--emit=msl";
   // A partial proof never justifies code, so --verify-only implies --verify.
   if (codegen && verify) return usage();
   if (!allowUnproved.empty() && !codegen && !verify) return usage();
-  if (mode == "--emit=obj" && output.empty()) return usage();
-  bool emitInterface = mode == "--emit=interface";
-  if (emitInterface && (output.empty() || verify || contracts ||
-                        !ifacePaths.empty()))
+  if (!reportPath.empty() && !codegen && !verify)
     return usage();
-  if (!output.empty() && !codegen && !emitInterface) return usage();
+  if ((mode == "--emit=obj" || mode == "--emit=bc") && output.empty())
+    return usage();
+#ifndef PIA_NO_MLIR
+  if (!cg.bitcode.empty() && mode != "--emit=obj")
+    return usage();
+#endif
+  bool emitInterface = mode == "--emit=interface";
+  if (emitInterface && (output.empty() || verify || contracts))
+    return usage();
+  // With no --jobs, $PIA_JOBS caps the solver threads, so a machine running
+  // many piac processes at once (a Bazel test suite, several worktrees) can
+  // keep their total near its core count. ~/.bazelrc on a shared machine
+  // passes it to tests with --test_env.
+  if (jobs == 0) {
+    if (const char *env = std::getenv("PIA_JOBS")) {
+      char *end = nullptr;
+      unsigned long n = std::strtoul(env, &end, 10);
+      if (*env != '\0' && *end == '\0' && n > 0 && n <= 4096)
+        jobs = static_cast<unsigned>(n);
+    }
+  }
+  bool emitLean = mode == "--emit=lean";
+  if (emitLean && (verify || contracts))
+    return usage();
+  if (!leanReceipts.empty() && !verify && !codegen)
+    return usage();
+  if (!output.empty() && !codegen && !emitInterface && !emitLean)
+    return usage();
   if ((mode == "--emit=mlir" || mode == "--verify" || codegen) && contracts)
     return usage();
 #ifdef PIA_NO_MLIR
+  (void)embedOptions;
   (void)solverTimeoutMs;
   (void)solverRlimit;
   (void)solverCost;
@@ -759,10 +1891,11 @@ int main(int argc, char **argv) {
   (void)slice;
   (void)verifyStats;
   (void)trustReport;
+  (void)lower;
   (void)trustWhy;
   (void)explainLine;
   (void)costlyGoal;
-  if (mode == "--emit=mlir" || mode == "--verify" || codegen) {
+  if (mode == "--emit=mlir" || mode == "--verify" || codegen || emitLean) {
     std::cerr << "piac: built without MLIR (-DPIA_NO_MLIR)\n";
     return 2;
   }
@@ -789,16 +1922,31 @@ int main(int argc, char **argv) {
       std::cout << "\n";
     }
   } else {
-    pia::syntax::NodePtr tree =
-        contracts ? pia::syntax::parseContractFragment(source, diags)
-                  : pia::syntax::parseProgram(source, diags, literate);
+    pia::syntax::NodePtr tree;
+    {
+      pia::piac::stats::Phase phase("parse");
+      tree = contracts ? pia::syntax::parseContractFragment(source, diags)
+                       : pia::syntax::parseProgram(source, diags, literate);
+    }
+    pia::piac::stats::count("source_bytes", source.size());
     if (!diags.hasErrors() && mode == "--dump-ast")
       pia::syntax::dump(std::cout, *tree, showComments);
     // An interface artifact is the interface as written (ADR 0039), so it
     // needs neither metaprograms nor the verifier.
+    // Which exported contracts may rest on a trusted item, read from the
+    // source and the imported interfaces' marks (ADR 0098, section 5), on
+    // a copy, since the program's own imports are resolved later.
+    std::map<std::string, std::string> trustedExports;
+    if (!diags.hasErrors() && !contracts && (emitInterface || codegen)) {
+      pia::syntax::NodePtr copy = pia::syntax::clone(*tree);
+      pia::syntax::Diagnostics ignored; // resolving the program reports them
+      pia::syntax::resolveImports(*copy, ifacePaths, ignored);
+      trustedExports = pia::syntax::trustedContracts(*copy);
+    }
     if (!diags.hasErrors() && emitInterface) {
       for (const pia::syntax::InterfaceArtifact &a :
-           pia::syntax::interfaceArtifacts(*tree, source, literate, diags)) {
+           pia::syntax::interfaceArtifacts(*tree, source, literate, diags,
+                                           &embedOptions, &trustedExports)) {
         std::string path = output + "/" + a.fileName();
         std::ofstream out(path, std::ios::binary);
         out << a.text;
@@ -813,9 +1961,21 @@ int main(int argc, char **argv) {
     if (!diags.hasErrors() && !contracts &&
         (mode == "--check" || mode == "--verify" || mode == "--emit=mlir" ||
          mode == "--emit=core" || mode == "--emit=llvm" ||
-         mode == "--emit=asm" || mode == "--emit=obj"))
+         mode == "--emit=asm" || mode == "--emit=obj" || mode == "--emit=bc" ||
+         mode == "--emit=msl"))
       for (const pia::syntax::Lint &l : pia::syntax::lint(*tree, source))
         if (lints.on(l.name)) pia::syntax::printLint(std::cerr, l, file, source);
+    // A deprecated form still compiles for one release, with a warning
+    // that names its migration rule (ADR 0073, section 5). No flag turns
+    // it off: old source is never accepted silently.
+    if (!diags.hasErrors() && !contracts)
+      for (pia::syntax::Lint l :
+           pia::migrate::find(*tree, source, "", /*builds=*/true)) {
+        l.message += " (deprecated by migration rule " + l.name +
+                     "; `piac migrate` rewrites it)";
+        l.name = "deprecated";
+        pia::syntax::printLint(std::cerr, l, file, source);
+      }
     // Everything past the syntax tree sees the program after its
     // metaprograms have run (docs/meta.md).
     // Imports bring in the functions of other modules' interfaces, as
@@ -825,8 +1985,18 @@ int main(int argc, char **argv) {
     std::vector<pia::syntax::InterfaceArtifact> provided, imported;
     if (!diags.hasErrors() && codegen) {
       pia::syntax::Diagnostics ignored; // the module check reports them
-      provided =
-          pia::syntax::interfaceArtifacts(*tree, source, literate, ignored);
+      provided = pia::syntax::interfaceArtifacts(
+          *tree, source, literate, ignored, &embedOptions, &trustedExports);
+#ifndef PIA_NO_MLIR
+      // The functions the interfaces export as proved, which the verifier
+      // must find proved without a trusted item (checked in generateCode).
+      for (const pia::syntax::NodePtr &item : tree->kids)
+        if (item->kind == pia::syntax::NodeKind::Interface)
+          for (const pia::syntax::NodePtr &k : item->kids)
+            if (k->kind == pia::syntax::NodeKind::SigVal &&
+                !trustedExports.count(k->text))
+              gProvedExports.insert(k->text);
+#endif
     }
     if (!diags.hasErrors() && !contracts && mode != "--dump-ast" &&
         mode != "--check" && !emitInterface)
@@ -843,6 +2013,10 @@ int main(int argc, char **argv) {
       if (!tree->kids.empty() &&
           tree->kids[0]->kind == pia::syntax::NodeKind::ModuleHeader)
         cert.module = tree->kids[0]->text;
+      cert.abi = pia::cert::kAbiVersion;
+      cert.target = cg.triple;
+      cert.prover = std::string(pia::version::prover());
+      cert.solvers.push_back({"z3", pia::verify::solverVersion()});
       for (const pia::syntax::InterfaceArtifact &a : provided)
         cert.provides.push_back(
             {a.module + "." + a.name, pia::cert::interfaceHash(a.text)});
@@ -853,17 +2027,105 @@ int main(int argc, char **argv) {
     }
 #endif
     if (!diags.hasErrors() && !contracts && mode != "--dump-ast" &&
-        mode != "--check" && !emitInterface)
-      pia::meta::expand(*tree, diags, meta);
+        mode != "--check" && !emitInterface) {
+      meta.embeds = embedOptions;
+#ifndef PIA_NO_MLIR
+      // A metaprogram may size what it writes by the target, as a tile
+      // of `target_value "vector_bits" / 32` lanes (ADR 0087).
+      meta.target = [&cg](const std::string &name) {
+        return pia::irgen::targetModelValue(cg.triple, name);
+      };
+#endif
+#ifndef PIA_NO_MLIR
+      // A metaprogram may call a proved, ordinary function, which runs
+      // compiled (ADR 0097). It is proved first, as the program will be.
+      pia::comptime::Options ct;
+      ct.file = file;
+      ct.source = source;
+      ct.verify.timeoutMs = solverTimeoutMs;
+      ct.verify.rlimit = solverRlimit;
+      ct.verify.jobs = jobs;
+      ct.verify.intBlast = intBlast;
+      ct.verify.presburger = presburger;
+      ct.verify.presburgerCheck = presburgerCheck;
+      ct.verify.cacheDir = proofCache;
+      ct.meta = meta;
+      ct.memoryMiB = metaMemoryMiB;
+      meta.comptime = pia::comptime::makeHost(std::move(ct));
+#endif
+      pia::testmode::applyTestItems(*tree, test.enabled);
+      if (metaStats)
+        meta.stats = &metaStatsSink;
+      std::vector<pia::syntax::Diagnostic> notes;
+      meta.notes = &notes;
+      {
+        pia::piac::stats::Phase phase("expand");
+        pia::meta::expand(*tree, diags, meta);
+      }
+      meta.notes = nullptr;
+      for (const pia::syntax::Diagnostic &n : notes)
+        pia::syntax::printDiagnostic(std::cerr, n, "note", file, source);
+      // Printed even when expansion failed: a run out of steps is when the
+      // numbers matter most.
+      if (metaStats)
+        metaStatsSink.print(std::cerr);
+      meta.stats = nullptr;
+      // A definition that states no contract takes its interface's (ADR
+      // 0077) before the Lean statements are made from it. IRGen does the
+      // same for the REPL and the language server; doing it twice changes
+      // nothing.
+      if (!diags.hasErrors())
+        pia::syntax::inheritInterfaceContracts(*tree, diags);
+    }
     if (!diags.hasErrors() && mode == "--dump-expanded")
       pia::syntax::dump(std::cout, *tree, showComments);
+    // Run cases are checked by running, never proved (ADR 0093), so only
+    // test mode reads them, and nothing past here sees them.
+    if (!diags.hasErrors() && test.enabled) {
+      runCases = pia::testmode::runCases(*tree, diags, test.runProved);
+      if (mode != "--dump-expanded" && mode != "--dump-ast")
+        pia::testmode::addCallers(*tree, runCases);
+    }
+    if (!diags.hasErrors() && mode != "--dump-expanded" && mode != "--dump-ast")
+      pia::testmode::dropRunCases(*tree);
 #ifndef PIA_NO_MLIR
+    // The statements of the lemmas proved in Lean, which their receipts
+    // must match (ADR 0061). They are translated after the metaprograms
+    // run, so operators are the prelude's builtins.
+    pia::syntax::LeanFile lean;
+    if (!diags.hasErrors() &&
+        (emitLean ||
+         ((mode == "--emit=mlir" || mode == "--verify" || codegen) &&
+          !pia::syntax::leanLemmas(*tree).empty())))
+      lean = pia::syntax::emitLean(*tree, leanNamespace(*tree, file), diags);
+    if (!diags.hasErrors() && emitLean) {
+      std::string text = leanFileText(lean, file);
+      if (output.empty()) {
+        std::cout << text;
+      } else {
+        std::ofstream out(output, std::ios::binary);
+        out << text;
+        if (!out) {
+          std::cerr << "piac: cannot write " << output << "\n";
+          return 2;
+        }
+      }
+    }
+    std::vector<LeanReceipt> receipts;
+    for (const std::string &path : leanReceipts)
+      if (!readReceipts(path, receipts))
+        return 2;
     if (!diags.hasErrors() &&
         (mode == "--emit=mlir" || mode == "--verify" || codegen)) {
       mlir::MLIRContext ctx;
       pia::irgen::Options irgenOptions;
       irgenOptions.source = source;
       irgenOptions.triple = cg.triple;
+      irgenOptions.embeds = embedOptions;
+      irgenOptions.resolvedEmbeds = &cg.embeds;
+      irgenOptions.debugNames = cg.debugInfo;
+      if (test.enabled)
+        irgenOptions.entryPoints = pia::testmode::callers(runCases);
       std::vector<pia::syntax::Diagnostic> explanations;
       auto sameFile = [&](const std::string &a, const std::string &b) {
         auto base = [](const std::string &p) {
@@ -876,7 +2138,13 @@ int main(int argc, char **argv) {
         irgenOptions.explainLine = explainLine;
         irgenOptions.explanations = &explanations;
       }
-      auto module = pia::irgen::generate(*tree, file, ctx, diags, irgenOptions);
+      mlir::OwningOpRef<mlir::ModuleOp> module;
+      {
+        pia::piac::stats::Phase phase("irgen");
+        module = pia::irgen::generate(*tree, file, ctx, diags, irgenOptions);
+      }
+      if (module)
+        pia::piac::stats::count("mlir_ops_irgen", countOps(*module));
       for (const pia::syntax::Diagnostic &d : explanations)
         std::cerr << file << ":" << d.loc.line << ":" << d.loc.column
                   << ": note: " << d.message << "\n";
@@ -897,30 +2165,201 @@ int main(int argc, char **argv) {
                       : slice < 0 ? pia::verify::Options::Slice::Off
                                   : pia::verify::Options::Slice::Auto;
       options.cacheDir = proofCache;
+      // A proof by a revoked piac or solver is refused by pia-cert later,
+      // so say so now. A cache entry is keyed by the solver's version, so
+      // with a revoked solver every entry this run could read came from
+      // it, and none is read or written (ADR 0073, section 3).
+      std::vector<pia::cert::Advisory> advisories;
+      if (!loadAdvisories(argc, argv, advisories))
+        return 2;
+      for (const pia::cert::Advisory *a :
+           pia::cert::revoking(toolchain(false), advisories))
+        std::cerr << "piac: warning: " << a->id << " revokes this piac ("
+                  << pia::version::prover() << ") or its z3 ("
+                  << pia::verify::solverVersion() << "): " << a->summary
+                  << "; pia-cert will refuse what it proves\n";
+      if (!proofCache.empty() &&
+          !pia::cert::revoking(toolchain(true), advisories).empty()) {
+        std::cerr << "piac: warning: the proof cache is not used, since an "
+                     "advisory revokes z3 "
+                  << pia::verify::solverVersion() << "\n";
+        options.cacheDir.clear();
+      }
+      options.intBlast = intBlast;
+      options.presburger = presburger;
+      options.presburgerCheck = presburgerCheck;
       options.only = verifyOnly;
       options.checkVacuity = checkVacuity;
+      // A build that optimises drops the match arms and error handlers a
+      // proof shows cannot run (#685), so it asks which those are.
+      options.probeArms = codegen && cg.optLevel > 0;
+      options.leanProofs =
+          checkLean(lean, receipts, pia::irgen::isTrustedFile(*tree));
       // Which axioms each proof used is only reported by these, and kept
       // in proof cache entries for later runs to report (ADR 0036).
       options.trackAxioms =
           verifyStats || trustReport || checkVacuity || !proofCache.empty();
+      // The refinement goals of the lowerings (ADR 0065, section 3): the
+      // program again, with each goal appended as Pia, proved for those
+      // functions alone. Their goals are reported at the attribute.
+      Refiner refine = [&](mlir::ModuleOp m, pia::verify::Stats &stats,
+                           std::vector<pia::verify::Outcome> &outcomes) {
+        if (!lower)
+          return true;
+        mlir::FailureOr<std::vector<pia::codegen::Lowering>> lowerings;
+        {
+          mlir::ScopedDiagnosticHandler quiet(
+              m.getContext(),
+              [](mlir::Diagnostic &) { return mlir::success(); });
+          lowerings = pia::codegen::describeLowerings(m);
+        }
+        if (mlir::failed(lowerings) || lowerings->empty())
+          return true;
+        pia::piac::RefinementSource rs;
+        if (literate) {
+          for (const pia::codegen::Lowering &l : *lowerings)
+            rs.trusted.emplace_back(
+                l.function, "piac cannot restate a function of a literate "
+                            "file yet");
+        } else {
+          rs = pia::piac::refinementSource(*lowerings, *tree, source);
+        }
+        // A lowering piac cannot state the refinement goal of is a trusted
+        // item, which only a @trusted file may have: a failed goal.
+        auto untrusted = [&](const pia::codegen::Lowering &l,
+                             const std::string &why, const std::string &hint) {
+          pia::verify::Outcome o;
+          o.status = pia::verify::Status::Failed;
+          o.where = l.where;
+          o.function = l.function;
+          o.claim = "the lowering of '" + l.function +
+                    "' meets its contract: it is proved, since only a file "
+                    "marked '@trusted' may have a trusted lowering";
+          o.method = why;
+          o.hint = hint + " (ADR 0065)";
+          outcomes.push_back(std::move(o));
+        };
+        for (const auto &[function, why] : rs.trusted)
+          for (const pia::codegen::Lowering &l : *lowerings)
+            if (l.function == function && l.mustProve)
+              untrusted(l, why,
+                        "lower it to ops piac has a meaning for, or mark the "
+                        "file '@trusted' to keep the lowering as a trusted "
+                        "item");
+        if (rs.refinements.empty())
+          return true;
+        // The inserts go in from the end, so each offset still holds.
+        std::string combined = source;
+        std::sort(
+            rs.inserts.begin(), rs.inserts.end(),
+            [](const auto &x, const auto &y) { return x.first > y.first; });
+        for (const auto &[at, text] : rs.inserts)
+          combined.insert(at, text);
+        combined += rs.text;
+        pia::syntax::Diagnostics d2;
+        pia::syntax::NodePtr t2 =
+            pia::syntax::parseProgram(combined, d2, false);
+        if (!d2.hasErrors())
+          pia::syntax::resolveImports(*t2, ifacePaths, d2, nullptr);
+        if (!d2.hasErrors())
+          pia::meta::expand(*t2, d2, meta);
+        if (!d2.hasErrors())
+          pia::syntax::inheritInterfaceContracts(*t2, d2);
+        mlir::MLIRContext ctx2;
+        mlir::OwningOpRef<mlir::ModuleOp> m2;
+        if (!d2.hasErrors()) {
+          pia::irgen::Options o2 = irgenOptions;
+          o2.source = combined;
+          o2.explainLine = 0;
+          o2.explanations = nullptr;
+          m2 = pia::irgen::generate(*t2, file, ctx2, d2, o2);
+        }
+        if (d2.hasErrors() || !m2) {
+          std::cerr << "piac: internal error: the refinement goal of a "
+                       "lowering does not compile (ADR 0065):\n";
+          d2.print(std::cerr, file, combined);
+          std::cerr << rs.text << "\n";
+          return false;
+        }
+        pia::verify::Options o = options;
+        o.only.clear();
+        std::map<std::string, const pia::piac::Refinement *> goals;
+        for (const pia::piac::Refinement &r : rs.refinements) {
+          o.only.push_back(r.name);
+          goals[r.name] = &r;
+        }
+        if (mlir::failed(pia::verify::resolveOverloads(*m2, o)))
+          return false;
+        pia::verify::Stats s2;
+        std::set<std::string> stated;
+        for (pia::verify::Outcome out :
+             pia::verify::verifyModule(*m2, o, &s2)) {
+          auto g = goals.find(out.function);
+          if (g == goals.end())
+            continue;
+          out.where = g->second->where;
+          out.claim = "the lowering of '" + g->second->function +
+                      "' meets its contract: " + out.claim;
+          stated.insert(g->second->function);
+          outcomes.push_back(std::move(out));
+        }
+        // With no goals, the lowering met no contract: it stays trusted.
+        for (const pia::codegen::Lowering &l : *lowerings)
+          if (l.mustProve && !stated.count(l.function) &&
+              !std::count_if(
+                  rs.trusted.begin(), rs.trusted.end(),
+                  [&](const auto &t) { return t.first == l.function; })) {
+            untrusted(l, "'" + l.function + "' has no 'ensures' to meet",
+                      "give it an 'ensures', or mark the file '@trusted' to "
+                      "keep the lowering as a trusted item");
+          }
+        stats.goals += s2.goals;
+        stats.intervals += s2.intervals;
+        stats.skipped += s2.skipped;
+        stats.solved += s2.solved;
+        stats.cached += s2.cached;
+        stats.intBlasted += s2.intBlasted;
+        stats.presburger += s2.presburger;
+        stats.cost += s2.cost;
+        stats.encodeMs += s2.encodeMs;
+        stats.solveMs += s2.solveMs;
+        stats.contractGoals += s2.contractGoals;
+        stats.contractSmt += s2.contractSmt;
+        stats.contractCost += s2.contractCost;
+        stats.typeGoals += s2.typeGoals;
+        stats.typeSmt += s2.typeSmt;
+        stats.typeCost += s2.typeCost;
+        return true;
+      };
       if (module && codegen) {
         return compile(*module, mode, output, cg, allowUnproved, options,
-                       verifyStats);
+                       verifyStats, lower, reportPath, refine);
       } else if (module && verify) {
         pia::verify::Stats stats;
-        if (mlir::failed(pia::verify::resolveOverloads(*module, options))) {
+        if (!chooseOverloads(*module, options)) {
           std::cerr << "piac: internal error: cannot choose between "
                        "overloads\n";
           return 1;
         }
-        std::vector<pia::verify::Outcome> outcomes =
-            pia::verify::verifyModule(*module, options, &stats);
+        // A lowering's MLIR is checked before anything is proved, in
+        // every mode (ADR 0065, step 2).
+        if (mlir::failed(pia::codegen::checkLowerings(*module)))
+          return 1;
+        std::vector<pia::verify::Outcome> outcomes;
+        {
+          pia::piac::stats::Phase phase("verify");
+          outcomes = pia::verify::verifyModule(*module, options, &stats);
+          if (!refine(*module, stats, outcomes))
+            return 1;
+        }
+        recordVerify(stats);
         if (verifyStats) {
           printStats(stats);
           printGoalAxioms(outcomes);
         }
         if (trustReport)
-          printTrustReport(*module, stats, outcomes, trustWhy, std::cout);
+          printTrustReport(*module, stats, outcomes, options.leanProofs,
+                           trustWhy, lower, cg.trustedFacts, std::cout);
         if (checkVacuity && stats.vacuityUnknown)
           std::cerr << "piac: note: --check-vacuity could not decide "
                     << stats.vacuityUnknown << " of " << stats.vacuityChecks
@@ -932,6 +2371,8 @@ int main(int argc, char **argv) {
         bool failed =
             report(outcomes, mode == "--emit=mlir" ? std::cerr : std::cout,
                    solverCost, &stats, goalTimes);
+        if (!reportPath.empty() && !writeReport(reportPath, outcomes, stats))
+          return 2;
         if (lints.on("costly_goal"))
           warnCostly(outcomes,
                      costlyGoal >= 0 ? static_cast<unsigned long long>(costlyGoal)
@@ -948,7 +2389,20 @@ int main(int argc, char **argv) {
                        "--allow-unproved=<function> or "
                        "--allow-unproved=<file:line[:col]>\n";
         if (failed || unproved > 0) return 1;
+        if (test.enabled) {
+          // The goal report went to std::cout; the run's report follows it.
+          std::cout.flush();
+          return pia::testmode::run(
+              runCases, test, file,
+              [&](const std::string &path) {
+                return generateCode(*module, "--emit=obj", path, cg, options,
+                                    lower, outcomes, stats);
+              },
+              llvm::outs(), llvm::errs());
+        }
       } else if (module) {
+        if (mlir::failed(pia::codegen::checkLowerings(*module)))
+          return 1;
         module->print(llvm::outs());
       }
     }

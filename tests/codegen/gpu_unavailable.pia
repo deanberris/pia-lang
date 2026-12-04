@@ -1,0 +1,29 @@
+(* A spread placed on the GPU, compiled for a target with no GPU backend
+   (ADR 0068, section 5). It is still checked against the device rules and
+   lowered to Metal source, but it runs nothing: it is the error
+   Gpu_unavailable, so the caller decides what to do, and a library with a
+   placed spread builds for every target.
+// RUN: piac --emit=core --no-lint --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s
+// RUN: piac --emit=msl --no-lint --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=MSL
+*)
+
+(* CHECK-LABEL: func.func @scale(
+   CHECK-NOT: pia_gpu_run
+   CHECK-NOT: scf.for
+   CHECK: return
+
+   MSL: kernel void pia_kernel_0(
+*)
+module GpuUnavailable : Kernels
+
+interface Kernels @abi(c) = sig
+  (** 0 when the GPU ran the spread, 1 when there is none. *)
+  let scale : (a : [f32]) -> (k : f32) -> (c : out mutable [f32]) -> i32
+    requires len a = len c
+end
+
+let scale (a : [f32]) (k : f32) (c : out mutable [f32]) : i32
+=
+  match (spread i in 0 .. len c @place(gpu) do c.[i] <- a.[i] * k done) with
+  | Ok -> 0
+  | Err e -> 1

@@ -1,7 +1,9 @@
 (* Spec-only state (ADR 0041), compiled for Apple Silicon and run by
    spec_state_test.c. A parameter, local or record field whose type is
    spec-only (int, real or a theory's sort) is seen by the verifier and
-   erased by codegen, so the C entry points leave it out. Every goal here
+   erased by codegen, so the C entry points leave it out. So is spec state
+   (ADR 0058): a `let spec` local, a spec parameter and a spec field.
+   Every goal here
    must be proved.
 *)
 module SpecState : Tracked
@@ -20,9 +22,17 @@ interface Tracked @abi(c) = sig
     requires x < 200
   let tagged = type { steps : int; v : u8 }
   let mark_all : (xs : inout [tagged]) -> unit
+  let traced_copy : (src : [u8]) -> (dst : out [u8]) -> unit
+    requires len src = 8 && len dst = 8
+  let record : (spec log : inout [u16; 64]) -> (i : int{0..63}) -> (v : u16) -> unit
+  let first_of_two : (a : u16) -> (b : u16) -> u16
+  let owned = type { spec owner : u8; v : u8 }
+  let mark_owned : (xs : inout [owned]) -> unit
+  let counted = type { n : u8; spec seen : [u8; 16] }
+  let count_from : (z : int{0..15}) -> counted
 end
 
-let blk = type int{0..63}
+let blk = int{0..63}
 
 let theory Alloc = sig
   let sort heap
@@ -57,7 +67,6 @@ let take_block (t : inout mutable tracker) (b : blk) : unit
 
 \ Two blocks taken in turn are both live, from the axioms alone.
 let take_two (a : u8) (b : u8) : u64
-  requires a < 64 && b < 64 && a <> b
 = let t : mutable tracker = { bits = 0; heap = Alloc.none } in
   take_block t a;
   take_block t b;
@@ -92,3 +101,71 @@ let mark_all (xs : inout [tagged]) : unit
     invariant forall (j : usize). j < i ==> xs.[j].v = 7 && xs.[j].steps = 1
     decreases len xs - i
   do xs.[i].steps <- 1; xs.[i].v <- 7; i <- i + 1 done
+
+
+(* Spec state (ADR 0058): a spec local that the loop writes and only its
+   invariant reads. Codegen erases it, so the loop only copies. *)
+let traced_copy (src : [u8]) (dst : out [u8]) : unit
+  requires len src = 8 && len dst = 8
+  ensures forall (k in 0 .. 8). dst.[k] = src.[k]
+= let spec seen : mutable [u8; 8] = zeros in
+  for i in 0 .. 8
+    invariant forall (k in 0 .. i). seen.[k] = src.[k] && dst.[k] = seen.[k]
+  do
+    dst.[i] <- src.[i];
+    seen.[i] <- src.[i]
+  done
+
+(* A spec parameter: C passes only i and v. *)
+let record (spec log : inout [u16; 64]) (i : int{0..63}) (v : u16) : unit
+  ensures log.[i] = v
+  ensures forall (k in 0 .. 64). k <> i ==> log.[k] = old (log.[k])
+= log.[i] <- v
+
+let first_of_two (a : u16) (b : u16) : u16
+  ensures result = a
+= let spec log : mutable [u16; 64] = zeros in
+  record log 0 a;
+  record log 1 b;
+  assert log.[0] = a && log.[1] = b;
+  a
+
+(* Spec fields (ADR 0058): owner is spec state in a buffer of records, so
+   C passes only the vs and their length, though owner comes first. *)
+let owned = type { spec owner : u8; v : u8 }
+
+let mark_owned (xs : inout [owned]) : unit
+  ensures len xs = old (len xs)
+  ensures forall (j : usize). j < len xs ==> xs.[j].v = 9 && xs.[j].owner = 2
+= let i : mutable usize = 0 in
+  while i < len xs
+    invariant i <= len xs && len xs = old (len xs)
+    invariant forall (j : usize). j < i ==> xs.[j].v = 9 && xs.[j].owner = 2
+    decreases len xs - i
+  do xs.[i].owner <- 2; xs.[i].v <- 9; i <- i + 1 done
+
+(* A record result with a spec array field: C gets only n. *)
+let counted = type { n : u8; spec seen : [u8; 16] }
+
+let count_from (z : int{0..15}) : counted
+  ensures result.n = z + 1 && result.seen.[z] = 1
+= let c : mutable counted = { n = z; seen = zeros } in
+  c.seen.[z] <- 1;
+  c.n <- c.n + 1;
+  c
+
+(* A spec argument that a spec if or a spec function computes: the if and
+   the call compute only spec state, so codegen erases them with the
+   argument. *)
+let spec pick (xs : [u16; 64]) (i : int{0..63}) : u16 = xs.[i]
+
+let note (spec k : u16) (spec h : bool) (a : u16) : u16
+  ensures result = a
+= a
+
+let noted (a : u16) (spec h : bool) : u16
+  ensures result = a
+= let spec log : mutable [u16; 64] = zeros in
+  log.[1] <- a;
+  let b = note (if h then log.[0] else 0) h a in
+  note (pick log 1) h b

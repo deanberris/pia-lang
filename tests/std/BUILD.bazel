@@ -1,7 +1,107 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
-load("//tools/piac:pia.bzl", "pia_binary")
-load("//tools/piac:targets.bzl", "PIA_TARGETS")
+load("//tools/piac:pia.bzl", "pia_binary", "pia_library", "pia_test", "pia_test_harness")
+load("//tools/piac:targets.bzl", "PIAC_TARGET_FLAGS", "PIA_TARGETS")
+
+# The goal reports of the library modules, written by the build that
+# proved them (pia_library's `report` output group, `<name>.goals`). A
+# module's lit test checks its report, `%S/../../lib/.../<name>.goals`,
+# rather than proving the module a second time (#507).
+filegroup(
+    name = "library_goals",
+    srcs = [
+        "//lib/Pia/Compress/Inflate:ref",
+        "//lib/Pia/Compress/Inflate:spec",
+        "//lib/Pia/Compress:huffman",
+        "//lib/Pia/Compress:inflate",
+        "//lib/Pia/Compress:zlib",
+        "//lib/Pia/Core/Algo:binary_search",
+        "//lib/Pia/Core/Algo:heap",
+        "//lib/Pia/Core/Algo:merge",
+        "//lib/Pia/Core/Algo:modify",
+        "//lib/Pia/Core/Algo:numeric",
+        "//lib/Pia/Core/Algo:partial_sort",
+        "//lib/Pia/Core/Algo:partition",
+        "//lib/Pia/Core/Algo:permutation",
+        "//lib/Pia/Core/Algo:remove",
+        "//lib/Pia/Core/Algo:search",
+        "//lib/Pia/Core/Algo:set",
+        "//lib/Pia/Core/Algo:set_symmetric",
+        "//lib/Pia/Core/Algo:set_union",
+        "//lib/Pia/Core/Algo:sort",
+        "//lib/Pia/Core:ascii",
+        "//lib/Pia/Core:bit",
+        "//lib/Pia/Core:charconv",
+        "//lib/Pia/Core:digits",
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:int",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Core:ratio",
+        "//lib/Pia/Core:result",
+        "//lib/Pia/Core:utf8",
+        "//lib/Pia/Float:attention",
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Float:exp",
+        "//lib/Pia/Float:matvec",
+        "//lib/Pia/Float:nn",
+        "//lib/Pia/Float:trig",
+        "//lib/Pia/Format:safetensors",
+        "//lib/Pia/Image/Gif:decode",
+        "//lib/Pia/Image/Gif:encode",
+        "//lib/Pia/Image/Gif:lzw",
+        "//lib/Pia/Image/Gif:lzw_encode",
+        "//lib/Pia/Image/Gif:quantise",
+        "//lib/Pia/Image/Gif:ref",
+        "//lib/Pia/Image/Gif:spec",
+        "//lib/Pia/Image:bits",
+        "//lib/Pia/Image:raster",
+        "//lib/Pia/Linalg:float",
+        "//lib/Pia/Llm:llama",
+        "//lib/Pia/Llm:sample",
+        "//lib/Pia/Llm:tokenizer",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:box",
+        "//lib/Pia/Mem:btree",
+        "//lib/Pia/Mem:btree_erase",
+        "//lib/Pia/Mem:btree_grow",
+        "//lib/Pia/Mem:btree_inner",
+        "//lib/Pia/Mem:btree_insert",
+        "//lib/Pia/Mem:btree_map",
+        "//lib/Pia/Mem:btree_rebalance",
+        "//lib/Pia/Mem:btree_split",
+        "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
+        "//lib/Pia/Mem:hash_map",
+        "//lib/Pia/Mem:map",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
+        "//lib/Pia/Mem:vec",
+        "//lib/Pia/Sys:fs",
+        "//lib/Pia/Text/Json:dom",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:shape",
+        "//lib/Pia/Text/Json:spec",
+        "//lib/Pia/Text/Json:write",
+        "//lib/Pia:exec",
+        "//lib/Pia:fn",
+        "//lib/Pia:linalg",
+        "//lib/Pia:math",
+        "//lib/Pia:par",
+        "//lib/Pia:scalar",
+        "//lib/Pia:wrap",
+        "//lib/Pia/Math:log",
+        "//lib/Pia/Test:gen",
+    ],
+    output_group = "report",
+    target_compatible_with = PIA_TARGETS,
+)
+
+exports_files(["Inputs/tok512.bin"])
 
 # The library's tests (ADR 0040, section 11): for each module, a lit test of
 # its goal counts and interfaces, an importer that proves its edge cases
@@ -14,6 +114,11 @@ lit_tests(
         "Inputs/ratio_errors.pia",
         "Inputs/time_errors.pia",
         "Inputs/time_overflow.pia",
+        "Inputs/simd_kernels.pia",
+        "Inputs/simd_ops.pia",
+        ":library_goals",
+        "Inputs/test_gen_spec.pia",
+        "Inputs/test_gen_laws_trusted.pia",
         "//lib/Pia/Core:Ascii.pia",
         "//lib/Pia/Core:Bit.pia",
         "//lib/Pia/Core:Charconv.pia",
@@ -24,8 +129,19 @@ lit_tests(
         "//lib/Pia/Core:Order.pia",
         "//lib/Pia/Core:Ratio.pia",
         "//lib/Pia:Time.pia",
+        "//lib/Pia:Par.pia",
+        "//lib/Pia:Exec.pia",
+        "//lib/Pia/Test:Gen.pia",
         "//lib/Pia/Core:Result.pia",
         "//lib/Pia/Core:Utf8.pia",
+        "//lib/Pia/Float:Attention.pia",
+        "//lib/Pia/Float:Error.pia",
+        "//lib/Pia/Float:Exp.pia",
+        "//lib/Pia/Float:Matvec.pia",
+        "//lib/Pia/Float:MatvecGpu.pia",
+        "//lib/Pia/Float:Nn.pia",
+        "//lib/Pia/Float:Trig.pia",
+        "//lib/Pia/Linalg:Float.pia",
         "//lib/Pia/Core/Algo:BinarySearch.pia",
         "//lib/Pia/Core/Algo:Heap.pia",
         "//lib/Pia/Core/Algo:Merge.pia",
@@ -41,10 +157,18 @@ lit_tests(
         "//lib/Pia/Core/Algo:SetSymmetric.pia",
         "//lib/Pia/Core/Algo:SetUnion.pia",
         "//lib/Pia:Fn.pia",
+        "//lib/Pia:Linalg.pia",
+        "//lib/Pia:Scalar.pia",
+        "//lib/Pia:Wrap.pia",
+        "//lib/Pia:Math.pia",
+        "//lib/Pia:Simd.pia",
+        "//lib/Pia/Math:Log.pia",
         "//lib/Pia/Compress:Huffman.pia",
         "//lib/Pia/Compress:Inflate.pia",
         "//lib/Pia/Compress:Zlib.pia",
+        "//lib/Pia/Compress/Inflate:Ref.pia",
         "//lib/Pia/Compress/Inflate:Spec.pia",
+        "//lib/Pia/Format:Safetensors.pia",
         "//lib/Pia/Image:Bits.pia",
         "//lib/Pia/Image:Raster.pia",
         "//lib/Pia/Image/Gif:Decode.pia",
@@ -52,10 +176,35 @@ lit_tests(
         "//lib/Pia/Image/Gif:Lzw.pia",
         "//lib/Pia/Image/Gif:LzwEncode.pia",
         "//lib/Pia/Image/Gif:Quantise.pia",
+        "//lib/Pia/Image/Gif:Ref.pia",
         "//lib/Pia/Image/Gif:Spec.pia",
+        "//lib/Pia/Llm:Llama.pia",
+        "//lib/Pia/Llm:Sample.pia",
+        "//lib/Pia/Llm:Tokenizer.pia",
         "//lib/Pia/Mem:Alloc.pia",
+        "//lib/Pia/Mem:Blocks.pia",
         "//lib/Pia/Mem:Box.pia",
+        "//lib/Pia/Mem:Btree.pia",
+        "//lib/Pia/Mem:BtreeErase.pia",
+        "//lib/Pia/Mem:BtreeGrow.pia",
+        "//lib/Pia/Mem:BtreeInner.pia",
+        "//lib/Pia/Mem:BtreeInsert.pia",
+        "//lib/Pia/Mem:BtreeMap.pia",
+        "//lib/Pia/Mem:BtreeRebalance.pia",
+        "//lib/Pia/Mem:BtreeSplit.pia",
+        "//lib/Pia/Mem:BtreeWalk.pia",
+        "//lib/Pia/Mem:BtreeRange.pia",
+        "//lib/Pia/Mem:HashMap.pia",
+        "//lib/Pia/Mem:Map.pia",
+        "//lib/Pia/Mem:Pool.pia",
+        "//lib/Pia/Mem:Slab.pia",
+        "//lib/Pia/Mem:SparseHash.pia",
         "//lib/Pia/Mem:Vec.pia",
+        "//lib/Pia/Sys:Fs.pia",
+        "//lib/Pia/Sys/Gen:arm64_macos.pia",
+        "//lib/Pia/Text/Json:Derive.pia",
+        "//lib/Pia/Text/Json:Dom.pia",
+        "//lib/Pia/Text/Json:Shape.pia",
         "//lib/Pia/Text/Json:Lex.pia",
         "//lib/Pia/Text/Json:Read.pia",
         "//lib/Pia/Text/Json:Spec.pia",
@@ -65,42 +214,50 @@ lit_tests(
     # `bazel test //tests/...` (and on the slower Linux CI runner) they went
     # past the 300 s of a medium test. heap.pia and partial_sort.pia were
     # here too, until the verifier stopped rescanning the module for each
-    # callee, which halved them (21 s and 17 s alone).
+    # callee, which halved them (21 s and 17 s alone). gif_lzw.pia,
+    # inflate.pia, json_write.pia, safetensors.pia and tokenizer.pia left
+    # when they began reading their modules' goal reports (#507).
     sizes = {
+        # It proves Pia.Mem.BtreeMap's records again at its own instance
+        # (ADR 0043) and went past medium's 300 s on the macOS runner.
+        "btree_map_edges.pia": "large",
+        "json_derive_array.pia": "large",
         "json_derive_variant.pia": "large",
-        "json_write.pia": "large",
+        "json_shape_derive.pia": "large",
+        "json_shape_records.pia": "large",
+        "json_shape_tagged.pia": "large",
+        "json_shape_variants.pia": "large",
+        # It proves Pia.Mem.SparseHash's records again at its own
+        # instance (ADR 0043): 769 goals, 263 s for 663 of them on the
+        # Linux CI runner but past large's 900 s on the macOS one.
+        "sparse_hash_edges.pia": "enormous",
+        "time_civil.pia": "large",
     },
     tools = ["//tools/piac"],
 )
 
-pia_binary(
-    name = "bit_run",
-    src = "Inputs/bit_run.pia",
+# Pia.Core.Bit's and Pia.Core.Int's generated cases and examples, run on
+# their compiled code (ADR 0093).
+pia_test(
+    name = "bit_cases",
+    src = "Inputs/bit_cases.pia",
+    run_proved = True,
     target_compatible_with = PIA_TARGETS,
-    deps = ["//lib/Pia/Core:bit"],
+    deps = [
+        "//lib/Pia/Core:bit",
+        "//lib/Pia/Test:gen",
+    ],
 )
 
-sh_test(
-    name = "bit_run_test",
-    srcs = ["bit_run_test.sh"],
-    args = ["$(rootpath :bit_run)"],
-    data = [":bit_run"],
+pia_test(
+    name = "int_cases",
+    src = "Inputs/int_cases.pia",
+    run_proved = True,
     target_compatible_with = PIA_TARGETS,
-)
-
-pia_binary(
-    name = "int_run",
-    src = "Inputs/int_run.pia",
-    target_compatible_with = PIA_TARGETS,
-    deps = ["//lib/Pia/Core:int"],
-)
-
-sh_test(
-    name = "int_run_test",
-    srcs = ["int_run_test.sh"],
-    args = ["$(rootpath :int_run)"],
-    data = [":int_run"],
-    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:int",
+        "//lib/Pia/Test:gen",
+    ],
 )
 
 pia_binary(
@@ -174,10 +331,32 @@ sh_test(
 )
 
 pia_binary(
+    name = "json_distinct_run",
+    src = "Inputs/json_distinct_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Text/Json:derive",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:spec",
+        "//lib/Pia/Text/Json:write",
+    ],
+)
+
+sh_test(
+    name = "json_distinct_run_test",
+    srcs = ["json_distinct_run_test.sh"],
+    args = ["$(rootpath :json_distinct_run)"],
+    data = [":json_distinct_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
     name = "json_derive_run",
     src = "Inputs/json_derive_run.pia",
     target_compatible_with = PIA_TARGETS,
     deps = [
+        "//lib/Pia/Text/Json:derive",
         "//lib/Pia/Text/Json:lex",
         "//lib/Pia/Text/Json:read",
         "//lib/Pia/Text/Json:spec",
@@ -200,6 +379,7 @@ pia_binary(
     deps = [
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",
+        "//lib/Pia/Text/Json:derive",
         "//lib/Pia/Text/Json:lex",
         "//lib/Pia/Text/Json:read",
         "//lib/Pia/Text/Json:spec",
@@ -222,6 +402,7 @@ pia_binary(
     deps = [
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",
+        "//lib/Pia/Text/Json:derive",
         "//lib/Pia/Text/Json:lex",
         "//lib/Pia/Text/Json:read",
         "//lib/Pia/Text/Json:spec",
@@ -234,6 +415,29 @@ sh_test(
     srcs = ["json_variant_run_test.sh"],
     args = ["$(rootpath :json_variant_run)"],
     data = [":json_variant_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "json_array_run",
+    src = "Inputs/json_array_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Text/Json:derive",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:spec",
+        "//lib/Pia/Text/Json:write",
+    ],
+)
+
+sh_test(
+    name = "json_array_run_test",
+    srcs = ["json_array_run_test.sh"],
+    args = ["$(rootpath :json_array_run)"],
+    data = [":json_array_run"],
     target_compatible_with = PIA_TARGETS,
 )
 
@@ -339,6 +543,7 @@ pia_binary(
         "//lib/Pia:fn",
         "//lib/Pia/Core:order",
         "//lib/Pia/Core/Algo:binary_search",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -424,6 +629,7 @@ pia_binary(
         "//lib/Pia/Core/Algo:set",
         "//lib/Pia/Core/Algo:set_symmetric",
         "//lib/Pia/Core/Algo:set_union",
+        "//lib/Pia/Math:log",
     ],
 )
 
@@ -482,6 +688,91 @@ sh_test(
     data = [":hash_run"],
     target_compatible_with = PIA_TARGETS,
 )
+
+# Pia.Math's sqrt, lowered and in software, against C's sqrtf and sqrt bit
+# for bit.
+cc_test(
+    name = "math_sqrt_test",
+    srcs = [
+        "math_test.c",
+        "//lib/Pia:math",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Simd's ops (ADR 0087, step 2) and M10's kernels written with them
+# (step 3), lowered and as their Pia bodies (--lower=off), against the
+# scalar C loop bit for bit. The importer's interface path is a directory
+# beside the object.
+[
+    genrule(
+        name = "simd_" + name + suffix + "_obj",
+        srcs = [
+            "Inputs/simd_" + name + ".pia",
+            "//lib/Pia:Simd.pia",
+        ],
+        outs = ["simd_" + name + suffix + ".o"],
+        cmd = ("d=$(@D)/simd_" + name + suffix + "_iface && mkdir -p $$d && " +
+               "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Simd.pia) && " +
+               "$(location //tools/piac) --emit=obj " + flag + " --iface-path=$$d " + PIAC_TARGET_FLAGS +
+               " -o $@ $(location Inputs/simd_" + name + ".pia)"),
+        target_compatible_with = PIA_TARGETS,
+        tools = ["//tools/piac"],
+    )
+    for name in ["ops", "kernels"]
+    for suffix, flag in [("", ""), ("_body", "--lower=off")]
+]
+
+[
+    cc_test(
+        name = test + suffix + "_run_test",
+        srcs = [
+            test + "_test.c",
+            ":simd_" + name + suffix + "_obj",
+            "//lib/Pia:simd",
+        ],
+        copts = ["-ffp-contract=off"] + (["-DPIA_BODY"] if suffix else []),
+        linkopts = ["-lm"],
+        target_compatible_with = PIA_TARGETS,
+    )
+    for name, test in [("ops", "simd"), ("kernels", "simd_kernels")]
+    for suffix in ["", "_body"]
+]
+
+# Pia.Linalg's ops lowered to linalg and vectorised in MLIR at the target's
+# width (src/codegen/Vectorize.h), and as their Pia bodies (--lower=off),
+# against C loops.
+[
+    genrule(
+        name = "linalg_vec" + suffix + "_obj",
+        srcs = [
+            "Inputs/linalg_vec.pia",
+            "//lib/Pia:Linalg.pia",
+        ],
+        outs = ["linalg_vec" + suffix + ".o"],
+        cmd = ("d=$(@D)/linalg_vec" + suffix + "_iface && mkdir -p $$d && " +
+               "$(location //tools/piac) --emit=interface -o $$d $(location //lib/Pia:Linalg.pia) && " +
+               "$(location //tools/piac) --emit=obj " + flag + " --iface-path=$$d " + PIAC_TARGET_FLAGS +
+               " -o $@ $(location Inputs/linalg_vec.pia)"),
+        target_compatible_with = PIA_TARGETS,
+        tools = ["//tools/piac"],
+    )
+    for suffix, flag in [("", ""), ("_body", "--lower=off")]
+]
+
+[
+    cc_test(
+        name = "linalg_vec" + suffix + "_run_test",
+        srcs = [
+            "linalg_vec_test.c",
+            ":linalg_vec" + suffix + "_obj",
+            "//lib/Pia:linalg",
+        ],
+        target_compatible_with = PIA_TARGETS,
+    )
+    for suffix in ["", "_body"]
+]
 
 pia_binary(
     name = "ratio_run",
@@ -651,6 +942,103 @@ sh_test(
 )
 
 pia_binary(
+    name = "map_run",
+    src = "Inputs/map_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:map",
+    ],
+)
+
+sh_test(
+    name = "map_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :map_run)"],
+    data = [":map_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "hash_map_run",
+    src = "Inputs/hash_map_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:hash_map",
+        "//lib/Pia/Mem:map",
+    ],
+)
+
+sh_test(
+    name = "hash_map_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :hash_map_run)"],
+    data = [":hash_map_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "sparse_hash_run",
+    src = "Inputs/sparse_hash_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:hash",
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:map",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Mem:sparse_hash",
+    ],
+)
+
+sh_test(
+    name = "sparse_hash_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :sparse_hash_run)"],
+    data = [":sparse_hash_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "btree_map_run",
+    src = "Inputs/btree_map_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:btree",
+        "//lib/Pia/Mem:btree_erase",
+        "//lib/Pia/Mem:btree_grow",
+        "//lib/Pia/Mem:btree_inner",
+        "//lib/Pia/Mem:btree_insert",
+        "//lib/Pia/Mem:btree_map",
+        "//lib/Pia/Mem:btree_rebalance",
+        "//lib/Pia/Mem:btree_split",
+        "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:btree_range",
+        "//lib/Pia/Mem:map",
+    ],
+)
+
+sh_test(
+    name = "btree_map_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :btree_map_run)"],
+    data = [":btree_map_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
     name = "gif_decode_run",
     src = "Inputs/gif_decode_run.pia",
     target_compatible_with = PIA_TARGETS,
@@ -736,5 +1124,303 @@ sh_test(
     srcs = ["zlib_run_test.sh"],
     args = ["$(rootpath :zlib_run)"],
     data = [":zlib_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "fs_run",
+    src = "Inputs/fs_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Sys:fs",
+        "//lib/Pia/Sys:posix",
+    ],
+)
+
+sh_test(
+    name = "fs_run_test",
+    srcs = ["fs_run_test.sh"],
+    args = ["$(rootpath :fs_run)"],
+    data = [":fs_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# The run test's module, called from C with buffers of tensor records,
+# which a Pia function cannot make locally yet.
+pia_library(
+    name = "safetensors_run",
+    src = "Inputs/safetensors_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Format:safetensors",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:spec",
+    ],
+)
+
+cc_test(
+    name = "safetensors_run_test",
+    srcs = [
+        "Inputs/safetensors_run_main.c",
+        ":safetensors_run",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# The run test's module, called from C with a buffer of piece records,
+# which a Pia function cannot make locally yet, and with tok512.bin and the
+# ids llama2.c's run.c gives each text of Inputs/tokenizer_cases.h.
+pia_library(
+    name = "tokenizer_run",
+    src = "Inputs/tokenizer_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = ["//lib/Pia/Llm:tokenizer"],
+)
+
+cc_test(
+    name = "tokenizer_run_test",
+    srcs = [
+        "Inputs/tokenizer_cases.h",
+        "Inputs/tokenizer_run_main.c",
+        ":tokenizer_run",
+    ],
+    args = ["$(rootpath Inputs/tok512.bin)"],
+    data = ["Inputs/tok512.bin"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Llm.Sample differential run test against llama2.c's run.c (ADR 0067, M3).
+pia_library(
+    name = "llm_sample_run",
+    src = "Inputs/llm_sample_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Float:error",
+        "//lib/Pia/Llm:sample",
+    ],
+)
+
+cc_test(
+    name = "llm_sample_run_test",
+    srcs = [
+        "Inputs/llm_sample_run_main.c",
+        ":llm_sample_run",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Text.Json.Dom run from C: parse into cells the test lends, count the
+# document's values, and each kind of error (ADR 0045, step 6).
+pia_library(
+    name = "json_dom_run_lib",
+    src = "Inputs/json_dom_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Text/Json:dom",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:spec",
+    ],
+)
+
+cc_test(
+    name = "json_dom_run_test",
+    srcs = [
+        "json_dom_run_test.c",
+        ":json_dom_run_lib",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# @derive(json_dom) run from C: a point checked and read from parsed
+# documents, and one written with to_dom and read back (ADR 0045, step 7).
+pia_library(
+    name = "json_shape_run_lib",
+    src = "Inputs/json_shape_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Text/Json:derive",
+        "//lib/Pia/Text/Json:dom",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:shape",
+        "//lib/Pia/Text/Json:spec",
+        "//lib/Pia/Text/Json:write",
+    ],
+)
+
+cc_test(
+    name = "json_shape_run_test",
+    srcs = [
+        "json_shape_run_test.c",
+        ":json_shape_run_lib",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# @derive(json_dom) on a variant run from C (ADR 0045, step 7): a module
+# of its own, so json_shape_run's proof does not grow past an executor's
+# memory.
+pia_library(
+    name = "json_shape_variant_run_lib",
+    src = "Inputs/json_shape_variant_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Text/Json:derive",
+        "//lib/Pia/Text/Json:dom",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:shape",
+        "//lib/Pia/Text/Json:spec",
+        "//lib/Pia/Text/Json:write",
+    ],
+)
+
+cc_test(
+    name = "json_shape_variant_run_test",
+    srcs = [
+        "json_shape_variant_run_test.c",
+        ":json_shape_variant_run_lib",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# A route, read and written from C, in a module of its own, so that
+# json_shape_run's proof does not grow past an executor's memory.
+pia_library(
+    name = "json_shape_route_run_lib",
+    src = "Inputs/json_shape_route_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Text/Json:derive",
+        "//lib/Pia/Text/Json:dom",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:shape",
+        "//lib/Pia/Text/Json:spec",
+        "//lib/Pia/Text/Json:write",
+    ],
+)
+
+cc_test(
+    name = "json_shape_route_run_test",
+    srcs = [
+        "json_shape_route_run_test.c",
+        ":json_shape_route_run_lib",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# A tagged variant read and written from C, in a module of its own, as
+# json_shape_variant_run is.
+pia_library(
+    name = "json_shape_tagged_run_lib",
+    src = "Inputs/json_shape_tagged_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Text/Json:derive",
+        "//lib/Pia/Text/Json:dom",
+        "//lib/Pia/Text/Json:lex",
+        "//lib/Pia/Text/Json:read",
+        "//lib/Pia/Text/Json:shape",
+        "//lib/Pia/Text/Json:spec",
+        "//lib/Pia/Text/Json:write",
+    ],
+)
+
+cc_test(
+    name = "json_shape_tagged_run_test",
+    srcs = [
+        "json_shape_tagged_run_test.c",
+        ":json_shape_tagged_run_lib",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Float.Exp's exp against libm's (ADR 0067, X2): the proof bounds its
+# error by 1e-7 of the real exp, and this checks the compiled code meets
+# that bound and measures how close it comes.
+cc_test(
+    name = "float_exp_run_test",
+    srcs = [
+        "float_exp_run_test.c",
+        "//lib/Pia/Float:exp",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Float.Trig's sin and cos against libm's (ADR 0067, X3): the proof
+# bounds each error by 1e-7 of the real function, and this checks the
+# compiled code across [-65536, 65536] and every RoPE angle.
+cc_test(
+    name = "float_trig_run_test",
+    srcs = [
+        "float_trig_run_test.c",
+        "//lib/Pia/Float:trig",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Pia.Float.Attention differential test against llama2.c's run.c (ADR 0067, K3).
+pia_library(
+    name = "float_attention_run",
+    src = "Inputs/float_attention_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Float:attention",
+        "//lib/Pia/Float:error",
+    ],
+)
+
+cc_test(
+    name = "float_attention_run_test",
+    srcs = [
+        "Inputs/float_attention_run_main.c",
+        ":float_attention_run",
+    ],
+    linkopts = ["-lm"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+# Run cases (ADR 0093): piac --test writes the C harness for
+# test_gen_run.pia's externs and the file's object, which are linked with
+# the externs' C definitions and run. bad_max's cases fail on purpose, so
+# this is a binary that test_gen_run_cases_test reads, not a pia_test.
+pia_test_harness(
+    name = "test_gen_run_harness",
+    src = "test_gen_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = ["//lib/Pia/Test:gen"],
+)
+
+cc_binary(
+    name = "test_gen_run_cases",
+    srcs = [
+        "Inputs/test_gen_run.c",
+        ":test_gen_run_harness",
+    ],
+    target_compatible_with = PIA_TARGETS,
+)
+
+sh_test(
+    name = "test_gen_run_cases_test",
+    srcs = ["test_gen_run_cases_test.sh"],
+    args = ["$(rootpath :test_gen_run_cases)"],
+    data = [":test_gen_run_cases"],
     target_compatible_with = PIA_TARGETS,
 )

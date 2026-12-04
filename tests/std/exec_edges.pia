@@ -1,0 +1,93 @@
+(* Importers of Pia.Exec (ADR 0106) prove their own monoids' laws from
+   its interface, and get the parallel reduce's contract, that it is the
+   sequential fold, from the generic proof: the least of u32s, and a
+   station's summary as in the One Billion Row Challenge. A @linear
+   receiver is completed exactly once by a sender started on it.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Exec.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+// CHECK-NOT: failed
+// CHECK: 'Pia.Exec.reduce[one]<reading, stats>' is an instance of the generic proof of 'Pia.Exec.reduce#proof'
+// CHECK: 0 failed, 0 skipped
+*)
+import Pia.Exec.Protocol
+import Pia.Exec.Fork
+
+(* The least of u32s, from u32 max: a monoid whose laws Z3 proves from
+   combine's contract. *)
+let least = type u32
+
+let combine (a : least) (b : least) : least
+  ensures u32 result = (if u32 a < u32 b then u32 a else u32 b)
+= if u32 a < u32 b then a else b
+
+let empty : least = least (max u32)
+
+(* One reading of a station, as in the One Billion Row Challenge: its
+   temperature in tenths of a degree above -100.0. *)
+let reading = type { temp : u16 }
+
+(* A station's summary: least, greatest, total and count, saturating, so
+   that combine is total and its laws hold. A commutative monoid. *)
+let stats = type { lo : u16; hi : u16; sum : u64; count : u64 } @derive(eq)
+
+let combine (a : stats) (b : stats) : stats
+  ensures result.lo = (if a.lo < b.lo then a.lo else b.lo)
+  ensures result.hi = (if a.hi > b.hi then a.hi else b.hi)
+  ensures result.sum = (if a.sum > max u64 - b.sum then max u64 else a.sum + b.sum)
+  ensures result.count = (if a.count > max u64 - b.count then max u64 else a.count + b.count)
+= { lo = (if a.lo < b.lo then a.lo else b.lo); hi = (if a.hi > b.hi then a.hi else b.hi);
+    sum = a.sum +| b.sum; count = a.count +| b.count }
+
+let empty : stats
+  ensures result.lo = max u16 && result.hi = 0 && result.sum = 0 && result.count = 0
+= { lo = max u16; hi = 0; sum = 0; count = 0 }
+
+let one (r : reading) : stats =
+  { lo = r.temp; hi = r.temp; sum = r.temp; count = 1 }
+
+(* The fold of 'one', in parallel, is the sequential fold. *)
+let summary (rs : [reading]) (cuts : out mutable [usize]) (parts : out mutable [stats]) : stats
+  requires len cuts = len parts + 1 && len parts >= 1
+  ensures result = Pia.Exec.fold_map one rs 0 (len rs)
+= Pia.Exec.fork (len rs) cuts;
+  Pia.Exec.reduce one rs cuts parts
+
+let as_least (x : u32) : least = least x
+
+let pick (xs : [u32]) (cuts : out mutable [usize]) (parts : out mutable [least]) : least
+  requires len cuts = len parts + 1 && len parts >= 1
+  ensures result = Pia.Exec.fold_map as_least xs 0 (len xs)
+= Pia.Exec.fork (len xs) cuts;
+  Pia.Exec.reduce as_least xs cuts parts
+
+(* A receiver that keeps what arrived in a cell, and must be completed
+   exactly once: it is @linear, and each completion takes it moved. *)
+let oom = type | OutOfMemory
+let into = type { tag : u8 } @linear
+
+let set_value (rc : moved into) (x : u32) : unit @allow(generic_candidate) = match rc with | { tag } -> ()
+let set_error (rc : moved into) (x : oom) : unit @allow(generic_candidate) = match rc with | { tag } -> ()
+let set_stopped (rc : moved into) : unit = match rc with | { tag } -> ()
+
+(* `run` drives a sender to its completion and turns it into a result. *)
+let ran (x : u32) : u32 = let s : Pia.Exec.just u32 oom = { v = x } in
+  let r : result u32 (Pia.Exec.failure oom) = Pia.Exec.run s in
+  match r with
+  | Ok y -> y
+  | Err _ -> 0
+
+(* A sender connected to a receiver does nothing until started; started,
+   it calls exactly one completion. *)
+let started (x : u32) : unit =
+  let s : Pia.Exec.just u32 oom = { v = x } in
+  let r : into = { tag = 0 } in
+  let op = Pia.Exec.connect s r in
+  Pia.Exec.start_op<t = u32, e = oom> op
+
+(* The inline scheduler's sender completes at once, here. *)
+let scheduled (u : u8) : bool
+  ensures result
+= let s : Pia.Exec.now oom = Pia.Exec.schedule Pia.Exec.Inline in
+  match Pia.Exec.start s with
+  | Value _ -> true
+  | _ -> false

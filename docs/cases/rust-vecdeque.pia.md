@@ -21,7 +21,7 @@ advisory lists 1.22.0 as the first fixed release.
 The fix was one comparison.
 
 This page is a literate Pia file,
-[`docs/cases/rust-vecdeque.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/rust-vecdeque.pia.md).
+[`docs/cases/rust-vecdeque.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/rust-vecdeque.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -117,15 +117,15 @@ for every input:
 $ piac --verify grow.pia
 ...
 grow.pia:10:40: failed: '+' does not overflow usize
-  counterexample: len buf = 18194542494480334846, old_cap = 17942340915217563644, r.head = 1603281467343896576, r.tail = 14573648393944432639, result = 19383492795976122362
-grow.pia:10:48: proved: the index is within bounds [smt]
+  counterexample: len buf = 18221564092244557822, old_cap = 17996384110746009596, r.head = 1441151880758558720, r.tail = 14627691589472878591, result = 19437535991504568314
+grow.pia:10:48: proved: the index is within bounds [presburger]
 grow.pia:10:27: failed: the index is within bounds
-  counterexample: len buf = 9889909180821147779, old_cap = 8394709705418604544, r.head = 3742835996431745023, r.tail = 4611686018427387904, index = 11403114256518873090, length = 9889909180821147779
+  counterexample: len buf = 16233511021939330180, old_cap = 15098680658861804673, r.head = 3530892493789154496, r.tail = 4541436590208057858, index = 17879290520661494913, length = 16233511021939330180
 grow.pia:11:21: failed: '+' does not overflow usize
-  counterexample: len buf = 18446731979081777150, old_cap = 18446726481523507198, r.head = 2404253697946157056, r.tail = 4611668426241343489, result = 20850980179469664254
+  counterexample: len buf = 18446726485818605566, old_cap = 18446726481523507198, r.head = 4611650834055299072, r.tail = 4611668426241343489, result = 23058377315578806270
 ...
 grow.pia:6:3: failed: the postcondition holds
-  counterexample: len buf = 4159055151934286921, old_cap = 4158770928446078977, r.head = 580971992739324, r.tail = 663400120603115520
+  counterexample: len buf = 12677269138058477485, old_cap = 11124079053479378995, r.head = 1757134085014192249, r.tail = 9315894506577822301
 9 proved, 4 failed, 0 skipped
 ```
 
@@ -176,7 +176,7 @@ $ piac --verify reserve.pia
 ...
 reserve.pia:22:30: failed: the precondition of 'handle_cap_increase' holds
   counterexample: len buf = 16583426343899006287, old_cap = 16583426343899006287, r.head = 433509266868928512, r.tail = 0
-reserve.pia:22:30: proved: the precondition of 'handle_cap_increase' holds [smt]
+reserve.pia:22:30: proved: the precondition of 'handle_cap_increase' holds [presburger]
 15 proved, 1 failed, 0 skipped
 ```
 
@@ -226,7 +226,7 @@ $ piac --verify rust-vecdeque.pia.md
 ...
 rust-vecdeque.pia.md:199:3: proved: the postcondition holds [smt]
 ...
-rust-vecdeque.pia.md:217:3: proved: the postcondition holds [smt]
+rust-vecdeque.pia.md:217:3: proved: the postcondition holds [presburger]
 16 proved, 0 failed, 0 skipped
 ```
 

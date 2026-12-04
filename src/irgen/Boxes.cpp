@@ -4,8 +4,10 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <tuple>
 #include <vector>
 
+#include "syntax/Interfaces.h"
 #include "syntax/Lexer.h"
 #include "syntax/Parser.h"
 
@@ -25,6 +27,13 @@ using K = syntax::TokenKind;
 std::map<std::string, std::string> &uncallable() {
   static std::map<std::string, std::string> reasons;
   return reasons;
+}
+
+// By function name, for the functions flagged "box_op", whose bodies are a
+// box's own ops; like uncallable(), it outlives the program's clone.
+std::map<std::string, BoxOp> &boxOps() {
+  static std::map<std::string, BoxOp> ops;
+  return ops;
 }
 
 // The generic type items whose first parameter is `@unsized`.
@@ -52,6 +61,21 @@ std::string mangle(const std::string &c) {
   std::string out;
   for (char ch : c) out += (ch == '.' ? '_' : ch);
   return out;
+}
+
+// How generated source names the concept `c`. An imported one is `M.C`,
+// which the parser would read as a field of `M`, so it is spelled as one
+// identifier and named back by renameConcept once parsed.
+std::string conceptRef(const std::string &c) {
+  return c.find('.') == std::string::npos ? c : "pia_concept_" + mangle(c);
+}
+
+void renameConcept(Node &n, const std::string &c) {
+  if ((n.kind == NodeKind::Name || n.kind == NodeKind::TypeName) &&
+      n.text == conceptRef(c))
+    n.text = c;
+  for (NodePtr &k : n.kids)
+    renameConcept(*k, c);
 }
 
 // The text of a type as written, for the types requirements use.
@@ -147,15 +171,49 @@ std::vector<uint32_t> contractEnds(const std::vector<const Node *> &cs,
   return out;
 }
 
+// The allocator `make` boxes through (ADR 0046, the 2026-11-30
+// amendment), as the program names it: `heap` and `oom` defined here, or
+// Pia.Mem.Alloc's when the program imports it. Empty when it has neither,
+// and then there is no `make`.
+struct LeaseNames {
+  std::string heap, oom;
+};
+
+LeaseNames leaseNames(const Node &program) {
+  bool heap = false, oom = false;
+  for (const NodePtr &item : program.kids) {
+    if (item->kind == NodeKind::Import &&
+        item->text.rfind("Pia.Mem.Alloc", 0) == 0)
+      return {"Pia.Mem.Alloc.heap", "Pia.Mem.Alloc.oom"};
+    heap |= item->text == "heap";
+    oom |= item->text == "oom";
+  }
+  if (heap && oom)
+    return {"heap", "oom"};
+  return {};
+}
+
 // The source of the items that make `box C` (ADR 0046, steps 2 to 4).
 std::string erasedSource(const std::string &cname, const Node &concept,
                          const std::string &box, Text &text,
                          std::map<std::string, std::string> &whyNot,
-                         const std::vector<std::string> *closed,
-                         syntax::Diagnostics &diags) {
+                         const std::vector<std::string> *closed, int words,
+                         const std::set<std::string> &drops,
+                         std::map<std::string, BoxOp> &ops,
+                         std::set<std::string> &directs,
+                         const LeaseNames &lease, syntax::Diagnostics &diags) {
   const std::string m = mangle(cname);
   const std::string theory = "erased_" + m;
   const std::string boxType = "box_" + m;
+  // A box owns its object, so a box that may hold one with a drop has a
+  // drop of its own, through its descriptor; it is then not copied, and
+  // the functions that only read it borrow it.
+  // A box `make` may put out of line gives its block back when dropped.
+  bool owning = !lease.heap.empty();
+  if (closed)
+    for (const std::string &t : *closed)
+      owning |= drops.count(t) != 0;
+  const std::string lent = owning ? "borrowed " + boxType : boxType;
   std::string tparam;
   for (const NodePtr &p : concept.kids[0]->kids)
     if (p->kind == NodeKind::Param) {
@@ -252,46 +310,100 @@ std::string erasedSource(const std::string &cname, const Node &concept,
             (p.receiver ? recvType : p.type) + ")";
     return ps;
   };
-  std::string src = "@trusted\n";
-  src += "let theory " + theory + " = sig\n";
-  for (const Requirement &q : reqs) {
-    if (!q.why.empty()) continue;
-    std::string sig;
-    for (const Param &p : q.params)
-      sig += "(" + (p.receiver ? self : p.name) + " : " +
-             (p.receiver ? boxType : p.type) + ") -> ";
-    src += "  let spec " + q.name + "_of : " + sig + q.result + "\n";
-  }
-  for (const Requirement &q : reqs) {
-    bool ensures = false;
-    for (const Node *c : q.contracts) ensures |= c->kind == NodeKind::Ensures;
-    if (!q.why.empty() || !ensures) continue;
-    std::map<std::string, std::string> rename = inTheory;
-    std::string recv;
-    for (const Param &p : q.params)
-      if (p.receiver) recv = p.name;
-    rename[recv] = self;
-    rename["result"] = "(" + q.name + "_of" + args(q, self) + ")";
-    src += "  let axiom " + q.name + "_contract" + params(q, boxType) +
-           rewritten(q.contracts, rename) + "\n";
-  }
-  for (const Law &l : laws) {
-    std::map<std::string, std::string> rename = inTheory;
-    src += "  let axiom " + l.name + "_law (" + l.param + " : " + boxType +
-           ")" + rewritten(l.contracts, rename) + "\n";
-  }
-  src += "end\n\n";
+  // The theory of the box's erased requirements, over `recvType`: the
+  // box's own, and a copy over a one-byte shape for the consistency check.
+  auto theorySource = [&](const std::string &name,
+                          const std::string &recvType) {
+    std::string out = "let theory " + name + " = sig\n";
+    for (const Requirement &q : reqs) {
+      if (!q.why.empty())
+        continue;
+      std::string sig;
+      for (const Param &p : q.params)
+        sig += "(" + (p.receiver ? self : p.name) + " : " +
+               (p.receiver ? recvType : p.type) + ") -> ";
+      out += "  let spec " + q.name + "_of : " + sig + q.result + "\n";
+    }
+    // A box's state (the amendment's theory of a box's state): whether it
+    // holds an object, and which of this module's widened types that is.
+    // Spec only: nothing at run time.
+    const std::string arg = "(" + self + " : " + recvType + ")";
+    out += "  let spec full_box : " + arg + " -> bool\n";
+    if (closed)
+      for (const std::string &t : *closed)
+        out += "  let spec holds_" + t + " : " + arg + " -> bool\n";
+    // A box that holds a type is full, and holds at most one type.
+    if (closed)
+      for (size_t i = 0; i < closed->size(); ++i) {
+        const std::string &t = (*closed)[i];
+        out += "  let axiom holds_" + t + "_full " + arg +
+               "\n  ensures holds_" + t + " " + self + " ==> full_box " + self +
+               "\n";
+        for (size_t j = i + 1; j < closed->size(); ++j)
+          out += "  let axiom holds_" + t + "_" + (*closed)[j] + " " + arg +
+                 "\n  ensures holds_" + t + " " + self + " ==> holds_" +
+                 (*closed)[j] + " " + self + " = false\n";
+      }
+    for (const Requirement &q : reqs) {
+      bool ensures = false;
+      for (const Node *c : q.contracts)
+        ensures |= c->kind == NodeKind::Ensures;
+      if (!q.why.empty() || !ensures)
+        continue;
+      std::map<std::string, std::string> rename = inTheory;
+      std::string recv;
+      for (const Param &p : q.params)
+        if (p.receiver)
+          recv = p.name;
+      rename[recv] = self;
+      rename["result"] = "(" + q.name + "_of" + args(q, self) + ")";
+      out += "  let axiom " + q.name + "_contract" + params(q, recvType) +
+             rewritten(q.contracts, rename) + "\n";
+    }
+    for (const Law &l : laws) {
+      std::map<std::string, std::string> rename = inTheory;
+      out += "  let axiom " + l.name + "_law (" + l.param + " : " + recvType +
+             ")" + rewritten(l.contracts, rename) + "\n";
+    }
+    return out + "end\n\n";
+  };
+  std::string src = "@trusted\n" + theorySource(theory, boxType);
+  // Its axioms speak of one box at a time and never of the box's words, so
+  // they are consistent over the box exactly when they are over any other
+  // inhabited type: the check runs over a one-byte shape, whose cost does
+  // not grow with the box (#563).
+  if (closed)
+    src += "let " + boxType + "_shape = type { tag : u8 }\n\n" +
+           theorySource(theory + "_shape", boxType + "_shape");
   // The box: before the module's widened types are known, a stand-in; then
-  // a tagged union of them (ADR 0046, step 5), so a call through a box is
-  // a switch on the tag, and a direct call where the tag is known.
-  auto ctor = [&](const std::string &t) { return "Box_" + m + "_" + t; };
-  if (!closed || closed->empty()) {
+  // one cache line of words (the cache-line amendment): the descriptor's
+  // address, then the object.
+  if (!closed) {
     src += "let " + boxType + " = type { tag : u8 }\n\n";
   } else {
-    src += "let " + boxType + " = type";
-    for (const std::string &t : *closed) src += " | " + ctor(t) + " of " + t;
-    src += "\n\n";
+    src += "let " + boxType + " = type {";
+    for (int w = 0; w < words; ++w)
+      src += std::string(w ? ";" : "") + " w" + std::to_string(w) + " : u64";
+    src += " }\n\n";
   }
+  // A box's state as contracts name it: `requires full b`, `ensures
+  // unknown b` (every contract states it, the amendment's theory).
+  src += "let spec full (b : " + boxType + ") : bool = " + theory +
+         ".full_box b\n";
+  // `unknown` is true of every box: it only says a contract states that
+  // the caller cannot know the state, so it gives the solver nothing to
+  // instantiate, even under a `forall` over a slice.
+  src += "let spec unknown (b : " + boxType + ") : bool = true\n\n";
+  if (!closed)
+    src += "let is_full (b : " + boxType +
+           ") : bool\n  ensures result = " + theory +
+           ".full_box b\n= false\n\n";
+  // The requirements a box can call, in the concept's order: the
+  // descriptor's entries.
+  std::vector<const Requirement *> callable;
+  for (const Requirement &q : reqs)
+    if (q.why.empty())
+      callable.push_back(&q);
   for (const Requirement &q : reqs) {
     std::string recv;
     for (const Param &p : q.params)
@@ -319,42 +431,253 @@ std::string erasedSource(const std::string &cname, const Node &concept,
     };
     std::map<std::string, std::string> onSelf = outside;
     onSelf[recv] = self;
-    // The call through the box: a switch on what it holds, whose result
-    // the verifier takes to be the erased requirement's, so a caller is
-    // told the contract and no more. The assumption is the use check's at
-    // widen (box_trusted). Before the widened types are known, a stand-in.
-    src += "let " + theory + "_call_" + q.name + params(q, boxType) + " : " +
-           q.result + requires(onSelf) + "\n  ensures result = " + theory +
-           "." + q.name + "_of" + args(q, self) + "\n= ";
-    if (closed && !closed->empty()) {
-      src += "let r : " + q.result + " = match " + self + " with";
-      for (const std::string &t : *closed)
-        src += "\n    | " + ctor(t) + " v -> " + q.name + args(q, "v");
-      src += " in\n  assume r = " + theory + "." + q.name + "_of" +
-             args(q, self) + ";\n  r\n\n";
-    } else {
-      src += "abort ()\n\n";
+    // The call through the box: through the descriptor in code; to the
+    // verifier, a proxy whose result is the erased requirement's, so a
+    // caller is told the contract and no more. The use check at widen
+    // justifies it. Before the widened types are known, a stand-in.
+    const std::string call = theory + "_call_" + q.name;
+    src += "let " + call + params(q, lent) + " : " + q.result +
+           requires(onSelf) + "\n  requires " + theory + ".full_box " + self +
+           "\n  ensures result = " + theory + "." + q.name + "_of" +
+           args(q, self) + "\n= abort ()\n\n";
+    if (closed) {
+      BoxOp op;
+      op.kind = BoxOp::Call;
+      op.entry = static_cast<int>(
+          std::find(callable.begin(), callable.end(), &q) - callable.begin());
+      op.words = words;
+      ops[call] = op;
+      // Each type's thunk: the requirement called on a value of it, which
+      // the descriptor's entry calls with the object it loads.
+      for (const std::string &t : *closed) {
+        std::map<std::string, std::string> onValue;
+        onValue[recv] = self;
+        std::string ps;
+        for (const Param &p : q.params)
+          ps += " (" + (p.receiver ? self : p.name) + " : " +
+                (p.receiver ? t : p.type) + ")";
+        src += "let " + theory + "_thunk_" + q.name + "_" + t + ps + " : " +
+               q.result + requires(onValue) + "\n= " + q.name + args(q, self) +
+               "\n\n";
+      }
     }
     std::map<std::string, std::string> onBox = outside;
     std::string ps;
     for (const Param &p : q.params)
-      ps += " (" + p.name + " : " + (p.receiver ? boxType : p.type) + ")";
+      ps += " (" + p.name + " : " + (p.receiver ? lent : p.type) + ")";
+    // Only a full box has an object to call: a goal at each call, proved
+    // from the state the caller's contract or its own code gives the box.
     src += "let " + q.name + ps + " : " + q.result + requires(onBox) +
+           "\n  requires " + theory + ".full_box " + recv +
            "\n  ensures result = " + theory + "." + q.name + "_of" +
            args(q, recv) + "\n= " + theory + "_call_" + q.name + args(q, recv) +
            "\n\n";
+    // A call whose box is proved to hold a `t` costs nothing (Dean,
+    // 2026-11-30): an overload for each type, told apart by its
+    // precondition, `holds_t`, calls that type's entry by name. The
+    // verifier picks it where it proves the precondition, and the call
+    // through the descriptor is left only where it cannot.
+    if (closed)
+      for (const std::string &t : *closed) {
+        const std::string direct = theory + "_direct_" + q.name + "_" + t;
+        BoxOp d;
+        d.kind = BoxOp::Call;
+        d.entry = ops[call].entry;
+        d.words = words;
+        d.direct = "pia$t$" + t + "$" + m + "$" + std::to_string(d.entry);
+        ops[direct] = d;
+        const std::string holds = theory + ".holds_" + t;
+        src += "let " + direct + params(q, lent) + " : " + q.result +
+               requires(onSelf) + "\n  requires " + holds + " " + self +
+               "\n  ensures result = " + theory + "." + q.name + "_of" +
+               args(q, self) + "\n= abort ()\n\n";
+        src += "let " + q.name + ps + " : " + q.result + requires(onBox) +
+               "\n  requires " + theory + ".full_box " + recv +
+               "\n  requires " + holds + " " + recv +
+               "\n  ensures result = " + theory + "." + q.name + "_of" +
+               args(q, recv) + "\n= " + direct + args(q, recv) + "\n\n";
+        directs.insert(q.name);
+      }
   }
   // The use check, the constraint `C t`, at each instance of widen.
   std::string full = "\n  requires len b.slot = 1 && b.state = 1";
-  if (!closed || closed->empty()) {
-    src += "let widen (t : type where " + cname + " t) (b : " + box + " t) : " +
-           boxType + full + "\n= { tag = 0 }\n";
+  if (!closed) {
+    src += "let widen (t : type where " + conceptRef(cname) +
+           " t) (b : " + box + " t) : " + boxType + full + "\n  ensures " +
+           theory + ".full_box result\n= { tag = 0 }\n";
+    src += "let take (t : type where " + conceptRef(cname) +
+           " t) (b : inout "
+           "mutable " +
+           boxType + ") (d : inout mutable " + box +
+           " t) : "
+           "result unit box_mismatch\n  requires len d.slot = 1 && d.state = "
+           "0\n= Err Mismatch\n";
+    src += "let consume (t : type where " + conceptRef(cname) +
+           " t) (b : "
+           "inout mutable " +
+           boxType +
+           ") : result t box_mismatch\n= Err "
+           "Mismatch\n";
+    src += "let is (t : type where " + conceptRef(cname) +
+           " t) (b : " + boxType + ") : bool\n= false\n";
+    if (!lease.heap.empty())
+      src += "let make (t : type where " + conceptRef(cname) +
+             " t) (h : " + lease.heap + ") (v : t) : result " + boxType + " " +
+             lease.oom + "\n= Err OutOfMemory\n";
   } else {
-    src += "let " + theory + "_check (t : type where " + cname + " t) (b : " +
-           box + " t) : unit = ()\n\n";
-    for (const std::string &t : *closed)
-      src += "let widen (b : " + box + " " + t + ") : " + boxType + full +
-             "\n= " + theory + "_check b;\n  " + ctor(t) + " b.slot.[0]\n\n";
+    src += "let " + theory + "_check (t : type where " + conceptRef(cname) +
+           " t) (b : borrowed " + box + " t) : unit = ()\n\n";
+    // Dropping a box drops its object through the descriptor's drop entry,
+    // which for a type with no drop, and for the empty box, does nothing.
+    if (owning) {
+      const std::string dropThrough = theory + "_drop";
+      BoxOp d;
+      d.kind = BoxOp::Drop;
+      ops[dropThrough] = d;
+      src += "let " + dropThrough + " (b : moved " + boxType +
+             ") : unit = abort ()\n\n";
+      src += "let drop (b : moved " + boxType + ") : unit = " + dropThrough +
+             " b\n\n";
+    }
+    // The empty box `take` and `consume` leave: the concept's one static
+    // control block.
+    const std::string empty = theory + "_empty";
+    BoxOp e;
+    e.kind = BoxOp::Empty;
+    e.descriptor = "pia$e$" + m;
+    e.entry = static_cast<int>(callable.size());
+    ops[empty] = e;
+    src += "let " + empty + " (b : " + lent + ") : " + boxType +
+           "\n  ensures " + theory + ".full_box result = false\n= abort ()\n\n";
+    // Whether a box is full, read at run time (an indeterminate state's
+    // query): its first word is not the empty control block's address.
+    const std::string isEmpty = theory + "_is_empty";
+    BoxOp ie;
+    ie.kind = BoxOp::Holds;
+    ie.descriptor = e.descriptor;
+    ie.entry = e.entry;
+    ie.emptyBlock = true;
+    ops[isEmpty] = ie;
+    src += "let " + isEmpty + " (b : " + lent +
+           ") : bool\n  ensures result = (" + theory +
+           ".full_box b = false)\n= abort ()\n\n";
+    src += "let is_full (b : " + lent +
+           ") : bool\n  ensures result = " + theory + ".full_box b\n= if " +
+           isEmpty + " b then false else true\n\n";
+    for (const std::string &t : *closed) {
+      // The object, packed into the box with its descriptor.
+      const std::string pack = theory + "_pack_" + t;
+      BoxOp op;
+      op.kind = BoxOp::Pack;
+      op.descriptor = "pia$t$" + t + "$" + m;
+      for (const Requirement *q : callable)
+        op.thunks.push_back(theory + "_thunk_" + q->name + "_" + t);
+      const bool dropped = drops.count(t) != 0;
+      if (dropped) {
+        // The descriptor's drop entry: the type's drop, called on the
+        // object the box holds.
+        op.drop = theory + "_dropthunk_" + t;
+        src += "let " + op.drop + " (" + self + " : moved " + t +
+               ") : unit = drop " + self + "\n\n";
+      }
+      ops[pack] = op;
+      const std::string holdsT = theory + ".holds_" + t;
+      src += "let " + pack + " (v : " + (dropped ? "moved " : "") + t +
+             ") : " + boxType + "\n  ensures " + holdsT +
+             " result\n= abort ()\n\n";
+      if (!dropped) {
+        src += "let widen (b : " + box + " " + t + ") : " + boxType + full +
+               "\n  ensures " + holdsT + " result\n= " + theory +
+               "_check b;\n  " + pack + " b.slot.[0]\n\n";
+      } else {
+        // An object with a drop has one owner: widen moves it out of the
+        // `box t` into the new box and leaves the `box t` empty, as `take`
+        // does the other way.
+        src += "let widen (b : inout mutable " + box + " " + t +
+               ") : " + boxType + full + "\n  ensures " + holdsT +
+               " result\n  ensures len b.slot = 1 && b.state = 0\n= " + theory +
+               "_check b;\n  let r = " + pack +
+               " b.slot.[0] in\n  b.state <- 0;\n  r\n\n";
+      }
+      // Making one through the lease (the 2026-11-30 amendment): a block
+      // from the heap when the object is too large for the line, which
+      // codegen knows, or none; and `Err` when the heap has no room, which
+      // drops `v`.
+      if (!lease.heap.empty()) {
+        const std::string give = theory + "_give_" + t;
+        const std::string place = theory + "_place_" + t;
+        BoxOp g;
+        g.kind = BoxOp::Give;
+        g.lease = "pia$l$heap";
+        g.words = words;
+        ops[give] = g;
+        BoxOp pl = op;
+        pl.lease = g.lease;
+        ops[place] = pl;
+        src +=
+            "let " + give + " (v : borrowed " + t + ") : u64\n= abort ()\n\n";
+        src += "let " + place +
+               " (blk : u64) (v : " + (dropped ? "moved " : "") + t +
+               ") : " + boxType + "\n  requires blk > 0\n  ensures " + holdsT +
+               " result\n= abort ()\n\n";
+        src += "let make (h : " + lease.heap + ") (v : moved " + t +
+               ") : result " + boxType + " " + lease.oom +
+               "\n  ensures (match result with | Ok b -> " + holdsT +
+               " b | Err _ -> true)\n= let blk = " + give +
+               " v in\n  if blk = 0 then Err OutOfMemory else Ok (" + place +
+               " blk v)\n\n";
+      }
+      // Taking it out (Dean, 2026-11-28): when the box's descriptor is
+      // `t`'s, `take b d` copies its object into the caller's empty box
+      // `d`, and `consume<t> b` returns it, and both leave `b` empty. IRGen
+      // treats `b` as moved from then, and only then: a mismatch is an
+      // `Err` that leaves it as it was.
+      const std::string holds = theory + "_holds_" + t;
+      const std::string unpack = theory + "_unpack_" + t;
+      BoxOp h;
+      h.kind = BoxOp::Holds;
+      h.descriptor = op.descriptor;
+      ops[holds] = h;
+      BoxOp u;
+      u.kind = BoxOp::Unpack;
+      ops[unpack] = u;
+      src += "let " + holds + " (b : " + lent +
+             ") : bool\n  ensures result "
+             "= " +
+             theory + ".holds_" + t + " b\n= abort ()\n\n";
+      src += "let " + unpack + " (b : " + lent + ") : " + t + "\n  requires " +
+             theory + ".holds_" + t + " b\n= abort ()\n\n";
+      // On `Ok` the box is empty; on `Err`, its state is as it was.
+      std::string unchanged =
+          theory + ".full_box b = old (" + theory + ".full_box b)";
+      for (const std::string &u : *closed)
+        unchanged += " && " + theory + ".holds_" + u + " b = old (" + theory +
+                     ".holds_" + u + " b)";
+      const std::string emptied = theory + ".full_box b = false";
+      src += "let take (b : inout mutable " + boxType +
+             ") (d : inout mutable " + box + " " + t +
+             ") : result unit box_mismatch"
+             "\n  requires len d.slot = 1 && d.state = 0"
+             "\n  ensures len d.slot = 1"
+             "\n  ensures (match result with | Ok -> d.state = 1 && " +
+             emptied + " | Err _ -> d.state = 0 && " + unchanged + ")\n= if " +
+             holds + " b then\n    (d.slot.[0] <- " + unpack +
+             " b;\n     b <- " + empty +
+             " b;\n     d.state <- 1;"
+             "\n     Ok ())\n  else Err Mismatch\n\n";
+      // The where is written as the operator expands, since this source
+      // is parsed after expansion.
+      src += "let consume (t : type where eq t " + t + ") (b : inout mutable " +
+             boxType + ") : result " + t +
+             " box_mismatch\n  ensures (match result with | Ok _ -> " +
+             emptied + " | Err _ -> " + unchanged + ")\n= if " + holds +
+             " b then\n    (let v = " + unpack + " b in\n     b <- " + empty +
+             " b;\n     Ok v)\n  else Err Mismatch\n\n";
+      // Which type a box holds, read at run time: `is<t> b`.
+      src += "let is (t : type where eq t " + t + ") (b : " + lent +
+             ") : bool\n  ensures result = " + holdsT + " b\n= " + holds +
+             " b\n\n";
+    }
   }
   return src;
 }
@@ -399,7 +722,214 @@ void rewriteTypes(Node &n, bool inType, const std::set<std::string> &unsized,
   for (NodePtr &k : n.kids) rewriteTypes(*k, typeContext, unsized, cs, used, diags);
 }
 
+// Whether `mods`, a parameter's modifiers as written, has `word`.
+bool hasWord(const std::string &mods, const std::string &word) {
+  size_t at = 0;
+  while ((at = mods.find(word, at)) != std::string::npos) {
+    bool start = at == 0 || mods[at - 1] == ' ';
+    bool end = at + word.size() == mods.size() || mods[at + word.size()] == ' ';
+    if (start && end)
+      return true;
+    at += word.size();
+  }
+  return false;
+}
+
+// The types this program gives a drop, `let drop (x : moved t) : unit`,
+// the `Drop` concept met by name (ADR 0034): a box over a concept that
+// holds one drops it through its descriptor.
+std::set<std::string> droppedTypes(const Node &program) {
+  std::set<std::string> out;
+  for (const NodePtr &item : program.kids) {
+    if (item->kind != NodeKind::LetItem || item->text != "drop" ||
+        item->kids.empty() || item->kids[0]->kind != NodeKind::Params)
+      continue;
+    const Node &ps = *item->kids[0];
+    if (ps.kids.size() != 1 || ps.kids[0]->kind != NodeKind::Param ||
+        ps.kids[0]->kids.empty())
+      continue;
+    const Node &annot = *ps.kids[0]->kids[0];
+    if (annot.kind != NodeKind::Annot || annot.kids.size() < 2 ||
+        annot.kids[1]->kind != NodeKind::TypeName)
+      continue;
+    if (hasWord(annot.kids[0]->text, "moved"))
+      out.insert(annot.kids[1]->text);
+  }
+  return out;
+}
+
+// Whether `n` states the state of the box `name`: applies `full` or
+// `unknown` to it (or the theory's facts they stand for).
+bool statesState(const Node &n, const std::string &name) {
+  // The box itself, or an element of a slice of boxes, `xs.[i]`.
+  auto names = [&](const Node &a) {
+    const Node *b = &a;
+    if (b->kind == NodeKind::Index && !b->kids.empty())
+      b = b->kids[0].get();
+    return b->kind == NodeKind::Name && b->text == name;
+  };
+  if (n.kind == NodeKind::Apply && n.kids.size() == 2 && names(*n.kids[1])) {
+    const Node &f = *n.kids[0];
+    if ((f.kind == NodeKind::Name &&
+         (f.text == "full" || f.text == "unknown")) ||
+        (f.kind == NodeKind::Field && f.text == "full_box"))
+      return true;
+  }
+  for (const NodePtr &k : n.kids)
+    if (statesState(*k, name))
+      return true;
+  return false;
+}
+
+bool statedIn(const std::vector<const Node *> &contracts, NodeKind kind,
+              const std::string &name) {
+  for (const Node *c : contracts)
+    if (c->kind == kind && statesState(*c, name))
+      return true;
+  return false;
+}
+
+using Params = std::vector<std::tuple<std::string, std::string, const Node *>>;
+
+// Every contract states the state of each box over a concept in its
+// signature (Dean, 2026-11-28): a box it takes, in a `requires`, and a box
+// it hands out, as its result or an `inout` or `out` parameter, in an
+// `ensures`. `params` are the parameters' names, modifiers and types, and
+// `boxes` the box types.
+void checkStated(const std::string &fn, syntax::SourceLoc at,
+                 const Params &params, const Node *result,
+                 const std::vector<const Node *> &contracts,
+                 const std::set<std::string> &boxes,
+                 syntax::Diagnostics &diags) {
+  auto isBox = [&](const Node *t) {
+    return t && t->kind == NodeKind::TypeName && boxes.count(t->text);
+  };
+  // A slice or array of boxes: each element is a box of its own, so its
+  // state is stated element by element, `forall (i in 0 .. len xs). full
+  // xs.[i]`.
+  auto isBoxes = [&](const Node *t) {
+    return t &&
+           (t->kind == NodeKind::SliceType || t->kind == NodeKind::ArrayType) &&
+           !t->kids.empty() && isBox(t->kids[0].get());
+  };
+  for (const auto &[name, mods, type] : params) {
+    bool many = isBoxes(type);
+    if (!isBox(type) && !many)
+      continue;
+    bool out = hasWord(mods, "out");
+    // A caller sees what a function writes into a mutable slice.
+    bool inout = hasWord(mods, "inout") || (many && hasWord(mods, "mutable"));
+    if (many) {
+      std::string each =
+          "forall (i in 0 .. len " + name + "). full " + name + ".[i]";
+      if (!out && !statedIn(contracts, NodeKind::Requires, name))
+        diags.error(at, "'" + fn + "' takes the boxes in '" + name +
+                            "' and states no state for them: add 'requires " +
+                            each +
+                            "', or 'unknown' for an element callers "
+                            "may pass in any state (ADR 0046: each box in a "
+                            "slice is its own, and every contract states its "
+                            "state)");
+      if ((out || inout) && !statedIn(contracts, NodeKind::Ensures, name))
+        diags.error(at, "'" + fn + "' may write the boxes in '" + name +
+                            "' and states no state it leaves them in: add "
+                            "'ensures " +
+                            each +
+                            "' (ADR 0046: each box in a "
+                            "slice is its own, and every contract states its "
+                            "state)");
+      continue;
+    }
+    if (!out && !statedIn(contracts, NodeKind::Requires, name))
+      diags.error(at, "'" + fn + "' takes the box '" + name +
+                          "' and states no state for it: add 'requires full " +
+                          name + "', or 'requires unknown " + name +
+                          "' when callers may pass any (ADR 0046: every "
+                          "contract states a box's state)");
+    if ((out || inout) && !statedIn(contracts, NodeKind::Ensures, name))
+      diags.error(at, "'" + fn + "' hands back the box '" + name +
+                          "' and states no state it leaves it in: add "
+                          "'ensures full " +
+                          name + "', 'ensures full " + name +
+                          " = false' or 'ensures unknown " + name +
+                          "' (ADR 0046: every contract states a box's state)");
+  }
+  if (isBox(result) && !statedIn(contracts, NodeKind::Ensures, "result"))
+    diags.error(at, "'" + fn +
+                        "' returns a box and states no state for it: "
+                        "add 'ensures full result' or 'ensures unknown result' "
+                        "(ADR 0046: every contract states a box's state)");
+}
+
+// The state check over the program's own functions and the functions its
+// interfaces declare. A definition with no contract of its own inherits
+// its interface's (ADR 0077), so the interface's is checked instead.
+void checkStates(const Node &program, const std::set<std::string> &boxes,
+                 syntax::Diagnostics &diags) {
+  std::set<std::string> declared;
+  for (const NodePtr &item : program.kids) {
+    if (item->kind != NodeKind::Interface)
+      continue;
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != NodeKind::SigVal || k->kids.size() < 3 ||
+          k->kids[0]->kids.size() < 2)
+        continue;
+      declared.insert(k->text);
+      Params params;
+      const Node *cur = k->kids[0]->kids[1].get();
+      for (; cur->kind == NodeKind::ArrowType; cur = cur->kids[1].get()) {
+        const Node &d = *cur->kids[0];
+        if (d.kind != NodeKind::Domain || d.kids.size() < 2)
+          continue;
+        params.emplace_back(d.text, d.kids[0]->text, d.kids[1].get());
+      }
+      std::vector<const Node *> contracts;
+      for (const NodePtr &c : k->kids[2]->kids)
+        contracts.push_back(c.get());
+      checkStated(k->text, k->loc, params, cur, contracts, boxes, diags);
+    }
+  }
+  for (const NodePtr &item : program.kids) {
+    if (item->kind != NodeKind::LetItem || item->kids.size() < 3 ||
+        item->kids[0]->kind != NodeKind::Params)
+      continue;
+    const Node *ret = nullptr, *cs = nullptr;
+    for (const NodePtr &k : item->kids) {
+      if (k->kind == NodeKind::RetAnnot && !k->kids.empty() &&
+          k->kids[0]->kind == NodeKind::Annot && k->kids[0]->kids.size() > 1)
+        ret = k->kids[0]->kids[1].get();
+      if (k->kind == NodeKind::Contracts)
+        cs = k.get();
+    }
+    std::vector<const Node *> contracts;
+    if (cs)
+      for (const NodePtr &c : cs->kids)
+        contracts.push_back(c.get());
+    if (contracts.empty() && declared.count(item->text))
+      continue;
+    Params params;
+    for (const NodePtr &p : item->kids[0]->kids) {
+      if (p->kind != NodeKind::Param || p->kids.empty() ||
+          p->kids[0]->kind != NodeKind::Annot || p->kids[0]->kids.size() < 2)
+        continue;
+      params.emplace_back(p->text, p->kids[0]->kids[0]->text,
+                          p->kids[0]->kids[1].get());
+    }
+    checkStated(item->text, item->loc, params, ret, contracts, boxes, diags);
+  }
+}
+
 }  // namespace
+
+// The boxes made so far; like boxOps(), it outlives the program's clone.
+static std::set<std::string> &conceptBoxes() {
+  static std::set<std::string> names;
+  return names;
+}
+
+bool isConceptBox(const std::string &name) {
+  return conceptBoxes().count(name) != 0;
+}
 
 bool hasErasedBoxes(const Node &program) {
   return !unsizedTypes(program).empty();
@@ -411,9 +941,16 @@ std::string boxUncallable(const Node &item) {
   return it == uncallable().end() ? "" : it->second;
 }
 
+BoxOp boxOp(const Node &item) {
+  if (item.flags.find("box_op") == std::string::npos)
+    return {};
+  auto it = boxOps().find(item.text);
+  return it == boxOps().end() ? BoxOp{} : it->second;
+}
+
 void expandErasedBoxes(
     Node &program, std::string_view source, syntax::Diagnostics &diags,
-    const std::map<std::string, std::vector<std::string>> *widened) {
+    const std::map<std::string, std::vector<std::string>> *widened, int words) {
   std::set<std::string> unsized = unsizedTypes(program);
   std::map<std::string, const Node *> cs = concepts(program);
   std::set<std::string> used;
@@ -422,30 +959,30 @@ void expandErasedBoxes(
     rewriteTypes(*item, false, unsized, cs, used, diags);
   }
   if (diags.hasErrors() || used.empty()) return;
-  // A box's layout is this module's union of the types it widens (step
-  // 5), so another Pia module cannot share it until the table layout of
-  // step 6: an interface may not show it, except to C (@abi(c)), whose
-  // callers take the documented layout.
+  // Once, in the first pass: the second sees the same program.
+  if (!widened) {
+    std::set<std::string> boxes;
+    for (const std::string &c : used)
+      boxes.insert("box_" + mangle(c));
+    checkStates(program, boxes, diags);
+    if (diags.hasErrors())
+      return;
+  }
+  // A box is one cache line whose layout is the target's and whose
+  // descriptor's is the concept's (the cache-line amendment), so another
+  // module that sees the concept makes the same box: an interface may show
+  // one, and a module may box values of a concept it imports. The interface
+  // lists the box as a type of its own, as `box C` reads in its artifact;
+  // to C (@abi(c)) it is an opaque block of that size.
   for (NodePtr &item : program.kids) {
-    if (item->kind != NodeKind::Interface) continue;
-    bool c = false;
-    for (const NodePtr &k : item->kids)
-      if (k->kind == NodeKind::Attrs)
-        for (const NodePtr &a : k->kids) c |= a->text == "abi";
+    if (item->kind != NodeKind::Interface)
+      continue;
     std::set<std::string> shown;
     for (const NodePtr &k : item->kids)
       if (k->kind == NodeKind::SigVal || k->kind == NodeKind::SigType)
         for (const std::string &u : used)
-          if (mentionsName(*k, "box_" + mangle(u))) {
-            if (!c) {
-              diags.error(k->loc, "'" + k->text + "' shows a box over '" + u +
-                                  "' to other modules, whose layout is this "
-                                  "module's for now: a box crosses modules "
-                                  "with the table layout of ADR 0046, step 6");
-              continue;
-            }
+          if (mentionsName(*k, "box_" + mangle(u)))
             shown.insert("box_" + mangle(u));
-          }
     for (const std::string &b : shown) {
       syntax::Diagnostics local;
       NodePtr sig = syntax::parseProgram(
@@ -456,13 +993,6 @@ void expandErasedBoxes(
           item->kids.push_back(std::move(k));
     }
   }
-  // Nor may this module box an imported concept's values for another.
-  for (const NodePtr &item : program.kids)
-    if (item->kind == NodeKind::Import)
-      for (const std::string &u : used)
-        if (cs.count(u) && item->text.find(u) != std::string::npos)
-          diags.error(item->loc, "a box over '" + u + "' from another module "
-                                 "needs the table layout of ADR 0046, step 6");
   if (diags.hasErrors()) return;
   if (source.empty()) {
     diags.error(program.loc, "a box over a concept needs the program's "
@@ -473,13 +1003,55 @@ void expandErasedBoxes(
   syntax::LexOptions lex;
   text.tokens = syntax::tokenize(source, diags, lex);
   std::string box = *unsized.begin();
+  std::set<std::string> drops = droppedTypes(program);
+  LeaseNames lease = leaseNames(program);
+  // What `take` and `consume` return when the box holds another type:
+  // one error for every concept.
+  bool defined = false;
+  for (const NodePtr &item : program.kids)
+    defined |= item->text == "box_mismatch";
+  if (!defined) {
+    syntax::Diagnostics local;
+    NodePtr mismatch =
+        syntax::parseProgram("let box_mismatch = type | Mismatch\n", local);
+    if (mismatch)
+      for (NodePtr &k : mismatch->kids)
+        if (k->kind != NodeKind::FileAttr)
+          program.kids.push_back(std::move(k));
+  }
   for (const std::string &c : used) {
     std::map<std::string, std::string> whyNot;
+    std::map<std::string, BoxOp> ops;
+    std::set<std::string> directs;
     const std::vector<std::string> *closed = nullptr;
-    if (widened)
-      if (auto w = widened->find(c); w != widened->end()) closed = &w->second;
-    std::string src =
-        erasedSource(c, *cs.at(c), box, text, whyNot, closed, diags);
+    // The second pass knows what the module widens, which may be nothing:
+    // a box it only receives, from a module that boxed values.
+    static const std::vector<std::string> none;
+    if (widened) {
+      auto w = widened->find(c);
+      closed = w != widened->end() ? &w->second : &none;
+    }
+    // An imported concept's nodes sit at the import, so its requirements'
+    // contracts are read from its interface artifact's text instead.
+    const Node *concept = cs.at(c);
+    Text *from = &text;
+    std::string definition = syntax::importedDefinitionText(c);
+    NodePtr reread;
+    Text imported{definition, {}};
+    if (!definition.empty()) {
+      syntax::Diagnostics quiet;
+      reread = syntax::parseProgram(definition, quiet);
+      if (!quiet.hasErrors() && reread && !reread->kids.empty() &&
+          syntax::isConceptItem(*reread->kids[0])) {
+        syntax::LexOptions lexImported;
+        imported.tokens = syntax::tokenize(definition, quiet, lexImported);
+        concept = reread->kids[0].get();
+        from = &imported;
+      }
+    }
+    conceptBoxes().insert("box_" + mangle(c));
+    std::string src = erasedSource(c, *concept, box, *from, whyNot, closed,
+                                   words, drops, ops, directs, lease, diags);
     if (diags.hasErrors()) return;
     syntax::Diagnostics local;
     NodePtr extra = syntax::parseProgram(src, local);
@@ -489,13 +1061,27 @@ void expandErasedBoxes(
                                  src);
       return;
     }
+    std::map<std::string, int> seen;
     for (NodePtr &k : extra->kids) {
       if (k->kind == NodeKind::FileAttr) continue;
-      // Its axioms hold of every type `widen` boxes, by the use check.
-      if (k->kind == NodeKind::Theory) k->flags = "box";
-      if (k->kind == NodeKind::LetItem &&
-          k->text.rfind("erased_" + mangle(c) + "_call_", 0) == 0)
-        k->flags += k->flags.empty() ? "box_trusted" : " box_trusted";
+      renameConcept(*k, c);
+      // A requirement's overloads after the first call a type's entry by
+      // name, each for the one type its precondition proves.
+      if (k->kind == NodeKind::LetItem && directs.count(k->text) &&
+          seen[k->text]++ > 0)
+        k->flags += k->flags.empty() ? "box_direct" : " box_direct";
+      // Its axioms hold of every type `widen` boxes, by the use check. The
+      // box's theory is consistent when its shape's is, which the verifier
+      // checks, so only the shape's is checked.
+      if (k->kind == NodeKind::Theory)
+        k->flags =
+            closed && k->text == "erased_" + mangle(c) ? "box modelled" : "box";
+      // A function whose body is a box's own op: a proxy to the verifier.
+      if (k->kind == NodeKind::LetItem)
+        if (auto o = ops.find(k->text); o != ops.end()) {
+          boxOps()[k->text] = o->second;
+          k->flags += k->flags.empty() ? "box_op" : " box_op";
+        }
       if (k->kind == NodeKind::LetItem &&
           (k->text == "widen" || k->text == "erased_" + mangle(c) + "_check"))
         k->flags += k->flags.empty() ? "box_widen" : " box_widen";

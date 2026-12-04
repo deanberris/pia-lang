@@ -7,13 +7,13 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Lex.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Read.pia
 // RUN: FileCheck --check-prefix=READER %s < %t/Pia.Text.Json.Read.Reader.piai
-// RUN: piac --verify --iface-path=%t %S/../../lib/Pia/Text/Json/Read.pia | FileCheck %s
+// RUN: FileCheck %s < %S/../../lib/Pia/Text/Json/read.goals
 *)
 
 (*
 // CHECK-NOT: failed
-// CHECK-DAG: Read.pia:171:5: proved: the measure decreases [smt]
-// CHECK: 90 proved, 0 failed, 0 skipped
+// CHECK-DAG: Read.pia:186:5: proved: the measure decreases [smt]
+// CHECK: 101 proved, 0 failed, 0 skipped
 *)
 
 (*

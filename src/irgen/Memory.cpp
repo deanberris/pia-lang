@@ -28,21 +28,16 @@ bool usesMemoryTheory(const Node &program) {
   for (const NodePtr &item : program.kids)
     if (isMemoryTheory(item->text) && item->kind != NodeKind::Import)
       return false;
-  std::function<bool(const Node &)> uses = [&](const Node &n) {
+  return syntax::containsNode(program, [](const Node &n) {
     if (n.kind == NodeKind::Field && n.kids.size() == 1 &&
         n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty() &&
         isMemoryTheory(n.kids[0]->text))
       return true;
-    if (n.kind == NodeKind::TypeName)
-      if (size_t dot = n.text.find('.');
-          dot != std::string::npos && isMemoryTheory(n.text.substr(0, dot)))
-        return true;
-    for (const NodePtr &k : n.kids)
-      if (uses(*k))
-        return true;
-    return false;
-  };
-  return uses(program);
+    if (n.kind != NodeKind::TypeName)
+      return false;
+    size_t dot = n.text.find('.');
+    return dot != std::string::npos && isMemoryTheory(n.text.substr(0, dot));
+  });
 }
 
 bool addMemoryTheory(Node &program, syntax::Diagnostics &diags) {

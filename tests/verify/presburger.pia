@@ -1,0 +1,55 @@
+(* The Presburger stage (ADR 0020): a goal whose arithmetic is affine, sums
+   and products with constants over integer variables, is decided by
+   MLIR's Fast Presburger Library after intervals and before Z3, and its
+   report says [presburger]. A goal it cannot prove goes on to Z3, which
+   gives the counterexample, and one outside the fragment, such as a
+   product of two variables, is Z3's alone. --presburger-check has Z3
+   solve every goal FPL proves as well, and fail any it refutes.
+// RUN: not piac --verify --no-lint --presburger-check %s | FileCheck %s
+*)
+
+(* Affine subscripts: the odd cells of a buffer of pairs. *)
+let odds (xs : [u32]) (ys : out mutable [u32]) : unit
+  requires len xs = 2 * len ys
+= for i in 0 .. len ys
+    invariant len xs = 2 * len ys
+  do
+    ys.[i] <- xs.[2 * i + 1]
+  done
+
+(* Aliasing: two halves of one buffer passed where one is written. *)
+let add_into (xs : [u32]) (ys : inout mutable [u32]) : unit
+  requires len xs = len ys
+= for i in 0 .. len xs
+    invariant len ys = len xs
+  do
+    ys.[i] <- ys.[i] / 2 + xs.[i] / 2
+  done
+
+let halves (zs : inout mutable [u32]) (n : usize) : unit
+  requires len zs = 2 * n
+= add_into zs.[0 .. n] zs.[n .. 2 * n]
+
+(* Dependence: each iteration of a spread writes only the cell it owns. *)
+let double (xs : [u32]) (ys : out mutable [u32]) : unit
+  requires len ys = len xs
+= spread i in 0 .. len xs do ys.[i] <- xs.[i] / 2 done
+
+(* Wrong: the views [0, n + 1) and [n, 2n) share cell n. *)
+let overlapping (zs : inout mutable [u32]) (n : usize) : unit
+  requires len zs = 2 * n + 1
+= add_into zs.[0 .. n + 1] zs.[n .. 2 * n + 1]
+
+(* A product of two variables is outside the fragment: Z3 proves it. *)
+let squares (a : u32) (b : u32) : unit
+  requires a <= b && b < 65536
+= assert (a * a <= b * b)
+
+(*
+// CHECK: presburger.pia:17:15: proved: the index is within bounds [presburger]
+// CHECK: presburger.pia:31:12: proved: the arguments for 'ys' and 'xs' of 'add_into' do not overlap [presburger]
+// CHECK: presburger.pia:36:30: proved: the iteration owns the cell it writes in 'ys' (c = i) [presburger]
+// CHECK: presburger.pia:41:12: failed: the arguments for 'ys' and 'xs' of 'add_into' do not overlap
+// CHECK: presburger.pia:46:3: proved: the assertion holds [smt]
+// CHECK: 1 failed
+*)

@@ -48,16 +48,16 @@ let general (b : bool) : u8
 
 (* Expected report, in order.
 // CHECK: overloads.pia:34:3: proved: the postcondition holds [generic]
-// CHECK: overloads.pia:11:3: proved: the postcondition holds [smt]
-// CHECK: overloads.pia:15:3: proved: the postcondition holds [smt]
-// CHECK: overloads.pia:19:3: proved: the postcondition holds [smt]
-// CHECK: overloads.pia:25:10: proved: '+' does not overflow usize [smt]
-// CHECK: overloads.pia:25:19: proved: '+' does not overflow usize [smt]
-// CHECK: overloads.pia:24:3: proved: the postcondition holds [smt]
-// CHECK: overloads.pia:29:3: proved: the postcondition holds [smt]
-// CHECK: overloads.pia:38:3: proved: the postcondition holds [smt]
-// CHECK: overloads.pia:42:3: proved: the postcondition holds [smt]
-// CHECK: overloads.pia:46:3: proved: the postcondition holds [smt]
+// CHECK: overloads.pia:11:3: proved: the postcondition holds [presburger]
+// CHECK: overloads.pia:15:3: proved: the postcondition holds [presburger]
+// CHECK: overloads.pia:19:3: proved: the postcondition holds [presburger]
+// CHECK: overloads.pia:25:10: proved: '+' does not overflow usize [presburger]
+// CHECK: overloads.pia:25:19: proved: '+' does not overflow usize [presburger]
+// CHECK: overloads.pia:24:3: proved: the postcondition holds [presburger]
+// CHECK: overloads.pia:29:3: proved: the postcondition holds [presburger]
+// CHECK: overloads.pia:38:3: proved: the postcondition holds [presburger]
+// CHECK: overloads.pia:42:3: proved: the postcondition holds [presburger]
+// CHECK: overloads.pia:46:3: proved: the postcondition holds [presburger]
 // CHECK: overloads.pia:33:1: proved: 'describe<bool>' is an instance of the generic proof of 'describe' [generic]
 // CHECK: 12 proved, 0 failed, 0 skipped
 *)

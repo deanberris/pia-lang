@@ -128,9 +128,10 @@ let first (t : type) (a : t) : pick t
 (* An instance made at a type whose `less` breaks the concept's
    requirement contract (here it is not asymmetric) is still rejected:
    the use check proves the contract and the laws at i8, and the
-   contract and incomparable_transitive fail.
+   contract and less_transitive fail, the law named at the first
+   function that meets the concept.
 // CHECK-DAG: generic_proofs.pia:21:5: failed: the postcondition holds
-// CHECK-DAG: generic_proofs.pia:25:5: failed: the postcondition holds
+// CHECK-DAG: generic_proofs.pia:[[@LINE+2]]:1: failed: the law 'less_transitive' of Ord<i8> holds
 *)
 let same (a : i8) (b : i8) : bool
   ensures result <==> a = b
@@ -153,8 +154,8 @@ let half (a : u16) : u16 = again<u16> a
 
 (* A generic that is proved only at its instances is still proved there:
    first<u8>'s postcondition, and what picked uses of it.
-// CHECK-DAG: generic_proofs.pia:120:3: proved: the postcondition holds [smt]
-// CHECK-DAG: generic_proofs.pia:[[@LINE+3]]:3: proved: the postcondition holds [smt]
+// CHECK-DAG: generic_proofs.pia:120:3: proved: the postcondition holds [presburger]
+// CHECK-DAG: generic_proofs.pia:[[@LINE+3]]:3: proved: the postcondition holds [presburger]
 *)
 let picked (a : u8) : bool
   ensures result

@@ -1,0 +1,78 @@
+(* Pia.Test.Gen, step 6 of ADR 0093: a concept's laws at a type, a
+   parameter given a domain of its own, and atom coverage.
+
+   - `G.laws_at Same u8` proves each law of `Same` at u8's edges, with
+     the concept's `same` resolved to u8's.
+   - `G.cases_with dist [G.over "l" (G.terms Levels 2 [])]` tests a
+     function over a sort on the closed terms the theory builds.
+   - `bump`'s requires holds at every value, so a note says no case
+     makes that comparison false.
+// RUN: mkdir -p %t && piac --emit=interface -o %t %S/../../lib/Pia/Test/Gen.pia
+// RUN: piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+// RUN: piac --dump-expanded --iface-path=%t %s | FileCheck --check-prefix=AST %s
+*)
+import Pia.Test.Gen.Gen as G
+
+let meta Same (t : type) : concept = sig
+  let same : (a : t) -> (b : t) -> bool
+  let lemma reflexive (a : t) ensures same a a
+  let lemma symmetric (a : t) (b : t) ensures same a b = same b a
+end
+
+let same (a : u8) (b : u8) : bool
+  ensures result <==> a = b
+= (a = b)
+
+G.laws_at Same u8
+
+let theory Levels = sig
+  let sort level
+  let spec low : level
+  let spec up : (l : level) -> level
+  let spec height : (l : level) -> u8
+  let axiom low_height ensures height low = 0
+  let axiom up_height (l : level)
+    requires height l < 9
+    ensures height (up l) = height l + 1
+end
+
+let lv = type { h : u8 where h <= 9 }
+
+let model steps : Levels = struct
+  let sort level = lv
+  let spec low : lv = { h = 0 }
+  let spec up (l : lv) : lv = { h = if l.h < 9 then l.h + 1 else 9 }
+  let spec height (l : lv) : u8 = l.h
+end
+
+let spec dist (l : Levels.level) : u8
+  requires Levels.height l <= 9
+  ensures result + Levels.height l = 9
+= 9 - Levels.height l
+
+G.cases_with dist [G.over "l" (G.terms Levels 2 [])]
+
+let bump (x : u8) (y : u8) : u16
+  requires x + 1 > x
+  ensures result = x + y
+= x + y
+
+G.cases bump
+
+(* AST:  (LetItem "Same_reflexive_u8_law_1" [lemma]
+   AST:      (Param "a"
+   AST:          (TypeName "u8")
+   AST:  (LetItem "Same_symmetric_u8_law_16" [lemma]
+   AST:  (LetItem "dist_case_1" [lemma]
+   AST:              (Name "Levels.low")
+   AST:  (LetItem "dist_case_2" [lemma]
+   AST:                (Name "Levels.up")
+   AST-NOT: (Name "level")
+*)
+
+(* CHECK: test_gen_over.pia:56:18: note: no case of 'bump' makes this comparison false
+   CHECK: proved: case 1: 'Same.reflexive' holds of these values [presburger]
+   CHECK: proved: case 16: 'Same.symmetric' holds of these values [presburger]
+   CHECK-NOT: failed
+   CHECK: 89 proved, 0 failed, 0 skipped
+*)

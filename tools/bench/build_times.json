@@ -1,0 +1,119 @@
+{
+  "comment": "What tools/bench/build_times.py builds (ADR 0032, amendment of 2026-12-01). Each demo lists its Pia entry files and C sources; the modules they import are found from their import lines. Each codegen problem's programs mirror bench/codegen/<problem>/BUILD.bazel, and a reference with a patch is patched as third_party/benchmarks' genrules do.",
+  "modules": {
+    "Pull": "docs/pull.pia.md"
+  },
+  "demos": {
+    "edges": {
+      "page": "demo.md",
+      "pia": [
+        "examples/edges/edges.pia"
+      ],
+      "c": [
+        "examples/edges/main.c"
+      ],
+      "link": "objects"
+    },
+    "stories": {
+      "page": "llm.md",
+      "pia": [
+        "examples/llm/stories.pia",
+        "examples/llm/stories_tok.pia"
+      ],
+      "c": [
+        "examples/llm/stories_run.c",
+        "examples/llm/main.c"
+      ],
+      "link": "lto",
+      "compare": [
+        {
+          "name": "llama2.c run.c",
+          "url": "https://raw.githubusercontent.com/karpathy/llama2.c/350e04fe35433e6d2941dce5a1f53308f87058eb/run.c",
+          "compile": [
+            "{cc}",
+            "-O3",
+            "-ffast-math",
+            "-o",
+            "{out}",
+            "{src}",
+            "-lm"
+          ]
+        }
+      ],
+      "no_link_darwin": "on macOS the program also links the Metal shim and MLIR's async runtime, which only Bazel builds"
+    },
+    "streams": {
+      "page": "streams.pia.md",
+      "pia": [
+        "docs/streams.pia.md",
+        "docs/sediment.pia.md",
+        "docs/basins.pia.md",
+        "docs/pull.pia.md",
+        "docs/pull_spread.pia.md",
+        "examples/streams/gif.pia"
+      ],
+      "c": [
+        "examples/streams/streams_test.c"
+      ],
+      "link": "objects",
+      "no_link": "the C programs need MLIR's async runtime (spread) and, for the pictures, macOS's ImageIO"
+    },
+    "codecs": {
+      "page": "library.md",
+      "pia": [
+        "lib/Pia/Compress/Zlib.pia",
+        "lib/Pia/Image/Gif/Decode.pia",
+        "lib/Pia/Image/Gif/Encode.pia"
+      ],
+      "c": [],
+      "link": "none"
+    },
+    "json": {
+      "page": "json.md",
+      "pia": [
+        "lib/Pia/Text/Json/Read.pia",
+        "lib/Pia/Text/Json/Write.pia",
+        "lib/Pia/Text/Json/Dom.pia"
+      ],
+      "c": [],
+      "link": "none"
+    }
+  },
+  "codegen": {
+    "nqueen": {
+      "pia": "bench/codegen/nqueen/nqueen.pia",
+      "driver": "bench/codegen/nqueen/main.c",
+      "control": "bench/codegen/nqueen/control.c",
+      "c": "third_party/benchmarks/plb2/nqueen.c",
+      "rust": "third_party/benchmarks/plb2/nqueen.rs",
+      "zig": "third_party/benchmarks/plb2/nqueen.zig"
+    },
+    "nsieve": {
+      "pia": "bench/codegen/nsieve/nsieve.pia",
+      "driver": "bench/codegen/nsieve/main.c",
+      "c": "third_party/benchmarks/hanabi1224/nsieve_1.c",
+      "cpp": "third_party/benchmarks/hanabi1224/nsieve_1.cpp",
+      "rust": "third_party/benchmarks/hanabi1224/nsieve_1.rs",
+      "zig": "third_party/benchmarks/hanabi1224/nsieve_1.zig",
+      "zig_libc": true
+    },
+    "matmul": {
+      "pia": "bench/codegen/matmul/matmul.pia",
+      "driver": "bench/codegen/matmul/main.c",
+      "c": "third_party/benchmarks/plb2/matmul.c",
+      "rust": "third_party/benchmarks/plb2/matmul.rs",
+      "zig": "third_party/benchmarks/plb2/matmul.zig"
+    },
+    "base64": {
+      "pia": "bench/codegen/base64/base64.pia",
+      "driver": "bench/codegen/base64/main.c",
+      "control": "bench/codegen/base64/control.c",
+      "c": "third_party/benchmarks/kostya/base64_test-nolib.c"
+    }
+  },
+  "lean_receipts": {
+    "lib/Pia/Float/Exp.pia": "exp_proof",
+    "lib/Pia/Float/Trig.pia": "trig_proof",
+    "lib/Pia/Wrap.pia": "wrap_proof"
+  }
+}

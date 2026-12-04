@@ -92,7 +92,7 @@ average.pia:3:6: failed: '+' does not overflow u8
   counterexample: a = 255, b = 255, result = 510
 average.pia:3:11: proved: the divisor is not zero [intervals]
 average.pia:3:11: proved: '/' does not overflow u8 [intervals]
-average.pia:2:3: proved: the postcondition holds [smt]
+average.pia:2:3: proved: the postcondition holds [presburger]
 3 proved, 1 failed, 0 skipped
 ```
 
@@ -110,8 +110,8 @@ $ piac --verify average_fixed.pia
 average_fixed.pia:3:23: proved: '+' does not overflow u16 [intervals]
 average_fixed.pia:3:36: proved: the divisor is not zero [intervals]
 average_fixed.pia:3:36: proved: '/' does not overflow u16 [intervals]
-average_fixed.pia:3:3: proved: the value fits in u8 [smt]
-average_fixed.pia:2:3: proved: the postcondition holds [smt]
+average_fixed.pia:3:3: proved: the value fits in u8 [presburger]
+average_fixed.pia:2:3: proved: the postcondition holds [presburger]
 5 proved, 0 failed, 0 skipped
 ```
 
@@ -133,8 +133,10 @@ average_fixed.pia:2:3: proved: the postcondition holds [smt]
 - [Demo: stream delineation](streams.pia.md): a literate Pia program that finds the streams and watersheds in a terrain, with every step proved
 - [A tour of Pia](tour.md): the language as it is today, every example tested
 - [How verification works](verification.md): goals, intervals, Z3 and counterexamples
+- [Build times](build-times.md): how long the demos and benchmarks take to prove and compile, beside C, C++, Rust and Zig
 - [Status and roadmap](status.md): what works, what does not yet, and what is next
+- [Roadmap to 1.0](roadmap.md): the releases to 1.0 and the demo that completes each
 - [Language design](design.md): the whole language as designed
 - [Architecture Decision Records](adr/README.md): why Pia is the way it is
 
-Pia is open source under the Apache License 2.0, at [github.com/deanberris/pia-lang](https://github.com/deanberris/pia-lang). If you would like to support the work, you can [sponsor it on GitHub](https://github.com/sponsors/deanberris).
+Pia is open source under the Apache License 2.0, at [github.com/pia-language/pia-lang](https://github.com/pia-language/pia-lang). If you would like to support the work, you can [sponsor it on GitHub](https://github.com/sponsors/deanberris).

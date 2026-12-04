@@ -1,0 +1,32 @@
+(* A licensed float type in codegen (ADR 0012): the licence rides on each
+   operation on a `fast f32`, so a reduction over fast values vectorises
+   and fuses into FMAs in a function with no `@fp` of its own, as
+   fp_licence.pia's licensed `dot` does.
+// RUN: piac --emit=mlir %s | FileCheck %s --check-prefix=MLIR
+// RUN: piac --emit=asm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
+// RUN: piac --emit=asm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
+
+   MLIR-LABEL: func.func @dot_fast(
+   MLIR: arith.mulf %{{.*}}, %{{.*}} fastmath<reassoc,contract> : f32
+   MLIR: arith.addf %{{.*}}, %{{.*}} fastmath<reassoc,contract> : f32
+
+   NEON-LABEL: {{^}}_dot_fast:
+   NEON: fmla.4s
+
+   AVX-LABEL: {{^}}dot_fast:
+   AVX: vfmadd{{[0-9]+}}ps {{.*}}%ymm
+*)
+module FastDot : Kernels
+
+interface Kernels @abi(c) = sig
+  let dot_fast : (xs : [f32]) -> (ys : [f32]) -> f32
+    requires len xs = len ys
+end
+
+let fast = let (t : type) => type t @fp(reassoc, contract)
+
+let dot_fast (xs : [f32]) (ys : [f32]) : f32
+=
+  let s : mutable fast f32 = fast 0.0f32 in
+  for i in 0..len xs do s <- s + fast xs.[i] * fast ys.[i] done;
+  f32 s

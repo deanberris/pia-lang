@@ -13,6 +13,7 @@ module Pia.Core.Algo.SetUnion : SetUnion
 
 import Pia.Fn.Laws
 import Pia.Core.Order.Ops
+import Pia.Math.Log.Bits
 import Pia.Core.Algo.BinarySearch.BinarySearch as B
 import Pia.Core.Algo.Set.Set as S
 

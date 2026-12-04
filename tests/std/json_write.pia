@@ -5,19 +5,19 @@
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Spec.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Text/Json/Write.pia
 // RUN: FileCheck --check-prefix=WRITER %s < %t/Pia.Text.Json.Write.Writer.piai
-// RUN: piac --verify --iface-path=%t %S/../../lib/Pia/Text/Json/Write.pia | FileCheck %s
+// RUN: FileCheck %s < %S/../../lib/Pia/Text/Json/write.goals
 *)
 
 (* The digit count and the digits' value by induction, the digit loops,
    a character sequence by induction, and the string loop.
 // CHECK-NOT: failed
-// CHECK-DAG: Write.pia:270:17: proved: the measure of 'digits_frame' decreases [smt]
-// CHECK-DAG: Write.pia:325:5: proved: the measure decreases [smt]
-// CHECK-DAG: Write.pia:339:17: proved: the measure of 'run_digits' decreases [smt]
-// CHECK-DAG: Write.pia:483:36: proved: the measure of 'chars_frame' decreases [smt]
-// CHECK-DAG: Write.pia:676:5: proved: the measure decreases [smt]
-// CHECK-DAG: Write.pia:696:5: proved: the measure decreases [smt]
-// CHECK: 571 proved, 0 failed, 0 skipped
+// CHECK-DAG: Write.pia:283:17: proved: the measure of 'digits_frame' decreases [presburger]
+// CHECK-DAG: Write.pia:338:5: proved: the measure decreases [presburger]
+// CHECK-DAG: Write.pia:352:17: proved: the measure of 'run_digits' decreases [presburger]
+// CHECK-DAG: Write.pia:500:36: proved: the measure of 'chars_frame' decreases [smt]
+// CHECK-DAG: Write.pia:695:5: proved: the measure decreases [smt]
+// CHECK-DAG: Write.pia:717:5: proved: the measure decreases [smt]
+// CHECK: 604 proved, 0 failed, 0 skipped
 *)
 
 (*

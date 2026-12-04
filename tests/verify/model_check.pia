@@ -46,13 +46,13 @@ let lemma different_point (a : point) (b : point) : unit
 (* Expected report, in order. A theory with a model is not trusted, even
    when the model fails: then verification fails instead.
 // CHECK: 0 trusted items
-// CHECK: model_check.pia:27:40: proved: the postcondition holds [smt]
+// CHECK: model_check.pia:27:40: proved: the postcondition holds [presburger]
 // CHECK: model_check.pia:24:45: proved: the postcondition holds [smt]
 // CHECK: model_check.pia:24:45: failed: the postcondition holds
 // CHECK-NEXT: counterexample: c.p = {{[0-9/]+}}
-// CHECK: model_check.pia:38:3: proved: the postcondition holds [smt]
+// CHECK: model_check.pia:38:3: proved: the postcondition holds [presburger]
 // CHECK: model_check.pia:43:3: failed: the postcondition holds
-// CHECK: model_check.pia:12:40: proved: the model 'backwards' meets the axiom 'Counter.count_nonneg' [smt]
+// CHECK: model_check.pia:12:40: proved: the model 'backwards' meets the axiom 'Counter.count_nonneg' [presburger]
 // CHECK: model_check.pia:13:35: failed: the model 'backwards' meets the axiom 'Counter.tick_up'
 // CHECK-NEXT: counterexample: c = {{-?[0-9]+}}
 *)

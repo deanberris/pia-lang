@@ -1,12 +1,16 @@
 #include "syntax/Parser.h"
 
+#include <algorithm>
 #include <cctype>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "syntax/Comments.h"
+#include "syntax/Embeds.h"
 #include "syntax/Lexer.h"
+#include "syntax/Tolerance.h"
 
 namespace pia::syntax {
 namespace {
@@ -69,7 +73,11 @@ class Parser {
     skipSeps();
     while (!at(K::Eof)) {
       try {
-        firstItem_ = prog->kids.empty();
+        // `@trusted` may come before a module header, which is still the
+        // first item.
+        firstItem_ = std::all_of(
+            prog->kids.begin(), prog->kids.end(),
+            [](const NodePtr &k) { return k->kind == N::FileAttr; });
         prog->add(item());
         if (!at(K::Eof) && !at(K::Sep))
           fail("expected the end of the item; a new top-level item starts in "
@@ -109,6 +117,14 @@ class Parser {
   bool atOp(std::string_view op) const { return at(K::Op) && tok().text == op; }
   SourceLoc loc() const { return tok().loc; }
   std::string text() const { return std::string(tok().text); }
+
+  // A tuple is the anonymous record `__pia_tupleN` whose fields are `_0`,
+  // `_1`, ... (ADR 0112): IRGen defines the generic record, and every later
+  // stage sees a record.
+  static std::string tupleField(size_t i) { return "_" + std::to_string(i); }
+  static std::string tupleType(size_t n) {
+    return "__pia_tuple" + std::to_string(n);
+  }
 
   [[noreturn]] void fail(std::string message) const {
     throw ParseError{loc(), std::move(message)};
@@ -187,7 +203,11 @@ class Parser {
     switch (kind()) {
       case K::Let: case K::Match: case K::If: case K::For: case K::Spread:
       case K::While: case K::Forall: case K::Exists: case K::Assert:
-      case K::Assume: case K::Type: case K::Sig: case K::Defer:
+      case K::Assume:
+      case K::Type:
+      case K::Sig:
+      case K::Defer:
+      case K::With:
         return true;
       default:
         return false;
@@ -230,6 +250,14 @@ class Parser {
         auto n = makeNode(N::FileAttr, loc(),
                           std::string(tok().text.substr(1)));
         take();
+        // `@test item` holds the item, which only test mode keeps (ADR
+        // 0093); piac's applyTestItems removes the marker before anything
+        // else sees it.
+        // `@comptime item`, only in an interface artifact, holds a
+        // definition that importers compile for compile-time calls (ADR
+        // 0097).
+        if ((n->text == "test" || n->text == "comptime") && !at(K::Eof))
+          n->add(item());
         return n;
       }
       case K::Import: {
@@ -356,6 +384,17 @@ class Parser {
     n->add(makeNode(N::TypeName, theoryAt,
                     std::string(expect(K::Ident, "a theory").text)));
     expect(K::Eq, "'='");
+    // `= by lean Name`: a model given in Lean (ADR 0061, section 2), whose
+    // sorts and functions are Lean's, so the theory means what Lean's do.
+    if (at(K::Ident) && text() == "by" && kind(1) == K::Ident &&
+        tok(1).text == "lean") {
+      SourceLoc at = loc();
+      take(); // by
+      take(); // lean
+      n->flags = "lean";
+      n->add(makeNode(N::ByLean, at, path()));
+      return n;
+    }
     expect(K::Struct, "'struct'");
     skipSeps();
     while (!at(K::End)) {
@@ -460,8 +499,22 @@ class Parser {
     n->add(retAnnot());
     Node *contracts = n->add(makeNode(N::Contracts, loc()));
     while (atContract()) contracts->add(contract());
+    bindResultNames(*n->kids[1], *contracts);
+    // `with f, g`: reveal opaque spec functions in the body (ADR 0063).
+    if (at(K::With))
+      contracts->add(reveal(/*clause=*/true));
 
     NodePtr body;
+    if (hasEmbedAttr(*n->kids[1])) {
+      if (bodyless != Bodyless::No)
+        fail("@embed is not allowed inside a theory or model");
+      if (!allowItem || at(K::In))
+        fail("@embed is only allowed on top-level 'let' bindings");
+      if (at(K::Eq))
+        fail("an @embed binding cannot have a '= ...' body");
+      n->add(makeNode(N::None, loc()));
+      return n;
+    }
     if (bodyless == Bodyless::Axiom) {
       // An axiom has no body, so its last clause is never split at `=`.
       n->add(makeNode(N::None, loc()));
@@ -473,6 +526,16 @@ class Parser {
       return n;
     }
     if (accept(K::Eq)) {
+      // `= by lean Name`: a lemma proved in Lean (ADR 0061). `by` and `lean`
+      // are names elsewhere, so they are a body form only here.
+      if (flags.find("lemma") != std::string::npos && at(K::Ident) &&
+          text() == "by" && kind(1) == K::Ident && tok(1).text == "lean") {
+        SourceLoc at = loc();
+        take(); // by
+        take(); // lean
+        n->add(makeNode(N::ByLean, at, path()));
+        return n;
+      }
       body = seq();
     } else {
       body = splitBodyFromContract(*contracts);
@@ -482,11 +545,57 @@ class Parser {
 
     if (allowIn && accept(K::In)) {
       n->kind = N::LetIn;
+      arrowLetContracts(*n);
       n->add(seq());
     } else if (!allowItem) {
       fail("expected 'in'");
     }
     return n;
+  }
+
+  // `: (q : u32, r : u32)` names a tuple result's elements for the
+  // function's own contracts (ADR 0112, section 3): `r` there is
+  // `result._1`. The names are not part of the type.
+  static void bindResultNames(const Node &ret, Node &contracts) {
+    if (ret.kind != N::RetAnnot || ret.kids.empty() ||
+        ret.kids[0]->kind != N::Annot || ret.kids[0]->kids.size() < 2)
+      return;
+    const Node &t = *ret.kids[0]->kids[1];
+    if (t.kind != N::TypeApp || t.flags.rfind("names:", 0) != 0)
+      return;
+    std::map<std::string, std::string> fields;
+    std::string list = t.flags.substr(6);
+    size_t i = 0, from = 0;
+    for (;;) {
+      size_t comma = list.find(',', from);
+      std::string name = list.substr(
+          from, comma == std::string::npos ? std::string::npos : comma - from);
+      if (!name.empty())
+        fields[name] = tupleField(i);
+      ++i;
+      if (comma == std::string::npos)
+        break;
+      from = comma + 1;
+    }
+    for (NodePtr &c : contracts.kids)
+      if (c->kind == N::Ensures || c->kind == N::Costs)
+        for (NodePtr &k : c->kids)
+          renameResults(k, fields);
+  }
+
+  static void renameResults(NodePtr &n,
+                            const std::map<std::string, std::string> &fields) {
+    if (n->kind == N::Name && n->flags.empty()) {
+      auto it = fields.find(n->text);
+      if (it != fields.end()) {
+        auto f = makeNode(N::Field, n->loc, it->second);
+        f->add(makeNode(N::Name, n->loc, "result"));
+        n = std::move(f);
+        return;
+      }
+    }
+    for (NodePtr &k : n->kids)
+      renameResults(k, fields);
   }
 
   // The longest-predicate rule (ADR 0019): `requires sorted xs = g xs` with no
@@ -536,21 +645,92 @@ class Parser {
         take();
         take();
         p->add(annot());
-        // `(f : (x : u8) -> u8 requires x < 255 ensures result > x)`: a
-        // function type's contracts (ADR 0044), on its innermost arrow.
-        if (p->kids[0]->kids[1]->kind == N::ArrowType && atContract()) {
-          Node *arrow = p->kids[0]->kids[1].get();
-          while (arrow->kids[1]->kind == N::ArrowType)
-            arrow = arrow->kids[1].get();
-          Node *cs = arrow->add(makeNode(N::Contracts, loc()));
-          while (atContract()) cs->add(contract());
-        }
+        paramContracts(*p);
+        expect(K::RParen, "')' after the parameter's type");
+        ps->add(std::move(p));
+      } else if (atKeepsParam()) {
+        // `(@keeps m : inout mutable t)`: the callee proves that every loan
+        // taken from the argument survives the call (ADR 0103).
+        take();
+        take(); // @keeps
+        auto p = makeNode(N::Param, loc(), text());
+        p->flags = "keeps";
+        take();
+        take();
+        p->add(annot());
+        expect(K::RParen, "')' after the parameter's type");
+        ps->add(std::move(p));
+      } else if (atSpecParam()) {
+        // `(spec ref : inout [u8; 4096])`: a spec parameter (ADR 0058),
+        // which callers and the callee share as spec state.
+        take();
+        take(); // spec
+        auto p = makeNode(N::Param, loc(), text());
+        p->flags = "spec";
+        take();
+        take();
+        p->add(annot());
         expect(K::RParen, "')' after the parameter's type");
         ps->add(std::move(p));
       } else {
         return ps;
       }
     }
+  }
+
+  // `(f : (x : u8) -> u8 requires x < 255 ensures result > x)`: a
+  // function type's contracts (ADR 0044), on its innermost arrow. A record
+  // field's annotation is its first child too.
+  void paramContracts(Node &p) {
+    if (p.kids[0]->kids[1]->kind != N::ArrowType || !atContract())
+      return;
+    Node *arrow = p.kids[0]->kids[1].get();
+    while (arrow->kids[1]->kind == N::ArrowType)
+      arrow = arrow->kids[1].get();
+    Node *cs = arrow->add(makeNode(N::Contracts, loc()));
+    while (atContract())
+      cs->add(contract());
+  }
+
+  // `let h : (x : u8) -> u8 requires x < 100 = succ in ...`: a local of a
+  // function type holds a function reference (ADR 0071), and a value has no
+  // contracts of its own, so the clauses after the arrow are the arrow's.
+  void arrowLetContracts(Node &let) {
+    Node &params = *let.kids[0];
+    Node &ret = *let.kids[1];
+    Node &contracts = *let.kids[2];
+    if (!params.kids.empty() || contracts.kids.empty() ||
+        ret.kind != N::RetAnnot || ret.kids[0]->kind != N::Annot ||
+        ret.kids[0]->kids[1]->kind != N::ArrowType)
+      return;
+    Node *arrow = ret.kids[0]->kids[1].get();
+    while (arrow->kids[1]->kind == N::ArrowType)
+      arrow = arrow->kids[1].get();
+    if (arrow->kids.size() > 2)
+      return;
+    Node *cs = arrow->add(makeNode(N::Contracts, contracts.loc));
+    for (NodePtr &c : contracts.kids)
+      if (c->kind != N::Reveal)
+        cs->add(std::move(c));
+    contracts.kids.erase(std::remove_if(contracts.kids.begin(),
+                                        contracts.kids.end(),
+                                        [](const NodePtr &c) { return !c; }),
+                         contracts.kids.end());
+  }
+
+  // `(spec name :`, which opens a spec parameter (ADR 0058). `spec` is not
+  // a keyword here, so a parameter may still be named `spec`.
+  // `(@keeps name :`, a parameter whose loans survive the call (ADR 0103).
+  bool atKeepsParam() const {
+    return at(K::LParen) && kind(1) == K::Attr && tok(1).text == "@keeps" &&
+           (kind(2) == K::Ident || kind(2) == K::SpliceIdent) &&
+           kind(3) == K::Colon;
+  }
+
+  bool atSpecParam() const {
+    return at(K::LParen) && kind(1) == K::Ident && tok(1).text == "spec" &&
+           (kind(2) == K::Ident || kind(2) == K::SpliceIdent) &&
+           kind(3) == K::Colon;
   }
 
   NodePtr retAnnot() {
@@ -568,10 +748,30 @@ class Parser {
   // `invariant` is a contract of a state (ADR 0031); loops read their own.
   bool atContract() const {
     return at(K::Requires) || at(K::Ensures) || at(K::Decreases) ||
-           at(K::Invariant) || at(K::Reads);
+           at(K::Invariant) || at(K::Reads) || atCosts();
+  }
+
+  // `costs c <= e` (ADR 0062). `costs` is a keyword only here, before a
+  // name and `<=`, so it takes no name away from code.
+  bool atCosts() const {
+    return at(K::Ident) && tok().text == "costs" && kind(1) == K::Ident &&
+           kind(2) == K::Op && tok(2).text == "<=";
   }
 
   NodePtr contract() {
+    if (atCosts()) {
+      auto c = makeNode(N::Costs, loc());
+      take(); // costs
+      c->text = std::string(take().text);
+      take(); // <=
+      bool savedContract = contractMode_, savedEnded = clauseEnded_;
+      contractMode_ = true;
+      clauseEnded_ = false;
+      c->add(stmt());
+      contractMode_ = savedContract;
+      clauseEnded_ = savedEnded;
+      return c;
+    }
     N k = at(K::Requires)    ? N::Requires
           : at(K::Ensures)   ? N::Ensures
           : at(K::Invariant) ? N::Invariant
@@ -687,6 +887,17 @@ class Parser {
         n.add(std::move(law));
         continue;
       }
+      // `let theory T` lists a theory, which an interface exports with its
+      // declaration but not its model (ADR 0088). In an artifact it carries
+      // its status, `@modelled` or `@trusted`.
+      if (!isConcept && at(K::Ident) && text() == "theory" &&
+          kind(1) == K::Ident) {
+        take();
+        auto th = makeNode(N::SigTheory, start, std::string(take().text));
+        th->add(attrs());
+        n.add(std::move(th));
+        continue;
+      }
       // `let meta C : concept` lists a concept, which an interface exports
       // with its definition (ADR 0039).
       bool meta = !isConcept && accept(K::Meta);
@@ -697,6 +908,8 @@ class Parser {
       // module, and which importers call as a fact: its precondition a
       // goal, its postcondition assumed (#305).
       bool lemma = !isConcept && !meta && !spec && accept(K::Lemma);
+      // `let rec t = type ...` shows a recursive type (ADR 0047).
+      bool rec = !isConcept && !meta && !spec && !lemma && accept(K::Rec);
       if (!at(K::Ident) && !at(K::SpliceIdent)) fail("expected a name");
       std::string name = text();
       take();
@@ -705,6 +918,9 @@ class Parser {
         fail("expected ':' after a spec function's name");
       if (lemma && !at(K::Colon))
         fail("expected ':' after a lemma's name");
+      if (rec && !at(K::Eq))
+        fail("expected '=' after a recursive type's name: an interface "
+             "shows a recursive type with its definition");
       if (accept(K::Colon)) {
         auto v = makeNode(N::SigVal, start, name);
         if (meta) v->flags = "meta";
@@ -722,14 +938,16 @@ class Parser {
         n.add(std::move(v));
       } else if (accept(K::Eq)) {
         auto t = makeNode(N::SigType, start, name);
+        if (rec) t->flags = "rec";
         // A generic type is shown as it is defined, `let (t : type) =>
         // type ...` (ADR 0039).
         if (at(K::Let) && kind(1) == K::LParen)
           t->add(lambda(/*elemBody=*/false));
-        else if (!at(K::Type))
-          fail("expected 'type' in a signature type definition");
-        else
+        else if (at(K::Type))
           t->add(typeValue());
+        else
+          // `let byte = u8`: another name for a type (ADR 0064).
+          t->add(aliasValue(type()));
         n.add(std::move(t));
       } else {
         fail("expected ':' or '=' after the name");
@@ -842,8 +1060,12 @@ class Parser {
   NodePtr annot() {
     auto a = makeNode(N::Annot, loc());
     NodePtr mods = modifiers();
+    parenArrow_ = nullptr;
     NodePtr t = type();
-    if (t->kind == N::ArrowType && !mods->text.empty()) {
+    // `mutable (u8 -> u8)` is a mutable place holding a function reference
+    // (ADR 0071); without the parentheses the modifier is the parameter's.
+    if (t->kind == N::ArrowType && !mods->text.empty() &&
+        t.get() != parenArrow_) {
       Node &dom = *t->kids[0];
       if (!dom.kids[0]->text.empty())
         fail("a function type's first parameter has modifiers twice");
@@ -862,8 +1084,22 @@ class Parser {
   NodePtr type() {
     SourceLoc start = loc();
     auto dom = makeNode(N::Domain, start);
-    if (at(K::LParen) && kind(1) == K::Ident && kind(2) == K::Colon) {
+    bool specDom = atSpecParam();
+    bool keepsDom = atKeepsParam();
+    if (specDom || keepsDom ||
+        (at(K::LParen) && kind(1) == K::Ident && kind(2) == K::Colon &&
+         !parenHasComma(0))) {
       take();
+      if (specDom) {
+        // `(spec ref : inout [u8; 4096]) -> r` in a signature (ADR 0058).
+        take();
+        dom->flags = "spec";
+      }
+      if (keepsDom) {
+        // `(@keeps m : inout mutable t) -> r` (ADR 0103).
+        take();
+        dom->flags = "keeps";
+      }
       dom->text = text();
       take();
       take();
@@ -896,6 +1132,8 @@ class Parser {
       return a;
     }
     if (!mods->text.empty()) fail("expected '->': modifiers only apply to a parameter");
+    if (t->kind == N::ArrowType)
+      parenArrow_ = t.get();
     return t;
   }
 
@@ -930,12 +1168,7 @@ class Parser {
         args.push_back(makeNode(N::IntLit, loc(), text()));
         take();
       } else if (at(K::LParen) && kind(1) != K::RParen) {
-        NodePtr t = attempt([&] {
-          take();
-          NodePtr inner = type();
-          expect(K::RParen, "')'");
-          return inner;
-        });
+        NodePtr t = attempt([&] { return typeAtom(); });
         if (!t) {
           take();
           Bracket b(*this);
@@ -943,7 +1176,14 @@ class Parser {
           expect(K::RParen, "')'");
         }
         args.push_back(std::move(t));
-      } else if (canStartTypeAtom(kind()) && !at(K::Type)) {
+      } else if (at(K::LBracket)) {
+        // A type, `[u8; 4]`, or else a shape, `[4; 4]` (ADR 0074): a list of
+        // extents for a value parameter.
+        NodePtr t = attempt([&] { return typeAtom(); });
+        if (!t)
+          t = atom();
+        args.push_back(std::move(t));
+      } else if (canStartTypeAtom(kind()) && !at(K::Type) && !atCosts()) {
         args.push_back(typeAtom());
       } else {
         break;
@@ -970,6 +1210,15 @@ class Parser {
         if (at(K::TargsOpen)) {
           auto n = makeNode(N::TypeInst, start, name);
           targs(*n);
+          // A sort of a generated theory instance: `lanes_theory<f32, 4>.vec`
+          // (ADR 0088, section 3).
+          if (at(K::Dot) && kind(1) == K::Ident) {
+            take();
+            auto f = makeNode(N::Field, start, text());
+            take();
+            f->add(std::move(n));
+            return f;
+          }
           return n;
         }
         if (accept(K::LBraceAdj)) {
@@ -1008,9 +1257,40 @@ class Parser {
         take();
         if (accept(K::RParen)) return makeNode(N::UnitType, start);
         Bracket b(*this);
-        NodePtr t = type();
-        expect(K::RParen, "')'");
-        return t;
+        // `(u32, bool)` is a tuple type, and `(q : u32, r : u32)` names its
+        // elements for a function's contracts (ADR 0112, section 3).
+        std::vector<std::string> names;
+        std::vector<NodePtr> elems;
+        do {
+          std::string name;
+          if (at(K::Ident) && kind(1) == K::Colon) {
+            name = text();
+            take();
+            take();
+          }
+          names.push_back(std::move(name));
+          elems.push_back(type());
+        } while (accept(K::Comma));
+        expect(K::RParen, "')' or ',' in a tuple type");
+        if (elems.size() == 1) {
+          if (!names[0].empty())
+            fail("a type in parentheses has no name; name the elements of "
+                 "a tuple, as in '(q : u32, r : u32)'");
+          return std::move(elems[0]);
+        }
+        auto app = makeNode(N::TypeApp, start);
+        app->add(makeNode(N::TypeName, start, tupleType(elems.size())));
+        for (NodePtr &e : elems)
+          app->add(std::move(e));
+        bool named = false;
+        for (const std::string &n : names)
+          named |= !n.empty();
+        if (named) {
+          app->flags = "names:";
+          for (size_t i = 0; i < names.size(); ++i)
+            app->flags += (i ? "," : "") + names[i];
+        }
+        return app;
       }
       case K::SpliceIdent: {
         auto n = makeNode(N::Splice, start, text());
@@ -1058,9 +1338,20 @@ class Parser {
       return rec;
     }
     while (!at(K::RBrace)) {
+      // `spec hist : [u8; 64]`: a spec field (ADR 0058). `spec` is a
+      // keyword only before a name and a colon.
+      bool spec = at(K::Ident) && tok().text == "spec" && kind(1) == K::Ident &&
+                  kind(2) == K::Colon;
+      if (spec)
+        take();
       auto f = makeNode(N::FieldDecl, loc(), std::string(expect(K::Ident, "a field name").text));
+      if (spec)
+        f->flags = "spec";
       expect(K::Colon, "':' after the field name");
       f->add(annot());
+      // `op : (x : u8) -> u8 requires x < 50; ...`: a function reference
+      // field's contracts are its arrow's (ADR 0071).
+      paramContracts(*f);
       // `x : i32 @json(name = "x")`: attributes a derive reads (ADR 0045).
       if (at(K::Attr) || at(K::AttrOpen)) f->add(attrs());
       rec->add(std::move(f));
@@ -1092,14 +1383,26 @@ class Parser {
     expect(K::TargsClose, "'>' to close the type arguments");
   }
 
+  // The type `t` as a value that names it, `let byte = u8` (ADR 0064,
+  // section 1): the type item `type t`, marked as another name for `t`
+  // rather than a new type.
+  NodePtr aliasValue(NodePtr t) {
+    auto n = makeNode(N::TypeValue, t->loc);
+    n->flags = "alias";
+    n->add(std::move(t));
+    n->add(makeNode(N::Attrs, loc()));
+    n->add(makeNode(N::None, loc()));
+    return n;
+  }
+
   NodePtr typeValue() {
     auto n = makeNode(N::TypeValue, loc());
     expect(K::Type, "'type'");
+    NodePtr trailing;
     if (at(K::Bar)) {
       auto vs = makeNode(N::Variants, loc());
       // Attributes after the last constructor's name, with no payload
       // after them, are the type's, as they always were.
-      NodePtr trailing;
       while (accept(K::Bar)) {
         // `| $c of t` in a quote: a constructor a metaprogram names.
         std::string cname = at(K::SpliceIdent)
@@ -1122,26 +1425,50 @@ class Parser {
         vs->add(std::move(c));
       }
       n->add(std::move(vs));
-      if (trailing) {
-        NodePtr as = std::move(trailing);
-        NodePtr where = makeNode(N::None, loc());
-        for (NodePtr &a : attrs()->kids) as->add(std::move(a));
-        if (accept(K::Where)) where = stmt();
-        for (NodePtr &a : attrs()->kids) as->add(std::move(a));
-        n->add(std::move(as));
-        n->add(std::move(where));
-        return n;
-      }
     } else {
       n->add(type());
+      // `type (x : u8) -> u8 requires x < 100`: a distinct arrow type
+      // (ADR 0071, amendment of 2026-11-28), whose contracts are its
+      // arrow's and so part of the new type.
+      if (n->kids[0]->kind == N::ArrowType && atContract()) {
+        Node *arrow = n->kids[0].get();
+        while (arrow->kids[1]->kind == N::ArrowType)
+          arrow = arrow->kids[1].get();
+        Node *cs = arrow->add(makeNode(N::Contracts, loc()));
+        while (atContract())
+          cs->add(contract());
+      }
     }
-    NodePtr as = attrs();
+    NodePtr as = trailing ? std::move(trailing) : makeNode(N::Attrs, loc());
     NodePtr where = makeNode(N::None, loc());
-    if (accept(K::Where)) where = stmt();
-    for (NodePtr &a : attrs()->kids) as->add(std::move(a));
+    NodePtr withClause;
+    for (;;) {
+      if (at(K::Attr) || at(K::AttrOpen)) {
+        addAttrs(*as);
+      } else if (where->kind == N::None && accept(K::Where)) {
+        where = stmt();
+      } else if (!withClause && accept(K::With)) {
+        // `type { ... } with lanes_theory t k`: a theory-building metaprogram
+        // run for each instance of this generic type (ADR 0088, section 3).
+        withClause = application();
+      } else {
+        break;
+      }
+    }
     n->add(std::move(as));
     n->add(std::move(where));
+    if (withClause)
+      n->add(std::move(withClause));
     return n;
+  }
+
+  // Moves the attributes that follow into `as`. They are parsed into a
+  // named list first: a range-for over `attrs()->kids` would iterate a
+  // list whose owner is already destroyed.
+  void addAttrs(Node &as) {
+    NodePtr more = attrs();
+    for (NodePtr &a : more->kids)
+      as.add(std::move(a));
   }
 
   NodePtr attrs() {
@@ -1176,11 +1503,15 @@ class Parser {
 
   NodePtr seq() {
     if (at(K::Let)) {
+      if (atLetPattern())
+        return letPattern();
       if (kind(1) == K::LParen || kind(1) == K::LBracket)
         return lambda(/*elemBody=*/false);
       return let(/*allowItem=*/false, /*allowIn=*/true);
     }
     if (at(K::Match)) return match();
+    if (at(K::With))
+      return reveal(/*clause=*/false);
     NodePtr s = stmt();
     if (at(K::Semi)) {
       take();
@@ -1191,6 +1522,98 @@ class Parser {
       return sq;
     }
     return s;
+  }
+
+  // `let` before a pattern rather than a name or a function literal's
+  // parameters (ADR 0112, section 2): `let a, b`, `let { f; g }`, or
+  // parentheses that hold a comma or are followed by one. `let (x) => e`
+  // and `let (x : u8) : u8 => e` stay function literals.
+  bool atLetPattern() const {
+    if (kind(1) == K::Moved || kind(1) == K::Borrowed || kind(1) == K::Inout)
+      return true;
+    if (kind(1) == K::Ident)
+      return kind(2) == K::Comma;
+    if (kind(1) == K::LBrace || kind(1) == K::LBraceAdj)
+      return true;
+    if (kind(1) != K::LParen)
+      return false;
+    return parenHasComma(1) || kind(closingParen(1) + 1) == K::Comma;
+  }
+
+  // The offset of the bracket that closes the one at `open`.
+  size_t closingParen(size_t open) const {
+    int depth = 0;
+    for (size_t i = open;; ++i) {
+      K k = kind(i);
+      if (k == K::Eof)
+        return i;
+      if (k == K::LParen || k == K::LBracket || k == K::LBrace ||
+          k == K::LBraceAdj || k == K::SpliceOpen || k == K::DotLBracket ||
+          k == K::TargsOpen || k == K::QuoteOpen || k == K::AttrOpen)
+        ++depth;
+      else if (k == K::RParen || k == K::RBracket || k == K::RBrace ||
+               k == K::TargsClose) {
+        if (--depth == 0)
+          return i;
+      }
+    }
+  }
+
+  // Whether the parentheses at `open` hold a comma of their own, as a
+  // tuple's do.
+  bool parenHasComma(size_t open) const {
+    int depth = 0;
+    for (size_t i = open;; ++i) {
+      K k = kind(i);
+      if (k == K::Eof)
+        return false;
+      if (k == K::LParen || k == K::LBracket || k == K::LBrace ||
+          k == K::LBraceAdj || k == K::SpliceOpen || k == K::DotLBracket ||
+          k == K::TargsOpen || k == K::QuoteOpen || k == K::AttrOpen)
+        ++depth;
+      else if (k == K::RParen || k == K::RBracket || k == K::RBrace ||
+               k == K::TargsClose) {
+        if (--depth == 0)
+          return false;
+      } else if (k == K::Comma && depth == 1) {
+        return true;
+      }
+    }
+  }
+
+  // `let p = e in body` takes `e` apart: the one-arm match
+  // `match e with | p -> body`, whose pattern must not fail.
+  NodePtr letPattern() {
+    SourceLoc start = loc();
+    expect(K::Let, "'let'");
+    NodePtr p = topPattern();
+    checkIrrefutable(*p);
+    expect(K::Eq, "'=' after the pattern");
+    auto m = makeNode(N::Match, start);
+    m->flags = "let";
+    m->add(withHandle(seq()));
+    expect(K::In, "'in' after a 'let' that takes a value apart");
+    auto arm = makeNode(N::Arm, p->loc);
+    arm->add(std::move(p));
+    arm->add(seq());
+    m->add(std::move(arm));
+    return m;
+  }
+
+  void checkIrrefutable(const Node &p) const {
+    switch (p.kind) {
+    case N::PLit:
+      throw ParseError{p.loc, "a 'let' pattern cannot hold a literal, "
+                              "since it must match every value; use "
+                              "'match' to test a value"};
+    case N::PCtor:
+      throw ParseError{p.loc, "a 'let' pattern cannot name a constructor, "
+                              "since it must match every value; use "
+                              "'match' to test a value"};
+    default:
+      for (const NodePtr &k : p.kids)
+        checkIrrefutable(*k);
+    }
   }
 
   NodePtr elem() {
@@ -1288,7 +1711,7 @@ class Parser {
     bitOr_ = false;
     do {
       auto arm = makeNode(N::Arm, loc());
-      arm->add(pattern());
+      arm->add(topPattern());
       // `| p requires c ensures d -> e` (ADR 0035): the arm's contracts.
       NodePtr cs;
       if (at(K::Requires) || at(K::Ensures)) {
@@ -1314,8 +1737,47 @@ class Parser {
     return h;
   }
 
+  // `with f, g in e` (ADR 0063): the opaque spec functions f and g are
+  // revealed in e. As a clause after a function's contracts, `with f, g`
+  // reveals them in its whole body, and has no `in`.
+  NodePtr reveal(bool clause) {
+    auto n = makeNode(N::Reveal, loc());
+    expect(K::With, "'with'");
+    do {
+      // In a quote, `with $f` reveals the function a metaprogram names,
+      // as a derive's own spec functions are (ADR 0063).
+      if (at(K::SpliceIdent)) {
+        n->add(makeNode(N::Splice, loc(), text()));
+        take();
+        continue;
+      }
+      if (!at(K::Ident))
+        fail("expected the name of a spec function after 'with'");
+      NodePtr f = makeNode(N::Name, loc(), text());
+      take();
+      // `M.f`, an imported function, as an expression writes it.
+      while (at(K::Dot) && kind(1) == K::Ident) {
+        take();
+        auto field = makeNode(N::Field, f->loc, text());
+        take();
+        field->add(std::move(f));
+        f = std::move(field);
+      }
+      n->add(std::move(f));
+    } while (accept(K::Comma));
+    if (clause) {
+      n->flags = "clause";
+      return n;
+    }
+    expect(K::In, "'in' after the functions 'with' reveals");
+    n->add(seq());
+    return n;
+  }
+
   NodePtr stmt() {
     SourceLoc start = loc();
+    if (at(K::With))
+      return reveal(/*clause=*/false);
     switch (kind()) {
       case K::If: {
         take();
@@ -1336,7 +1798,19 @@ class Parser {
         auto n = makeNode(spread ? N::Spread : N::For, start);
         n->add(pattern());
         expect(K::In, "'in'");
-        n->add(binary(20));
+        {
+          // Nothing in a loop's header is a match arm, so `|` is the
+          // operator there, as in `for x in a | b` (ADR 0105, section 4).
+          bool bitOr = bitOr_;
+          bitOr_ = true;
+          n->add(binary(20));
+          bitOr_ = bitOr;
+        }
+        // A `for` takes its attributes after its step, such as the
+        // `@place(gpu)` of a placed sequence (ADR 0068, section 9), and
+        // keeps them last, only when there are some, so its other children
+        // stay where they were.
+        NodePtr forAttrs;
         if (spread) {
           n->add(attrs());
         } else if (accept(K::Step)) {
@@ -1344,10 +1818,14 @@ class Parser {
         } else {
           n->add(makeNode(N::None, loc()));
         }
+        if (!spread)
+          forAttrs = attrs();
         n->add(loopAnnots(spread));
         expect(K::Do, "'do'");
         n->add(withHandle(seq()));
         expect(K::Done, "'done'");
+        if (forAttrs && !forAttrs->kids.empty())
+          n->add(std::move(forAttrs));
         return n;
       }
       case K::While: {
@@ -1420,7 +1898,15 @@ class Parser {
     take();
     while (!at(K::QDot)) {
       bool paren = accept(K::LParen);
-      std::string name(expect(K::Ident, "a bound variable").text);
+      // In a quote, `$x` binds the name a metaprogram computed, as a
+      // `let` does (docs/meta.md).
+      std::string name;
+      if (at(K::SpliceIdent)) {
+        name = text();
+        take();
+      } else {
+        name = std::string(expect(K::Ident, "a bound variable").text);
+      }
       if (accept(K::In)) {
         auto b = makeNode(N::RangeBinder, loc(), name);
         b->add(binary(50));
@@ -1436,7 +1922,8 @@ class Parser {
         n->add(std::move(b));
       }
       if (paren) expect(K::RParen, "')'");
-      if (!at(K::QDot) && !at(K::Ident) && !at(K::LParen))
+      if (!at(K::QDot) && !at(K::Ident) && !at(K::SpliceIdent) &&
+          !at(K::LParen))
         fail("expected '.' and a space after the bound variables");
     }
     if (n->kids.empty()) fail("expected a bound variable");
@@ -1452,16 +1939,62 @@ class Parser {
     // `|` is bitwise or only inside brackets, away from match arms: at the
     // top level it separates variants and arms (docs/grammar.md).
     if (at(K::Bar) && bitOr_) return operatorInfo("|");
+    // `a ~= e within b` is a comparison (ADR 0038, section 1).
+    if (atOp("~=") || atOp("\xE2\x89\x88"))
+      return {40, Assoc::None};
     if (at(K::Op)) return operatorInfo(tok().text);
     return {};
+  }
+
+  static bool isApprox(const Token &t) {
+    return t.kind == K::Op && (t.text == "~=" || t.text == "\xE2\x89\x88");
+  }
+
+  // `a ~= e within b`, a float `a` within `b` of the real `e` (ADR 0038,
+  // section 1), as `finite a && to_real a - e <= b && e - to_real a <= b`.
+  // `within` is a word only here, so it stays free as a name elsewhere.
+  NodePtr tolerance(const Token &op, NodePtr a, NodePtr e) {
+    // Without `within`, the bound is derived from the function's body once
+    // the item is whole (Tolerance.cpp); until then the clause is `a ~= e`.
+    if (!(at(K::Ident) && tok().text == "within")) {
+      auto n = makeNode(N::Binary, op.loc, std::string(op.text));
+      n->add(std::move(a));
+      n->add(std::move(e));
+      return n;
+    }
+    take();
+    NodePtr b = binary(41);
+    return toleranceNode(op.loc, *a, *e, std::move(b));
   }
 
   NodePtr binary(int minLevel) {
     NodePtr lhs = unary();
     int usedNone = 0;  // level of a non-associative operator already used here
+    // The operands still waiting for their right-associative operator's
+    // right side, innermost last. `a && b && c` would otherwise recurse once
+    // per `&&`, and a chain of thousands overflowed the stack (#642).
+    struct Pending {
+      NodePtr lhs;
+      Token op;
+      int level;
+    };
+    std::vector<Pending> pending;
+    // Joins the waiting operands of operators that bind tighter than
+    // `level` to `lhs`, from the inside out.
+    auto reduce = [&](int level) {
+      while (!pending.empty() && pending.back().level > level) {
+        Pending p = std::move(pending.back());
+        pending.pop_back();
+        auto n = makeNode(N::Binary, p.op.loc, std::string(p.op.text));
+        n->add(std::move(p.lhs));
+        n->add(std::move(lhs));
+        lhs = std::move(n);
+      }
+    };
     while (!clauseEnded_) {
       OpInfo info = binaryInfo();
       if (info.level == 0 || info.level < minLevel) break;
+      reduce(info.level);
       if (info.assoc == Assoc::None && usedNone == info.level) {
         // Inside a contract clause, a second `=` ends the predicate: it is
         // the body's `=` (ADR 0019, rule 1).
@@ -1492,8 +2025,24 @@ class Parser {
       if (info.level <= 40 && (at(K::Forall) || at(K::Exists))) {
         rhs = quantifier();
         quantified = true;
+      } else if (isApprox(op)) {
+        // The real `e` ends at `within`, which is not an argument.
+        bool saved = tolerance_;
+        tolerance_ = true;
+        rhs = binary(info.level + 1);
+        tolerance_ = saved;
+      } else if (info.assoc == Assoc::Right && op.kind != K::DotDot) {
+        pending.push_back({std::move(lhs), op, info.level});
+        lhs = binary(info.level + 1);
+        continue;
       } else {
-        rhs = binary(info.assoc == Assoc::Right ? info.level : info.level + 1);
+        rhs = binary(info.level + 1);
+      }
+      if (isApprox(op)) {
+        lhs = tolerance(op, std::move(lhs), std::move(rhs));
+        if (quantified)
+          break;
+        continue;
       }
       auto n = makeNode(op.kind == K::DotDot ? N::Range : N::Binary, op.loc,
                         op.kind == K::DotDot ? "" : std::string(op.text));
@@ -1502,6 +2051,7 @@ class Parser {
       lhs = std::move(n);
       if (quantified) break;
     }
+    reduce(-1);
     return lhs;
   }
 
@@ -1555,10 +2105,17 @@ class Parser {
 
   NodePtr application() {
     NodePtr f = postfix();
-    if (canStartAtom(kind())) {
+    // A cost clause after a predicate ends it: `ensures result <= len xs`
+    // then `costs iterations <= len xs`.
+    auto argument = [&] {
+      return canStartAtom(kind()) && !(contractMode_ && atCosts()) &&
+             !(tolerance_ && at(K::Ident) && tok().text == "within");
+    };
+    if (argument()) {
       auto app = makeNode(N::Apply, f->loc);
       app->add(std::move(f));
-      while (canStartAtom(kind())) app->add(postfix());
+      while (argument())
+        app->add(postfix());
       f = std::move(app);
     }
     // `e?` passes an error on (ADR 0028). It applies to the whole
@@ -1581,6 +2138,28 @@ class Parser {
         take();
         f->add(std::move(e));
         e = std::move(f);
+      } else if (at(K::Dot) && (kind(1) == K::Int || kind(1) == K::Float)) {
+        // `t.0`, a tuple's element (ADR 0112). `t.0.1` lexes as `t` and
+        // the float `0.1`, so a float is two elements.
+        take();
+        std::string digits = text();
+        take();
+        size_t from = 0;
+        for (;;) {
+          size_t dot = digits.find('.', from);
+          std::string part = digits.substr(
+              from, dot == std::string::npos ? std::string::npos : dot - from);
+          if (part.empty() ||
+              part.find_first_not_of("0123456789") != std::string::npos)
+            fail("expected a tuple element's position after '.', as in "
+                 "'t.0'");
+          auto f = makeNode(N::Field, e->loc, "_" + part);
+          f->add(std::move(e));
+          e = std::move(f);
+          if (dot == std::string::npos)
+            break;
+          from = dot + 1;
+        }
       } else if (at(K::DotLBracket)) {
         take();
         Bracket b(*this);
@@ -1603,7 +2182,22 @@ class Parser {
   NodePtr atom() {
     SourceLoc start = loc();
     switch (kind()) {
-      case K::Ident: { auto n = makeNode(N::Name, start, text()); take(); return n; }
+    case K::Ident: {
+      // `int{0..100}`: a range type as a value, as in `let percent =
+      // int{0..100}` (ADR 0064). Anything else after `name{` is a
+      // record literal applied to the name.
+      if (kind(1) == K::LBraceAdj)
+        if (NodePtr r = attempt([&] {
+              NodePtr t = type();
+              if (t->kind != N::RangeType)
+                fail("not a range type");
+              return t;
+            }))
+          return aliasValue(std::move(r));
+      auto n = makeNode(N::Name, start, text());
+      take();
+      return n;
+    }
       case K::Int: { auto n = makeNode(N::IntLit, start, text()); take(); return n; }
       case K::Float: { auto n = makeNode(N::FloatLit, start, text()); take(); return n; }
       case K::String: { auto n = makeNode(N::StringLit, start, text()); take(); return n; }
@@ -1626,6 +2220,23 @@ class Parser {
         }
         Bracket b(*this);
         NodePtr e = withHandle(seq());
+        if (at(K::Comma)) {
+          // `(a, b)`: a tuple value (ADR 0112), the record literal
+          // `{ _0 = a; _1 = b }` of the tuple type its elements make.
+          auto t = makeNode(N::RecordLit, start);
+          t->flags = "tuple";
+          size_t i = 0;
+          auto first = makeNode(N::FieldInit, e->loc, tupleField(i++));
+          first->add(std::move(e));
+          t->add(std::move(first));
+          while (accept(K::Comma)) {
+            auto f = makeNode(N::FieldInit, loc(), tupleField(i++));
+            f->add(withHandle(seq()));
+            t->add(std::move(f));
+          }
+          expect(K::RParen, "')' or ',' in a tuple");
+          return t;
+        }
         expect(K::RParen, "')'");
         return e;
       }
@@ -1635,6 +2246,25 @@ class Parser {
         auto n = makeNode(N::ListLit, start);
         while (!at(K::RBracket)) {
           n->add(elem());
+          // `[e for i < n]`: the array whose element i is e, for each i
+          // below n, in specifications (ADR 0088, section 5).
+          if (n->kids.size() == 1 && at(K::For)) {
+            auto c = makeNode(N::ArrayFor, start);
+            take();
+            if (!at(K::Ident))
+              fail("expected the index's name after 'for', as in "
+                   "'[a.[i] + 1 for i < n]'");
+            c->text = text();
+            take();
+            if (!(at(K::Op) && text() == "<"))
+              fail("expected '<' and the array's length after the index, "
+                   "as in '[a.[i] + 1 for i < n]'");
+            take();
+            c->add(std::move(n->kids[0]));
+            c->add(elem());
+            expect(K::RBracket, "']' after the length");
+            return c;
+          }
           if (!accept(K::Semi)) break;
         }
         expect(K::RBracket, "']' or ';'");
@@ -1729,10 +2359,39 @@ class Parser {
     switch (k) {
       case K::Ident: case K::Int: case K::String: case K::True: case K::False:
       case K::SpliceIdent: case K::LParen: case K::LBrace: case K::LBracket:
+      case K::Moved:
+      case K::Borrowed:
+      case K::Inout:
         return true;
       default:
         return false;
     }
+  }
+
+  // A binder's mode (ADR 0112, section 2): `moved`, `borrowed`, or
+  // `inout`, which `borrowed inout` also spells. Empty for none.
+  std::string binderMode() {
+    if (accept(K::Moved))
+      return "moved";
+    if (accept(K::Inout))
+      return "inout";
+    if (!accept(K::Borrowed))
+      return "";
+    return accept(K::Inout) ? "inout" : "borrowed";
+  }
+
+  // `moved x`, `borrowed x`, `inout x`: a name bound with a mode.
+  NodePtr modeBinder() {
+    SourceLoc start = loc();
+    std::string mode = binderMode();
+    if (!at(K::Ident) || text() == "_")
+      fail("expected a name after '" +
+           (mode == "inout" ? std::string("inout") : mode) +
+           "', as in 'borrowed x'");
+    auto n = makeNode(N::PVar, start, text());
+    n->flags = mode;
+    take();
+    return n;
   }
 
   // `p as x` matches `p` and binds `x` to the whole value. The node sits
@@ -1757,10 +2416,53 @@ class Parser {
     return a;
   }
 
+  // `p` or `p : t`, as inside parentheses.
+  NodePtr typedPattern(SourceLoc start) {
+    NodePtr p = pattern();
+    if (!accept(K::Colon))
+      return p;
+    auto t = makeNode(N::PTyped, start);
+    t->add(std::move(p));
+    t->add(type());
+    return t;
+  }
+
+  // `p, q, ...` after its first element: the record pattern
+  // `{ _0 = p; _1 = q }` of a tuple (ADR 0112, section 2).
+  template <typename Elem>
+  NodePtr tuplePattern(SourceLoc start, NodePtr first, Elem elem) {
+    auto r = makeNode(N::PRecord, start);
+    r->flags = "tuple";
+    size_t i = 0;
+    auto f0 = makeNode(N::PField, first->loc, tupleField(i++));
+    f0->add(std::move(first));
+    r->add(std::move(f0));
+    while (accept(K::Comma)) {
+      auto f = makeNode(N::PField, loc(), tupleField(i++));
+      f->add(elem());
+      r->add(std::move(f));
+    }
+    return r;
+  }
+
+  // An arm's or a `let`'s pattern, where a tuple needs no parentheses:
+  // `| a, b -> ...`, `let e, inserted = ...`.
+  NodePtr topPattern() {
+    SourceLoc start = loc();
+    NodePtr p = pattern();
+    if (!at(K::Comma))
+      return p;
+    return tuplePattern(start, std::move(p), [&] { return pattern(); });
+  }
+
   NodePtr patternAtom() {
     SourceLoc start = loc();
     switch (kind()) {
       case K::Ident: { auto n = makeNode(N::PVar, start, text()); take(); return n; }
+      case K::Moved:
+      case K::Borrowed:
+      case K::Inout:
+        return modeBinder();
       case K::Int: case K::String: case K::True: case K::False: {
         auto n = makeNode(N::PLit, start, text());
         take();
@@ -1775,12 +2477,12 @@ class Parser {
         }
         take();
         Bracket b(*this);
-        NodePtr p = pattern();
-        if (accept(K::Colon)) {
-          auto t = makeNode(N::PTyped, start);
-          t->add(std::move(p));
-          t->add(type());
-          p = std::move(t);
+        NodePtr p = typedPattern(start);
+        if (at(K::Comma)) {
+          p = tuplePattern(start, std::move(p),
+                           [&] { return typedPattern(loc()); });
+          expect(K::RParen, "')' or ',' in a tuple pattern");
+          return p;
         }
         expect(K::RParen, "')'");
         return p;
@@ -1806,6 +2508,22 @@ class Parser {
         Bracket b(*this);
         auto r = makeNode(N::PRecord, start);
         while (!at(K::RBrace)) {
+          // `; _` ends a pattern that leaves the other fields unnamed.
+          if (at(K::Ident) && text() == "_" && kind(1) != K::Eq) {
+            take();
+            r->flags = "rest";
+            break;
+          }
+          // `{ borrowed at }`: the field bound to its own name, with a mode.
+          if (at(K::Moved) || at(K::Borrowed) || at(K::Inout)) {
+            NodePtr v = modeBinder();
+            auto f = makeNode(N::PField, v->loc, v->text);
+            f->add(std::move(v));
+            r->add(std::move(f));
+            if (!accept(K::Semi))
+              break;
+            continue;
+          }
           auto f = makeNode(N::PField, loc(), std::string(expect(K::Ident, "a field name").text));
           if (accept(K::Eq))
             f->add(pattern());
@@ -1835,9 +2553,13 @@ class Parser {
   // header may stand.
   bool firstItem_ = false;
   bool expressionItems_ = false; // a top-level expression may be any (REPL)
+  // The last function type that type() read in parentheses, as in
+  // `mutable (u8 -> u8)`, so annot() keeps its modifiers off the parameter.
+  const Node *parenArrow_ = nullptr;
   bool contractMode_ = false;  // parsing a requires/ensures predicate
   bool clauseEnded_ = false;   // the predicate has ended at a body `=`
   bool bitOr_ = false;         // `|` is bitwise or here (binaryInfo)
+  bool tolerance_ = false;     // `within` ends the real of a `~=`
 };
 
 }  // namespace
@@ -1859,6 +2581,7 @@ NodePtr parseWith(std::string_view source, Diagnostics &diags,
     parser.allowExpressionItems();
   NodePtr tree = parser.program();
   attachComments(*tree, toks, comments, source);
+  deriveTolerances(*tree, diags);
   return tree;
 }
 

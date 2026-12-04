@@ -3,9 +3,10 @@
    less than 300 MB, so these goals, which that pass settles, cost less in
    a large process (391 for the first instead of 522), such as eight
    threads proving at once (third_party/z3/qfbv_memory_independent.patch).
-   --memory-ballast makes the process hold 400 MB first.
-// RUN: piac --verify --solver-cost --jobs=1 %s > "$TEST_TMPDIR/small"
-// RUN: piac --verify --solver-cost --jobs=1 --memory-ballast=400 %s | diff "$TEST_TMPDIR/small" -
+   --memory-ballast makes the process hold 400 MB first, and
+   --no-presburger keeps the goals with Z3, whose cost this is about.
+// RUN: piac --verify --no-presburger --solver-cost --jobs=1 %s > "$TEST_TMPDIR/small"
+// RUN: piac --verify --no-presburger --solver-cost --jobs=1 --memory-ballast=400 %s | diff "$TEST_TMPDIR/small" -
 // RUN: FileCheck %s < "$TEST_TMPDIR/small"
 *)
 
@@ -19,8 +20,8 @@ let spec digit_of (b : u8) (base : int{2..36}) : u32
   if v < base then v else base
 
 (*
-// CHECK: memory_independent_cost.pia:15:34: proved: '-' does not overflow u32 [smt] (cost 522)
-// CHECK: memory_independent_cost.pia:16:40: proved: '-' does not overflow u32 [smt] (cost 885)
-// CHECK: memory_independent_cost.pia:17:39: proved: '-' does not overflow u32 [smt] (cost 992)
+// CHECK: memory_independent_cost.pia:16:34: proved: '-' does not overflow u32 [smt] (cost 575)
+// CHECK: memory_independent_cost.pia:17:40: proved: '-' does not overflow u32 [smt] (cost 947)
+// CHECK: memory_independent_cost.pia:18:39: proved: '-' does not overflow u32 [smt] (cost 1046)
 // CHECK: 3 proved, 0 failed, 0 skipped
 *)

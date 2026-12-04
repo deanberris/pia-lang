@@ -12,12 +12,6 @@ let meta Bad (x : u8) : concept = sig
   let f : (a : u8) -> bool
 end
 
-(* CHECK-DAG: concept_errors.pia:[[@LINE+3]]:{{[0-9]+}}: error: the requirement 'v' must be a function, as in 'let v : (a : t) -> bool'
-*)
-let meta Value (t : type) : concept = sig
-  let v : t
-end
-
 (* CHECK-DAG: concept_errors.pia:[[@LINE+3]]:{{[0-9]+}}: error: the requirement 'f' has a contract, so it must name its parameters, as in '(a : t) -> bool'
 *)
 let meta Unnamed (t : type) : concept = sig

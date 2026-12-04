@@ -40,10 +40,10 @@ let head2 : u32 = sum_head (squares.[2 .. 8])
 // CHECK: consts.pia:23:33: proved: '*' does not overflow i16 [intervals]
 // CHECK: consts.pia:23:19: proved: '+' does not overflow i16 [smt]
 // CHECK: consts.pia:22:3: proved: the postcondition holds [smt]
-// CHECK: consts.pia:28:3: proved: the index is within bounds [smt]
-// CHECK: consts.pia:28:12: proved: the index is within bounds [smt]
+// CHECK: consts.pia:28:3: proved: the index is within bounds [presburger]
+// CHECK: consts.pia:28:12: proved: the index is within bounds [presburger]
 // CHECK: consts.pia:28:10: proved: '+' does not overflow u32 [intervals]
-// CHECK: consts.pia:30:29: proved: the slice is within bounds [smt]
-// CHECK: consts.pia:30:19: proved: the precondition of 'sum_head' holds [smt]
+// CHECK: consts.pia:30:29: proved: the slice is within bounds [presburger]
+// CHECK: consts.pia:30:19: proved: the precondition of 'sum_head' holds [presburger]
 // CHECK: 13 proved, 1 failed, 0 skipped
 *)

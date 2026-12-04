@@ -138,11 +138,75 @@ LogicalResult PiaDialect::verifyRegionArgAttribute(Operation *op, unsigned,
     return op->emitError() << "'pia.erased' on argument " << argIndex
                            << " must be a unit attribute";
   }
+  // `{pia.spec_state}`: a spec parameter, which codegen erases (ADR 0058).
+  if (attr.getName() == getSpecStateAttrName()) {
+    if (isa<UnitAttr>(attr.getValue()))
+      return success();
+    return op->emitError() << "'" << getSpecStateAttrName() << "' on argument "
+                           << argIndex << " must be a unit attribute";
+  }
   if (attr.getName() == getLengthOfAttrName()) {
     auto i = dyn_cast<IntegerAttr>(attr.getValue());
     if (i && i.getValue().ult(argIndex)) return success();
     return op->emitError() << "'" << getLengthOfAttrName() << "' on argument "
                            << argIndex << " must name an earlier argument";
+  }
+  // `{pia.lower_name = "a"}`: the parameter a lowering's `$a` names, which
+  // codegen keeps with its argument through the signature rewrites
+  // (ADR 0065).
+  if (attr.getName() == "pia.lower_name") {
+    if (isa<StringAttr>(attr.getValue()))
+      return success();
+    return op->emitError() << "'pia.lower_name' on argument " << argIndex
+                           << " must be a string";
+  }
+  // `{pia.lower_view = {field, shape, type, text, at, element?}}`: a
+  // value of a lowered type, which a lowering splices as a view of its
+  // buffer (ADR 0074, section 3).
+  if (attr.getName() == "pia.lower_view") {
+    auto d = dyn_cast<DictionaryAttr>(attr.getValue());
+    if (d && d.getAs<IntegerAttr>("field") &&
+        d.getAs<DenseI64ArrayAttr>("shape") && d.getAs<StringAttr>("type") &&
+        d.getAs<StringAttr>("text") && d.getAs<StringAttr>("at"))
+      return success();
+    return op->emitError() << "'pia.lower_view' on argument " << argIndex
+                           << " must be a dictionary with field, shape, "
+                              "type, text and at";
+  }
+  // `{pia.lower_threaded}`: an `out` or `inout` value a lowering returns
+  // as it came in (ADR 0074, section 3).
+  // `{pia.lower_dest}`: the `moved mutable` value a lowering writes its
+  // result into and returns (ADR 0074, section 4).
+  if (attr.getName() == "pia.lower_dest") {
+    if (isa<UnitAttr>(attr.getValue()))
+      return success();
+    return op->emitError() << "'pia.lower_dest' on argument " << argIndex
+                           << " must be a unit attribute";
+  }
+  // `{pia.lower_access = {path, element, scalar?}}`: how the meaning of
+  // a lowering's ops names the parameter's elements in Pia (ADR 0065,
+  // section 3).
+  if (attr.getName() == "pia.lower_access") {
+    auto d = dyn_cast<DictionaryAttr>(attr.getValue());
+    if (d && d.getAs<StringAttr>("path") && d.getAs<StringAttr>("element"))
+      return success();
+    return op->emitError() << "'pia.lower_access' on argument " << argIndex
+                           << " must be a dictionary with path and element";
+  }
+  if (attr.getName() == "pia.lower_threaded") {
+    if (isa<UnitAttr>(attr.getValue()))
+      return success();
+    return op->emitError() << "'pia.lower_threaded' on argument " << argIndex
+                           << " must be a unit attribute";
+  }
+  // `{pia.one_address = 1}`: an `option` of a function reference, which
+  // the C entry point passes as one address (ADR 0071).
+  if (attr.getName() == getOneAddressAttrName()) {
+    if (isa<IntegerAttr, DenseI64ArrayAttr>(attr.getValue()))
+      return success();
+    return op->emitError() << "'" << getOneAddressAttrName() << "' on argument "
+                           << argIndex
+                           << " must be a tag or pairs of a leaf and a tag";
   }
   if (attr.getName() != getModifiersAttrName())
     return op->emitError() << "unknown pia argument attribute '"
@@ -253,9 +317,23 @@ Type RecordType::parse(AsmParser &parser) {
     names.push_back(StringAttr::get(parser.getContext(), field));
     types.push_back(type);
   }
+  // `, spec [1, 3]`: the spec fields' positions (ADR 0058).
+  SmallVector<unsigned> spec;
+  if (succeeded(parser.parseOptionalKeyword("spec"))) {
+    if (parser.parseLSquare())
+      return {};
+    do {
+      unsigned i;
+      if (parser.parseInteger(i))
+        return {};
+      spec.push_back(i);
+    } while (succeeded(parser.parseOptionalComma()));
+    if (parser.parseRSquare())
+      return {};
+  }
   if (parser.parseGreater()) return {};
   return parser.getChecked<RecordType>(loc, parser.getContext(), name, names,
-                                       types);
+                                       types, spec);
 }
 
 void RecordType::print(AsmPrinter &printer) const {
@@ -265,14 +343,25 @@ void RecordType::print(AsmPrinter &printer) const {
     printer.printKeywordOrString(n.getValue());
     printer << " : " << t;
   }
+  if (!getSpecFields().empty()) {
+    printer << " spec [";
+    llvm::interleaveComma(getSpecFields(), printer);
+    printer << "]";
+  }
   printer << ">";
 }
 
 LogicalResult RecordType::verify(function_ref<InFlightDiagnostic()> emitError,
                                  StringRef name, ArrayRef<StringAttr> names,
-                                 ArrayRef<Type> types) {
+                                 ArrayRef<Type> types,
+                                 ArrayRef<unsigned> spec) {
   if (names.size() != types.size())
     return emitError() << "a record needs one type per field";
+  for (size_t i = 0; i < spec.size(); ++i)
+    if (spec[i] >= names.size() || (i > 0 && spec[i] <= spec[i - 1]))
+      return emitError() << "record '" << name
+                         << "' lists its spec fields out of order or past "
+                            "its fields";
   for (size_t i = 0; i < names.size(); ++i)
     for (size_t j = 0; j < i; ++j)
       if (names[i] == names[j])
@@ -391,10 +480,109 @@ LogicalResult ConstArrayOp::verify() {
   return success();
 }
 
+LogicalResult EmbedOp::verify() {
+  if (getSymbol().empty())
+    return emitOpError("symbol name must not be empty");
+  if (getLength() < 0)
+    return emitOpError("length must be non-negative");
+  auto elem = mlir::dyn_cast<IntType>(getResult().getType().getElementType());
+  if (!elem || elem.getLo() != 0 || elem.getHi() != 255)
+    return emitOpError("result must be a slice of u8");
+  return success();
+}
+
 LogicalResult SliceOp::verify() {
   if (getResult().getType().getElementType() !=
       elementTypeOf(getBuffer().getType()))
     return emitOpError("result must be a slice of the buffer's element type");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// Recursive types (ADR 0047)
+//===----------------------------------------------------------------------===//
+
+LogicalResult DatatypeOp::verify() {
+  if (getCtors().empty())
+    return emitOpError("needs at least one constructor");
+  if (getCtors().size() != getPayloads().size())
+    return emitOpError("needs one payload type per constructor");
+  for (size_t i = 0; i < getCtors().size(); ++i)
+    for (size_t j = 0; j < i; ++j)
+      if (getCtors()[i] == getCtors()[j])
+        return emitOpError("has two constructors named ")
+               << getCtors()[i];
+  return success();
+}
+
+std::optional<unsigned> DatatypeOp::tagOf(StringRef name) {
+  for (auto [i, c] : llvm::enumerate(getCtors().getAsValueRange<StringAttr>()))
+    if (c == name) return i;
+  return std::nullopt;
+}
+
+Type DatatypeOp::payloadOf(unsigned tag) {
+  Type t = cast<TypeAttr>(getPayloads()[tag]).getValue();
+  return isa<NoneType>(t) ? Type() : t;
+}
+
+// The datatype of `t`, if the module declares it.
+static DatatypeOp datatypeOf(Operation *at, RecType t) {
+  auto module = at->getParentOfType<ModuleOp>();
+  if (!module) return {};
+  for (DatatypeOp d : module.getOps<DatatypeOp>())
+    if (d.getSymName() == t.getName()) return d;
+  return {};
+}
+
+// A constructor's payload values: none, the payload itself, or, after
+// ScalarizeRecords, a record payload's fields.
+static LogicalResult checkPayload(Operation *op, DatatypeOp d,
+                                  StringRef ctor, TypeRange values) {
+  std::optional<unsigned> tag = d.tagOf(ctor);
+  if (!tag)
+    return op->emitOpError("'") << ctor << "' is not a constructor of @"
+                                << d.getSymName();
+  Type p = d.payloadOf(*tag);
+  if (!p) {
+    if (!values.empty())
+      return op->emitOpError("'") << ctor << "' has no payload";
+    return success();
+  }
+  if (values.size() == 1 && values[0] == p) return success();
+  if (isa<RecordType>(p) && !values.empty()) return success();
+  return op->emitOpError("the payload of '")
+         << ctor << "' is " << p << ", found " << values.size() << " values";
+}
+
+LogicalResult RecMakeOp::verify() {
+  DatatypeOp d = datatypeOf(*this, getType());
+  if (!d) return emitOpError("no pia.datatype @") << getType().getName();
+  return checkPayload(*this, d, getCtor(), getPayload().getTypes());
+}
+
+LogicalResult RecTagOp::verify() {
+  DatatypeOp d = datatypeOf(*this, getInput().getType());
+  if (!d)
+    return emitOpError("no pia.datatype @") << getInput().getType().getName();
+  IntType t = getType();
+  if (!t.contains(APInt(kBoundWidth, 0)) ||
+      !t.contains(APInt(kBoundWidth, d.getCtors().size() - 1)))
+    return emitOpError("the tag's type must hold 0 to ")
+           << d.getCtors().size() - 1;
+  return success();
+}
+
+LogicalResult RecPayloadOp::verify() {
+  DatatypeOp d = datatypeOf(*this, getInput().getType());
+  if (!d)
+    return emitOpError("no pia.datatype @") << getInput().getType().getName();
+  return checkPayload(*this, d, getCtor(), getResultTypes());
+}
+
+LogicalResult RecMeasureOp::verify() {
+  if (getKind() != "depth" && getKind() != "size")
+    return emitOpError("measures 'depth' or 'size', not '") << getKind() << "'";
   return success();
 }
 
@@ -455,9 +643,10 @@ LogicalResult ExactDivOp::verify() {
 LogicalResult ExactConvertOp::verify() {
   Type in = getInput().getType(), out = getType();
   if (isa<IntType>(in)) return success();
-  if (isa<UnboundedIntType>(in) && isa<RealType>(out)) return success();
-  return emitOpError("converts an integer to int or real, or an int to "
-                     "real, not ")
+  if (isa<UnboundedIntType, FloatType>(in) && isa<RealType>(out))
+    return success();
+  return emitOpError("converts an integer to int or real, or an int or a "
+                     "float to real, not ")
          << in << " to " << out;
 }
 

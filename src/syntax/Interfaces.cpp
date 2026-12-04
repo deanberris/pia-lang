@@ -1,5 +1,8 @@
 #include "syntax/Interfaces.h"
 
+#include "syntax/Tolerance.h"
+
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -21,7 +24,9 @@ using N = NodeKind;
 // `tokens[first]`: its tokens up to its `end`, with a space where the
 // source had any whitespace or comment between two tokens, each item of
 // the signature on its own line, and `end` on a line of its own.
-std::string canonical(const std::vector<Token> &tokens, size_t first) {
+std::string
+canonical(const std::vector<Token> &tokens, size_t first,
+          const std::map<uint32_t, std::string> &replacements = {}) {
   std::string out;
   int depth = 0;
   const Token *prev = nullptr;
@@ -36,10 +41,14 @@ std::string canonical(const std::vector<Token> &tokens, size_t first) {
       else if (depth == 1 && t.kind == K::Let &&
                !(i + 1 < tokens.size() && tokens[i + 1].kind == K::LParen))
         out += "\n  ";
+      // `reads` is a keyword only first on its line (ADR 0060).
+      else if (t.kind == K::Reads)
+        out += "\n    ";
       else if (prev->loc.offset + prev->text.size() != t.loc.offset)
         out += " ";
     }
-    out += t.text;
+    auto rep = replacements.find(t.loc.offset);
+    out += rep != replacements.end() ? rep->second : t.text;
     prev = &t;
     if (t.kind == K::Sig || t.kind == K::Struct) ++depth;
     if (t.kind == K::End && --depth == 0) break;
@@ -47,9 +56,11 @@ std::string canonical(const std::vector<Token> &tokens, size_t first) {
   return out + "\n";
 }
 
-void relocate(Node &n, SourceLoc at) {
-  n.loc = at;
-  for (NodePtr &k : n.kids) relocate(*k, at);
+void relocate(Node &root, SourceLoc at) {
+  preorder(root, [&](Node &n) {
+    n.loc = at;
+    return true;
+  });
 }
 
 // `a.b.c` as written: a Field chain on a Name.
@@ -81,16 +92,21 @@ std::string unalias(const std::string &d, const Imported &imp) {
 
 // The names a program binds anywhere: its items, parameters and pattern
 // variables, which an unqualified import must not shadow (ADR 0022).
-void bindersIn(const Node &n, std::set<std::string> &out) {
-  if (n.kind == N::Param || n.kind == N::PVar || n.kind == N::LetItem)
-    out.insert(n.text);
-  for (const NodePtr &k : n.kids) bindersIn(*k, out);
+void bindersIn(const Node &root, std::set<std::string> &out) {
+  preorder(root, [&](const Node &n) {
+    if (n.kind == N::Param || n.kind == N::PVar || n.kind == N::LetItem)
+      out.insert(n.text);
+    return true;
+  });
 }
 
-void collectCtors(const Node &n, const std::string &module,
+void collectCtors(const Node &root, const std::string &module,
                   std::set<std::string> &out) {
-  if (n.kind == N::Ctor) out.insert(module + "." + n.text);
-  for (const NodePtr &k : n.kids) collectCtors(*k, module, out);
+  preorder(root, [&](const Node &n) {
+    if (n.kind == N::Ctor)
+      out.insert(module + "." + n.text);
+    return true;
+  });
 }
 
 // `M.f` in the program becomes the Name `M.f` of the imported item.
@@ -100,85 +116,143 @@ void collectCtors(const Node &n, const std::string &module,
 // Pia.Core.Algo.Search is constrained by, or a constructor of another
 // module's type. Nothing else is renamed: the
 // importer's own unqualified names must not capture the definition's.
-void resolveDotted(Node &n, const Imported &imp) {
-  if (n.kind == N::Field)
-    if (auto d = dotted(n)) {
-      std::string name = unalias(*d, imp);
-      if (imp.items.count(name)) {
-        n.kind = N::Name;
-        n.text = name;
-        n.kids.clear();
-        return;
+void resolveDotted(Node &root, const Imported &imp) {
+  preorder(root, [&](Node &n) {
+    if (n.kind == N::Field)
+      if (auto d = dotted(n)) {
+        std::string name = unalias(*d, imp);
+        if (imp.items.count(name)) {
+          n.kind = N::Name;
+          n.text = name;
+          n.kids.clear();
+          return false;
+        }
+        // `M.C` is the constructor `C`, as in the program's own items: a
+        // contract copied from Pia.Text.Json.Lex names
+        // Pia.Text.Json.Spec.End.
+        if (imp.ctors.count(name)) {
+          n.kind = N::Name;
+          n.text = name.substr(name.rfind('.') + 1);
+          n.kids.clear();
+          return false;
+        }
       }
-      // `M.C` is the constructor `C`, as in the program's own items: a
-      // contract copied from Pia.Text.Json.Lex names Pia.Text.Json.Spec.End.
-      if (imp.ctors.count(name)) {
-        n.kind = N::Name;
-        n.text = name.substr(name.rfind('.') + 1);
-        n.kids.clear();
-        return;
-      }
-    }
-  for (NodePtr &k : n.kids) resolveDotted(*k, imp);
+    return true;
+  });
 }
 
-void rewrite(Node &n, const Imported &imp, Diagnostics &diags) {
-  if (n.kind == N::TypeName || n.kind == N::TypeInst ||
-      n.kind == N::SigInclude) {
-    n.text = unalias(n.text, imp);
-    if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end())
-      n.text = u->second;
-  }
-  if (n.kind == N::Name && n.flags.empty())
-    if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end()) {
-      n.text = u->second;
-      return;
+void rewrite(Node &root, const Imported &imp, Diagnostics &diags) {
+  preorder(root, [&](Node &n) {
+    if (n.kind == N::TypeName || n.kind == N::TypeInst ||
+        n.kind == N::SigInclude) {
+      n.text = unalias(n.text, imp);
+      if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end())
+        n.text = u->second;
     }
-  if (n.kind == N::Field) {
-    if (auto d = dotted(n)) {
-      *d = unalias(*d, imp);
-      if (imp.items.count(*d)) {
-        n.kind = N::Name;
-        n.text = *d;
-        n.kids.clear();
-        return;
+    if (n.kind == N::Name && n.flags.empty())
+      if (auto u = imp.unqualified.find(n.text); u != imp.unqualified.end()) {
+        n.text = u->second;
+        return false;
       }
-      // `M.C` is the constructor `C`, which is also in scope as `C`.
-      if (imp.ctors.count(*d)) {
-        n.kind = N::Name;
-        n.text = d->substr(d->rfind('.') + 1);
-        n.kids.clear();
-        return;
-      }
-      size_t dot = d->rfind('.');
-      std::string mod = d->substr(0, dot);
-      if (imp.modules.count(mod)) {
-        diags.error(n.loc, "the module '" + mod + "' has no '" +
-                               d->substr(dot + 1) +
-                               "' in the interfaces this file imports");
-        return;
+    if (n.kind == N::Field) {
+      if (auto d = dotted(n)) {
+        *d = unalias(*d, imp);
+        if (imp.items.count(*d)) {
+          n.kind = N::Name;
+          n.text = *d;
+          n.kids.clear();
+          return false;
+        }
+        // `M.C` is the constructor `C`, which is also in scope as `C`.
+        if (imp.ctors.count(*d)) {
+          n.kind = N::Name;
+          n.text = d->substr(d->rfind('.') + 1);
+          n.kids.clear();
+          return false;
+        }
+        size_t dot = d->rfind('.');
+        std::string mod = d->substr(0, dot);
+        if (imp.modules.count(mod)) {
+          diags.error(n.loc, "the module '" + mod + "' has no '" +
+                                 d->substr(dot + 1) +
+                                 "' in the interfaces this file imports");
+          return false;
+        }
       }
     }
-  }
-  for (NodePtr &k : n.kids) rewrite(*k, imp, diags);
+    return true;
+  });
 }
 
 // Names of the interface's own items, inside its contracts, are its
 // module's: `f` is `M.f`, unless a parameter of the item has that name.
 // The same for the types it shows, in types and contracts, except a
 // generic type's own parameters.
-void qualify(Node &n, const std::string &module,
+void qualify(Node &root, const std::string &module,
              const std::set<std::string> &members,
-             const std::set<std::string> &params,
-             const std::set<std::string> &typeParams = {}) {
-  if (n.kind == N::Name && n.flags.empty() && members.count(n.text) &&
-      !params.count(n.text))
-    n.text = module + "." + n.text;
-  if ((n.kind == N::TypeName || n.kind == N::TypeInst ||
-       n.kind == N::SigInclude) &&
-      members.count(n.text) && !typeParams.count(n.text))
-    n.text = module + "." + n.text;
-  for (NodePtr &k : n.kids) qualify(*k, module, members, params, typeParams);
+             const std::set<std::string> &rootParams,
+             const std::set<std::string> &rootTypeParams = {}) {
+  // Its own stack (#642). Each entry carries the names bound around it;
+  // `scopes` keeps the sets a theory or model adds alive.
+  struct Item {
+    Node *node;
+    const std::set<std::string> *params, *typeParams;
+  };
+  std::deque<std::set<std::string>> scopes;
+  std::vector<Item> todo{{&root, &rootParams, &rootTypeParams}};
+  while (!todo.empty()) {
+    Item it = todo.back();
+    todo.pop_back();
+    Node &n = *it.node;
+    const std::set<std::string> *params = it.params;
+    const std::set<std::string> *typeParams = it.typeParams;
+    // Inside a quoted `let theory` or `let model` in an exported
+    // metaprogram, the theory's/model's own members stay unqualified (ADR
+    // 0088, section 3).
+    if (n.kind == N::Theory || n.kind == N::Model) {
+      std::set<std::string> innerParams = *params;
+      std::set<std::string> innerTypes = *typeParams;
+      if (!n.text.empty()) {
+        innerParams.insert(n.text);
+        innerTypes.insert(n.text);
+      }
+      size_t start = n.kind == N::Model ? 1 : 0;
+      for (size_t i = start; i < n.kids.size(); ++i) {
+        if (!n.kids[i]->text.empty()) {
+          innerParams.insert(n.kids[i]->text);
+          innerTypes.insert(n.kids[i]->text);
+        }
+      }
+      if (n.kind == N::Model && !n.kids.empty() && !n.kids[0]->text.empty()) {
+        innerParams.insert(n.kids[0]->text);
+        innerTypes.insert(n.kids[0]->text);
+      }
+      params = &scopes.emplace_back(std::move(innerParams));
+      typeParams = &scopes.emplace_back(std::move(innerTypes));
+    } else if (n.kind == N::Sig) {
+      // A concept's contracts name its own requirements, not the module's
+      // items of the same name: `valid m` in Map's `insert` is Map's
+      // `valid`, which each instance meets, not Pia.Mem.Map.valid.
+      std::set<std::string> inner = *params;
+      for (const NodePtr &k : n.kids)
+        if (k->kind == N::SigVal)
+          inner.insert(k->text);
+      params = &scopes.emplace_back(std::move(inner));
+    } else {
+      if (n.kind == N::Name && n.flags.empty() && members.count(n.text) &&
+          !params->count(n.text))
+        n.text = module + "." + n.text;
+      // An exported theory's sort, `T.s`, is the module's too, as
+      // `M.T.s` (ADR 0088), as its functions are in contracts.
+      std::string head = n.text.substr(0, n.text.find('.'));
+      if ((n.kind == N::TypeName || n.kind == N::TypeInst ||
+           n.kind == N::SigInclude) &&
+          members.count(head) && !typeParams->count(head))
+        n.text = module + "." + n.text;
+    }
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      todo.push_back({k->get(), params, typeParams});
+  }
 }
 
 // `let t = type ...` or `let t = let (a : type) => type ...` as the type
@@ -188,6 +262,7 @@ void qualify(Node &n, const std::string &module,
 NodePtr importedType(const Node &shown, const std::string &module,
                      const std::set<std::string> &members, SourceLoc at) {
   auto item = makeNode(N::LetItem, at, module + "." + shown.text);
+  item->flags = shown.flags;  // `rec` (ADR 0047)
   item->add(makeNode(N::Params, at));
   item->add(makeNode(N::None, at));
   item->add(makeNode(N::Contracts, at));
@@ -198,7 +273,9 @@ NodePtr importedType(const Node &shown, const std::string &module,
       if (p->kind == N::LParam && !p->kids.empty() &&
           p->kids[0]->kind == N::PVar)
         typeParams.insert(p->kids[0]->text);
-  qualify(*value, module, members, {}, typeParams);
+  // Type and value parameters of a generic type appear as `Name` inside
+  // `where` and `with` clauses (ADR 0087, ADR 0088), so keep them local.
+  qualify(*value, module, members, typeParams, typeParams);
   item->add(std::move(value));
   relocate(*item, at);
   return item;
@@ -209,6 +286,27 @@ NodePtr importedType(const Node &shown, const std::string &module,
 NodePtr importedFunction(const Node &val, const std::string &module,
                          const std::set<std::string> &members, SourceLoc at,
                          const std::string &where, Diagnostics &diags) {
+  if (const Node *embedAttr = findSigEmbedAttr(val)) {
+    if (!val.flags.empty() || !val.kids[2]->kids.empty() ||
+        val.kids.size() > 3) {
+      diags.error(at, "'" + val.text + "' in " + where +
+                          " has an invalid @embed interface entry");
+      return nullptr;
+    }
+    if (!parseInterfaceEmbedAttr(*embedAttr, diags))
+      return nullptr;
+    auto item = makeNode(N::LetItem, at, module + "." + val.text);
+    item->flags = "import from:" + module;
+    item->add(makeNode(N::Params, at));
+    Node *ret = item->add(makeNode(N::RetAnnot, at));
+    ret->add(clone(*val.kids[0]));
+    Node *attrs = ret->add(makeNode(N::Attrs, at));
+    attrs->add(clone(*embedAttr));
+    item->add(makeNode(N::Contracts, at));
+    item->add(makeNode(N::None, at));
+    relocate(*item, at);
+    return item;
+  }
   auto item = makeNode(N::LetItem, at, module + "." + val.text);
   item->flags = "import from:" + module;
   // A lemma stays one: a call to it is a fact, proved in its module (#305).
@@ -227,6 +325,7 @@ NodePtr importedFunction(const Node &val, const std::string &module,
     }
     names.insert(dom.text);
     Node *p = params->add(makeNode(N::Param, at, dom.text));
+    p->flags = dom.flags; // `spec` (ADR 0058)
     Node *annot = p->add(makeNode(N::Annot, at));
     for (const NodePtr &k : dom.kids) annot->add(clone(*k));
     while (annot->kids.size() < 3) annot->add(makeNode(N::None, at));
@@ -244,7 +343,18 @@ NodePtr importedFunction(const Node &val, const std::string &module,
   annot->add(makeNode(N::Modifiers, at));
   annot->add(clone(*type));
   annot->add(makeNode(N::None, at));
-  ret->add(makeNode(N::Attrs, at));
+  // `@collective(xs)` comes with the entry: an importer's calls gather
+  // their arguments and run it once for the spread (ADR 0086).
+  Node *attrs = ret->add(makeNode(N::Attrs, at));
+  if (val.kids.size() > 1 && val.kids[1]->kind == N::Attrs)
+    for (const NodePtr &a : val.kids[1]->kids) {
+      if (a->kind == N::Attribute && a->text == "collective")
+        attrs->add(clone(*a));
+      // `@trusted`: its module's proof of its contract may rest on a
+      // trusted item, so callers' facts from it are trusted (ADR 0098).
+      else if (a->kind == N::Attribute && a->text == "trusted")
+        item->flags += " trusted";
+    }
   qualify(*params, module, members, names);
   qualify(*ret, module, members, names);
   NodePtr contracts = clone(*val.kids[2]);
@@ -266,10 +376,25 @@ NodePtr importedFunction(const Node &val, const std::string &module,
 
 // A node's kinds and texts, as a key: two signatures with the same shape
 // have the same type.
-std::string shape(const Node &n) {
-  std::string s = std::to_string(static_cast<int>(n.kind)) + ":" + n.text + "(";
-  for (const NodePtr &k : n.kids) s += shape(*k) + ",";
-  return s + ")";
+std::string shape(const Node &root) {
+  // Its own stack (#642); a null entry closes the node opened before it.
+  std::string s;
+  std::vector<const Node *> todo{&root};
+  while (!todo.empty()) {
+    const Node *n = todo.back();
+    todo.pop_back();
+    if (!n) {
+      s += ")";
+      if (todo.size() > 0)
+        s += ",";
+      continue;
+    }
+    s += std::to_string(static_cast<int>(n->kind)) + ":" + n->text + "(";
+    todo.push_back(nullptr);
+    for (auto k = n->kids.rbegin(); k != n->kids.rend(); ++k)
+      todo.push_back(k->get());
+  }
+  return s;
 }
 
 std::optional<std::string> readFile(const std::string &path) {
@@ -326,38 +451,120 @@ bool metaprogramItem(const Node &item) {
   return item.kind == N::LetItem && hasWord(item.flags, "meta");
 }
 
+// Whether an item is an ordinary function, which a metaprogram may call
+// at compile time (ADR 0097): a `let` with parameters that is not a
+// metaprogram, spec function or lemma.
+bool ordinaryFunction(const Node &item) {
+  return item.kind == N::LetItem && !hasWord(item.flags, "meta") &&
+         !hasWord(item.flags, "spec") && !hasWord(item.flags, "lemma") &&
+         !hasWord(item.flags, "axiom") && !item.kids.empty() &&
+         item.kids[0]->kind == N::Params && !item.kids[0]->kids.empty();
+}
+
+// The names a metaprogram's own code uses, outside its quotes but inside
+// their splices: what it may call at compile time. A name inside a quote
+// is the code it writes, which the importer resolves as before.
+void callNames(const Node &n, std::set<std::string> &out, bool quoted) {
+  // A concept's signature is code written too, not run.
+  if (n.kind == N::Quote || n.kind == N::Sig)
+    quoted = true;
+  else if (n.kind == N::Splice)
+    quoted = false;
+  else if (!quoted && n.kind == N::Name && n.flags.empty())
+    out.insert(n.text);
+  for (const NodePtr &k : n.kids)
+    if (k)
+      callNames(*k, out, quoted);
+}
+
+// Names a metaprogram's call of a carried function through its module,
+// `M.f`, outside quotes only, so the code its quotes write is unchanged.
+void qualifyCalls(Node &n, const std::string &module,
+                  const std::set<std::string> &names,
+                  const std::set<std::string> &params, bool quoted) {
+  // A concept's signature is code written too, not run.
+  if (n.kind == N::Quote || n.kind == N::Sig)
+    quoted = true;
+  else if (n.kind == N::Splice)
+    quoted = false;
+  else if (!quoted && n.kind == N::Name && n.flags.empty() &&
+           names.count(n.text) && !params.count(n.text))
+    n.text = module + "." + n.text;
+  for (const NodePtr &k : n.kids)
+    if (k)
+      qualifyCalls(*k, module, names, params, quoted);
+}
+
 bool inlinedItem(const Node &item) {
   return genericItem(item) || metaprogramItem(item) || specItem(item);
 }
 
 // The names an item uses, as names and as types.
-void namesIn(const Node &n, std::set<std::string> &out) {
-  if ((n.kind == N::Name && n.flags.empty()) || n.kind == N::TypeName ||
-      n.kind == N::TypeInst || n.kind == N::SigInclude)
-    out.insert(n.text);
-  for (const NodePtr &k : n.kids) namesIn(*k, out);
+void namesIn(const Node &root, std::set<std::string> &out,
+             const std::set<std::string> &rootBound = {}) {
+  // Its own stack (#642), each entry with the names bound around it.
+  std::deque<std::set<std::string>> scopes;
+  std::vector<std::pair<const Node *, const std::set<std::string> *>> todo{
+      {&root, &rootBound}};
+  while (!todo.empty()) {
+    auto [np, bound] = todo.back();
+    todo.pop_back();
+    const Node &n = *np;
+    if (n.kind == N::Theory || n.kind == N::Model) {
+      std::set<std::string> inner = *bound;
+      if (!n.text.empty())
+        inner.insert(n.text);
+      size_t start = n.kind == N::Model ? 1 : 0;
+      for (size_t i = start; i < n.kids.size(); ++i)
+        if (!n.kids[i]->text.empty())
+          inner.insert(n.kids[i]->text);
+      if (n.kind == N::Model && !n.kids.empty() && !n.kids[0]->text.empty())
+        inner.insert(n.kids[0]->text);
+      bound = &scopes.emplace_back(std::move(inner));
+    } else if (((n.kind == N::Name && n.flags.empty()) ||
+                n.kind == N::TypeName || n.kind == N::TypeInst ||
+                n.kind == N::SigInclude) &&
+               !bound->count(n.text)) {
+      out.insert(n.text);
+    }
+    for (auto k = n.kids.rbegin(); k != n.kids.rend(); ++k)
+      todo.push_back({k->get(), bound});
+  }
 }
 
 // Whether two trees are the same but for locations and comments: an
 // exported definition and what its interface's text parses back to.
-bool sameShape(const Node &a, const Node &b) {
-  if (a.kind != b.kind || a.text != b.text || a.flags != b.flags) return false;
-  std::vector<const Node *> x, y;
-  for (const NodePtr &k : a.kids)
-    if (k->kind != N::Comment) x.push_back(k.get());
-  for (const NodePtr &k : b.kids)
-    if (k->kind != N::Comment) y.push_back(k.get());
-  if (x.size() != y.size()) return false;
-  for (size_t i = 0; i < x.size(); ++i)
-    if (!sameShape(*x[i], *y[i])) return false;
+bool sameShape(const Node &a0, const Node &b0) {
+  // Its own stack of pairs to compare (#642).
+  std::vector<std::pair<const Node *, const Node *>> todo{{&a0, &b0}};
+  while (!todo.empty()) {
+    auto [a, b] = todo.back();
+    todo.pop_back();
+    if (a->kind != b->kind || a->text != b->text || a->flags != b->flags)
+      return false;
+    std::vector<const Node *> x, y;
+    for (const NodePtr &k : a->kids)
+      if (k->kind != N::Comment)
+        x.push_back(k.get());
+    for (const NodePtr &k : b->kids)
+      if (k->kind != N::Comment)
+        y.push_back(k.get());
+    if (x.size() != y.size())
+      return false;
+    for (size_t i = x.size(); i-- > 0;)
+      todo.push_back({x[i], y[i]});
+  }
   return true;
 }
 
 // The first offset in `n`'s subtree: where its text begins, since a node's
 // own location may be its operator's.
-uint32_t firstOffset(const Node &n) {
-  uint32_t first = n.loc.offset;
-  for (const NodePtr &k : n.kids) first = std::min(first, firstOffset(*k));
+uint32_t firstOffset(const Node &root) {
+  uint32_t first = root.loc.offset;
+  preorder(root, [&](const Node &n) {
+    first = std::min(first, n.loc.offset);
+    return true;
+  });
   return first;
 }
 
@@ -396,9 +603,18 @@ std::string canonicalItem(const std::vector<Token> &tokens, uint32_t start,
   std::string out;
   const Token *prev = nullptr;
   bool opened = false;
+  bool sawSep = false;
+  int blockDepth = 0;
   for (const Token &t : tokens) {
     if (t.kind == K::Eof || t.loc.offset >= end) break;
-    if (t.loc.offset < start || t.kind == K::Sep) continue;
+    if (t.loc.offset < start)
+      continue;
+    if (t.kind == K::Sep) {
+      sawSep = true;
+      continue;
+    }
+    if (t.kind == K::End && blockDepth > 0)
+      --blockDepth;
     // The `=` before the body starts a line, where the parser ends the
     // contracts, as it does in the source.
     if (body && !opened && t.kind == K::Eq && nextIsBody(t, body)) {
@@ -406,9 +622,21 @@ std::string canonicalItem(const std::vector<Token> &tokens, uint32_t start,
       opened = true;
       prev = nullptr;
     }
-    if (prev && prev->loc.offset + prev->text.size() != t.loc.offset)
+    // `reads` is a keyword only first on its line (ADR 0060). Inside a
+    // quoted `sig ... end` or `struct ... end` (ADR 0088), keep line breaks
+    // before items and `end` so they parse back identically.
+    if (prev && (t.kind == K::Reads ||
+                 (blockDepth > 0 && sawSep &&
+                  (t.kind == K::Let || t.kind == K::Requires ||
+                   t.kind == K::Ensures || t.kind == K::End ||
+                   t.kind == K::SpliceIdent || t.kind == K::SpliceOpen))))
+      out += "\n  ";
+    else if (prev && prev->loc.offset + prev->text.size() != t.loc.offset)
       out += " ";
     out += t.text;
+    if (t.kind == K::Sig || t.kind == K::Struct)
+      ++blockDepth;
+    sawSep = false;
     prev = &t;
   }
   return out + "\n";
@@ -416,10 +644,184 @@ std::string canonicalItem(const std::vector<Token> &tokens, uint32_t start,
 
 }  // namespace
 
-std::vector<InterfaceArtifact> interfaceArtifacts(const Node &program,
-                                                  std::string_view source,
-                                                  bool literate,
-                                                  Diagnostics &diags) {
+std::map<std::string, std::string> trustedContracts(const Node &resolved) {
+  // The theories whose axioms no model proved: a local one with axioms and
+  // no `let model`, or an import its interface marks `@trusted`.
+  std::set<std::string> theories;
+  for (const NodePtr &item : resolved.kids) {
+    if (item->kind != N::Theory)
+      continue;
+    if (hasWord(item->flags, "imported")) {
+      if (hasWord(item->flags, "trusted"))
+        theories.insert(item->text);
+      continue;
+    }
+    bool axioms = false, modelled = false;
+    for (const NodePtr &m : item->kids)
+      if (m->kind == N::LetItem && hasWord(m->flags, "axiom"))
+        axioms = true;
+    for (const NodePtr &other : resolved.kids)
+      if (other->kind == N::Model && !other->kids.empty() &&
+          other->kids[0]->text == item->text)
+        modelled = true;
+    if (axioms && !modelled)
+      theories.insert(item->text);
+  }
+  auto ofTheory = [&](const std::string &name) -> const std::string * {
+    for (const std::string &t : theories)
+      if (name == t ||
+          (name.size() > t.size() && name.compare(0, t.size(), t) == 0 &&
+           name[t.size()] == '.'))
+        return &t;
+    return nullptr;
+  };
+  // Each function's own trusted item, and the names it uses. Overloads
+  // share a name, so one trusted overload marks them all.
+  // The definitions: the program's items, and those a metaprogram quotes
+  // with a name as written, such as each `let max` of `order_family`,
+  // whose expansions are what the interface exports.
+  std::vector<const Node *> defs;
+  for (const NodePtr &item : resolved.kids) {
+    if (item->kind != N::LetItem)
+      continue;
+    if (!metaprogramItem(*item)) {
+      defs.push_back(item.get());
+      continue;
+    }
+    preorder(*item->kids.back(), [&](const Node &n) {
+      if (n.kind == N::LetItem && !n.text.empty())
+        defs.push_back(&n);
+      return true;
+    });
+  }
+  // A quoted definition whose name is spliced, `let $n ...`, is keyed by
+  // where it is: what it expands to is named only when the metaprogram runs.
+  // A generic is keyed apart from its name's other overloads, which are
+  // proved on their own: `f<>`. A use of `f` may be either.
+  auto keyOf = [](const Node &item) {
+    if (item.text[0] == '$')
+      return "$" + std::to_string(item.loc.offset);
+    return genericItem(item) ? item.text + "<>" : item.text;
+  };
+  std::map<std::string, std::string> why;
+  std::map<std::string, std::set<std::string>> uses;
+  for (const Node *item : defs) {
+    std::string &w = why[keyOf(*item)];
+    if (w.empty() && hasWord(item->flags, "trusted"))
+      w = "the contract of '" + item->text + "', which its module trusts";
+    if (w.empty() && item->kids.size() > 3) {
+      const Node &body = *item->kids[3];
+      if (body.kind == N::Apply && !body.kids.empty() &&
+          body.kids[0]->kind == N::Name && body.kids[0]->text == "extern")
+        w = "the extern '" + item->text + "'";
+    }
+    // A generic's proof over sorts takes its concepts' laws as axioms no
+    // model proves, so the verifier counts it, and each instance it
+    // discharges, as trusted (ADR 0043, ADR 0098, as built): a generic
+    // with a `where` on a type parameter.
+    if (w.empty() && genericItem(*item))
+      for (const NodePtr &p : item->kids[0]->kids)
+        if (p->kind == N::Param && !p->kids.empty() &&
+            p->kids[0]->kids.size() > 2 &&
+            p->kids[0]->kids[1]->kind == N::TypeKind &&
+            p->kids[0]->kids[2]->kind != N::None)
+          w = "the generic proof of '" + item->text + "'";
+    preorder(*item, [&](const Node &n) {
+      if (!w.empty())
+        return false;
+      // A lowering may not be proved to refine the body (ADR 0065).
+      if (n.kind == N::Attribute && n.text == "lower") {
+        w = "the lowering of '" + item->text + "'";
+        return false;
+      }
+      if (n.kind == N::Assume) {
+        w = "the 'assume' at line " + std::to_string(n.loc.line);
+        return false;
+      }
+      if (auto d = dotted(n))
+        if (const std::string *t = ofTheory(*d)) {
+          w = "the theory '" + *t + "', which no model proved";
+          return false;
+        }
+      return true;
+    });
+    namesIn(*item, uses[keyOf(*item)]);
+  }
+  // A type's `with` clause or `@derive` runs a metaprogram after the interfaces
+  // are written, and what it makes, under names it computes, is not here to
+  // read: where there is one, a call of a function this program does not
+  // define may be a call of what it made (ADR 0088, section 3).
+  bool derived = containsNode(resolved, [](const Node &n) {
+    return (n.kind == N::TypeValue && n.kids.size() > 3) ||
+           (n.kind == N::Attribute && n.text == "derive");
+  });
+  if (derived)
+    for (const NodePtr &item : resolved.kids) {
+      if (item->kind != N::LetItem || metaprogramItem(*item))
+        continue;
+      std::string &w = why[item->text];
+      preorder(*item, [&](const Node &n) {
+        if (!w.empty())
+          return false;
+        if (n.kind == N::Apply && !n.kids.empty() &&
+            n.kids[0]->kind == N::Name && n.kids[0]->flags.empty() &&
+            !why.count(n.kids[0]->text))
+          w = "'" + n.kids[0]->text + "', which a metaprogram may make";
+        return true;
+      });
+    }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto &[name, used] : uses) {
+      std::string &w = why[name];
+      if (!w.empty())
+        continue;
+      for (const std::string &u : used)
+        for (const std::string &key : {u, u + "<>"}) {
+          auto it = why.find(key);
+          if (!w.empty() || key == name || it == why.end() ||
+              it->second.empty())
+            continue;
+          w = "the contract of '" + u + "'";
+          changed = true;
+        }
+    }
+  }
+  std::map<std::string, std::string> out;
+  std::string spliced;
+  for (auto &[name, w] : why) {
+    if (w.empty())
+      continue;
+    if (name[0] == '$')
+      spliced = w;
+    else if (name.size() < 2 || name.compare(name.size() - 2, 2, "<>") != 0)
+      out.emplace(name, w);
+  }
+  // An export with no definition but a generic one is an instance of it.
+  // One no definition here names at all is made by a metaprogram under a
+  // spliced name, and is trusted if any such quoted definition may be.
+  for (const NodePtr &item : resolved.kids) {
+    if (item->kind != N::Interface)
+      continue;
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != N::SigVal || !k->flags.empty() || why.count(k->text))
+        continue;
+      auto generic = why.find(k->text + "<>");
+      if (generic != why.end()) {
+        if (!generic->second.empty())
+          out.emplace(k->text, generic->second);
+      } else if (!spliced.empty()) {
+        out.emplace(k->text, spliced);
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<InterfaceArtifact>
+interfaceArtifacts(const Node &program, std::string_view source, bool literate,
+                   Diagnostics &diags, const EmbedOptions *embeds,
+                   const std::map<std::string, std::string> *trusted) {
   std::vector<InterfaceArtifact> out;
   const Node *header = nullptr;
   for (const NodePtr &item : program.kids)
@@ -446,10 +848,233 @@ std::vector<InterfaceArtifact> interfaceArtifacts(const Node &program,
                                  "source to publish");
       continue;
     }
+    // Explicitly exported `@embed` bindings record exact byte length and
+    // SHA-256 content hash in `.piai`; private `@embed` bindings stay out of
+    // `.piai` and are never read here (ADR 0070, section 5).
+    std::map<uint32_t, std::string> embedReplacements;
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != N::SigVal)
+        continue;
+      const Node *sigAttr = findSigEmbedAttr(*k);
+      if (!sigAttr)
+        continue;
+      if (!sigAttr->kids.empty()) {
+        diags.error(sigAttr->loc,
+                    "in an interface, write 'let " + k->text +
+                        " : [u8] @embed' without arguments; "
+                        "piac --emit=interface fills in len and sha256");
+        continue;
+      }
+      const Node *def = nullptr;
+      for (const NodePtr &other : program.kids)
+        if (other->kind == N::LetItem && other->text == k->text &&
+            findEmbedAttr(*other)) {
+          def = other.get();
+          break;
+        }
+      if (!def) {
+        diags.error(k->loc,
+                    "the interface '" + item->text +
+                        "' exports '@embed' binding '" + k->text +
+                        "', which is not defined as an @embed binding in this "
+                        "module");
+        continue;
+      }
+      const Node *defAttr = findEmbedAttr(*def);
+      auto spec = parseEmbedAttr(*defAttr, diags);
+      if (!spec)
+        continue;
+      EmbedOptions emptyOpts;
+      auto bytes = resolveEmbedFile(spec->file, embeds ? *embeds : emptyOpts,
+                                    defAttr->loc, diags);
+      if (!bytes)
+        continue;
+      std::string rep = "@embed(len = " + std::to_string(bytes->size()) +
+                        ", sha256 = \"" + sha256Hex(*bytes) + "\"";
+      if (spec->hasExplicitSymbol)
+        rep += ", symbol = \"" + spec->symbol + "\"";
+      rep += ")";
+      embedReplacements[sigAttr->loc.offset] = std::move(rep);
+    }
+    // An exported function whose contract may rest on a trusted item is
+    // marked `@trusted`, after its type, so an importer optimises from its
+    // `ensures` only when asked to (ADR 0098, section 5). The mark is part
+    // of the artifact, so the certificates' interface hashes tie what an
+    // importer saw to the object that provides it.
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != N::SigVal || k->flags == "meta" || k->flags == "spec" ||
+          findSigEmbedAttr(*k) || inlinedSig(*k))
+        continue;
+      if (k->kids.size() > 1 && k->kids[1]->kind == N::Attrs)
+        for (const NodePtr &a : k->kids[1]->kids)
+          if (a->kind == N::Attribute && a->text == "trusted")
+            diags.error(a->loc, "in an interface, write 'let " + k->text +
+                                    "' without @trusted; piac "
+                                    "--emit=interface records whether its "
+                                    "contract is proved or trusted");
+      if (!trusted || !trusted->count(k->text))
+        continue;
+      // The mark goes after the last token of the type and its attributes:
+      // the one before the first contract, or before the next entry.
+      size_t i = 0;
+      while (i < tokens.size() && tokens[i].loc.offset <= k->loc.offset)
+        ++i;
+      int parens = 0;
+      size_t last = i;
+      for (; i < tokens.size() && tokens[i].kind != K::Eof; ++i) {
+        const Token &t = tokens[i];
+        if (t.kind == K::Sep)
+          continue;
+        if (parens == 0 &&
+            (t.kind == K::Requires || t.kind == K::Ensures ||
+             t.kind == K::Reads || t.kind == K::End ||
+             (t.kind == K::Let &&
+              !(i + 1 < tokens.size() && tokens[i + 1].kind == K::LParen))))
+          break;
+        if (t.kind == K::LParen || t.kind == K::LBracket)
+          ++parens;
+        if ((t.kind == K::RParen || t.kind == K::RBracket) && parens > 0)
+          --parens;
+        last = i;
+      }
+      embedReplacements[tokens[last].loc.offset] =
+          std::string(tokens[last].text) + " @trusted";
+    }
+    // An exported theory goes into the artifact with its declaration, and
+    // its entry gets the status importers trust it by (ADR 0088).
+    std::vector<size_t> theoryStarts;
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != N::SigTheory)
+        continue;
+      if (!k->kids.empty() && !k->kids[0]->kids.empty()) {
+        diags.error(k->kids[0]->kids[0]->loc,
+                    "in an interface, write 'let theory " + k->text +
+                        "' without a status; piac --emit=interface records "
+                        "whether it is modelled or trusted");
+        continue;
+      }
+      const Node *decl = nullptr;
+      bool modelled = false, axioms = false;
+      for (const NodePtr &other : program.kids) {
+        if (other->kind == N::Theory && other->text == k->text)
+          decl = other.get();
+        if (other->kind == N::Model && !other->kids.empty() &&
+            other->kids[0]->text == k->text)
+          modelled = true;
+      }
+      if (!decl) {
+        diags.error(k->loc, "the interface '" + item->text +
+                                "' lists the "
+                                "theory '" +
+                                k->text +
+                                "', which this module "
+                                "does not declare");
+        continue;
+      }
+      if (decl->flags == "call" || decl->flags == "alias") {
+        diags.error(k->loc, "the theory '" + k->text +
+                                "' is built by a "
+                                "metaprogram, so it has no declaration to "
+                                "export yet: export the metaprogram, which "
+                                "importers apply (ADR 0088, section 3)");
+        continue;
+      }
+      for (const NodePtr &m : decl->kids)
+        if (m->kind == N::LetItem && hasWord(m->flags, "axiom"))
+          axioms = true;
+      size_t at = 0;
+      while (at < tokens.size() &&
+             !(tokens[at].kind == K::Ident && tokens[at].text == k->text &&
+               tokens[at].loc.offset > k->loc.offset))
+        ++at;
+      if (at < tokens.size())
+        embedReplacements[tokens[at].loc.offset] =
+            k->text + (modelled || !axioms ? " @modelled" : " @trusted");
+      size_t start = 0;
+      while (start < tokens.size() &&
+             !(tokens[start].kind == K::Let &&
+               tokens[start].loc.offset == decl->loc.offset))
+        ++start;
+      if (start == tokens.size()) {
+        diags.error(k->loc, "the theory '" + k->text +
+                                "' was made by a "
+                                "metaprogram, so it has no source to publish");
+        continue;
+      }
+      theoryStarts.push_back(start);
+    }
+    // A postcondition `result ~= e` without `within` is published with the
+    // bound derived from the module's definition, the one the module is
+    // proved with (ADR 0038, step 6; Tolerance.cpp).
+    {
+      std::map<std::string, const Node *> sigs, defs;
+      for (const NodePtr &k : item->kids)
+        if (k->kind == N::SigVal)
+          sigs[k->text] = k.get();
+      for (const NodePtr &other : program.kids)
+        if (other->kind == N::LetItem)
+          defs[other->text] = other.get();
+      std::string entry;
+      int depth = 0;
+      for (size_t i = first; i < tokens.size(); ++i) {
+        const Token &t = tokens[i];
+        if (t.kind == K::Sig || t.kind == K::Struct)
+          ++depth;
+        if (t.kind == K::End && --depth == 0)
+          break;
+        if (t.kind == K::Let && i + 1 < tokens.size())
+          entry = std::string(tokens[i + 1].text);
+        if (!(t.kind == K::Op && (t.text == "~=" || t.text == "\xE2\x89\x88")))
+          continue;
+        // The real ends where the clause or the conjunction does.
+        size_t j = i + 1;
+        int parens = 0;
+        bool bounded = false;
+        for (; j < tokens.size(); ++j) {
+          const Token &u = tokens[j];
+          if (u.kind == K::LParen || u.kind == K::LBracket)
+            ++parens;
+          if (u.kind == K::RParen || u.kind == K::RBracket) {
+            if (parens == 0)
+              break;
+            --parens;
+          }
+          if (parens > 0)
+            continue;
+          if (u.kind == K::Ident && u.text == "within")
+            bounded = true;
+          if (u.kind == K::Ensures || u.kind == K::Requires ||
+              u.kind == K::Let || u.kind == K::End || u.kind == K::Sep ||
+              u.kind == K::Eof || u.kind == K::Eq ||
+              (u.kind == K::Op && (u.text == "&&" || u.text == "||" ||
+                                   u.text == "==>" || u.text == "<==>")))
+            break;
+        }
+        if (bounded || j == i + 1)
+          continue;
+        auto sig = sigs.find(entry);
+        auto def = defs.find(entry);
+        if (sig == sigs.end() || def == defs.end())
+          continue;
+        std::string why;
+        const Node *sigContracts = nullptr;
+        for (const NodePtr &part : sig->second->kids)
+          if (part->kind == N::Contracts)
+            sigContracts = part.get();
+        auto bound = deriveBound(*def->second, sigParamNames(*sig->second),
+                                 sigContracts, why);
+        if (!bound)
+          continue; // deriveTolerances has said why
+        const Token &last = tokens[j - 1];
+        embedReplacements[last.loc.offset] =
+            std::string(last.text) + " within " + *bound;
+      }
+    }
     InterfaceArtifact a;
     a.module = header->text;
     a.name = item->text;
-    a.text = "module " + header->text + "\n" + canonical(tokens, first);
+    a.text = "module " + header->text + "\n" +
+             canonical(tokens, first, embedReplacements);
     // Generic functions and concepts are exported with their definitions,
     // which importers instantiate and run (ADR 0039): the inline surface.
     std::set<std::string> listed, inlined;
@@ -461,6 +1086,52 @@ std::vector<InterfaceArtifact> interfaceArtifacts(const Node &program,
     std::set<std::string> topLevel;
     for (const NodePtr &other : program.kids)
       if (other->kind == N::LetItem) topLevel.insert(other->text);
+    // A shown type's `with` clause runs in importers, so the metaprogram it
+    // names must be listed in the interface too (ADR 0088, section 3).
+    for (const NodePtr &k : item->kids) {
+      if (k->kind != N::SigType || k->kids.empty())
+        continue;
+      const Node *tv = k->kids[0].get();
+      std::set<std::string> tparams;
+      if (tv->kind == N::Lambda && !tv->kids.empty()) {
+        for (const NodePtr &p : tv->kids)
+          if (p->kind == N::LParam && !p->kids.empty() &&
+              p->kids[0]->kind == N::PVar)
+            tparams.insert(p->kids[0]->text);
+        tv = tv->kids.back().get();
+      }
+      if (tv->kind != N::TypeValue || tv->kids.size() <= 3)
+        continue;
+      std::set<std::string> uses;
+      namesIn(*tv->kids[3], uses, tparams);
+      for (const std::string &u : uses)
+        if (topLevel.count(u) && !listed.count(u))
+          diags.error(k->loc,
+                      "the type '" + k->text + "' uses '" + u +
+                          "' in its 'with' clause, which the interface '" +
+                          item->text + "' does not list");
+    }
+    // A theory may name only what the interface lists, as an inlined
+    // definition may: its importers form its types.
+    for (size_t start : theoryStarts) {
+      const Node *decl = nullptr;
+      for (const NodePtr &other : program.kids)
+        if (other->kind == N::Theory &&
+            other->loc.offset == tokens[start].loc.offset)
+          decl = other.get();
+      std::set<std::string> uses;
+      namesIn(*decl, uses);
+      for (const std::string &u : uses)
+        if (topLevel.count(u) && !listed.count(u))
+          diags.error(decl->loc,
+                      "the theory '" + decl->text +
+                          "' is "
+                          "exported with its declaration, which uses "
+                          "'" +
+                          u + "', which the interface '" + item->text +
+                          "' does not list");
+      a.text += canonical(tokens, start);
+    }
     std::vector<const Node *> exported;
     for (size_t i = 0; i < program.kids.size(); ++i) {
       const Node &def = *program.kids[i];
@@ -479,11 +1150,58 @@ std::vector<InterfaceArtifact> interfaceArtifacts(const Node &program,
       a.text += canonicalItem(tokens, def.loc.offset, end, bodyStart(def));
       exported.push_back(&def);
     }
+    // An ordinary function an exported metaprogram calls runs compiled in
+    // the importer's expansion (ADR 0097), so its definition, and every
+    // item of this module that it reaches, goes into the artifact marked
+    // `@comptime`. Importers compile and prove these only for compile-time
+    // calls; their programs keep the function's declaration.
+    std::set<std::string> comptime;
+    std::vector<std::string> work;
+    for (const Node *def : exported) {
+      if (!metaprogramItem(*def))
+        continue;
+      std::set<std::string> uses;
+      callNames(*def, uses, false);
+      for (const std::string &u : uses)
+        if (listed.count(u) && !inlined.count(u))
+          for (const NodePtr &other : program.kids)
+            if (other->text == u && ordinaryFunction(*other))
+              work.push_back(u);
+    }
+    while (!work.empty()) {
+      std::string n = work.back();
+      work.pop_back();
+      if (!comptime.insert(n).second)
+        continue;
+      for (const NodePtr &other : program.kids) {
+        if (other->kind != N::LetItem || other->text != n ||
+            metaprogramItem(*other))
+          continue;
+        std::set<std::string> uses;
+        namesIn(*other, uses);
+        for (const std::string &u : uses)
+          if (topLevel.count(u) && !comptime.count(u) && !inlined.count(u))
+            work.push_back(u);
+      }
+    }
+    for (size_t i = 0; i < program.kids.size(); ++i) {
+      const Node &def = *program.kids[i];
+      if (def.kind != N::LetItem || !comptime.count(def.text) ||
+          metaprogramItem(def) || inlined.count(def.text) ||
+          (listed.count(def.text) && !ordinaryFunction(def)))
+        continue;
+      uint32_t end = i + 1 < program.kids.size()
+                         ? program.kids[i + 1]->loc.offset
+                         : static_cast<uint32_t>(source.size());
+      a.text += "@comptime " +
+                canonicalItem(tokens, def.loc.offset, end, bodyStart(def));
+    }
     // Each exported definition must read back as it was written: importers
     // instantiate and run what they parse, and a body read into a contract
-    // is a different function from the one proved (#259).
+    // is a different function from the one proved (#259). The artifact is
+    // plain Pia even when the module is literate, so it is parsed as such.
     Diagnostics reread;
-    NodePtr back = parseProgram(a.text, reread, literate);
+    NodePtr back = parseProgram(a.text, reread);
     if (reread.hasErrors() || !back) {
       diags.error(item->loc, "the interface '" + item->text + "' does not "
                              "parse back from its text" +
@@ -513,6 +1231,23 @@ std::vector<InterfaceArtifact> interfaceArtifacts(const Node &program,
     out.push_back(std::move(a));
   }
   return out;
+}
+
+std::map<std::string, std::vector<NodePtr>> &comptimeDefinitions() {
+  static std::map<std::string, std::vector<NodePtr>> defs;
+  return defs;
+}
+
+namespace {
+std::map<std::string, std::string> &definitionTexts() {
+  static std::map<std::string, std::string> texts;
+  return texts;
+}
+} // namespace
+
+std::string importedDefinitionText(const std::string &qualified) {
+  auto it = definitionTexts().find(qualified);
+  return it == definitionTexts().end() ? std::string() : it->second;
 }
 
 void resolveImports(Node &program, const std::vector<std::string> &paths,
@@ -587,9 +1322,12 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       continue;
     }
     std::string where = "'" + path + "'";
+    // An exported theory is a member too, so a contract that names its
+    // items, `T.f x`, names them through the module (ADR 0088).
     std::set<std::string> members;
     for (const NodePtr &k : iface->kids)
-      if (k->kind == N::SigVal || k->kind == N::SigType)
+      if (k->kind == N::SigVal || k->kind == N::SigType ||
+          k->kind == N::SigTheory)
         members.insert(k->text);
     // Shown types and concepts, which an inlined definition names through
     // the module; its calls find the module's functions by their own
@@ -603,9 +1341,30 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
         typesAndConcepts.insert(k->text);
       if (inlinedSig(*k)) inlined.insert(k->text);
     }
+    // Exported theories, by name, and whether a model proved them.
+    std::map<std::string, bool> theoriesListed;
+    for (const NodePtr &k : iface->kids) {
+      if (k->kind != N::SigTheory)
+        continue;
+      std::string status;
+      if (!k->kids.empty() && !k->kids[0]->kids.empty())
+        status = k->kids[0]->kids[0]->text;
+      if (status != "modelled" && status != "trusted") {
+        diags.error(at, "'" + found +
+                            "' is not an interface artifact: its "
+                            "theory '" +
+                            k->text +
+                            "' has no status, @modelled "
+                            "or @trusted");
+        continue;
+      }
+      theoriesListed[k->text] = status == "modelled";
+    }
     std::set<std::string> listed;
     for (const NodePtr &k : iface->kids) {
-      if (k->kind == N::Attrs || k->kind == N::Comment) continue;
+      if (k->kind == N::Attrs || k->kind == N::Comment ||
+          k->kind == N::SigTheory)
+        continue;
       // A generic function or a concept comes in with its definition,
       // below. Each entry by its own shape: a plain overload of the same
       // name, such as iota at u8 beside a generic iota, still comes in as
@@ -650,9 +1409,98 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       imp.items.insert(qualified);
       out.push_back(std::move(fn));
     }
+    // The definitions compile-time calls compile (ADR 0097), each named
+    // through the module, as are the names they use of each other; a
+    // metaprogram's call of one names it so too, as `M.f`.
+    std::set<std::string> comptimeNames = typesAndConcepts, ownComptime;
+    for (size_t i = 2; i < artifact->kids.size(); ++i) {
+      const Node &def = *artifact->kids[i];
+      if (def.kind == N::FileAttr && def.text == "comptime" &&
+          !def.kids.empty()) {
+        comptimeNames.insert(def.kids[0]->text);
+        ownComptime.insert(def.kids[0]->text);
+      }
+    }
+    std::set<std::string> metaCalls;
+    for (const std::string &n : ownComptime)
+      if (members.count(n))
+        metaCalls.insert(n);
+    std::vector<NodePtr> &compiledHere = comptimeDefinitions()[module];
+    compiledHere.clear();
     for (size_t i = 2; i < artifact->kids.size(); ++i) {
       const Node &def = *artifact->kids[i];
       if (def.kind == N::Comment) continue;
+      if (def.kind == N::FileAttr && def.text == "comptime") {
+        if (def.kids.empty() || def.kids[0]->kind != N::LetItem) {
+          diags.error(at, "'" + found +
+                              "' is not an interface artifact: "
+                              "'@comptime' holds no definition");
+          continue;
+        }
+        NodePtr copy = clone(*def.kids[0]);
+        copy->text = module + "." + copy->text;
+        std::set<std::string> params;
+        for (const NodePtr &p : copy->kids[0]->kids)
+          if (p->kind == N::Param)
+            params.insert(p->text);
+        qualify(*copy, module, comptimeNames, params, params);
+        relocate(*copy, at);
+        compiledHere.push_back(std::move(copy));
+        continue;
+      }
+      if (def.kind == N::Theory && theoriesListed.count(def.text)) {
+        std::string qualified = module + "." + def.text;
+        if (!imported.insert(qualified + " = theory").second)
+          continue;
+        bool modelled = theoriesListed.at(def.text);
+        std::vector<std::string> axioms;
+        for (const NodePtr &m : def.kids) {
+          if (m->kind == N::SortItem) {
+            imp.types.insert(qualified + "." + m->text);
+            continue;
+          }
+          if (m->kind != N::LetItem)
+            continue;
+          imp.items.insert(qualified + "." + m->text);
+          if (hasWord(m->flags, "axiom"))
+            axioms.push_back(m->text);
+        }
+        // A trusted theory's axioms are facts no model proved, so the
+        // importer says it trusts them (ADR 0088, section 2).
+        bool trusting = item->flags == "trusting";
+        if (!modelled && !trusting) {
+          std::string list;
+          for (const std::string &x : axioms)
+            list += (list.empty() ? "'" : ", '") + qualified + "." + x + "'";
+          diags.error(
+              at, where + " exports the theory '" + qualified + "', whose " +
+                      (axioms.size() == 1 ? "axiom " : "axioms ") + list +
+                      " no model proved; "
+                      "write 'import " +
+                      path +
+                      " trusting' to trust "
+                      "them (ADR 0088)");
+          continue;
+        }
+        NodePtr copy = clone(def);
+        copy->text = qualified;
+        copy->flags = std::string("imported ") +
+                      (modelled ? "proved" : "trusted") +
+                      (trusting ? " trusting" : "");
+        // Its own members are qualified by the theory itself, when it is
+        // flattened; the module's types and spec functions, here.
+        std::set<std::string> own;
+        for (const NodePtr &m : def.kids)
+          own.insert(m->text);
+        std::set<std::string> outer;
+        for (const std::string &x : typesAndConcepts)
+          if (!own.count(x))
+            outer.insert(x);
+        qualify(*copy, module, outer, {}, {});
+        relocate(*copy, at);
+        out.push_back(std::move(copy));
+        continue;
+      }
       if (def.kind != N::LetItem || !inlined.count(def.text) ||
           !inlinedItem(def)) {
         diags.error(at, "'" + found + "' is not an interface artifact: it "
@@ -661,6 +1509,12 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
                         "lists");
         continue;
       }
+      uint32_t end = i + 1 < artifact->kids.size()
+                         ? artifact->kids[i + 1]->loc.offset
+                         : static_cast<uint32_t>(text->size());
+      if (def.loc.offset < end)
+        definitionTexts()[module + "." + def.text] =
+            text->substr(def.loc.offset, end - def.loc.offset);
       NodePtr copy = clone(def);
       copy->text = module + "." + def.text;
       copy->flags += copy->flags.empty() ? "from:" + module : " from:" + module;
@@ -671,6 +1525,8 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       for (const NodePtr &p : copy->kids[0]->kids)
         if (p->kind == N::Param) params.insert(p->text);
       qualify(*copy, module, typesAndConcepts, params, params);
+      if (metaprogramItem(*copy) && !metaCalls.empty())
+        qualifyCalls(*copy, module, metaCalls, params, false);
       relocate(*copy, at);
       out.push_back(std::move(copy));
     }
@@ -715,6 +1571,295 @@ void resolveImports(Node &program, const std::vector<std::string> &paths,
       else
         resolveDotted(*item, imp);
     }
+}
+
+namespace {
+
+// A clause that is part of what a function promises its callers. A
+// `decreases` measure is about the body, so a definition that states only
+// one still takes its interface's contract.
+bool callerClause(const Node &c) {
+  return c.kind == N::Requires || c.kind == N::Ensures || c.kind == N::Costs ||
+         c.kind == N::Reads;
+}
+
+bool statesContract(const Node &item) {
+  for (const NodePtr &c : item.kids[2]->kids)
+    if (callerClause(*c))
+      return true;
+  return false;
+}
+
+// The parameter domains of a sig entry's arrow type, outermost first.
+std::vector<const Node *> domainsOf(const Node &val) {
+  std::vector<const Node *> out;
+  for (const Node *cur = val.kids[0]->kids[1].get(); cur->kind == N::ArrowType;
+       cur = cur->kids[1].get())
+    out.push_back(cur->kids[0].get());
+  return out;
+}
+
+// Whether a definition's parameters have the types an entry's domains
+// name, as written. Only overloads need this: a name defined once is
+// matched by its arity, and `checkInterface` checks its types.
+bool sameParamTypes(const Node &item, const std::vector<const Node *> &doms) {
+  const Node &params = *item.kids[0];
+  for (size_t i = 0; i < doms.size(); ++i) {
+    const Node &p = *params.kids[i];
+    if (p.kind != N::Param || p.kids.empty() || p.kids[0]->kids.size() < 2 ||
+        doms[i]->kids.size() < 2 ||
+        !sameShape(*p.kids[0]->kids[1], *doms[i]->kids[1]))
+      return false;
+  }
+  return true;
+}
+
+// The names a contract binds itself: quantifier binders and patterns.
+void contractBinders(const Node &root, std::set<std::string> &out) {
+  preorder(root, [&](const Node &n) {
+    if (n.kind == N::Binder || n.kind == N::RangeBinder || n.kind == N::PVar)
+      out.insert(n.text);
+    return true;
+  });
+}
+
+void renameParams(Node &root, const std::map<std::string, std::string> &to) {
+  preorder(root, [&](Node &n) {
+    if (n.kind == N::Name && n.flags.empty())
+      if (auto it = to.find(n.text); it != to.end())
+        n.text = it->second;
+    return true;
+  });
+}
+
+struct Entry {
+  const Node *iface;
+  const Node *val;
+};
+
+} // namespace
+
+std::vector<InheritedContract> inheritedContracts(const Node &program,
+                                                  Diagnostics &diags) {
+  std::vector<InheritedContract> out;
+  const Node *header = nullptr;
+  std::map<std::string, const Node *> interfaces;
+  for (const NodePtr &item : program.kids) {
+    if (item->kind == N::ModuleHeader)
+      header = item.get();
+    if (item->kind == N::Interface)
+      interfaces.emplace(item->text, item.get());
+  }
+  if (!header || header->kids.size() < 2)
+    return out;
+  // The ordinary functions and lemmas the claimed interfaces list with a
+  // contract. Spec functions and generics are exported with their
+  // definitions, whose contract is the real one, so they inherit nothing.
+  std::map<std::string, std::vector<Entry>> entries;
+  std::set<std::string> claimed;
+  for (const NodePtr &path : header->kids[1]->kids) {
+    auto it = interfaces.find(path->text);
+    if (it == interfaces.end() || !claimed.insert(path->text).second)
+      continue;
+    for (const NodePtr &k : it->second->kids) {
+      const Node &val = *k;
+      if (val.kind != N::SigVal || val.kids.size() < 3 || val.flags == "meta" ||
+          val.flags == "spec" || genericSig(val))
+        continue;
+      bool any = false;
+      for (const NodePtr &c : val.kids[2]->kids)
+        any = any || callerClause(*c);
+      if (any)
+        entries[val.text].push_back({it->second, &val});
+    }
+  }
+  if (entries.empty())
+    return out;
+  std::map<std::string, unsigned> defined;
+  for (const NodePtr &item : program.kids)
+    if (item->kind == N::LetItem)
+      ++defined[item->text];
+  for (size_t index = 0; index < program.kids.size(); ++index) {
+    const NodePtr &item = program.kids[index];
+    if (item->kind != N::LetItem || item->kids.size() < 4 || specItem(*item) ||
+        metaprogramItem(*item) || genericItem(*item) || statesContract(*item))
+      continue;
+    auto e = entries.find(item->text);
+    if (e == entries.end())
+      continue;
+    // Each entry this definition meets: one per interface that lists it.
+    std::vector<Entry> mine;
+    for (const Entry &x : e->second) {
+      std::vector<const Node *> doms = domainsOf(*x.val);
+      if (doms.size() != item->kids[0]->kids.size())
+        continue;
+      if (defined[item->text] > 1 && !sameParamTypes(*item, doms))
+        continue;
+      mine.push_back(x);
+    }
+    if (mine.empty())
+      continue;
+    // Two interfaces that promise different things leave no one contract
+    // to take, so the definition states the one that meets both.
+    std::vector<const Node *> first = domainsOf(*mine[0].val);
+    for (size_t i = 1; i < mine.size(); ++i) {
+      std::vector<const Node *> doms = domainsOf(*mine[i].val);
+      bool same = mine[i].val->kids[2]->kids.size() ==
+                  mine[0].val->kids[2]->kids.size();
+      for (size_t j = 0; same && j < doms.size(); ++j)
+        same = doms[j]->text == first[j]->text;
+      same = same && sameShape(*mine[i].val->kids[2], *mine[0].val->kids[2]);
+      if (same)
+        continue;
+      diags.error(item->loc,
+                  "'" + item->text +
+                      "' states no contract, and the "
+                      "interfaces '" +
+                      mine[0].iface->text + "' and '" + mine[i].iface->text +
+                      "' give it different ones; state "
+                      "the contract that meets both on the definition");
+      mine.clear();
+      break;
+    }
+    if (mine.empty())
+      continue;
+    // The interface names the parameters its own way; the copy uses the
+    // definition's names.
+    std::map<std::string, std::string> rename;
+    std::set<std::string> targets;
+    const Node &params = *item->kids[0];
+    for (size_t i = 0; i < first.size(); ++i) {
+      if (params.kids[i]->kind != N::Param || first[i]->text.empty())
+        continue;
+      targets.insert(params.kids[i]->text);
+      if (first[i]->text != params.kids[i]->text)
+        rename[first[i]->text] = params.kids[i]->text;
+    }
+    std::set<std::string> bound;
+    contractBinders(*mine[0].val->kids[2], bound);
+    std::string clash;
+    if (!rename.empty())
+      for (const std::string &b : bound)
+        if (targets.count(b))
+          clash = b;
+    if (!clash.empty()) {
+      diags.error(item->loc,
+                  "'" + item->text +
+                      "' takes its contract from the "
+                      "interface '" +
+                      mine[0].iface->text + "', which binds '" + clash +
+                      "', the name of one of its parameters; rename the "
+                      "parameter or the binder");
+      continue;
+    }
+    out.push_back({index, mine[0].iface, mine[0].val, std::move(rename)});
+  }
+  return out;
+}
+
+void inheritInterfaceContracts(Node &program, Diagnostics &diags) {
+  for (InheritedContract &h : inheritedContracts(program, diags)) {
+    Node &contracts = *program.kids[h.item]->kids[2];
+    // Marked, so that IRGen need not prove that the interface's contract
+    // implies itself where a lemma over the definition cannot be formed,
+    // as for a collective's (ADR 0086).
+    contracts.flags = "inherited";
+    for (const NodePtr &c : h.entry->kids[2]->kids) {
+      if (!callerClause(*c))
+        continue;
+      NodePtr copy = clone(*c);
+      renameParams(*copy, h.rename);
+      contracts.add(std::move(copy));
+    }
+  }
+}
+
+bool inheritInterfaceTypes(Node &program, Diagnostics &diags) {
+  const Node *header = nullptr;
+  std::map<std::string, size_t> ifaceIndex;
+  std::set<std::string> definedTypes;
+  for (size_t i = 0; i < program.kids.size(); ++i) {
+    const Node &item = *program.kids[i];
+    if (item.kind == N::ModuleHeader)
+      header = &item;
+    else if (item.kind == N::Interface)
+      ifaceIndex.emplace(item.text, i);
+    else if (item.kind == N::LetItem && item.kids.size() >= 4) {
+      const Node &v = *item.kids[3];
+      bool isType =
+          v.kind == N::TypeValue || (v.kind == N::Lambda && !v.kids.empty() &&
+                                     v.kids.back()->kind == N::TypeValue);
+      if (isType)
+        definedTypes.insert(item.text);
+    }
+  }
+  if (!header || header->kids.size() < 2)
+    return false;
+
+  struct ShownType {
+    size_t ifacePos;
+    std::string ifaceName;
+    const Node *sigType;
+  };
+  std::map<std::string, ShownType> seen;
+  std::set<std::string> conflicting;
+  std::vector<std::string> order;
+  std::set<std::string> claimed;
+  for (const NodePtr &path : header->kids[1]->kids) {
+    auto it = ifaceIndex.find(path->text);
+    if (it == ifaceIndex.end() || !claimed.insert(path->text).second)
+      continue;
+    const Node &iface = *program.kids[it->second];
+    for (const NodePtr &k : iface.kids) {
+      if (k->kind != N::SigType || k->kids.empty())
+        continue;
+      if (definedTypes.count(k->text))
+        continue;
+      auto prev = seen.find(k->text);
+      if (prev == seen.end()) {
+        seen.emplace(k->text, ShownType{it->second, iface.text, k.get()});
+        order.push_back(k->text);
+      } else if (!conflicting.count(k->text)) {
+        const Node &first = *prev->second.sigType;
+        if (first.flags != k->flags ||
+            !sameShape(*first.kids[0], *k->kids[0])) {
+          diags.error(k->loc, "the interfaces '" + prev->second.ifaceName +
+                                  "' and '" + iface.text +
+                                  "' define the type '" + k->text +
+                                  "' differently");
+          conflicting.insert(k->text);
+        }
+      }
+    }
+  }
+  if (order.empty())
+    return false;
+
+  // Group synthesized types by the interface that defines them, preserving
+  // declaration order within each interface so later types can name earlier
+  // ones, and insert each group right after its interface.
+  std::map<size_t, std::vector<NodePtr>> byIface;
+  bool added = false;
+  for (const std::string &name : order) {
+    if (conflicting.count(name))
+      continue;
+    const ShownType &st = seen.at(name);
+    const Node &sig = *st.sigType;
+    auto item = makeNode(N::LetItem, sig.loc, sig.text);
+    item->flags = sig.flags;
+    item->add(makeNode(N::Params, sig.loc));
+    item->add(makeNode(N::None, sig.loc));
+    item->add(makeNode(N::Contracts, sig.loc));
+    item->add(clone(*sig.kids[0]));
+    byIface[st.ifacePos].push_back(std::move(item));
+    added = true;
+  }
+  for (auto it = byIface.rbegin(); it != byIface.rend(); ++it) {
+    auto pos = program.kids.begin() + static_cast<ptrdiff_t>(it->first + 1);
+    program.kids.insert(pos, std::make_move_iterator(it->second.begin()),
+                        std::make_move_iterator(it->second.end()));
+  }
+  return added;
 }
 
 }  // namespace pia::syntax

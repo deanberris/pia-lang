@@ -1,0 +1,33 @@
+(* A write through a view reaches its lender (#824). The verifier does
+   not yet model a view as its lender and an offset (ADR 0103, section
+   3), so after the write, each of the lender's buffers of the written
+   element type has unknown elements, though their lengths stand. Buffers
+   of other element types keep what was known of them. `stale` claims the
+   lender's old element and fails. `others` keeps the other buffer and its
+   length, and proves.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+
+let pool = type { mem : [u8]; ids : [u32] }
+
+let lend (p : borrowed pool) : borrowed(p) mutable [u8]
+  requires len p.mem > 0
+  ensures len result = 1
+= p.mem.[0 .. 1]
+
+(* CHECK: borrow_write_through.pia:[[@LINE+6]]:3: failed: the assertion holds
+*)
+let stale (p : inout mutable pool) : unit
+  requires len p.mem > 1 && p.mem.[1] = 4
+= let w = lend p in
+  w.[0] <- 1;
+  assert p.mem.[1] = 4
+
+(* CHECK-NOT: borrow_write_through.pia:{{[0-9]+}}:{{[0-9]+}}: failed
+   CHECK: 1 failed
+*)
+let others (p : inout mutable pool) : unit
+  requires len p.mem > 1 && len p.ids > 0 && p.ids.[0] = 9
+= let w = lend p in
+  w.[0] <- 1;
+  assert len p.mem > 1 && p.ids.[0] = 9

@@ -1,0 +1,25 @@
+(* A lease of one slot of a record's buffer, lent from the record (ADR
+   0103): matched straight off the call, it is read and written in place,
+   and a `@keeps` call may write the record while the lease is live.
+// RUN: piac --verify %s 2>&1 | FileCheck %s
+*)
+
+let maybe = let (t : type) => type | Nothing | Just of t
+
+let table = let (r : region) => type { vals : borrowed(r) mutable [u32]; n : usize }
+
+let find (r : region) (m : borrowed table r) (i : usize) : borrowed(m) mutable maybe [u32]
+  ensures (match result with | Just w -> len w = 1 | Nothing -> true)
+= if i < len m.vals then Just m.vals.[i .. i + 1] else Nothing
+
+let count (r : region) (@keeps m : inout mutable table r) : unit
+  ensures len m.vals = old (len m.vals)
+= m.n <- 1
+
+let leased (r : region) (m : inout mutable table r) : unit =
+  match find m 0 with
+  | Just w -> (count m; w.[0] <- 7)
+  | Nothing -> ()
+
+(* CHECK: 5 proved, 0 failed
+*)

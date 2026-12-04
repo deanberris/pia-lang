@@ -1,0 +1,59 @@
+(* A call's argument for a parameter the callee may write shares no
+   storage with any other buffer argument. The callee is proved with each
+   parameter its own buffer, and code passes buffers by reference, so an
+   overlap would let a write through one change what the other reads, and
+   the proof would say nothing about the result. Two views of one buffer
+   are a goal: they overlap in no element, or one is empty.
+// RUN: not piac --verify --no-lint %s | FileCheck %s
+*)
+
+let axpy (a : f32) (xs : [f32]) (ys : inout mutable [f32]) : unit
+  requires len xs = len ys
+= for i in 0 .. len xs
+    invariant len ys = len xs
+  do
+    ys.[i] <- ys.[i] + a * xs.[i]
+  done
+
+(* The two halves of one buffer are apart. *)
+let halves (zs : inout mutable [f32]) : unit
+  requires len zs = 8
+= axpy 2.0 zs.[0 .. 4] zs.[4 .. 8]
+
+(* Views of views: [2, 4) and [4, 6) of zs. *)
+let nested (zs : inout mutable [f32]) : unit
+  requires len zs = 8
+= let v = zs.[2 .. 8] in
+  axpy 2.0 v.[0 .. 2] zs.[4 .. 6]
+
+(* Distinct parameters are distinct buffers: the caller proved it. *)
+let apart (xs : [f32]) (zs : inout mutable [f32]) : unit
+  requires len xs = len zs
+= axpy 2.0 xs zs
+
+(* Wrong: the whole buffer is read and written, as in `f zs zs`. *)
+let twice (zs : inout mutable [f32]) : unit
+  requires len zs > 0
+= axpy 2.0 zs zs
+
+(* Wrong: [0, 4) and [2, 6) share two elements. *)
+let overlap (zs : inout mutable [f32]) : unit
+  requires len zs = 8
+= axpy 2.0 zs.[0 .. 4] zs.[2 .. 6]
+
+(* Two reads of one buffer are fine: nothing writes it. *)
+let dot (xs : [f32]) (ys : [f32]) : f32
+  requires len xs = len ys
+= if len xs = 0 then 0.0 else xs.[0] * ys.[0]
+
+let square (xs : [f32]) : f32
+= dot xs xs
+
+(*
+// CHECK-DAG: arg_overlap.pia:21:12: proved: the arguments for 'ys' and 'xs' of 'axpy' do not overlap
+// CHECK-DAG: arg_overlap.pia:27:12: proved: the arguments for 'ys' and 'xs' of 'axpy' do not overlap
+// CHECK-DAG: arg_overlap.pia:37:12: failed: the arguments for 'ys' and 'xs' of 'axpy' do not overlap
+// CHECK-DAG: arg_overlap.pia:42:12: failed: the arguments for 'ys' and 'xs' of 'axpy' do not overlap
+// CHECK-NOT: arg_overlap.pia:{{32|51}}:{{.*}}overlap
+// CHECK: 2 failed
+*)

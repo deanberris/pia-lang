@@ -4,6 +4,7 @@
    one. *)
 import Pia.Fn.Laws
 import Pia.Core.Order.Ops
+import Pia.Math.Log.Bits
 import Pia.Core.Algo.BinarySearch.BinarySearch as B
 import Pia.Core.Algo.Set.Set as S
 import Pia.Core.Algo.SetUnion.SetUnion as U

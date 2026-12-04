@@ -1,0 +1,1196 @@
+(* Pia.Test.Gen: tests generated from a function's contract and types
+   (ADR 0056, step 2).
+
+   `cases f` writes, for each combination of boundary values of f's
+   parameters that f's `requires` allows, two lemmas, proved where they
+   land, in the importer:
+
+   - f_spec_k, the specification check: some value of f's result type
+     meets f's `ensures` at the case's inputs. When none does, the
+     contract is wrong whatever the code does (`ensures result = a + b`
+     on u8 at a = b = 255), and the failed goal says "specification
+     failure". The check is what keeps such a case from passing: every
+     proof that assumes the contract would otherwise follow from a
+     contradiction.
+   - f_case_k, the oracle: f's `ensures`, with the call in place of
+     `result`. It is read as every contract is, over unbounded integers,
+     so `result + 1 = d` on an `int{-3..1}` result does not overflow.
+     An `extern`'s oracle can only be decided by running it, so it gets
+     f_run_k instead, a run case (ADR 0093): `piac --test` calls the
+     extern at the case's inputs and checks its ensures on the result at
+     run time. A proved function's row gets one too, which `piac --test
+     --run-proved` runs to check its compiled code. An imported function
+     gets only its run cases, which `piac --test` runs: it was proved in
+     its module, so its body witnesses its specification check, and its
+     oracle would restate its contract. An ordinary `piac --verify` leaves
+     run cases out.
+
+   Each lemma takes f's parameters with their own types, and its
+   `requires` pins them to the case's values, so a failed case prints
+   them as its counterexample.
+
+   - edges f: each parameter's boundary values: lo, lo + 1, 0, hi - 1 and
+     hi of its integer type, those of the constants its `requires`
+     compares it with (c - 1, c and c + 1), and false and true for bool.
+   - combine doms budget: the product of the domains, or a pairwise
+     covering array (IPO: every pair of values of every two parameters in
+     some row) when the product holds more than `budget` rows.
+   - cases f: edges, then combine within 64 rows, then the lemmas. A row
+     that f's `requires` rules out is dropped when its constants decide
+     it, and otherwise kept with the `requires` as a hypothesis.
+   - examples f rows: a run case for each row of inputs and the result
+     expected there, for values the contract allows but need not imply.
+     Of an overloaded f, each overload takes the rows its types hold;
+     examples_at [u32] f rows gives them to the overload taking a u32.
+
+   - terms T depth doms: the terms of each sort of the theory T, as
+     [[sort; terms]; ...] (ADR 0093). A sort's spec functions are its
+     constructors. Depth 1 is the sort's variable (the sort's own name,
+     which stands for any value of it) and the constructors that take no
+     sort; each further depth applies every constructor to the terms so
+     far, at most 16 applications each. A constructor's other parameters
+     take the values doms gives their type, [[type name; values]; ...],
+     or else their edges. Terms that are the same code are kept once.
+   - laws T: each axiom of T instantiated over the terms of its sorts'
+     parameters (depth 2) and the edges of its other parameters, combined
+     as cases combines a function's within 256 rows: one lemma per row,
+     tagged @case(law, T.axiom, k), with a sort's variable and the other
+     parameters as its parameters. laws_with T depth doms budget sets
+     each. Every instance is proved; a theory whose model is trusted or
+     foreign is refused until its instances run as run cases (#766).
+
+   - cases_with f opts: cases with options. `strength t` covers every
+     combination of values of every t parameters (2 to 4); `fill_sampled`
+     fills the budget with rows sampled from a seed, `seed n` sets it, and
+     `ints lo hi n` is a domain drawn from a range. The covering arrays
+     and samples come from `cover`, `sample` and `draws`, ordinary proved
+     functions below that the metaprograms call at expansion time (ADR
+     0093, step 3; ADR 0097), which this module's interface carries.
+
+   A call's argument that names an overloaded function, such as an
+   imported `Pia.Core.Bit.bit_floor`, runs the call for each overload, and
+   the lemmas are named after `symbol f`, `bit_floor_u16`. *)
+module Pia.Test.Gen : Gen
+
+interface Gen = sig
+  let meta edges : list
+  let meta combine : list
+  let meta cases : list
+  let meta examples : list
+  let meta examples_at : list
+  let meta terms : list
+  let meta laws : list
+  let meta laws_with : list
+  let meta laws_at : list
+  let meta laws_at_with : list
+  let meta cases_with : list
+  let meta over : list
+  let meta budget : list
+  (* The helpers they call, which an exported definition must list. *)
+  let meta has : bool
+  let meta dedupe : list
+  let meta conj : syntax
+  let meta place : list
+  let meta lookup : list
+  let meta apply2 : list
+  let meta eval : list
+  let meta decide : list
+  let meta compared : list
+  let meta edges_of : list
+  let meta key : string
+  let meta triples : list
+  let meta gain : int
+  let meta grow : list
+  let meta fits : bool
+  let meta vertical : list
+  let meta pairwise : list
+  let meta is_extern : bool
+  let meta is_imported : bool
+  let meta one_case : list
+  let meta pow2 : int
+  let meta one_example : list
+  let meta holds : bool
+  let meta first_n : list
+  let meta qual : string
+  let meta sorts_of : list
+  let meta sort_named : string
+  let meta qualify : syntax
+  let meta values_of : list
+  let meta pool_of : list
+  let meta makers : list
+  let meta takes_sort : bool
+  let meta apply_maker : list
+  let meta grow_terms : list
+  let meta mentions : bool
+  let meta rename : syntax
+  let meta var_of : string
+  let meta one_law : list
+  let meta retype : syntax
+  let meta one_concept_law : list
+  let meta opt_budget : int
+  let meta is_pool : bool
+  let meta over_values : list
+  let meta doms_with : list
+  let meta is_cmp : bool
+  let meta atoms_of : list
+  let meta truth : list
+  let meta seen : bool
+  let meta atoms : list
+  let meta cover_atoms : list
+  let meta report_atoms : unit
+  let meta strength : list
+  let meta same_row : bool
+  let meta has_row : bool
+  let meta dedupe_rows : list
+  let meta seed : list
+  let meta fill_sampled : list
+  let meta ints : list
+  let meta opt_int : int
+  let meta opt_has : bool
+  let meta spell : string
+  let meta seed_of : int
+  let meta subsets : list
+  let meta unpack : list
+  let meta values : list
+  let meta covering : list
+  let meta fits_cover : bool
+  let meta sampled : list
+  let meta rows_with : list
+  let meta one_case_s : list
+  (* The proved functions they call at expansion time (ADR 0097). *)
+  let cover : (sizes : [u8]) -> (subs : [u8]) -> (inc : [u16]) -> (rows_max : u16) -> (look : u32) -> (bv : u32) -> (fill : u32) -> (fuel : u32) -> (mem : inout mutable [u8]) -> [u16; 4096]
+    requires look <= 65536 && bv <= 70000 && fill <= 2000000 && fuel <= 100000000
+    costs iterations <= fuel
+    costs calls <= 8 * fuel
+  let sample : (sizes : [u8]) -> (count : u16) -> (seed : u64) -> (fuel : u32) -> (mem : inout mutable [u64]) -> [u16; 4096]
+    costs iterations <= fuel
+    costs calls <= 4 * fuel + 1
+  let draws : (span : u64) -> (count : u16) -> (seed : u64) -> [u64; 256]
+    costs iterations <= count
+    costs calls <= 4 * count + 1
+  let seed_for : (text : [u8]) -> (run : u64) -> u64
+    costs iterations <= len text
+    costs calls <= len text + 1
+  let hash : (s : [u8]) -> u64
+    costs iterations <= len s
+    costs calls <= len s
+end
+
+(* Lists. *)
+let meta has (xs : list) (x : syntax) : bool = length (filter (let (y) => y = x) xs) > 0
+let meta dedupe (xs : list) : list =
+  fold (let (acc) (x) => if has acc x then acc else concat acc [x]) [] xs
+let meta conj (xs : list) : syntax = fold (let (a) (h) => `( $a && $h )) `( true ) xs
+let meta place (row : list) (i : int) (a : int) : list =
+  map (let (x) => if x = i then a else nth row x) (range (length row))
+
+(* A partial evaluator for a `requires` after expansion, where operators
+   are calls of their builtins (`le lo hi`): [v] when the constants decide
+   it, [] when they do not. *)
+let meta lookup (env : list) (n : string) : list =
+  fold (let (acc) (kv) => if nth kv 0 = n then [nth kv 1] else acc) [] env
+let meta pow2 (n : int) : int = fold (let (acc) (i) => acc * 2) 1 (range n)
+let meta apply2 (o : string) (a : syntax) (b : syntax) : list =
+  if o = "eq" then [a = b] else if o = "ne" then [a <> b]
+  else if o = "lt" then [a < b] else if o = "le" then [a <= b]
+  else if o = "gt" then [a > b] else if o = "ge" then [a >= b]
+  else if o = "add" then [a + b] else if o = "sub" then [a - b]
+  (* A product past 2^125 leaves a metaprogram's integers: undecided. *)
+  else if o = "mul" then
+    (let m = (let (v) => if v < 0 then 0 - v else v) in
+     if a = 0 || b = 0 || m a <= 4611686018427387904 * 9223372036854775808 / m b then [a * b] else [])
+  else if o = "shl" && b >= 0 && b < 120 then [a * pow2 b]
+  else if o = "shr" && a >= 0 && b >= 0 && b < 120 then [a / pow2 b]
+  else if o = "and" then [a && b] else if o = "or" then [a || b]
+  else if o = "implies" then [(a = false) || b]
+  else []
+let meta eval (env : list) (e : syntax) : list =
+  let k = kind e in
+  if k = "IntLit" || k = "BoolLit" then [value e]
+  else if k = "Neg" then
+    (let v = eval env (nth (children e) 0) in if length v = 1 then [0 - nth v 0] else [])
+  (* A term from `over` is not a constant the evaluator knows. *)
+  else if k = "Name" then filter (let (v) => kind v = "int" || kind v = "bool") (lookup env (op e))
+  else if k = "Apply" && length (children e) = 3 then
+    (let a = eval env (nth (children e) 1) in
+     let b = eval env (nth (children e) 2) in
+     if length a = 1 && length b = 1 then apply2 (op e) (nth a 0) (nth b 0) else [])
+  else []
+(* All the clauses: [false] when one is false, [true] when all are true. *)
+let meta decide (env : list) (hyps : list) : list =
+  fold (let (acc) (h) =>
+         let v = eval env h in
+         if length acc = 1 && nth acc 0 = false then acc
+         else if length v = 1 && nth v 0 = false then v
+         else if length acc = 1 && length v = 1 then acc
+         else []) [true] hyps
+
+(* edges: the constants a `requires` compares the parameter p with. *)
+let meta compared (p : string) (e : syntax) : list =
+  if kind e = "Apply" && length (children e) = 3 then
+    (let o = op e in
+     let x = nth (children e) 1 in
+     let y = nth (children e) 2 in
+     let cmp = o = "lt" || o = "le" || o = "gt" || o = "ge" || o = "eq" || o = "ne" in
+     let lit = (let (z) => kind z = "IntLit" || kind z = "Neg") in
+     let here = if cmp && kind x = "Name" && op x = p && lit y then eval [] y
+                else if cmp && kind y = "Name" && op y = p && lit x then eval [] x
+                else [] in
+     concat here (concat (compared p x) (compared p y)))
+  else []
+let meta edges_of (t : syntax) (p : string) (hyps : list) : list =
+  if kind t = "TypeName" && name t = "bool" then [false; true]
+  else
+    (let b = range_of t in
+     let lo = nth b 0 in
+     let hi = nth b 1 in
+     let cs = fold (let (acc) (h) => concat acc (compared p h)) [] hyps in
+     let near = fold (let (acc) (c) => concat acc [c - 1; c; c + 1]) [] cs in
+     filter (let (v) => lo <= v && v <= hi)
+            (dedupe (concat [lo; lo + 1; 0; hi - 1; hi] near)))
+let meta edges (f : syntax) : list =
+  map (let (pt) => edges_of (nth pt 1) (nth pt 0) (hypotheses f))
+      (zip (params f) (param_types f))
+
+(* combine: rows of indices into the domains. A pair still to cover is
+   the string "i:a:b": parameter i at its value a, with the parameter
+   being added at its value b. *)
+let meta key (i : int) (a : int) (b : int) : string =
+  concat (concat (concat (concat i ":") a) ":") b
+let meta triples (j : int) (sizes : list) : list =
+  fold (let (acc) (i) =>
+         concat acc (fold (let (acc2) (a) =>
+                            concat acc2 (map (let (b) => [i; a; b]) (range (nth sizes j))))
+                          [] (range (nth sizes i))))
+       [] (range j)
+let meta gain (row : list) (b : int) (todo : list) : int =
+  length (filter (let (i) => has todo (key i (nth row i) b)) (range (length row)))
+(* Horizontal growth: each row takes the value of the new parameter that
+   covers the most pairs still to cover. *)
+let meta grow (rows : list) (n : int) (todo0 : list) : list =
+  fold (let (st) (row) =>
+         let todo = nth st 1 in
+         let best = fold (let (bb) (b) => if gain row b todo > gain row bb todo then b else bb)
+                         0 (range n) in
+         let covered = map (let (i) => key i (nth row i) best) (range (length row)) in
+         [ concat (nth st 0) [concat row [best]];
+           filter (let (k) => has covered k = false) todo ])
+       [ []; todo0 ] rows
+(* Vertical growth: a pair no row covers gets a new row, or joins a new
+   row that agrees with it; -1 is a value not chosen yet. *)
+let meta fits (row : list) (i : int) (a : int) (j : int) (b : int) : bool =
+  nth row j = b && (nth row i = 0 - 1 || nth row i = a)
+let meta vertical (i : int) (a : int) (j : int) (b : int) (extra : list) : list =
+  let at = fold (let (acc) (k) => if acc < 0 && fits (nth extra k) i a j b then k else acc)
+                (0 - 1) (range (length extra)) in
+  if at < 0 then concat extra [place (concat (map (let (x) => 0 - 1) (range j)) [b]) i a]
+  else map (let (k) => if k = at then place (nth extra k) i a else nth extra k)
+           (range (length extra))
+let meta pairwise (sizes : list) : list =
+  let first = product [range (nth sizes 0); range (nth sizes 1)] in
+  fold (let (rows) (j) =>
+         let todo = map (let (k) => key (nth k 0) (nth k 1) (nth k 2)) (triples j sizes) in
+         let st = grow rows (nth sizes j) todo in
+         let left = nth st 1 in
+         let missing = filter (let (k) => has left (key (nth k 0) (nth k 1) (nth k 2)))
+                              (triples j sizes) in
+         let extra = fold (let (acc) (k) => vertical (nth k 0) (nth k 1) j (nth k 2) acc)
+                          [] missing in
+         concat (nth st 0) (map (let (r) => map (let (x) => if x < 0 then 0 else x) r) extra))
+       first (map (let (x) => x + 2) (range (length sizes - 2)))
+let meta combine (doms : list) (budget : int) : list =
+  let full = fold (let (acc) (d) => acc * length d) 1 doms in
+  if full <= budget || length doms < 3 then product doms
+  else map (let (row) => map (let (i) => nth (nth doms i) (nth row i)) (range (length row)))
+           (pairwise (map length doms))
+
+(* cases: the lemmas of one row. *)
+let meta is_extern (f : syntax) : bool =
+  let body = nth (children f) (length (children f) - 1) in
+  kind body = "Apply" && op body = "extern"
+(* An imported function shows its contract and no body: it was proved in
+   its own module, whose proof of the body is the witness its
+   specification check would look for, and its oracle would only restate
+   its contract. Its cases are run. *)
+let meta is_imported (f : syntax) : bool =
+  let body = nth (children f) (length (children f) - 1) in
+  let rt = return_type f in
+  kind body = "Unit" && kind rt <> "UnitType" && (kind rt = "TypeName" && name rt = "unit") = false
+let meta one_case (f : syntax) (k : int) (row : list) : list = one_case_s f k row (0 - 1)
+(* A sampled row's lemmas carry the seed it was drawn from as
+   @case(kind, f, k, seed); sd < 0 for a row that was not sampled. *)
+let meta one_case_s (f : syntax) (k : int) (row : list) (sd : int) : list =
+  let fname = name f in
+  let sym = symbol f in
+  let env = zip (params f) row in
+  let hyps = hypotheses f in
+  let known = decide env hyps in
+  if length known = 1 && nth known 0 = false then []
+  else
+    (let pins = conj (map (let (kv) => let p = nth kv 0 in let v = nth kv 1 in `( $p = $v )) env) in
+     let pre = if length known = 1 then pins else `( $pins && $(conj hyps) ) in
+     let ps = map (let (pt) => param (nth pt 0) (nth pt 1)) (zip (params f) (param_types f)) in
+     let res = concat fname "_result" in
+     let ret = return_type f in
+     let sn = concat (concat sym "_spec_") k in
+     let cn = concat (concat sym "_case_") k in
+     let spec = if sd < 0 then `( let lemma $sn $ps : unit @case(spec, $fname, $k)
+                     requires $pre
+                     ensures (exists ($res : $ret). $(subst (conclusion f) "result" res))
+                   = () )
+                 else `( let lemma $sn $ps : unit @case(spec, $fname, $k, $sd)
+                     requires $pre
+                     ensures (exists ($res : $ret). $(subst (conclusion f) "result" res))
+                   = () ) in
+     let call = make_call fname (params f) in
+     let oracle = if sd < 0 then `( let lemma $cn $ps : unit @case(oracle, $fname, $k)
+                       requires $pre
+                       ensures $(subst (conclusion f) "result" call)
+                     = () )
+                 else `( let lemma $cn $ps : unit @case(oracle, $fname, $k, $sd)
+                       requires $pre
+                       ensures $(subst (conclusion f) "result" call)
+                     = () ) in
+     (* A run case (ADR 0093): `piac --test` calls f at the row's inputs
+        and checks its ensures, with f_result bound to what it returned,
+        at run time. An extern's oracle can only be decided that way, so
+        its case is `run`. A proved function's is `compiled`, which checks
+        what codegen made of it, and is run only under `--run-proved`.
+        Only a row whose requires the constants decide is run, since the
+        harness calls f with no proof of its precondition. *)
+     let rn = concat (concat sym "_run_") k in
+     let ps2 = concat ps [param res ret] in
+     let run = if sd < 0 then `( let lemma $rn $ps2 : unit @case(run, $fname, $k)
+                    requires $pins
+                    ensures $(subst (conclusion f) "result" res)
+                  = () )
+                 else `( let lemma $rn $ps2 : unit @case(run, $fname, $k, $sd)
+                    requires $pins
+                    ensures $(subst (conclusion f) "result" res)
+                  = () ) in
+     let compiled = if sd < 0 then `( let lemma $rn $ps2 : unit @case(compiled, $fname, $k)
+                         requires $pins
+                         ensures $(subst (conclusion f) "result" res)
+                       = () )
+                 else `( let lemma $rn $ps2 : unit @case(compiled, $fname, $k, $sd)
+                         requires $pins
+                         ensures $(subst (conclusion f) "result" res)
+                       = () ) in
+     if is_imported f then
+       (if length known = 1 then [run] else [])
+     else if is_extern f then
+       (if length known = 1 then [spec; run] else [spec])
+     else if length known = 1 then [spec; oracle; compiled]
+     else [spec; oracle])
+let meta cases (f : syntax) : list = cases_with f []
+
+(* examples: values a contract allows but need not imply, `bit_floor 1000
+   = 512`. Each row is f's inputs and then the result expected, and
+   becomes a run case that f returns it there, which `piac --test` always
+   runs. Its inputs must meet f's requires, decided by their constants. *)
+(* Whether the type t holds the value v. *)
+let meta holds (t : syntax) (v : syntax) : bool =
+  if kind t = "TypeName" && name t = "bool" then true
+  else (let r = range_of t in nth r 0 <= v && v <= nth r 1)
+let meta one_example (f : syntax) (k : int) (row : list) : list =
+  let fname = name f in
+  let n = length (params f) in
+  let types = concat (param_types f) [return_type f] in
+  if length row <> n + 1 then
+    fail (concat (concat "an example of '" fname) "' gives each parameter's value and then the result")
+  (* Of an overloaded f, each overload takes the rows its types hold. *)
+  else if symbol f <> fname && length (filter (let (i) => holds (nth types i) (nth row i) = false) (range (n + 1))) > 0 then []
+  else
+    (let env = zip (params f) (map (let (i) => nth row i) (range n)) in
+     let known = decide env (hypotheses f) in
+     if length known = 1 && nth known 0 = true then
+       (let pins = conj (map (let (kv) => let p = nth kv 0 in let v = nth kv 1 in `( $p = $v )) env) in
+        let ps = map (let (pt) => param (nth pt 0) (nth pt 1)) (zip (params f) (param_types f)) in
+        let res = concat fname "_result" in
+        let ps2 = concat ps [param res (return_type f)] in
+        let rn = concat (concat (symbol f) "_example_") k in
+        let expected = nth row n in
+        [`( let lemma $rn $ps2 : unit @case(example, $fname, $k)
+              requires $pins
+              ensures $res = $expected
+            = () )])
+     else
+       fail (concat (concat "the inputs of an example of '" fname) "' must meet its requires"))
+let meta examples (f : syntax) (rows : list) : list =
+  fold (let (acc) (k) => concat acc (one_example f (k + 1) (nth rows k))) [] (range (length rows))
+let meta examples_at (types : list) (f : syntax) (rows : list) : list =
+  let ps = param_types f in
+  let same = length ps = length types &&
+             length (filter (let (i) => kind (nth ps i) <> "TypeName" || name (nth ps i) <> name (nth types i)) (range (length ps))) = 0 in
+  if same then examples f rows
+  else if symbol f <> name f then []
+  else fail (concat (concat "examples_at: the types given are not those of '" (name f)) "'")
+(* terms and laws (ADR 0093): a theory's sorts give a case space. *)
+let meta first_n (n : int) (xs : list) : list =
+  if length xs <= n then xs else map (let (i) => nth xs i) (range n)
+let meta qual (t : syntax) (m : string) : string = concat (concat (name t) ".") m
+let meta sorts_of (t : syntax) : list =
+  map name (filter (let (m) => member_kind m = "sort") (members t))
+(* The sort a type names, bare inside the theory or qualified outside it,
+   or "" for a type that is no sort of t. *)
+let meta sort_named (t : syntax) (ty : syntax) : string =
+  if kind ty <> "TypeName" then ""
+  else fold (let (acc) (s) => if name ty = s || name ty = qual t s then s else acc) "" (sorts_of t)
+(* An axiom names the theory's spec functions bare; a lemma outside the
+   theory names them T.f. *)
+let meta qualify (t : syntax) (e : syntax) : syntax =
+  fold (let (acc) (m) => if member_kind m = "spec" then subst acc (name m) (qual t (name m)) else acc)
+       e (members t)
+let meta values_of (ty : syntax) (doms : list) : list =
+  let given = filter (let (d) => kind ty = "TypeName" && nth d 0 = name ty) doms in
+  if length given > 0 then nth (nth given 0) 1 else edges_of ty "" []
+let meta pool_of (pool : list) (s : string) : list =
+  fold (let (acc) (e) => if nth e 0 = s then nth e 1 else acc) [] pool
+let meta makers (t : syntax) (s : string) : list =
+  filter (let (m) => member_kind m = "spec" && sort_named t (nth (signature m) 1) = s) (members t)
+let meta takes_sort (t : syntax) (c : syntax) : bool =
+  length (filter (let (ty) => sort_named t ty <> "") (nth (signature c) 0)) > 0
+let meta apply_maker (t : syntax) (c : syntax) (pool : list) (doms : list) : list =
+  let args = map (let (ty) => let s = sort_named t ty in
+                              if s = "" then values_of ty doms else pool_of pool (qual t s))
+                 (nth (signature c) 0) in
+  if length (filter (let (a) => length a = 0) args) > 0 then []
+  else map (let (row) => make_call (qual t (name c)) row) (first_n 16 (combine args 16))
+let meta grow_terms (t : syntax) (doms : list) (pool : list) (all : bool) : list =
+  map (let (s) =>
+         let made = fold (let (acc) (c) =>
+                            if all || takes_sort t c = false then concat acc (apply_maker t c pool doms) else acc)
+                         [] (makers t s) in
+         [qual t s; dedupe (concat (pool_of pool (qual t s)) made)])
+      (sorts_of t)
+let meta terms (t : syntax) (depth : int) (doms : list) : list =
+  let vars = map (let (s) => [qual t s; [make_call s []]]) (sorts_of t) in
+  fold (let (pool) (i) => grow_terms t doms pool true)
+       (grow_terms t doms vars false) (range (depth - 1))
+
+let meta mentions (e : syntax) (n : string) : bool =
+  (kind e = "Name" && op e = n) || length (filter (let (c) => mentions c n) (children e)) > 0
+(* In the term given to the parameter p of sort s, s's variable is p, and
+   another sort's variable is p_<sort>. *)
+let meta var_of (s : string) (p : string) (s2 : string) : string =
+  if s2 = s then p else concat (concat p "_") s2
+let meta rename (t : syntax) (e : syntax) (s : string) (p : string) : syntax =
+  fold (let (acc) (s2) => subst acc s2 (var_of s p s2)) e (sorts_of t)
+let meta one_law (t : syntax) (ax : syntax) (pool : list) (doms : list) (budget : int) : list =
+  let ps = params ax in
+  let tys = param_types ax in
+  let idx = range (length ps) in
+  let sorted = map (let (i) => sort_named t (nth tys i)) idx in
+  let plain_idx = filter (let (i) => nth sorted i = "") idx in
+  let argdoms = map (let (i) =>
+                       let s = nth sorted i in
+                       if s = "" then values_of (nth tys i) doms
+                       else map (let (e) => rename t e s (nth ps i)) (pool_of pool (qual t s))) idx in
+  let rows = combine argdoms budget in
+  let axn = qual t (name ax) in
+  let sym = concat (concat (name t) "_") (name ax) in
+  let pre0 = qualify t (conj (hypotheses ax)) in
+  let post0 = qualify t (conclusion ax) in
+  map (let (k) =>
+         let row = nth rows k in
+         let num = k + 1 in
+         (* A sort's parameter is replaced by its term; any other is pinned
+            to its value, so a failed instance prints it. *)
+         let sub = (let (e) => fold (let (acc) (i) => if nth sorted i = "" then acc else subst acc (nth ps i) (nth row i)) e idx) in
+         let pins = map (let (i) => let p = nth ps i in let v = nth row i in `( $p = $v )) plain_idx in
+         let pre = sub (if length pins = 0 then pre0 else `( $(conj pins) && $pre0 )) in
+         let post = sub post0 in
+         let plain = map (let (i) => param (nth ps i) (nth tys i)) plain_idx in
+         let free = fold (let (acc) (i) =>
+                            let s = nth sorted i in
+                            if s = "" then acc
+                            else concat acc (map (let (s2) => param (var_of s (nth ps i) s2) (qual t s2))
+                                                 (filter (let (s2) => mentions (nth row i) (var_of s (nth ps i) s2)) (sorts_of t))))
+                         [] idx in
+         let fps = concat plain free in
+         let n = concat (concat sym "_law_") num in
+         if length fps = 0 then
+           `( let lemma $n () : unit @case(law, $axn, $num) requires $pre ensures $post = () )
+         else
+           `( let lemma $n $fps : unit @case(law, $axn, $num) requires $pre ensures $post = () ))
+      (range (length rows))
+let meta laws_with (t : syntax) (depth : int) (doms : list) (budget : int) : list =
+  let unproved = filter (let (md) => nth md 2 <> "proved") (models t) in
+  if length unproved > 0 then
+    fail (concat (concat "laws: the theory '" (name t))
+                 "' has a trusted or foreign model, whose instances must run as run cases, which are not built yet (#766)")
+  else
+    (let pool = terms t depth doms in
+     fold (let (acc) (ax) => concat acc (one_law t ax pool doms budget))
+          [] (filter (let (m) => member_kind m = "axiom") (members t)))
+let meta laws (t : syntax) : list = laws_with t 2 [] 256
+
+(* laws_at C t: each law of the concept C at the type t, over t's edges
+   (ADR 0093, step 6). The concept's type parameter becomes t in each
+   law's parameters; its requirements resolve to t's functions where the
+   lemma lands, by overloading. *)
+let meta retype (ty : syntax) (tp : string) (t : syntax) : syntax =
+  if kind ty = "TypeName" && name ty = tp then t else ty
+let meta one_concept_law (c : syntax) (tp : string) (t : syntax) (law : syntax) (doms : list) (budget : int) : list =
+  let ps = params law in
+  let tys = map (let (ty) => retype ty tp t) (param_types law) in
+  let idx = range (length ps) in
+  let rows = combine (map (let (ty) => values_of ty doms) tys) budget in
+  let lawn = concat (concat (name c) ".") (name law) in
+  let sym = concat (concat (concat (concat (name c) "_") (name law)) "_") (name t) in
+  let pre0 = conj (hypotheses law) in
+  let post = conclusion law in
+  let fps = map (let (i) => param (nth ps i) (nth tys i)) idx in
+  map (let (k) =>
+         let row = nth rows k in
+         let num = k + 1 in
+         let pins = map (let (i) => let p = nth ps i in let v = nth row i in `( $p = $v )) idx in
+         let pre = `( $(conj pins) && $pre0 ) in
+         let n = concat (concat sym "_law_") num in
+         `( let lemma $n $fps : unit @case(law, $lawn, $num) requires $pre ensures $post = () ))
+      (range (length rows))
+let meta laws_at_with (c : syntax) (t : syntax) (doms : list) (budget : int) : list =
+  let tps = params c in
+  if length tps <> 1 then
+    fail (concat (concat "laws_at: the concept '" (name c)) "' takes more than one type")
+  else
+    fold (let (acc) (law) => concat acc (one_concept_law c (nth tps 0) t law doms budget))
+         [] (filter (let (m) => member_kind m = "law") (members c))
+let meta laws_at (c : syntax) (t : syntax) : list = laws_at_with c t [] 256
+
+(* cases_with f opts: cases with options (ADR 0093, section 5). `over p
+   dom` gives the parameter p the values dom, or, when dom is a theory's
+   terms (G.terms T depth doms), the closed terms of the sort p's type
+   names. `budget n` sets the rows kept (64). *)
+let meta over (p : string) (dom : list) : list = ["over"; p; dom]
+let meta budget (n : int) : list = ["budget"; n]
+let meta opt_budget (opts : list) (dflt : int) : int =
+  fold (let (acc) (o) => if nth o 0 = "budget" then nth o 1 else acc) dflt opts
+let meta is_pool (dom : list) : bool =
+  length dom > 0 && kind (nth dom 0) = "list" && length (nth dom 0) = 2 &&
+  kind (nth (nth dom 0) 0) = "string" && kind (nth (nth dom 0) 1) = "list"
+(* A term is closed when no sort's variable is in it: a variable stands
+   for any value, which a pin cannot name. Each sort's terms start with its
+   variable. *)
+let meta over_values (t : syntax) (p : string) (dom : list) : list =
+  if is_pool dom = false then dom
+  else
+    (let vars = map (let (e) => op (nth (nth e 1) 0)) dom in
+     let hit = filter (let (e) => kind t = "TypeName" && nth e 0 = name t) dom in
+     if length hit = 0 then
+       fail (concat (concat "over: the type of '" p) "' is not a sort of the terms given")
+     else filter (let (e) => length (filter (let (v) => mentions e v) vars) = 0) (nth (nth hit 0) 1))
+let meta doms_with (f : syntax) (opts : list) : list =
+  map (let (pt) =>
+         let p = nth pt 0 in
+         let t = nth pt 1 in
+         let os = filter (let (o) => nth o 0 = "over" && nth o 1 = p) opts in
+         if length os = 0 then edges_of t p (hypotheses f) else over_values t p (nth (nth os 0) 2))
+      (zip (params f) (param_types f))
+
+(* Atom coverage (ADR 0093, section 2): each comparison of f's requires and
+   ensures that the rows' constants decide should be both true and false
+   in some row. A comparison the kept rows leave one way gets a row of the
+   product that makes it the other, when the product is small enough to
+   search, and one no row decides both ways is reported with a note. *)
+let meta is_cmp (o : string) : bool =
+  o = "lt" || o = "le" || o = "gt" || o = "ge" || o = "eq" || o = "ne"
+let meta atoms_of (e : syntax) : list =
+  if kind e = "Apply" && length (children e) = 3 && is_cmp (op e) then [e]
+  else fold (let (acc) (c) => concat acc (atoms_of c)) [] (children e)
+let meta truth (f : syntax) (row : list) (a : syntax) : list = eval (zip (params f) row) a
+let meta seen (f : syntax) (rows : list) (a : syntax) (v : bool) : bool =
+  length (filter (let (r) => let x = truth f r a in length x = 1 && nth x 0 = v) rows) > 0
+(* The comparisons some row decides. *)
+let meta atoms (f : syntax) (rows : list) : list =
+  let all = fold (let (acc) (h) => concat acc (atoms_of h)) (atoms_of (conclusion f)) (hypotheses f) in
+  filter (let (a) => seen f rows a true || seen f rows a false) (dedupe all)
+(* A row its requires rules out still shows that comparison false: the
+   generator tried the boundary, and the case was dropped for it. *)
+let meta cover_atoms (f : syntax) (doms : list) (rows : list) : list =
+  let full = fold (let (acc) (d) => acc * length d) 1 doms in
+  if full <= length rows || full > 512 then rows
+  else
+  (let pool = product doms in
+   fold (let (rs) (a) =>
+          fold (let (rs2) (v) =>
+                  if seen f rs2 a v then rs2
+                  else
+                    (let found = filter (let (r) => let x = truth f r a in length x = 1 && nth x 0 = v) pool in
+                     if length found > 0 then concat rs2 [nth found 0] else rs2))
+               rs [true; false])
+        rows (atoms f (concat rows pool)))
+let meta report_atoms (f : syntax) (rows : list) : unit =
+  fold (let (acc) (a) =>
+          let t = seen f rows a true in
+          let u = seen f rows a false in
+          if t && u then acc
+          else note a (concat (concat "no case of '" (name f))
+                              (if t then "' makes this comparison false" else "' makes this comparison true")))
+       () (atoms f rows)
+(* Covering arrays, sampling and hashing (ADR 0093, step 3) are ordinary
+   proved functions, which the metaprograms below call at expansion time
+   (ADR 0097). Each takes a `fuel` or count, and its cost bound, charged to
+   the expansion's step budget before it runs, follows from it. *)
+
+(* FNV-1a over 64 bits. *)
+let fnv_step (h : u64) (b : u8) : u64 @overflow(wrap) = (h ^ b) * 0x100000001b3
+
+let hash (s : [u8]) : u64
+  costs iterations <= len s
+  costs calls <= len s
+= let h : mutable u64 = 0xcbf29ce484222325 in
+  for i in 0 .. len s
+    invariant spent iterations = i && spent calls = i
+  do h <- fnv_step h s.[i] done;
+  h
+
+(* PCG32 (O'Neill, 2014): the state's step and the output of the state
+   before it. *)
+let pcg_step (s : u64) : u64 @overflow(wrap) = s * 6364136223846793005 + 1442695040888963407
+
+let pcg_out (s : u64) : u32 @overflow(wrap)
+= let x : u64 = ((s >> 18) ^ s) >> 27 in
+  let w : u32 = x & 0xFFFFFFFF in
+  let r : u32 = s >> 59 in
+  rotr w r
+
+(* A value below n from the output r: Lemire's multiply and shift. *)
+let below (r : u32) (n : u32) : u32
+  requires n > 0
+  ensures result < n
+= let p : u64 = r * n in
+  let q : u64 = p >> 32 in
+  if q < n then q else 0
+
+(* Covering arrays. A row is up to 16 values, each below 16, and 255 in
+   a column not chosen yet. A column set is four bytes of `subs`, each a
+   column or 255 for none, so every strength up to 4 has one shape. A
+   tuple, a column set's values in one row, is the byte of `mem` at
+   s * 65536 plus the values' code in base 16: nonzero once covered. *)
+
+(* Whether every column of the set has a value. *)
+let chosen (row : [u16]) (a : u8) (b : u8) (c : u8) (d : u8) : bool =
+  (a = 255 || (a < len row && row.[a] < 16)) && (b = 255 || (b < len row && row.[b] < 16)) &&
+  (c = 255 || (c < len row && row.[c] < 16)) && (d = 255 || (d < len row && row.[d] < 16))
+
+(* Where the tuple of the set s, in the row, is in mem: column c's value,
+   or 0 for no column, as a digit in base 16. *)
+let slot (row : [u16]) (a : u8) (b : u8) (c : u8) (d : u8) (s : int{0..65535}) : usize
+= let d0 : usize = if a < len row && row.[a] < 16 then row.[a] else 0 in
+  let d1 : usize = if b < len row && row.[b] < 16 then row.[b] else 0 in
+  let d2 : usize = if c < len row && row.[c] < 16 then row.[c] else 0 in
+  let d3 : usize = if d < len row && row.[d] < 16 then row.[d] else 0 in
+  let base : usize = s in
+  base * 65536 + d0 * 4096 + d1 * 256 + d2 * 16 + d3
+
+(* Column c's number of values, 1 to 16, or 1 for no column. *)
+let width_of (sizes : [u8]) (c : u8) : int{1..16} =
+  if c < len sizes then
+    (let z = sizes.[c] in if z = 0 then 1 else if z > 16 then 16 else z)
+  else 1
+
+(* How many tuples no row covers yet the row would cover, among the g
+   sets that hold column col, listed in inc from col * g, whose columns
+   all have values. *)
+let gain_of (row : [u16]) (subs : [u8]) (inc : [u16]) (col : int{0..15}) (g : u32) (mem : [u8]) : u32 @allow(range_requires)
+  requires g <= 1048576
+  costs iterations <= g
+  costs calls <= 2 * g
+= let n : mutable u32 = 0 in
+  for j in 0 .. g
+    invariant n <= j && spent iterations = j && spent calls <= 2 * j
+  do
+    let at : usize = col * g + j in
+    if at < len inc then (
+      let s : usize = inc.[at] in
+      if s < 65536 && 4 * s + 3 < len subs then (
+        let a = subs.[4 * s] in
+        let b = subs.[4 * s + 1] in
+        let c = subs.[4 * s + 2] in
+        let d = subs.[4 * s + 3] in
+        if chosen row a b c d then (
+          let m = slot row a b c d s in
+          if m < len mem && mem.[m] = 0 then n <- n + 1)))
+  done;
+  n
+
+(* Marks the row's tuples covered, and says how many were new. *)
+let mark_row (row : [u16]) (subs : [u8]) (nsub : int{0..4096}) (mem : inout mutable [u8]) : u32
+  ensures result <= nsub
+  costs iterations <= nsub
+  costs calls <= nsub
+= let n : mutable u32 = 0 in
+  for s in 0 .. nsub
+    invariant n <= s && spent iterations = s && spent calls <= s
+  do
+    let s4 : usize = 4 * s in
+    if s4 + 3 < len subs then (
+      let m = slot row subs.[s4] subs.[s4 + 1] subs.[s4 + 2] subs.[s4 + 3] s in
+      if m < len mem && mem.[m] = 0 then (mem.[m] <- 1; n <- n + 1))
+  done;
+  n
+
+(* No column of the row has a value. *)
+let clear (row : borrowed inout mutable [u16]) : unit
+  costs iterations <= len row
+  costs calls <= 0
+= for i in 0 .. len row
+    invariant spent iterations = i && spent calls = 0
+  do row.[i] <- 255 done
+
+(* Copies the row's first k values to res from at. *)
+let put_row (res : borrowed inout mutable [u16]) (row : [u16]) (at : usize) (k : usize) : unit
+  costs iterations <= len row
+  costs calls <= 0
+= for i in 0 .. len row
+    invariant spent iterations = i && spent calls = 0
+  do
+    if i < k && at <= len res && i < len res - at then
+      res.[at + i] <- (if row.[i] < 16 then row.[i] else 0)
+  done
+
+(* The cursor: the first tuple that may not be covered yet, of the set
+   cs, at cn, its tuples' index in mixed radix. *)
+let cursor = type { cs : usize; cn : u32 }
+
+(* Moves the cursor to the first tuple no row covers, within `budget`
+   steps, and gives the row that tuple's values; false when every tuple is
+   covered or the budget ran out first. *)
+let seek (sizes : [u8]) (subs : [u8]) (nsub : usize) (mem : [u8]) (row : borrowed inout mutable [u16]) (at : borrowed inout mutable cursor) (budget : u32) : bool
+  costs iterations <= budget
+  costs calls <= 8 * budget
+= let left : mutable u32 = budget in
+  let found : mutable bool = false in
+  while left > 0 && found = false && at.cs < nsub
+    invariant left <= budget
+    invariant spent iterations + left <= budget
+    invariant spent calls + 8 * left <= 8 * budget
+    decreases left
+  do
+    left <- left - 1;
+    let s = at.cs in
+    let s4 : usize = if s < 65536 then 4 * s else 0 in
+    if s < 65536 && s4 + 3 < len subs then (
+      let a = subs.[s4] in
+      let b = subs.[s4 + 1] in
+      let c = subs.[s4 + 2] in
+      let e = subs.[s4 + 3] in
+      let za = width_of sizes a in
+      let zb = width_of sizes b in
+      let zc = width_of sizes c in
+      let ze = width_of sizes e in
+      let cn = at.cn in
+      if cn >= za * zb * zc * ze then (at.cs <- s + 1; at.cn <- 0)
+      else (
+        let n1 = cn / za in
+        let n2 = n1 / zb in
+        if a < len row then row.[a] <- cn % za;
+        if b < len row then row.[b] <- n1 % zb;
+        if c < len row then row.[c] <- n2 % zc;
+        if e < len row then row.[e] <- (n2 / zc) % ze;
+        let m = slot row a b c e s in
+        if m < len mem && mem.[m] = 0 then found <- true
+        else (
+          if a < len row then row.[a] <- 255;
+          if b < len row then row.[b] <- 255;
+          if c < len row then row.[c] <- 255;
+          if e < len row then row.[e] <- 255;
+          at.cn <- cn + 1)))
+    else at.cs <- nsub
+  done;
+  found
+
+(* Gives column col the value, of its z, that covers the most new tuples
+   among the g sets that hold it, the lowest on a tie. *)
+let best_value (subs : [u8]) (inc : [u16]) (g : u32) (mem : [u8]) (col : int{0..15}) (z : int{1..16}) (bv : u32) (row : borrowed inout mutable [u16]) : unit @allow(range_requires)
+  requires col < len row && g <= 1048576 && bv <= 70000
+  costs iterations <= bv
+  costs calls <= 2 * bv
+= let best : mutable u16 = 0 in
+  let most : mutable u32 = 0 in
+  let left : mutable u32 = bv in
+  let v : mutable u16 = 0 in
+  while v < z && left > g
+    invariant best < 16 && left <= bv
+    invariant spent iterations + left <= bv
+    invariant spent calls + 2 * left <= 2 * bv
+    decreases left
+  do
+    left <- left - g - 1;
+    row.[col] <- v;
+    let n = gain_of row subs inc col g mem in
+    if n > most then (best <- v; most <- n);
+    v <- v + 1
+  done;
+  row.[col] <- best
+
+(* Gives each column the row has no value for the one that covers the
+   most, within `budget` steps, bv for each column; false when the budget
+   ran out first. *)
+let complete (sizes : [u8]) (subs : [u8]) (inc : [u16]) (g : u32) (mem : [u8]) (row : borrowed inout mutable [u16]) (bv : u32) (budget : u32) : bool @allow(range_requires)
+  requires g <= 1048576 && bv <= 70000
+  costs iterations <= budget
+  costs calls <= 2 * budget
+= let left : mutable u32 = budget in
+  let each : u32 = bv + 1 in
+  let col : mutable usize = 0 in
+  while col < len sizes && left >= each
+    invariant left <= budget
+    invariant spent iterations + left <= budget
+    invariant spent calls + 2 * left <= 2 * budget
+    decreases left
+  do
+    left <- left - each;
+    if col < 16 && col < len row && row.[col] >= 16 then best_value subs inc g mem col (width_of sizes col) bv row;
+    col <- col + 1
+  done;
+  col = len sizes
+
+(* left - per, which the loops below take as a call so that the solver
+   sees only this fact of it. *)
+let spend (left : u32) (per : u32) : u32
+  requires per <= left
+  ensures result + per = left
+= left - per
+
+(* How many tuples the first nn sets have. *)
+let tuples (sizes : [u8]) (subs : [u8]) (nn : u32) : u32 @allow(range_requires)
+  requires nn <= 4096
+  costs iterations <= nn
+  costs calls <= 4 * nn
+= let total : mutable u32 = 0 in
+  let t : mutable usize = 0 in
+  let n : usize = nn in
+  while t < n
+    invariant t <= n && total <= 65536 * t && spent iterations = t && spent calls <= 4 * t
+    decreases n - t
+  do
+    let s4 : usize = 4 * t in
+    if s4 + 3 < len subs then
+      total <- total + width_of sizes subs.[s4] * width_of sizes subs.[s4 + 1] *
+                       width_of sizes subs.[s4 + 2] * width_of sizes subs.[s4 + 3];
+    t <- t + 1
+  done;
+  total
+
+(* One row: from the first tuple no row covers, each other column filled.
+   0 when the budget to fill it ran out, 1 when every tuple is covered, 2
+   when the look ran out first (the cursor has moved on), and otherwise 3
+   plus the tuples the row covers that no row did. *)
+let one_row (sizes : [u8]) (subs : [u8]) (inc : [u16]) (g : int{0..4096}) (nn : int{0..4096}) (look : u32) (bv : u32) (fill : u32) (rb : u32) (mem : inout mutable [u8]) (row : borrowed inout mutable [u16]) (at : borrowed inout mutable cursor) : u32 @allow(range_requires)
+  requires len row = 16 && bv <= 70000 && look <= 65536 && fill <= 2000000 && 16 + look + fill + nn <= rb && rb <= 100000000
+  ensures result <= nn + 3
+  costs iterations <= rb
+  costs calls <= 8 * rb
+= clear row;
+  if seek sizes subs nn mem row at look then (
+    if complete sizes subs inc g mem row bv fill then 3 + mark_row row subs nn mem
+    else 0)
+  else if at.cs >= nn then 1 else 2
+
+(* The rows, into res from index 8, within `budget` steps: res gets the
+   rows' count at 0, `done` at 1 and the tuples they cover at 2 and 3. *)
+let grow_rows (sizes : [u8]) (subs : [u8]) (inc : [u16]) (g : int{0..4096}) (nn : int{0..4096}) (look : u32) (bv : u32) (fill : u32) (rb : u32) (per : u32) (rows_max : u16) (mem : inout mutable [u8]) (row : borrowed inout mutable [u16]) (res : borrowed inout mutable [u16]) (budget : u32) : unit @allow(range_requires)
+  requires look <= 65536 && bv <= 70000 && fill <= 2000000 && len sizes <= 16 && len row = 16
+  requires 16 + look + fill + nn <= rb && rb + 17 <= per && per <= 100000000 && budget <= 100000000
+  costs iterations <= budget
+  costs calls <= 8 * budget
+= let at : mutable cursor = { cs = 0; cn = 0 } in
+  let k : usize = len sizes in
+  let rows : mutable u16 = 0 in
+  let next : mutable usize = 8 in
+  let covered : mutable u32 = 0 in
+  let flag : mutable u16 = 0 in
+  let left : mutable u32 = budget in
+  while left >= per && flag = 0 && rows < rows_max && next + k <= 4096
+    invariant spent iterations + left <= budget
+    invariant spent calls + 8 * left <= 8 * budget
+    invariant next <= 4096
+    decreases left
+  do
+    left <- spend left per;
+    let r = one_row sizes subs inc g nn look bv fill rb mem row at in
+    if r = 0 then left <- 0
+    else if r = 1 then flag <- 1
+    else if r >= 3 then (
+      if covered <= 1000000000 then covered <- covered + (r - 3);
+      put_row res row next k;
+      next <- next + k;
+      rows <- rows + 1)
+  done;
+  if 4 <= len res then (
+    res.[0] <- rows;
+    res.[1] <- flag;
+    res.[2] <- covered % 65536;
+    res.[3] <- covered / 65536)
+
+(* A covering array of the parameters whose numbers of values are
+   `sizes`, over the column sets `subs` (four bytes each), within
+   `rows_max` rows and `fuel` steps. `inc` lists, for each column c, the
+   sets that hold it, g = len inc / len sizes of them from c * g.
+
+   Each row starts from the first tuple no row covers yet, and each of
+   its other columns takes, in order, the value that covers the most new
+   tuples among the sets whose columns all have values by then (the
+   deterministic density method of Bryce and Colbourn, 2007). So the rows
+   come in the order of the most new tuples first, and every row covers
+   at least one.
+
+   Each row reserves `look` steps to find its first tuple and `fill` to
+   fill its columns, `bv` + 1 each: trying every value of a column with
+   z values takes z * (g + 1), so with bv below that for the widest
+   column a row tries fewer values, and with fill below len sizes *
+   (bv + 1) a row is left unfinished and the array ends there.
+
+   The result: [rows; done; covered (low, high 16 bits); tuples (low,
+   high); 0; 0] and then the rows, len sizes values each. `done` is 1
+   when every tuple is covered, 0 when the rows, the result or the fuel
+   ran out first, and 2 when the arguments are not a covering problem.
+   Each step of a loop, here or in what it calls, takes a unit of fuel,
+   so the cost is the fuel, whatever the arguments. *)
+let cover (sizes : [u8]) (subs : [u8]) (inc : [u16]) (rows_max : u16) (look : u32) (bv : u32) (fill : u32) (fuel : u32) (mem : inout mutable [u8]) : [u16; 4096] @allow(range_requires)
+  requires look <= 65536 && bv <= 70000 && fill <= 2000000 && fuel <= 100000000
+  costs iterations <= fuel
+  costs calls <= 8 * fuel
+= let res : mutable [u16; 4096] = zeros in
+  let k = len sizes in
+  let nsub = len subs / 4 in
+  let ok = 0 < k && k <= 16 && nsub <= 4096 && len subs = 4 * nsub in
+  (* The bounds as range types, so their sums cannot overflow. *)
+  let kk : int{0..16} = if ok then k else 0 in
+  let nn : int{0..4096} = if ok then nsub else 0 in
+  let ku : usize = kk in
+  let nu : usize = nn in
+  let room : bool = ok && nu * 65536 <= len mem in
+  let g : int{0..4096} = if room && len inc / ku <= 4096 then len inc / ku else 0 in
+  let left : mutable u32 = fuel in
+  (* The tuples to cover. *)
+  let n32 : u32 = nn in
+  let need : u32 = n32 + 1 in
+  let total : u32 = if room && left >= need then (left <- spend left need; tuples sizes subs n32) else 0 in
+  let rb : u32 = 16 + look + fill + n32 in
+  let per : u32 = rb + 17 in
+  let row : mutable [u16; 16] = zeros in
+  if room && left >= 1 then (
+    left <- spend left 1;
+    grow_rows sizes subs inc g nn look bv fill rb per rows_max mem row res left)
+  else res.[1] <- 2;
+  res.[4] <- total % 65536;
+  res.[5] <- total / 65536;
+  res
+
+(* The fingerprint of a row, its values' FNV-1a hash. *)
+let mark (h : u64) (v : u16) : u64 @overflow(wrap) = (h ^ v) * 0x100000001b3
+
+(* Up to `count` distinct rows of the product of the domains whose sizes
+   are `sizes`, each value drawn uniformly from a PCG32 generator seeded
+   with `seed`: `count` draws, of which a row drawn before is dropped.
+   The result is [rows; 0; ...] and then the rows, from index 8, len sizes
+   values each. `mem` keeps the rows' fingerprints. Each step of every loop
+   takes one unit of fuel. *)
+let sample (sizes : [u8]) (count : u16) (seed : u64) (fuel : u32) (mem : inout mutable [u64]) : [u16; 4096]
+  costs iterations <= fuel
+  costs calls <= 4 * fuel + 1
+= let res : mutable [u16; 4096] = zeros in
+  let k = len sizes in
+  let left : mutable u32 = fuel in
+  let rows : mutable usize = 0 in
+  let state : mutable u64 = pcg_step (seed + 0) in
+  let draw : mutable u16 = 0 in
+  let row : mutable [u16; 256] = zeros in
+  while k > 0 && k <= 256 && left > 0 && draw < count && rows < 4096 && 8 + (rows + 1) * k <= 4096 && rows < len mem
+    invariant spent iterations + left <= fuel && spent calls + 4 * left <= 4 * fuel + 1
+    invariant rows <= draw
+    decreases left
+  do
+    left <- left - 1;
+    draw <- draw + 1;
+    let h : mutable u64 = 0xcbf29ce484222325 in
+    let l0 = left in
+    let c : mutable usize = 0 in
+    while left > 0 && c < k
+      invariant spent iterations + left <= fuel && spent calls + 4 * left <= 4 * fuel + 1
+      invariant left <= l0
+      decreases left
+    do
+      left <- left - 1;
+      let z = sizes.[c] in
+      let v = if z = 0 then 0 else below (pcg_out state) z in
+      state <- pcg_step state;
+      if c < 256 then row.[c] <- v;
+      h <- mark h v;
+      c <- c + 1
+    done;
+    let i : mutable usize = 0 in
+    let fresh : mutable bool = true in
+    while left > 0 && fresh && i < rows
+      invariant spent iterations + left <= fuel && spent calls + 4 * left <= 4 * fuel + 1
+      invariant i <= rows && left <= l0
+      decreases left
+    do
+      left <- left - 1;
+      if i < len mem && mem.[i] = h then fresh <- false;
+      i <- i + 1
+    done;
+    if fresh && i = rows && c = k then (
+      let base = 8 + rows * k in
+      let j : mutable usize = 0 in
+      while left > 0 && j < k
+        invariant spent iterations + left <= fuel && spent calls + 4 * left <= 4 * fuel + 1
+        invariant left <= l0
+        decreases left
+      do
+        left <- left - 1;
+        if base + j < 4096 && j < 256 then res.[base + j] <- row.[j];
+        j <- j + 1
+      done;
+      mem.[rows] <- h;
+      rows <- rows + 1)
+  done;
+  res.[0] <- rows;
+  res
+
+(* `count` values from 0 to `span`, drawn from a PCG32 generator seeded
+   with `seed`: two outputs make each 64 bits, taken modulo span + 1. *)
+let draws (span : u64) (count : u16) (seed : u64) : [u64; 256]
+  costs iterations <= count
+  costs calls <= 4 * count + 1
+= let res : mutable [u64; 256] = zeros in
+  let state : mutable u64 = pcg_step seed in
+  for i in 0 .. count
+    invariant spent iterations = i && spent calls <= 4 * i + 1
+  do
+    let hi : u64 = pcg_out state in
+    state <- pcg_step state;
+    let lo : u64 = pcg_out state in
+    state <- pcg_step state;
+    let r = hi * 4294967296 + lo in
+    if i < 256 then res.[i] <- (if span = max u64 then r else r % (span + 1))
+  done;
+  res
+
+(* A seed from a text and the run's seed, `piac --test --seed=N`: the
+   text's hash, mixed with N times the golden ratio, in 62 bits. *)
+let seed_for (text : [u8]) (run : u64) : u64 @overflow(wrap)
+  costs iterations <= len text
+  costs calls <= len text + 1
+= let h = hash text in
+  (h ^ (run * 0x9e3779b97f4a7c15)) >> 2
+
+(* Strength, seeds and sampling (ADR 0093, sections 3 and 4). `strength
+   t` asks for every combination of values of every t parameters in some
+   row, `seed n` replaces the function's seed, `fill_sampled` fills the
+   rows the cap leaves with rows sampled from the product, and `ints
+   lo hi n` is a domain: lo, hi and n values drawn between them. *)
+let meta strength (t : int) : list = ["strength"; t]
+(* Rows are lists, which `=` does not compare. *)
+let meta same_row (a : list) (b : list) : bool =
+  length a = length b && length (filter (let (i) => nth a i = nth b i) (range (length a))) = length a
+let meta has_row (xs : list) (r : list) : bool = length (filter (let (y) => same_row y r) xs) > 0
+let meta dedupe_rows (xs : list) : list =
+  fold (let (acc) (x) => if has_row acc x then acc else concat acc [x]) [] xs
+let meta seed (n : int) : list = ["seed"; n]
+let meta fill_sampled : list = ["fill_sampled"]
+let meta opt_int (opts : list) (tag : string) (dflt : int) : int =
+  fold (let (acc) (o) => if nth o 0 = tag then nth o 1 else acc) dflt opts
+let meta opt_has (opts : list) (tag : string) : bool =
+  length (filter (let (o) => nth o 0 = tag) opts) > 0
+(* The seed of a function's samples: a hash of its symbol and its
+   options' numbers, mixed with `piac --test --seed=N`, unless `seed n`
+   gives it. *)
+let meta spell (opts : list) : string =
+  fold (let (acc) (o) =>
+          let s = concat acc (concat ";" (nth o 0)) in
+          if length o > 1 && kind (nth o 1) = "an integer" then concat (concat s " ") (nth o 1) else s)
+       "" opts
+let meta seed_of (f : syntax) (opts : list) : int =
+  if opt_has opts "seed" then opt_int opts "seed" 0
+  else seed_for (concat (symbol f) (spell opts)) (test_seed ())
+let meta ints (lo : int) (hi : int) (n : int) : list =
+  if hi < lo || n < 0 || n > 256 then fail "ints lo hi n: lo <= hi, and 0 <= n <= 256"
+  else
+    (let s = seed_for (concat (concat (concat (concat "ints " lo) " ") hi) (concat " " n)) (test_seed ()) in
+     dedupe (concat [lo; hi] (map (let (d) => lo + d) (first_n n (draws (hi - lo) n s)))))
+(* The column sets of t of the k columns, in order. *)
+let meta subsets (k : int) (t : int) (from : int) : list =
+  if t = 0 then [[]]
+  else fold (let (acc) (i) => concat acc (map (let (c) => concat [i] c) (subsets k (t - 1) (i + 1))))
+            [] (filter (let (i) => i >= from) (range k))
+(* The rows of cover's or sample's result, from index 8, k values each. *)
+let meta unpack (res : list) (k : int) : list =
+  map (let (r) => map (let (c) => nth res (8 + r * k + c)) (range k)) (range (nth res 0))
+let meta values (doms : list) (rows : list) : list =
+  map (let (row) => map (let (i) => nth (nth doms i) (nth row i)) (range (length row))) rows
+(* A covering array of strength t, within `cap` rows: its rows as
+   indices into the domains, how many tuples they cover, and how many
+   there are. *)
+let meta covering (sizes : list) (t : int) (cap : int) : list =
+  let k = length sizes in
+  let sets = subsets k t 0 in
+  let subs = fold (let (acc) (s) => concat acc (concat s (map (let (i) => 255) (range (4 - t))))) [] sets in
+  let inc = fold (let (acc) (c) =>
+                    concat acc (filter (let (j) => has (nth sets j) c) (range (length sets))))
+                 [] (range k) in
+  let g = length inc / k in
+  let zmax = fold (let (acc) (z) => if z > acc then z else acc) 1 sizes in
+  let bv = zmax * (g + 1) in
+  let fill = k * (bv + 1) in
+  let look = 256 in
+  let fuel = 50000 in
+  let res = cover sizes subs inc (if cap * k > 4088 then 4088 / k else cap) look bv fill fuel arena in
+  [unpack res k; nth res 2 + 65536 * nth res 3; nth res 4 + 65536 * nth res 5]
+let meta fits_cover (sizes : list) (t : int) : bool =
+  length sizes <= 16 && t <= length sizes && length (filter (let (z) => z > 16) sizes) = 0
+(* Up to n rows sampled from the product, each new and kept unless the
+   constants rule it out, from 10 n draws. *)
+let meta sampled (f : syntax) (doms : list) (n : int) (sd : int) (have : list) : list =
+  let k = length doms in
+  let draws_max = if 10 * n * k > 4088 then 4088 / k else 10 * n in
+  let got = values doms (unpack (sample (map length doms) draws_max sd 30000 arena) k) in
+  let ok = filter (let (r) =>
+                     has_row have r = false &&
+                     (let d = decide (zip (params f) r) (hypotheses f) in
+                      (length d = 1 && nth d 0 = false) = false)) got in
+  first_n n ok
+(* The rows of f's cases: the product when it fits the cap; step 2's
+   pairwise rows for strength 2 without sampling; otherwise the corners
+   (every parameter at its first value, then at its last), the covering
+   array of the strength, and, with fill_sampled, sampled rows up to the
+   cap. The result is [rows; sampled rows at the end; seed]. *)
+let meta rows_with (f : syntax) (doms : list) (opts : list) : list =
+  let cap = opt_budget opts 64 in
+  let t = opt_int opts "strength" 2 in
+  let fill = opt_has opts "fill_sampled" in
+  let full = fold (let (acc) (d) => acc * length d) 1 doms in
+  let sizes = map length doms in
+  if t < 2 || t > 4 then fail "strength t: t is 2, 3 or 4"
+  else if full <= cap || length doms < 3 then [product doms; 0; 0]
+  else if t = 2 && fill = false then [combine doms cap; 0; 0]
+  else
+    (let corners = dedupe_rows [map (let (d) => nth d 0) doms; map (let (d) => nth d (length d - 1)) doms] in
+     let wide = t > 2 && fits_cover sizes t = false in
+     let c = if t > 2 && wide = false then covering sizes t cap else [[]; 0; 0] in
+     let base = if t = 2 || wide then combine doms cap else values doms (nth c 0) in
+     let kept = if t = 2 || wide then dedupe_rows (concat corners base)
+                else first_n cap (dedupe_rows (concat corners base)) in
+     let fname = name f in
+     let wide_msg = concat (concat (concat "strength " t) " needs at most 16 parameters of at most 16 values each, so the cases of ") (concat fname " cover pairs") in
+     let what = if t = 3 then " triples" else " 4-tuples" in
+     let part_msg = concat (concat (concat (concat (concat (concat "the cases of " fname) " cover ") (nth c 1)) " of the ") (nth c 2)) (concat what " of values; a larger budget covers more") in
+     let said = (if wide then note f wide_msg else if t > 2 && nth c 1 < nth c 2 then note f part_msg else ()) in
+     let sd = seed_of f opts in
+     let more = if fill && length kept < cap then sampled f doms (cap - length kept) sd kept else [] in
+     let fill_msg = concat (concat (concat (concat fname " has ") (length more)) " sampled cases from seed ") sd in
+     let told = (if length more > 0 then note f fill_msg else ()) in
+     [concat kept more; length more; sd])
+let meta cases_with (f : syntax) (opts : list) : list =
+  let doms = doms_with f opts in
+  let r = rows_with f doms opts in
+  let rows = cover_atoms f doms (nth r 0) in
+  let first_sampled = length (nth r 0) - nth r 1 in
+  let made = fold (let (acc) (k) =>
+                     concat acc (one_case_s f (k + 1) (nth rows k)
+                                  (if k >= first_sampled && k < length (nth r 0) then nth r 2 else 0 - 1)))
+                  [] (range (length rows)) in
+  report_atoms f rows; made

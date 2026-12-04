@@ -112,6 +112,7 @@ level : mutable u16 = 10  (redefined, migrated from mutable u8)  (* 3 proved *)
 - A `:redef` of a function the task uses is swapped in at once if the new body also meets the **old** contract and the type is unchanged (`swapped into running task 1`).
 - Otherwise the changed function and all its callers are swapped together at a moment when no task is inside any of them, waiting at most two seconds. If the task never leaves them, the redefinition is refused; `:wait` for the task and try again.
 - State a task uses belongs to the task until it finishes.
+- Boxes over a concept (`box Shape`) work in cells and tasks. A redefined implementation such as `area` is reached through the box's table, so a refinement reaches the task's live boxes; one that no longer meets the concept fails the use check `Shape<square>`; and the concept itself cannot change while a task's code names it.
 
 `:wait n` shows the task's value. A task cannot be stopped early, and has no I/O yet.
 

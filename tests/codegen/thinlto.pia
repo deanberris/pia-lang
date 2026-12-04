@@ -1,0 +1,36 @@
+(* `piac --emit=bc` writes ThinLTO bitcode (#490): LLVM's ThinLTO pre-link
+   pipeline, then the module with its summary, as `clang -flto=thin -c`
+   writes it. A C program linked with `-flto=thin` then imports the Pia
+   functions it calls and inlines them, across what was the object
+   boundary: here C's `ten` calls `tri 10`, and after the link it is
+   `ret i32 55`. The certificate and the interface witness ride in
+   `llvm.used`, so the linked object still carries `.pia_cert` for
+   `pia-cert check`. Inputs/thinlto_caller.ll stands for the C side, and
+   llvm-lto2 for the linker's ThinLTO.
+// RUN: piac --emit=bc --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 -o %t/tri.bc %s
+// RUN: llvm-dis %t/tri.bc -o - | FileCheck %s --check-prefix=BC
+// RUN: opt -module-summary %S/Inputs/thinlto_caller.ll -o %t/caller.bc
+// RUN: (cd %t && llvm-lto2 run caller.bc tri.bc -o out -save-temps -r caller.bc,ten,px -r caller.bc,tri, -r tri.bc,tri,p -r 'tri.bc,__pia$Tri$tri,p' -r "tri.bc,$(llvm-dis tri.bc -o - | grep -o 'pia\$w\$Tri\$T\$[a-z0-9]*' | head -1),p")
+// RUN: llvm-dis %t/out.1.5.precodegen.bc -o - | FileCheck %s --check-prefix=LINKED
+// RUN: grep -c PIAC %t/out.2
+*)
+module Tri : T
+
+interface T @abi(c) = sig
+  let tri : (n : u16) -> u32
+end
+
+let tri (n : u16) : u32
+= let m : u32 = n in
+  m * (m + 1) / 2
+
+(*
+// BC: @"pia$cert" = private constant
+// BC: @llvm.used = appending global [2 x ptr] [ptr @"pia$cert", ptr @"pia$w$Tri$T$
+// BC: define {{.*}}i32 @tri(i16 zeroext
+// BC: ^0 = module:
+// BC: gv: (name: "tri", summaries: (function:
+
+// LINKED-LABEL: define {{.*}}i32 @ten()
+// LINKED-NEXT: ret i32 55
+*)

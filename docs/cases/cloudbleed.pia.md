@@ -15,7 +15,7 @@ checked using the equality operator and a pointer was able to step past
 the end of the buffer."
 
 This page is a literate Pia file,
-[`docs/cases/cloudbleed.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/cloudbleed.pia.md).
+[`docs/cases/cloudbleed.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/cloudbleed.pia.md).
 The `pia` blocks are the fixed scanner, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -80,7 +80,7 @@ scan.pia:8:47: failed: '+' does not overflow usize
   counterexample: len html = 18446744073709551615, result = 18446744073709551616
 ...
 scan.pia:5:5: failed: the loop invariant holds after each iteration
-  counterexample: len html = 18446744073709551613
+  counterexample: len html = 18446462598732840960
 ...
 5 proved, 2 failed, 0 skipped
 ```
@@ -150,7 +150,7 @@ $ piac --verify scan_lt.pia
 scan_lt.pia:8:47: failed: '+' does not overflow usize
   counterexample: len html = 18446744073709551615, result = 18446744073709551616
 ...
-scan_lt.pia:5:5: proved: the loop invariant holds after each iteration [smt]
+scan_lt.pia:5:5: proved: the loop invariant holds after each iteration [presburger]
 ...
 6 proved, 1 failed, 0 skipped
 ```
@@ -186,7 +186,7 @@ $ piac --verify cloudbleed.pia.md
 ...
 cloudbleed.pia.md:173:5: proved: the loop invariant holds after each iteration [smt]
 ...
-cloudbleed.pia.md:168:3: proved: the postcondition holds [smt]
+cloudbleed.pia.md:168:3: proved: the postcondition holds [presburger]
 9 proved, 0 failed, 0 skipped
 ```
 

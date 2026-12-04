@@ -71,7 +71,7 @@ New builtins, each one or two MLIR ops, with exact SMT semantics (`bvand`, `bvsh
 | `narrow e` | narrowing conversion, the explicit form of what assignment does now | the value fits |
 | `wrap_to t e`, `sat_to t e` | conversion with a stated overflow mode | none |
 | `mul_wide a b` | the full product in a type twice as wide, `u32 -> u32 -> u64` | none |
-| `bits` `from_bits` | reinterpret, once floats exist | none |
+| `to_bits` `from_bits` | reinterpret a float's IEEE encoding (built, M11) | none |
 
 Their operators use C's symbols (Dean, 2026-11-21) and go in the prelude as metaprograms, like `+` today:
 
@@ -118,7 +118,9 @@ handle
 - **Without a handler, `?` returns the error** from the function, and the function's declared error set must include it. Calling a function adds its error set to the scope's, and nothing is inferred across an interface.
 - `handle` attaches to a function body, a `let ... in` scope, or a loop body. It is one keyword, in Dean's style.
 - **An arm knows only what holds where its errors are raised** (Dean, 2026-11-22). Each arm is checked and proved once per `?` that can reach it, so the arm for `decode_png`'s errors may use `bytes`, while the arm for `open_read`'s errors may not. `| PngError p ->` binds the payload, and `| e ->` or `| NoEntry as e ->` binds the whole error.
-- Implemented (#84), with error sets: see [irgen.md](irgen.md#errors). Or-patterns in arms and a set converting to a larger set come next.
+- **A set has a name and converts to a larger one.** `let front_error = (lex_error | parse_error)` names a union, a union may hold another (`(name_error | front_error)` has all three variants), and `?` passes a smaller set's errors on to a function whose set holds every one of its variants, each error keeping its constructor and payload ([tests/verify/error_set_unions.pia](../tests/verify/error_set_unions.pia)). This is how a reader derived for a record raises the errors of the records it nests ([json.md](json.md)).
+- Implemented (#84), with error sets: see [irgen.md](irgen.md#errors). Or-patterns in arms come next.
+- **An open case in a closed set.** A constructor may carry a box over a concept, `let io_error = type | Closed | Cxx of box Exception`, so the set's list of cases stays closed while that one case holds an error of any type that meets `Exception`. `Err (Cxx (widen b))` boxes it, `?` passes it on like any error, and a handler's `| Cxx e -> code e` calls `Exception`'s requirements through the box, proved from the concept's contracts, which `widen`'s use check proved for each type boxed ([ADR 0046](adr/0046-box-over-a-type-or-a-concept.md#note-2026-11-27-a-box-over-a-concept-as-an-error-payload); [tests/verify/box_error_payload.pia](../tests/verify/box_error_payload.pia)). This is how a C++ exception of any dynamic type will become one case of a Pia error set. A box made in one module can be handled in another: a module that imports the concept makes the same box, one cache line whose descriptor's layout is the concept's, and may box errors of its own types in the imported case ([tests/modules/box_across.pia](../tests/modules/box_across.pia)). A handler that wants the error itself takes it out by its type: when the box `e` holds a `not_found`, `take e d` moves it into the empty `box not_found` `d`, and `consume<not_found> e` copies it to the stack, and either leaves `e` empty, moved from, until it is refilled. A box owns what it holds: a box over an object with a drop drops it, through the box's descriptor, at the end of the box's scope, and `widen` moves such an object out of its `box t` ([tests/codegen/box_drop.pia](../tests/codegen/box_drop.pia)). An error too large for the box's line, as a C++ exception with a message may be, is boxed with `make Heap v`, which puts it in a block from the heap that the box gives back when it is dropped or emptied, and is an `Err OutOfMemory` when the heap has no room ([tests/codegen/box_lease.pia](../tests/codegen/box_lease.pia)). Another type is `Err Mismatch`, which leaves `e` as it was, so a mismatch is an error to handle, not a cast that can go wrong. Every contract states the state of each box in its signature: `requires full b` for a box it takes, `ensures full result` for one it returns, or `unknown b` when the caller cannot know, and then `is_full b` or `is<t> b` asks at run time before a call ([ADR 0046](adr/0046-box-over-a-type-or-a-concept.md#amendment-2026-11-28-a-theory-of-a-boxs-state)). Each box in a slice is its own, so a slice's states are stated per element, `requires forall (i in 0 .. len xs). full xs.[i]`, and a vector of boxes keeps them in its invariant, `full v.buf.[i]` below its length ([tests/verify/vec_box_concept.pia](../tests/verify/vec_box_concept.pia)). `piac migrate` adds `full` to older code.
 
 **Cleanup at scope end.** Two forms, both run in reverse order of registration on every exit from the scope: falling off the end, `?`, a handler's result, and a loop's next iteration.
 
@@ -227,7 +229,7 @@ Prior art: Zig's explicit allocators, Odin's and Jai's allocator contexts, C++'s
 
 #### The litmus test: a proved growable array
 
-A first form is proved: [tests/verify/vec_bump.pia](https://github.com/deanberris/pia-lang/blob/main/tests/verify/vec_bump.pia) is a growable vector of bytes over a bump allocator. `push` proves that the new element is stored and the earlier ones are kept, `grow` copies into a larger loan, and every allocation's failure is handled. The allocator is passed to each call that may grow the vector, Zig-style, since records hold values rather than references; `(v : borrowed(m) inout mutable vec)` keeps the vector from outliving it. The generic, allocator-holding form below comes next.
+A first form is proved: [tests/verify/vec_bump.pia](https://github.com/pia-language/pia-lang/blob/main/tests/verify/vec_bump.pia) is a growable vector of bytes over a bump allocator. `push` proves that the new element is stored and the earlier ones are kept, `grow` copies into a larger loan, and every allocation's failure is handled. The allocator is passed to each call that may grow the vector, Zig-style, since records hold values rather than references; `(v : borrowed(m) inout mutable vec)` keeps the vector from outliving it. The generic, allocator-holding form below comes next.
 
 The memory design is accepted when this works end to end: a dynamically growing array over explicit heap allocation, with its bounds, capacity, initialisation and freedom from leaks all proved. It is a sketch in designed syntax. `Pia.Mem.Vec` is the first target of the implementation.
 
@@ -390,20 +392,21 @@ let read (fd : i32) (buf : out mutable [u8]) (n : usize) : isize
 `read` returns at most `n`, or `-1`, and writes no more than it returns. It never says what a file contains. Every stronger claim is something the untrusted layer above has to prove. That layer turns integers and errno into types:
 
 ```ocaml
-(* Pia.Sys.Fs, fully proved *)
-let errno = type | Again | BadFd | Interrupted | Invalid | IoError | NoSpace | NoEntry | Denied | Other of i32
-let fd = type { raw : i32 } @linear where raw >= 0           (* only built from a successful open *)
+(* Pia.Sys.Fs, fully proved (lib/Pia/Sys/Fs.pia): 27 goals, no trusted rows of its own *)
+let errno = type
+  | Again | BadFd | Interrupted | Invalid | IoError | NoSpace | NoEntry
+  | Denied | Exists | IsDir | NotDir | TooMany | Broken | Other of i32
+let file = type { raw : i32 } @linear                        (* only built from a successful open *)
 
-let open_read (path : str) : result fd = ...
-let close (f : moved fd) : result unit = ...
-let read_some (f : fd) (buf : out mutable [u8]) : result usize
-  ensures match result with Ok n -> n <= len buf && written buf 0 n | Err _ -> true
-  = ...
-let write_all (f : fd) (buf : [u8]) : result unit           (* loops over write, retrying Interrupted *)
-  = ...
+let open_read : (path : [u8]) -> result file errno            (* path ends in a NUL *)
+let create : (path : [u8]) -> (mode : int{0..4095}) -> result file errno
+let read_some : (f : file) -> (buf : out mutable [u8]) -> result usize errno
+  ensures (match result with | Ok n -> n <= len buf | Err _ -> true)
+let write_all : (f : file) -> (buf : [u8]) -> result unit errno  (* retries short and interrupted writes *)
+let close : (f : moved file) -> result unit errno
 ```
 
-`Err` carries a decoded `errno`, never a sentinel, and `match` must handle it. `raw` is not exported, so only `Pia.Sys` can make or unwrap an `fd`. Forgetting `close` is a type error. `errno` itself is `*__error()` on macOS, which `Pia.Sys.Posix` reads through `addr`, so it is a few lines of trusted Pia rather than a C helper.
+`Err` carries a decoded `errno`, never a sentinel, and `match` must handle it. The errno values and open flags are `Pia.Sys.Posix`'s opaque constants, so the same module builds for macOS and Linux. Forgetting `close` is a type error, and closing twice is a use after a move. `errno` itself is `*__error()` on macOS and `*__errno_location()` on Linux, which `Pia.Sys.Posix` declares with `@deref` (ADR 0057), so it is one row rather than a C helper. Not built yet: hiding `raw` from importers, `fstat`, seeking and directories.
 
 The first set of declarations, enough for files, memory, time, threads and the demos:
 
@@ -532,20 +535,32 @@ flowchart TD
 
 | Layer | Needs from the core | Contents (all Pia) |
 | --- | --- | --- |
-| `Pia.Prelude` | modules | operators, `derive_eq`, later `derive_ord` and `derive_hash` |
+| `Pia.Prelude` | modules | operators, `derive_eq`, `derive_ord`, `derive_add`, `derive_scale`, `derive_bounds`; `derive_hash` is Pia.Core.Hash's |
 | `Pia.Core` | groups 1 to 6 | `option` `result` `ordering`; `Eq` `Ord` `Hash` `Numeric`; integer utilities and `Arith` lemmas; slice algorithms (`fill` `copy` `equal` `find` `reverse` `rotate` `binary_search` `sort` `partition`); fixed-capacity containers (`array_vec`, `bitset`, `ring`); `crc32` `adler32` `fnv`; UTF-8 validation; formatting integers into a buffer and parsing them |
 | `Pia.Sys.Posix` | group 8 | the trusted libSystem declarations, and nothing else |
 | `Pia.Rt` | groups 8 and 9 | the trap entry point, signal handlers, stack traces |
 | `Pia.Sys` | groups 7 and 8 | `fd`, `mapping`, `errno`, `args`, `exit`, clocks, threads: POSIX in strong types, fully proved |
 | `Pia.Mem` | group 7 | the `Allocator` concept; `pages` `fixed_buffer` `arena` `scratch` `pool` `general` `shared`; `vec`, `string`, `hash_map`, `heap` |
 | `Pia.Io` | `Pia.Sys`, `Pia.Mem` | `reader` and `writer` concepts with bounds-proved reads, buffered file I/O, `str` as `[u8]` refined to valid UTF-8, printing |
-| `Pia.Math` | floats | elementary functions with error bounds |
+| `Pia.Math` | floats | `sqrt` on `f32` and `f64`, proved correctly rounded and lowered to `math.sqrt` (built); elementary functions with error bounds next |
 | `Pia.Par` | atomics, threads | the `spread` worker pool, collectives |
 | `Image.Bmp`, `Image.Png`, `Image.Gif` | all of the above | BMP first, to replace the demo's `main.c`; then zlib inflate and deflate, PNG unfiltering, GIF LZW (M13) |
 
 `Pia.Core` needs no allocator and no OS, like Rust's `core`, so it can run anywhere the compiler targets, including a GPU kernel later on.
 
 Every function in every layer has a contract that is proved when the library builds. Proved means at least the strongest-guarantee defaults (no overflow, in bounds, terminates). Where specification functions allow, it also means functional correctness: `sort` returns a sorted permutation of its input, `binary_search` finds the element if it is there, and `write_all` writes every byte or returns `Err`. The codecs are good stress tests: inflate's back-references need `distance <= bytes written so far`, Huffman decoding needs bounded table indices, LZW needs the code table to stay within 4096 entries, and the decoded image's length is proved against the header's `width * height * channels`, which is why multiplication comes first.
+
+### What the codecs prove
+
+The GIF and inflate codecs ([ADR 0054](adr/0054-proved-gif-and-inflate-codecs.md)) are built. Each one is total and safe on every input, allocates nothing, and writes into a buffer the caller lends it. Beyond safety, they prove the following:
+
+- **`Pia.Image.Gif.Lzw`:** each code writes exactly the string that the dictionary in `Pia.Image.Gif.Spec` gives it. `decode_ref` also proves the whole-stream theorem. `Pia.Image.Gif.Ref` writes GIF89a's LZW reading of a code stream as a spec, and whenever x is what that reading gives for a stream and x fits in the output, decoding returns `Ok (len x)` with x in the output. The trace and x are spec parameters ([ADR 0058](adr/0058-spec-buffers.md)), so codegen erases them. `decode` is the same code with the check turned off.
+- **`Pia.Image.Gif.Decode`:** `info` accepts exactly the files that the block grammar accepts.
+- **`Pia.Image.Gif.Encode`:** the stream `encode_animation` writes parses with `info` and fits its proved size bound.
+- **`Pia.Compress.Huffman`:** `build` makes the canonical code's table, and on such a table `decode` returns the symbol whose canonical code is the bits it read, and fails only when no symbol's code is there. `prefix_free` proves that the canonical code is prefix-free, so the symbol `decode` returns is the only one it could be. `kraft_room` shows that an over-subscribed set of code lengths can't build.
+- **`Pia.Compress.Inflate`:** every back-reference stays within the bytes already written. `codes_ref` proves a Huffman block's theorem. `Pia.Compress.Inflate.Ref` writes RFC 1951's reading of a block as a trace of its symbols: each literal, or each length and distance with its copy, one byte at a time. Whenever the tables are the canonical codes of the block's code lengths and x is what that trace writes, decoding the block returns `Ok` at its end code with x in the output. Because the code is prefix-free, the symbol decoded is the trace's. `inflate_ref` proves the theorem for a whole stream of stored, fixed and dynamic blocks. Ref traces the stream block by block (`stream_ok`), and a dynamic block's code lengths by the symbols of its code length code (`cl_from`). Whenever x is what that trace writes and fits in the output, `inflate` returns `Ok (len x)` with x in the output.
+
+These large specs are `@opaque` ([ADR 0063](adr/0063-opaque-spec-functions.md)), and only small step lemmas reveal them. That keeps the loops' goals small enough to prove.
 
 ## Suggested order
 

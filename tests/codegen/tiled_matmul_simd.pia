@@ -1,0 +1,1167 @@
+(* The tiled matrix multiply of docs/design.md on vector registers (#616):
+   the metaprogram of tiled_matmul.pia with each tile row held as
+   `tn / lanes` vectors of `Pia.Simd`'s `simd elem lanes` (ADR 0087), and
+   the sum over `k` cut into blocks of `tk` so that the rows of `b` a tile
+   reads stay in cache while the tile walks across `c`. The accumulators
+   are a `[elem; tm * tn]` on the stack that every step loads from and
+   stores to at a constant offset, so LLVM keeps the whole tile in
+   registers: a simd value cannot be a loop's mutable yet. The first block
+   starts a tile from zeros and each later one loads it from `c`, which
+   changes no bit, since every cell still takes its terms in the order of
+   `p`.
+
+   `tiled_imatmul_simd name tm tn lanes tk` is the kernel on
+   `simd i32 lanes` with its theorem: `imatmul_4x16` leaves
+   `c.[at i j m n] = dot a b i j k m n k` for every cell, the wrapping sum
+   that `imatmul_naive`, the triple loop, is proved to leave too.
+   `tiled_sgemm_simd name tm tn lanes tk` is the same kernel on
+   `simd f32 lanes` with one `fma` a step. It is equal to the chain
+   `acc = fmaf(a[i][p], b[p][j], acc)` bit for bit by
+   tiled_matmul_simd_test.c, and its theorem is a rounding bound against
+   the exact sum: for inputs that are finite and at most 1.0e6 in size,
+   `sgemm_4x16` leaves every cell finite and within
+   `gamma2 k * dota + 4 k tiny f32` of `dotr`, where `dotr` is the real dot
+   product, `dota` the sum of its terms' sizes and
+   `gamma2 k = 1.01 (k + 2) eps f32`. What keeps the proofs cheap:
+
+   - `fits`, `size` and `at` are opaque, with lemmas for the few facts a
+     caller needs, so no goal sees a product of two variables.
+   - A contract speaks of a row with one quantifier over its cells, and of
+     a tile with one conjunct a row.
+   - A row's vectors are stepped, stored and loaded by a doubling tree
+     (`_span4`, `_span8`, `_span16`), not a chain of calls, so each goal
+     joins two facts and not sixteen.
+   - A quantifier is written so its bound variable is the index it is
+     used at: `forall q in off .. off + n. acc.[q] = f (q - off)`, not
+     `forall l in 0 .. n. acc.[off + l] = f l`. The solver instantiates
+     by matching `acc.[q]`, and it simplifies the sum in `acc.[off + l]`
+     before it can match it.
+   - A step that turns one such form into another is a lemma of its own
+     (`_row_load`, `_row_put`, `_row_done`), and what a store leaves
+     alone is the opaque `kept`, so a goal holds the quantifiers it uses
+     and no others.
+   - A tile's load and its store are functions of their own (`_tile_load`,
+     `_tile_store`), so a pass's goals see two contracts and not the
+     steps behind them.
+   - The float proof is the integer one with `good v ...`, an opaque
+     predicate, where that has `v = dot ...`. A step gives `V.fma`'s
+     contract for a lane (`stepped`), and `cell_step` turns it into the
+     next `good` through lemmas over reals alone (`dot_step_fused`), with
+     the float facts made real in one small lemma (`step_facts`): a goal
+     that holds both does not come back.
+   - A float cell that a load or store leaves alone is stated as
+     `to_bits x = to_bits y`, written out. Float `=` would lose the sign
+     of a zero, and a call of `V.identical` or of a spec function in a
+     quantifier over `at` indices does not carry `good` across.
+
+   The lane count is the target's: each instance passes
+   `target_value "vector_bits" / 32`, four lanes on arm64 and eight on
+   x86-64-v3, so a tile row is four `v` registers or two `ymm`s, and the
+   same source proves at either width. On arm64 the inner loops are 16
+   `fmla.4s` and 16 `mla.4s`, and on x86-64-v3 eight `vfmadd231ps` and
+   eight `vpmulld` on `ymm`s, with no load or store of an accumulator.
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Simd.pia
+// RUN: piac --verify --proof-cache=%t/pc --iface-path=%t %s | FileCheck %s
+// RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --proof-cache=%t/pc --iface-path=%t -o %t/arm.s %s
+// RUN: FileCheck --check-prefix=NEON %s < %t/arm.s
+// RUN: grep -c fmla.4s %t/arm.s | FileCheck --check-prefix=FMAS %s
+// RUN: grep -c "	mla.4s" %t/arm.s | FileCheck --check-prefix=MLAS %s
+// RUN: piac --emit=asm -O2 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --proof-cache=%t/pc --iface-path=%t %s | FileCheck --check-prefix=AVX %s
+// CHECK: 1011 proved, 0 failed, 0 skipped
+
+   The inner loops: from the first multiply-add to the branch nothing
+   touches the stack and nothing is called. Each kernel has two loops of
+   16 multiply-adds, the first block's and the later blocks'.
+// NEON-LABEL: {{^}}___pia$TiledMatmulSimd$imatmul_4x16:
+// NEON: mla.4s
+// NEON-NOT: {{sp|bl}}
+// NEON: b.ne
+// NEON-LABEL: {{^}}___pia$TiledMatmulSimd$sgemm_4x16:
+// NEON: fmla.4s
+// NEON-NOT: {{sp|bl}}
+// NEON: b.ne
+// FMAS: 32
+// MLAS: 32
+
+// AVX-LABEL: {{^}}__pia$TiledMatmulSimd$imatmul_4x16:
+// AVX-COUNT-16: vpmulld{{.*}}%ymm
+// AVX-LABEL: {{^}}__pia$TiledMatmulSimd$sgemm_4x16:
+// AVX-COUNT-16: vfmadd{{[0-9]+}}ps{{.*}}%ymm
+*)
+module TiledMatmulSimd : Kernels
+
+import Pia.Simd.Vectors as V
+
+(* What tiled_matmul_simd_test.c calls, by its C name (ADR 0039). *)
+interface Kernels @abi(c) = sig
+  let sgemm_4x16 : (m : usize) -> (n : usize) -> (k : usize) -> (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> unit
+    requires m <= 4096 && n <= 4096 && k <= 4096
+    requires len a = m * k && len b = k * n && len c = m * n
+    requires m % 4 = 0 && n % 16 = 0
+    requires forall (q in 0 .. len a). finite a.[q] && V.near (to_real a.[q]) 0.0 1.0e6
+    requires forall (q in 0 .. len b). finite b.[q] && V.near (to_real b.[q]) 0.0 1.0e6
+  let imatmul_4x16 : (m : usize) -> (n : usize) -> (k : usize) -> (a : [i32]) -> (b : [i32]) -> (c : out mutable [i32]) -> unit
+    requires m <= 4096 && n <= 4096 && k <= 4096
+    requires len a = m * k && len b = k * n && len c = m * n
+    requires m % 4 = 0 && n % 16 = 0
+end
+
+(* The vocabulary of the proof, as Pia.Linalg's: the index and the
+   element count are opaque, so no goal sees a product. *)
+let spec term (acc : i32) (x : i32) (y : i32) : i32 = V.wrapping_add acc (V.wrapping_mul x y)
+
+let spec fits (m : usize) (n : usize) : bool @opaque = m <= 4096 && n <= 4096
+let spec size (m : usize) (n : usize) : usize @opaque
+  requires fits m n
+  with fits
+= m * n
+let spec shaped (t : type) (a : [t]) (m : usize) (n : usize) : bool = if fits m n then len a = size m n else false
+let spec at (i : usize) (j : usize) (m : usize) (n : usize) : usize @opaque
+  requires fits m n && i < m && j < n
+  ensures result < size m n
+  with fits, size
+= i * n + j
+let lemma size_is (m : usize) (n : usize) (l : usize) : unit
+  requires m <= 4096 && n <= 4096 && m * n = l
+  ensures fits m n && size m n = l
+  with fits, size
+= ()
+let lemma at_next (i : usize) (j : usize) (m : usize) (n : usize) : unit
+  requires fits m n && i < m && j + 1 < n
+  ensures at i (j + 1) m n = at i j m n + 1
+  with at, fits
+= ()
+let at_code (i : usize) (j : usize) (m : usize) (n : usize) : usize
+  requires fits m n && i < m && j < n
+  ensures result = at i j m n && result < size m n
+  with at, size, fits
+= i * n + j
+
+let spec dot (a : [i32]) (b : [i32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : i32
+  @opaque
+  requires shaped a m k && shaped b k n && i < m && j < n && p <= k
+  decreases p
+= if p = 0 then 0 else term (dot a b i j (p - 1) m n k) a.[at i (p - 1) m k] b.[at (p - 1) j k n]
+
+let lemma dot_zero (a : [i32]) (b : [i32]) (i : usize) (j : usize) (m : usize) (n : usize) (k : usize) : unit
+  requires shaped a m k && shaped b k n && i < m && j < n
+  ensures dot a b i j 0 m n k = 0
+  with dot
+= ()
+
+let lemma dot_step (a : [i32]) (b : [i32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : unit
+  requires shaped a m k && shaped b k n && i < m && j < n && p < k
+  ensures dot a b i j (p + 1) m n k = term (dot a b i j p m n k) a.[at i p m k] b.[at p j k n]
+  with dot
+= ()
+
+
+(* `c1` is `c0` outside the `w` cells from `lo`: opaque, so the quantifier
+   is in no goal but the two that need it. *)
+let spec kept (c0 : [i32]) (c1 : [i32]) (lo : usize) (w : usize) : bool @opaque
+= len c0 = len c1 && (forall (q in 0 .. len c1). q < lo || (lo <= q && w <= q - lo) ==> c1.[q] = c0.[q])
+let lemma kept_intro (c0 : [i32]) (c1 : [i32]) (lo : usize) (w : usize) : unit
+  requires len c0 = len c1 && len c1 <= 16'777'216 && lo + w <= len c1
+  requires forall (q in 0 .. len c1). q < lo || lo + w <= q ==> c1.[q] = c0.[q]
+  ensures kept c0 c1 lo w
+  with kept
+= ()
+
+let lemma at_off (i : usize) (j0 : usize) (j : usize) (m : usize) (n : usize) : unit
+  requires fits m n && i < m && j0 <= j && j < n
+  ensures at i j m n = at i j0 m n + (j - j0)
+  with at, fits
+= ()
+
+let lemma at_inj (i : usize) (j : usize) (u : usize) (v : usize) (m : usize) (n : usize) : unit
+  requires fits m n && i < m && j < n && u < m && v < n
+  requires u <> i || v <> j
+  ensures at u v m n <> at i j m n
+  with at, fits
+= ()
+
+(* Writing cell (i, j) leaves every other cell's index alone. *)
+let lemma at_others (i : usize) (j : usize) (m : usize) (n : usize) : unit
+  requires fits m n && i < m && j < n
+  ensures forall (u in 0 .. m) (v in 0 .. n). (u <> i || v <> j) ==> at u v m n <> at i j m n
+= for u in 0 .. m
+    invariant forall (x in 0 .. u) (v in 0 .. n). (x <> i || v <> j) ==> at x v m n <> at i j m n
+  do
+    for v in 0 .. n
+      invariant (forall (x in 0 .. u) (y in 0 .. n). (x <> i || y <> j) ==> at x y m n <> at i j m n)
+        && forall (y in 0 .. v). (u <> i || y <> j) ==> at u y m n <> at i j m n
+    do
+      if u <> i || v <> j then at_inj i j u v m n
+    done
+  done
+
+(* The naive triple loop, with the contract the tiled kernel proves: the
+   two compute the same matrix. *)
+let imatmul_naive (m : usize) (n : usize) (k : usize) (a : [i32]) (b : [i32]) (c : borrowed inout mutable [i32]) : unit
+  requires shaped a m k && shaped b k n && fits m n && len c = size m n
+  ensures len c = old (len c)
+  ensures forall (i in 0 .. m) (j in 0 .. n). c.[at i j m n] = dot a b i j k m n k
+= for i in 0 .. m
+    invariant len c = old (len c)
+    invariant forall (u in 0 .. i) (v in 0 .. n). c.[at u v m n] = dot a b u v k m n k
+  do
+    for j in 0 .. n
+      invariant len c = old (len c)
+      invariant forall (u in 0 .. i) (v in 0 .. n). c.[at u v m n] = dot a b u v k m n k
+      invariant forall (v in 0 .. j). c.[at i v m n] = dot a b i v k m n k
+    do
+      let s : mutable i32 = 0 in
+      dot_zero a b i j m n k;
+      for p in 0 .. k
+        invariant s = dot a b i j p m n k
+      do
+        dot_step a b i j p m n k;
+        s <- V.wrapping_add s (V.wrapping_mul a.[at_code i p m k] b.[at_code p j k n])
+      done;
+      at_others i j m n;
+      c.[at_code i j m n] <- s
+    done
+  done
+
+(* `tiled_imatmul_simd name tm tn lanes tk`: the same kernel over i32 with
+   its proof. `name` takes the C interface's lengths and calls
+   `<name>_kernel`, whose contract is the theorem: every cell of `c` is
+   `dot`, the naive sum, over all `k` terms. *)
+let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk : int) : list =
+  let cols = if tn % w = 0 then tn / w else fail (concat name ": the tile's width is not a whole number of vectors") in
+  let levels = filter (let (c) => c = 2 || c = 4 || c = 8 || c = 16) (range (cols + 1)) in
+  let checked = if cols = 1 || cols = 2 || cols = 4 || cols = 8 || cols = 16 then cols else fail (concat name ": a tile row is 1, 2, 4, 8 or 16 vectors") in
+  let cells = tm * tn in
+  let f = let (s) => concat name s in
+  let step = f "_step" in
+  let span = let (c) => concat (f "_span") (c * w) in
+  let putn = let (c) => concat (f "_put") (c * w) in
+  let getn = let (c) => concat (f "_get") (c * w) in
+  let row_step = f "_row_step" in
+  let row_fits = f "_row_fits" in
+  let row_at = f "_row_at" in
+  let dots = f "_dots" in
+  let row_tile = f "_row_tile" in
+  let tile_step = f "_tile_step" in
+  let tile = f "_tile" in
+  let at_apart = f "_at_apart" in
+  let row_abs = f "_row_abs" in
+  let row_frame = f "_row_frame" in
+  let row_same = f "_row_same" in
+  let cell_same = f "_cell_same" in
+  let put_row = f "_put_row" in
+  let get_row = f "_get_row" in
+  let put_tile = f "_put_tile" in
+  let get_tile = f "_get_tile" in
+  let zero_row = f "_zero_row" in
+  let row_put = f "_row_put" in
+  let row_done = f "_row_done" in
+  let rows_region = f "_rows_region" in
+  let row_zero = f "_row_zero" in
+  let row_load = f "_row_load" in
+  let tile_pass0 = f "_tile_pass0" in
+  let tile_load = f "_tile_load" in
+  let tile_store = f "_tile_store" in
+  let tile_pass = f "_tile_pass" in
+  let pass0 = f "_pass0" in
+  let pass = f "_pass" in
+  let kernel = f "_kernel" in
+  let step_q = f "_step_q" in
+  let put_q = f "_put_q" in
+  let get_q = f "_get_q" in
+  let span_one = span 1 in
+  let putn_one = putn 1 in
+  let getn_one = getn 1 in
+  let span_top = span checked in
+  let putn_top = putn checked in
+  let getn_top = getn checked in
+  let sh = `( shaped $!a $!m $!k && shaped $!b $!k $!n ) in
+  let shc = `( $sh && fits $!m $!n && len $!c = size $!m $!n ) in
+  let rows = let (p) => fold (let (s) (i) =>
+      `( $s && (forall ($!q in $(i * tn) .. $(i * tn + tn)). $!acc.[$!q] = dot $!a $!b ($!r0 + $i) ($!j0 + ($!q - $(i * tn))) $p $!m $!n $!k) ))
+    `( true ) (range tm) in
+  let region = let (ilo) (ihi) (jlo) (jhi) (p) =>
+    `( (forall ($!i in $ilo .. $ihi) ($!j in $jlo .. $jhi). $!c.[at $!i $!j $!m $!n] = dot $!a $!b $!i $!j $p $!m $!n $!k) ) in
+  let outside = `( ($!i < $!r0 || $!r0 + $tm <= $!i || $!j < $!j0 || $!j0 + $tn <= $!j) ) in
+  let off_row = `( ($!i <> $!r || $!j < $!j0 || $!j0 + $tn <= $!j) ) in
+  let each_row = let (g) => fold (let (s) (i) => let c = g i in `( $s; $c )) `( () ) (range tm) in
+  let span_items = map (let (c) =>
+      let h = c / 2 in
+      let whole = span c in
+      let half = span h in
+      `( let $whole ($!x : i32) ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+           requires $!off + $(c * w) <= $cells && len $!b <= 16'777'216 && $!j + $(c * w) <= len $!b
+           requires forall ($!l in 0 .. $w). $!av.lanes.[$!l] = $!x
+           ensures forall ($!q in $!off .. $!off + $(c * w)). $!acc.[$!q] = term (old ($!acc.[$!q])) $!x $!b.[$!j + ($!q - $!off)]
+           ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $(c * w) <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+         = $half $!x $!av $!b $!j $!acc $!off;
+           $half $!x $!av $!b ($!j + $(h * w)) $!acc ($!off + $(h * w)) ))
+    levels in
+  let put_items = map (let (c) =>
+      let h = c / 2 in
+      let whole = putn c in
+      let half = putn h in
+      `( let $whole ($!acc : [i32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [i32]) ($!i : usize) : unit
+           requires $!off + $(c * w) <= $cells && len $!c <= 16'777'216 && $!i + $(c * w) <= len $!c
+           ensures len $!c = old (len $!c)
+           ensures forall ($!q in $!i .. $!i + $(c * w)). $!c.[$!q] = $!acc.[$!off + ($!q - $!i)]
+           ensures forall ($!q in 0 .. len $!c). $!q < $!i || $!i + $(c * w) <= $!q ==> $!c.[$!q] = old ($!c.[$!q])
+         = $half $!acc $!off $!c $!i;
+           $half $!acc ($!off + $(h * w)) $!c ($!i + $(h * w)) ))
+    levels in
+  let get_items = map (let (c) =>
+      let h = c / 2 in
+      let whole = getn c in
+      let half = getn h in
+      `( let $whole ($!c : [i32]) ($!i : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+           requires $!off + $(c * w) <= $cells && len $!c <= 16'777'216 && $!i + $(c * w) <= len $!c
+           ensures forall ($!q in $!off .. $!off + $(c * w)). $!acc.[$!q] = $!c.[$!i + ($!q - $!off)]
+           ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $(c * w) <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+         = $half $!c $!i $!acc $!off;
+           $half $!c ($!i + $(h * w)) $!acc ($!off + $(h * w)) ))
+    levels in
+  let done_rows = let (p) => fold (let (s) (i) =>
+      `( $s && (forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at ($!r0 + $i) $!j $!m $!n] = dot $!a $!b ($!r0 + $i) $!j $p $!m $!n $!k) ))
+    `( true ) (range tm) in
+  let put_rows = fold (let (s) (i) =>
+      `( $s && (forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at ($!r0 + $i) $!j $!m $!n] = $!acc.[$(i * tn) + ($!j - $!j0)]) ))
+    `( true ) (range tm) in
+  let get_rows = fold (let (s) (i) =>
+      `( $s && (forall ($!q in $(i * tn) .. $(i * tn + tn)). $!acc.[$!q] = $!c.[at ($!r0 + $i) ($!j0 + ($!q - $(i * tn))) $!m $!n]) ))
+    `( true ) (range tm) in
+  let row_asserts = let (p) => each_row (let (i) =>
+      `( assert (forall ($!q in $(i * tn) .. $(i * tn + tn)). $!acc.[$!q] = dot $!a $!b ($!r0 + $i) ($!j0 + ($!q - $(i * tn))) $p $!m $!n $!k) )) in
+  let pass_item = let (first) =>
+    let fname = if first then pass0 else pass in
+    let call = if first
+      then `( $tile_pass0 $!m $!n $!k $!k1 ($!bi * $tm) ($!bj * $tn) $!a $!b $!c )
+      else `( $tile_pass $!m $!n $!k $!k0 $!k1 ($!bi * $tm) ($!bj * $tn) $!a $!b $!c ) in
+    let pre = if first then `( true ) else region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( $!k0 ) in
+    let below = if first then `( true ) else region `( $!bi * $tm ) `( $!m ) `( 0 ) `( $!n ) `( $!k0 ) in
+    let below_in = if first then `( true ) else region `( $!bi * $tm + $tm ) `( $!m ) `( 0 ) `( $!n ) `( $!k0 ) in
+    let right = if first then `( true ) else region `( $!bi * $tm ) `( $!bi * $tm + $tm ) `( $!bj * $tn ) `( $!n ) `( $!k0 ) in
+    `( let $fname ($!m : usize) ($!n : usize) ($!k : usize) ($!k0 : usize) ($!k1 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit
+         requires $shc && $!m % $tm = 0 && $!n % $tn = 0 && $!m <= 4096 && $!n <= 4096 && $!k0 <= $!k1 && $!k1 <= $!k
+         requires $pre
+         ensures len $!c = old (len $!c)
+         ensures $(region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( $!k1 ))
+       = for $!bi in 0..$!m / $tm
+           invariant len $!c = old (len $!c)
+           invariant $(region `( 0 ) `( $!bi * $tm ) `( 0 ) `( $!n ) `( $!k1 ))
+           invariant $below
+         do
+           for $!bj in 0..$!n / $tn
+             invariant len $!c = old (len $!c)
+             invariant $(region `( 0 ) `( $!bi * $tm ) `( 0 ) `( $!n ) `( $!k1 ))
+             invariant $(region `( $!bi * $tm ) `( $!bi * $tm + $tm ) `( 0 ) `( $!bj * $tn ) `( $!k1 ))
+             invariant $below_in
+             invariant $right
+           do $call done
+         done ) in
+  concat
+  [ `( let lemma $step_q ($!s0 : [i32; $cells]) ($!acc : [i32; $cells]) ($!off : usize) ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) : unit
+         requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
+         requires forall ($!l in 0 .. $w). $!acc.[$!off + $!l] = term $!s0.[$!off + $!l] $!av.lanes.[$!l] $!b.[$!j + $!l]
+         ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = term $!s0.[$!q] $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!off .. $!off + $!l). $!acc.[$!q] = term $!s0.[$!q] $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+         do (assert $!acc.[$!off + $!l] = term $!s0.[$!off + $!l] $!av.lanes.[$!l] $!b.[$!j + $!l]) done );
+    `( let lemma $put_q ($!acc : [i32; $cells]) ($!off : usize) ($!c : [i32]) ($!i : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         requires forall ($!l in 0 .. $w). $!c.[$!i + $!l] = $!acc.[$!off + $!l]
+         ensures forall ($!q in $!i .. $!i + $w). $!c.[$!q] = $!acc.[$!off + ($!q - $!i)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!i .. $!i + $!l). $!c.[$!q] = $!acc.[$!off + ($!q - $!i)]
+         do (assert $!c.[$!i + $!l] = $!acc.[$!off + $!l]) done );
+    `( let lemma $get_q ($!c : [i32]) ($!i : usize) ($!acc : [i32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         requires forall ($!l in 0 .. $w). $!acc.[$!off + $!l] = $!c.[$!i + $!l]
+         ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = $!c.[$!i + ($!q - $!off)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!off .. $!off + $!l). $!acc.[$!q] = $!c.[$!i + ($!q - $!off)]
+         do (assert $!acc.[$!off + $!l] = $!c.[$!i + $!l]) done );
+    `( let $step ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
+         ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = term (old ($!acc.[$!q])) $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+       = let $!bv : V.simd i32 $w = V.load $!b $!j in
+         let $!s : V.simd i32 $w = V.load $!acc $!off in
+         V.store $!acc $!off (V.wrap_plus $!s (V.wrap_times $!av $!bv));
+         $step_q (old $!acc) $!acc $!off $!av $!b $!j );
+    `( let $span_one ($!x : i32) ($!av : V.simd i32 $w) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
+         requires forall ($!l in 0 .. $w). $!av.lanes.[$!l] = $!x
+         ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = term (old ($!acc.[$!q])) $!x $!b.[$!j + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+       = $step $!av $!b $!j $!acc $!off );
+    `( let $putn_one ($!acc : [i32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [i32]) ($!i : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         ensures len $!c = old (len $!c)
+         ensures forall ($!q in $!i .. $!i + $w). $!c.[$!q] = $!acc.[$!off + ($!q - $!i)]
+         ensures forall ($!q in 0 .. len $!c). $!q < $!i || $!i + $w <= $!q ==> $!c.[$!q] = old ($!c.[$!q])
+       = let $!v : V.simd i32 $w = V.load $!acc $!off in
+         V.store $!c $!i $!v;
+         $put_q $!acc $!off $!c $!i );
+    `( let $getn_one ($!c : [i32]) ($!i : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         ensures forall ($!q in $!off .. $!off + $w). $!acc.[$!q] = $!c.[$!i + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+       = let $!v : V.simd i32 $w = V.load $!c $!i in
+         V.store $!acc $!off $!v;
+         $get_q $!c $!i $!acc $!off ) ]
+  (concat span_items (concat put_items (concat get_items
+  [ `( let $row_step ($!x : i32) ($!b : [i32]) ($!j : usize) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+         requires $!off + $tn <= $cells && len $!b <= 16'777'216 && $!j + $tn <= len $!b
+         ensures forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = term (old ($!acc.[$!q])) $!x $!b.[$!j + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $tn <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+       = let $!av : V.simd i32 $w = V.splat $!x in
+         $span_top $!x $!av $!b $!j $!acc $!off );
+    `( let lemma $row_fits ($!p : usize) ($!j0 : usize) ($!k : usize) ($!n : usize) : unit
+         requires fits $!k $!n && $!p < $!k && $!j0 + $tn <= $!n
+         ensures size $!k $!n <= 16'777'216 && at $!p $!j0 $!k $!n + $tn <= size $!k $!n
+         with fits, size, at
+       = () );
+    `( let lemma $row_at ($!p : usize) ($!j0 : usize) ($!k : usize) ($!n : usize) : unit
+         requires fits $!k $!n && $!p < $!k && $!j0 + $tn <= $!n
+         ensures size $!k $!n <= 16'777'216 && at $!p $!j0 $!k $!n + $tn <= size $!k $!n
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). at $!p $!j $!k $!n = at $!p $!j0 $!k $!n + ($!j - $!j0)
+         with at, fits
+       = $row_fits $!p $!j0 $!k $!n );
+    `( let lemma $dots ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!i : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) : unit
+         requires $sh && $!i < $!m && $!j0 + $tn <= $!n && $!p < $!k
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). dot $!a $!b $!i $!j ($!p + 1) $!m $!n $!k = term (dot $!a $!b $!i $!j $!p $!m $!n $!k) $!a.[at $!i $!p $!m $!k] $!b.[at $!p $!j $!k $!n]
+       = for $!j in $!j0 .. $!j0 + $tn
+           invariant forall ($!q in $!j0 .. $!j). dot $!a $!b $!i $!q ($!p + 1) $!m $!n $!k = term (dot $!a $!b $!i $!q $!p $!m $!n $!k) $!a.[at $!i $!p $!m $!k] $!b.[at $!p $!q $!k $!n]
+         do dot_step $!a $!b $!i $!j $!p $!m $!n $!k done );
+    `( let $row_tile ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!i : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+         requires $sh && $!i < $!m && $!j0 + $tn <= $!n && $!p < $!k && $!off + $tn <= $cells
+         requires forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = dot $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k
+         ensures forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = dot $!a $!b $!i ($!j0 + ($!q - $!off)) ($!p + 1) $!m $!n $!k
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $tn <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+       = $dots $!m $!n $!k $!p $!i $!j0 $!a $!b;
+         $row_at $!p $!j0 $!k $!n;
+         $row_step $!a.[at_code $!i $!p $!m $!k] $!b (at_code $!p $!j0 $!k $!n) $!acc $!off );
+    `( let $tile_step ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!acc : inout mutable [i32; $cells]) : unit
+         requires $sh && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p < $!k
+         requires $(rows `( $!p ))
+         ensures $(rows `( ($!p + 1) ))
+       = $(each_row (let (i) => `( $row_tile $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b $!acc $(i * tn) ))) );
+    `( let $tile ($!m : usize) ($!n : usize) ($!k : usize) ($!p0 : usize) ($!p1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!acc : inout mutable [i32; $cells]) : unit
+         requires $sh && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p0 <= $!p1 && $!p1 <= $!k
+         requires $(rows `( $!p0 ))
+         ensures $(rows `( $!p1 ))
+       = for $!p in $!p0..$!p1
+           invariant $(rows `( $!p ))
+         do $tile_step $!m $!n $!k $!p $!r0 $!j0 $!a $!b $!acc done );
+    `( let lemma $at_apart ($!i : usize) ($!j : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && $!i < $!m && $!j < $!n && $!r < $!m && $!j0 + $tn <= $!n
+         requires $off_row
+         ensures at $!i $!j $!m $!n < at $!r $!j0 $!m $!n || at $!r $!j0 $!m $!n + $tn <= at $!i $!j $!m $!n
+         with at, fits
+       = () );
+    `( let lemma $row_abs ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && $!r < $!m && $!j0 + $tn <= $!n
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). at $!r $!j $!m $!n = at $!r $!j0 $!m $!n + ($!j - $!j0)
+         with at, fits
+       = () );
+    `( let lemma $cell_same ($!c0 : [i32]) ($!c1 : [i32]) ($!i : usize) ($!j : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c0 = size $!m $!n && len $!c1 = size $!m $!n && $!i < $!m && $!j < $!n && $!r < $!m && $!j0 + $tn <= $!n
+         requires $off_row
+         requires kept $!c0 $!c1 (at $!r $!j0 $!m $!n) $tn
+         ensures $!c1.[at $!i $!j $!m $!n] = $!c0.[at $!i $!j $!m $!n]
+         with kept
+       = $at_apart $!i $!j $!r $!j0 $!m $!n );
+    `( let lemma $row_same ($!c0 : [i32]) ($!c1 : [i32]) ($!i : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c0 = size $!m $!n && len $!c1 = size $!m $!n && $!i < $!m && $!r < $!m && $!j0 + $tn <= $!n
+         requires kept $!c0 $!c1 (at $!r $!j0 $!m $!n) $tn
+         ensures forall ($!j in 0 .. $!n). $off_row ==> $!c1.[at $!i $!j $!m $!n] = $!c0.[at $!i $!j $!m $!n]
+       = for $!j in 0 .. $!n
+           invariant forall ($!v in 0 .. $!j). ($!i <> $!r || $!v < $!j0 || $!j0 + $tn <= $!v) ==> $!c1.[at $!i $!v $!m $!n] = $!c0.[at $!i $!v $!m $!n]
+         do
+           if $off_row then $cell_same $!c0 $!c1 $!i $!j $!r $!j0 $!m $!n
+         done );
+    `( let lemma $row_frame ($!c0 : [i32]) ($!c1 : [i32]) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c0 = size $!m $!n && len $!c1 = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n
+         requires kept $!c0 $!c1 (at $!r $!j0 $!m $!n) $tn
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $off_row ==> $!c1.[at $!i $!j $!m $!n] = $!c0.[at $!i $!j $!m $!n]
+       = for $!i in 0 .. $!m
+           invariant forall ($!u in 0 .. $!i) ($!j in 0 .. $!n). ($!u <> $!r || $!j < $!j0 || $!j0 + $tn <= $!j) ==> $!c1.[at $!u $!j $!m $!n] = $!c0.[at $!u $!j $!m $!n]
+         do $row_same $!c0 $!c1 $!i $!r $!j0 $!m $!n done );
+    `( let lemma $row_put ($!acc : [i32; $cells]) ($!off : usize) ($!c : [i32]) ($!lo : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         requires $!lo = at $!r $!j0 $!m $!n && len $!c <= 16'777'216 && $!lo + $tn <= len $!c
+         requires forall ($!q in $!lo .. $!lo + $tn). $!c.[$!q] = $!acc.[$!off + ($!q - $!lo)]
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at $!r $!j $!m $!n] = $!acc.[$!off + ($!j - $!j0)]
+       = for $!j in $!j0 .. $!j0 + $tn
+           invariant forall ($!v in $!j0 .. $!j). $!c.[at $!r $!v $!m $!n] = $!acc.[$!off + ($!v - $!j0)]
+         do at_off $!r $!j0 $!j $!m $!n done );
+    `( let $put_row ($!m : usize) ($!n : usize) ($!r : usize) ($!j0 : usize) ($!acc : [i32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [i32]) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         ensures len $!c = old (len $!c)
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at $!r $!j $!m $!n] = $!acc.[$!off + ($!j - $!j0)]
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $off_row ==> $!c.[at $!i $!j $!m $!n] = old ($!c.[at $!i $!j $!m $!n])
+       = $row_fits $!r $!j0 $!m $!n;
+         $putn_top $!acc $!off $!c (at_code $!r $!j0 $!m $!n);
+         $row_put $!acc $!off $!c (at_code $!r $!j0 $!m $!n) $!r $!j0 $!m $!n;
+         kept_intro (old $!c) $!c (at_code $!r $!j0 $!m $!n) $tn;
+         $row_frame (old $!c) $!c $!r $!j0 $!m $!n );
+    `( let $get_row ($!m : usize) ($!n : usize) ($!r : usize) ($!j0 : usize) ($!c : [i32]) ($!acc : inout mutable [i32; $cells]) ($!off : usize) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         ensures forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = $!c.[at $!r ($!j0 + ($!q - $!off)) $!m $!n]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $tn <= $!q ==> $!acc.[$!q] = old ($!acc.[$!q])
+       = $row_at $!r $!j0 $!m $!n;
+         $getn_top $!c (at_code $!r $!j0 $!m $!n) $!acc $!off );
+    `( let $put_tile ($!m : usize) ($!n : usize) ($!r0 : usize) ($!j0 : usize) ($!acc : [i32; $cells]) ($!c : borrowed inout mutable [i32]) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n
+         ensures len $!c = old (len $!c)
+         ensures $put_rows
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> $!c.[at $!i $!j $!m $!n] = old ($!c.[at $!i $!j $!m $!n])
+       = $(each_row (let (i) => `( $put_row $!m $!n ($!r0 + $i) $!j0 $!acc $(i * tn) $!c ))) );
+    `( let $get_tile ($!m : usize) ($!n : usize) ($!r0 : usize) ($!j0 : usize) ($!c : [i32]) ($!acc : inout mutable [i32; $cells]) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n
+         ensures $get_rows
+       = $(each_row (let (i) => `( $get_row $!m $!n ($!r0 + $i) $!j0 $!c $!acc $(i * tn) ))) );
+    `( let lemma $zero_row ($!m : usize) ($!n : usize) ($!k : usize) ($!i : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) : unit
+         requires $sh && $!i < $!m && $!j0 + $tn <= $!n
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). dot $!a $!b $!i $!j 0 $!m $!n $!k = 0
+       = for $!j in $!j0 .. $!j0 + $tn
+           invariant forall ($!q in $!j0 .. $!j). dot $!a $!b $!i $!q 0 $!m $!n $!k = 0
+         do dot_zero $!a $!b $!i $!j $!m $!n $!k done );
+    `( let lemma $row_zero ($!acc : [i32; $cells]) ($!off : usize) ($!m : usize) ($!n : usize) ($!k : usize) ($!i : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) : unit
+         requires $sh && $!i < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         requires forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = 0
+         ensures forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = dot $!a $!b $!i ($!j0 + ($!q - $!off)) 0 $!m $!n $!k
+       = $zero_row $!m $!n $!k $!i $!j0 $!a $!b );
+    `( let lemma $row_load ($!acc : [i32; $cells]) ($!off : usize) ($!c : [i32]) ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!i : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) : unit
+         requires $shc && $!i < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells && $!p <= $!k
+         requires forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = $!c.[at $!i ($!j0 + ($!q - $!off)) $!m $!n]
+         requires forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at $!i $!j $!m $!n] = dot $!a $!b $!i $!j $!p $!m $!n $!k
+         ensures forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = dot $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k
+       = () );
+    `( let lemma $row_done ($!acc : [i32; $cells]) ($!off : usize) ($!c : [i32]) ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!i : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) : unit
+         requires $shc && $!i < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells && $!p <= $!k
+         requires forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at $!i $!j $!m $!n] = $!acc.[$!off + ($!j - $!j0)]
+         requires forall ($!q in $!off .. $!off + $tn). $!acc.[$!q] = dot $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). $!c.[at $!i $!j $!m $!n] = dot $!a $!b $!i $!j $!p $!m $!n $!k
+       = () );
+    `( let lemma $rows_region ($!c : [i32]) ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p <= $!k
+         requires $(done_rows `( $!p ))
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!p ))
+       = () );
+    `( let $tile_load ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : [i32]) ($!acc : inout mutable [i32; $cells]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p <= $!k
+         requires $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!p ))
+         ensures $(rows `( $!p ))
+       = $get_tile $!m $!n $!r0 $!j0 $!c $!acc;
+         $(each_row (let (i) => `( $row_load $!acc $(i * tn) $!c $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b ))) );
+    `( let $tile_store ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!acc : [i32; $cells]) ($!c : borrowed inout mutable [i32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p <= $!k
+         requires $(rows `( $!p ))
+         ensures len $!c = old (len $!c)
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!p ))
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> $!c.[at $!i $!j $!m $!n] = old ($!c.[at $!i $!j $!m $!n])
+       = $put_tile $!m $!n $!r0 $!j0 $!acc $!c;
+         $(each_row (let (i) => `( $row_done $!acc $(i * tn) $!c $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b )));
+         $rows_region $!c $!m $!n $!k $!p $!r0 $!j0 $!a $!b );
+    `( let $tile_pass0 ($!m : usize) ($!n : usize) ($!k : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k1 <= $!k
+         ensures len $!c = old (len $!c)
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k1 ))
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> $!c.[at $!i $!j $!m $!n] = old ($!c.[at $!i $!j $!m $!n])
+       = let $!acc : mutable [i32; $cells] = $!zeros in
+         $(each_row (let (i) => `( $row_zero $!acc $(i * tn) $!m $!n $!k ($!r0 + $i) $!j0 $!a $!b )));
+         $tile $!m $!n $!k 0 $!k1 $!r0 $!j0 $!a $!b $!acc;
+         $tile_store $!m $!n $!k $!k1 $!r0 $!j0 $!a $!b $!acc $!c );
+    `( let $tile_pass ($!m : usize) ($!n : usize) ($!k : usize) ($!k0 : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k0 <= $!k1 && $!k1 <= $!k
+         requires $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k0 ))
+         ensures len $!c = old (len $!c)
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k1 ))
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> $!c.[at $!i $!j $!m $!n] = old ($!c.[at $!i $!j $!m $!n])
+       = let $!acc : mutable [i32; $cells] = $!zeros in
+         $tile_load $!m $!n $!k $!k0 $!r0 $!j0 $!a $!b $!c $!acc;
+         $tile $!m $!n $!k $!k0 $!k1 $!r0 $!j0 $!a $!b $!acc;
+         $tile_store $!m $!n $!k $!k1 $!r0 $!j0 $!a $!b $!acc $!c );
+    pass_item true;
+    pass_item false;
+    `( let $kernel ($!m : usize) ($!n : usize) ($!k : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit
+         requires $shc && $!m % $tm = 0 && $!n % $tn = 0 && $!m <= 4096 && $!n <= 4096 && $!k <= 4096
+         ensures len $!c = old (len $!c)
+         ensures $(region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( $!k ))
+       = let $!first : usize = if $!k < $tk then $!k else $tk in
+         $pass0 $!m $!n $!k 0 $!first $!a $!b $!c;
+         for $!kb in 1..($!k + $(tk - 1)) / $tk
+           invariant len $!c = old (len $!c)
+           invariant $(region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( (if $!k < $!kb * $tk then $!k else $!kb * $tk) ))
+         do
+           let $!k0 : usize = $!kb * $tk in
+           let $!k1 : usize = if $!k < $!k0 + $tk then $!k else $!k0 + $tk in
+           $pass $!m $!n $!k $!k0 $!k1 $!a $!b $!c
+         done );
+    `( let $name ($!m : usize) ($!n : usize) ($!k : usize) ($!a : [i32]) ($!b : [i32]) ($!c : out mutable [i32]) : unit
+         requires $!m <= 4096 && $!n <= 4096 && $!k <= 4096
+         requires len $!a = $!m * $!k && len $!b = $!k * $!n && len $!c = $!m * $!n
+         requires $!m % $tm = 0 && $!n % $tn = 0
+       = size_is $!m $!k (len $!a);
+         size_is $!k $!n (len $!b);
+         size_is $!m $!n (len $!c);
+         $kernel $!m $!n $!k $!a $!b $!c ) ])))
+
+tiled_imatmul_simd "imatmul_4x16" 4 16 (target_value "vector_bits" / 32) 64
+
+(* The f32 tile's vocabulary: what a cell holds after p fused steps,
+   against the exact sum. *)
+let spec gamma2 (n : real) : real = 1.01 * (n + 2.0) * eps f32
+
+(* Every element is finite and at most 1.0e6 in size. *)
+let spec bounded (a : [f32]) : bool @opaque = forall (q in 0 .. len a). finite a.[q] && V.near (to_real a.[q]) 0.0 1.0e6
+let lemma bounded_intro (a : [f32]) : unit
+  requires forall (q in 0 .. len a). finite a.[q] && V.near (to_real a.[q]) 0.0 1.0e6
+  ensures bounded a
+  with bounded
+= ()
+let lemma bounded_at (a : [f32]) (q : usize) : unit
+  requires bounded a && q < len a
+  ensures finite a.[q] && V.near (to_real a.[q]) 0.0 1.0e6
+  with bounded
+= ()
+
+(* The exact sum of the first p products of row i of a and column j of b,
+   and the same over absolute values. *)
+let spec dotr (a : [f32]) (b : [f32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : real
+  @opaque
+  requires shaped a m k && shaped b k n && i < m && j < n && p <= k
+  decreases p
+= if p = 0 then 0.0 else dotr a b i j (p - 1) m n k + to_real a.[at i (p - 1) m k] * to_real b.[at (p - 1) j k n]
+let spec dota (a : [f32]) (b : [f32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : real
+  @opaque
+  requires shaped a m k && shaped b k n && i < m && j < n && p <= k
+  decreases p
+= if p = 0 then 0.0 else dota a b i j (p - 1) m n k + V.rabs (to_real a.[at i (p - 1) m k] * to_real b.[at (p - 1) j k n])
+
+(* What one fused step leaves in r, from v, x and y: `V.fma`'s contract
+   for a lane. *)
+let spec stepped (r : f32) (v : f32) (x : f32) (y : f32) : bool =
+  (finite v && finite x && finite y && V.rabs (to_real x * to_real y) <= 1.0e38 && V.rabs (to_real x * to_real y + to_real v) <= 1.0e38 ==> finite r)
+  && (finite x && finite y && finite v && finite (x * y) && finite r ==> V.fused (to_real r) (to_real x * to_real y) (to_real v) (eps f32) (tiny f32))
+
+(* v is a sum of i terms, each at most m in size, whose exact value is S
+   and whose absolute sum is A: finite, and within gamma2 i * A of S. *)
+let spec ok (v : f32) (S : real) (A : real) (i : real) (m : real) : bool @opaque
+= finite v && V.near S 0.0 A && A <= i * m && V.near (to_real v) S (gamma2 i * A + 4.0 * i * tiny f32)
+
+(* The cell (i, j) after p steps. *)
+let spec good (v : f32) (a : [f32]) (b : [f32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : bool
+  @opaque
+  requires shaped a m k && shaped b k n && i < m && j < n && p <= k
+= ok v (dotr a b i j p m n k) (dota a b i j p m n k) (real p) 1.0e12
+
+let lemma mul_bound (a : real) (b : real) (ba : real) (bb : real) : unit
+  requires ba >= 0.0 && bb >= 0.0 && V.near a 0.0 ba && V.near b 0.0 bb
+  ensures V.near (a * b) 0.0 (ba * bb)
+= ()
+
+(* One fused step of a dot product, over reals: r is within
+   eps (|s + p| + 2 |p|) + 3 tiny of s + p. *)
+let lemma dot_step_fused (n : real) (i : real) (m : real) (S : real) (A : real) (s : real) (p : real) (pa : real) (r : real) (i1 : real) (S1 : real) (A1 : real) : unit
+  requires 0.0 <= i && i1 = i + 1.0 && S1 = S + p && A1 = A + pa
+  requires m >= 0.0 && i1 <= n && n * m <= 1.0e30 && gamma2 n <= 0.01
+  requires V.near S 0.0 A && A <= i * m
+  requires V.near s S (gamma2 i * A + 4.0 * i * tiny f32)
+  requires pa >= 0.0 && V.near p 0.0 pa && pa <= m
+  requires V.near r (s + p) (eps f32 * (V.rabs (s + p) + 2.0 * pa) + 3.0 * tiny f32)
+  ensures V.near S1 0.0 A1 && A1 <= i1 * m
+  ensures V.near r S1 (gamma2 i1 * A1 + 4.0 * i1 * tiny f32)
+= ()
+
+(* Before the step rounds, its exact value is far from overflowing. *)
+let lemma dot_mag_fused (n : real) (i : real) (m : real) (S : real) (A : real) (s : real) (p : real) (pa : real) : unit
+  requires 0.0 <= i && i + 1.0 <= n && m >= 0.0 && n * m <= 1.0e30 && gamma2 n <= 0.01
+  requires V.near S 0.0 A && A <= i * m
+  requires V.near s S (gamma2 i * A + 4.0 * i * tiny f32)
+  requires pa >= 0.0 && V.near p 0.0 pa && pa <= m
+  ensures V.rabs p <= 1.0e38 && V.rabs (p + s) <= 1.0e38
+= ()
+
+(* The float facts of one step, as reals. *)
+let lemma step_facts (r : f32) (v : f32) (x : f32) (y : f32) : unit
+  requires stepped r v x y && finite v && finite x && finite y
+  requires V.rabs (to_real x * to_real y) <= 1.0e38 && V.rabs (to_real x * to_real y + to_real v) <= 1.0e38
+  ensures finite r
+  ensures V.near (to_real r) (to_real v + to_real x * to_real y) (eps f32 * (V.rabs (to_real v + to_real x * to_real y) + 2.0 * V.rabs (to_real x * to_real y)) + 3.0 * tiny f32)
+= assert finite (x * y)
+
+let lemma ok_step (r : f32) (v : f32) (x : f32) (y : f32) (S : real) (A : real) (i : real) (n : real) (m : real) (bx : real) (by : real) : unit
+  requires stepped r v x y && ok v S A i m
+  requires 0.0 <= i && i + 1.0 <= n && n * m <= 1.0e30 && gamma2 n <= 0.01
+  requires bx >= 0.0 && by >= 0.0 && bx * by <= m
+  requires finite x && finite y && V.near (to_real x) 0.0 bx && V.near (to_real y) 0.0 by
+  ensures ok r (S + to_real x * to_real y) (A + V.rabs (to_real x * to_real y)) (i + 1.0) m
+  with ok
+= mul_bound (to_real x) (to_real y) bx by;
+  dot_mag_fused n i m S A (to_real v) (to_real x * to_real y) (V.rabs (to_real x * to_real y));
+  step_facts r v x y;
+  dot_step_fused n i m S A (to_real v) (to_real x * to_real y) (V.rabs (to_real x * to_real y)) (to_real r) (i + 1.0) (S + to_real x * to_real y) (A + V.rabs (to_real x * to_real y))
+
+let lemma real_next (p : usize) (k : usize) : unit
+  requires p < k && k <= 4096
+  ensures 0.0 <= real p && real (p + 1) = real p + 1.0 && real p + 1.0 <= 4096.0
+= ()
+
+let lemma dot_next (a : [f32]) (b : [f32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : unit
+  requires shaped a m k && shaped b k n && i < m && j < n && p < k
+  ensures dotr a b i j (p + 1) m n k = dotr a b i j p m n k + to_real a.[at i p m k] * to_real b.[at p j k n]
+  ensures dota a b i j (p + 1) m n k = dota a b i j p m n k + V.rabs (to_real a.[at i p m k] * to_real b.[at p j k n])
+  with dotr, dota
+= ()
+
+(* One step of one cell. *)
+let lemma cell_step (r : f32) (v : f32) (a : [f32]) (b : [f32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : unit
+  requires shaped a m k && shaped b k n && bounded a && bounded b && i < m && j < n && p < k && k <= 4096
+  requires stepped r v a.[at i p m k] b.[at p j k n]
+  requires good v a b i j p m n k
+  ensures good r a b i j (p + 1) m n k
+  with good
+= real_next p k;
+  dot_next a b i j p m n k;
+  bounded_at a (at i p m k);
+  bounded_at b (at p j k n);
+  ok_step r v a.[at i p m k] b.[at p j k n] (dotr a b i j p m n k) (dota a b i j p m n k) (real p) 4096.0 1.0e12 1.0e6 1.0e6
+
+let spec zero (v : f32) : bool = to_bits v = 0
+
+(* A cell that holds zero has taken no step. *)
+let lemma cell_zero (v : f32) (a : [f32]) (b : [f32]) (i : usize) (j : usize) (m : usize) (n : usize) (k : usize) : unit
+  requires shaped a m k && shaped b k n && i < m && j < n
+  requires zero v
+  ensures good v a b i j 0 m n k
+  with good, ok, dotr, dota
+= ()
+
+(* What `good` says: the cell is finite, and within the bound of the
+   exact sum. *)
+let lemma good_means (v : f32) (a : [f32]) (b : [f32]) (i : usize) (j : usize) (p : usize) (m : usize) (n : usize) (k : usize) : unit
+  requires shaped a m k && shaped b k n && i < m && j < n && p <= k
+  requires good v a b i j p m n k
+  ensures finite v
+  ensures V.near (to_real v) (dotr a b i j p m n k) (gamma2 (real p) * dota a b i j p m n k + 4.0 * real p * tiny f32)
+  with good, ok
+= ()
+
+(* `c1` is `c0` outside the `w` cells from `lo`. *)
+let spec fkept (c0 : [f32]) (c1 : [f32]) (lo : usize) (w : usize) : bool @opaque
+= len c0 = len c1 && (forall (q in 0 .. len c1). q < lo || (lo <= q && w <= q - lo) ==> to_bits c1.[q] = to_bits c0.[q])
+let lemma fkept_intro (c0 : [f32]) (c1 : [f32]) (lo : usize) (w : usize) : unit
+  requires len c0 = len c1 && len c1 <= 16'777'216 && lo + w <= len c1
+  requires forall (q in 0 .. len c1). q < lo || lo + w <= q ==> to_bits c1.[q] = to_bits c0.[q]
+  ensures fkept c0 c1 lo w
+  with fkept
+= ()
+
+(* `tiled_sgemm_simd name tm tn lanes tk`: the kernel over f32 with its
+   proof, item for item the integer one's. `name` takes the C interface's
+   lengths and bounds and calls `<name>_kernel`, whose contract is the
+   theorem: every cell of `c` is finite and within the bound of `dotr`
+   over all `k` terms. *)
+let meta tiled_sgemm_simd (name : string) (tm : int) (tn : int) (w : int) (tk : int) : list =
+  let cols = if tn % w = 0 then tn / w else fail (concat name ": the tile's width is not a whole number of vectors") in
+  let levels = filter (let (c) => c = 2 || c = 4 || c = 8 || c = 16) (range (cols + 1)) in
+  let checked = if cols = 1 || cols = 2 || cols = 4 || cols = 8 || cols = 16 then cols else fail (concat name ": a tile row is 1, 2, 4, 8 or 16 vectors") in
+  let cells = tm * tn in
+  let f = let (s) => concat name s in
+  let step = f "_step" in
+  let span = let (c) => concat (f "_span") (c * w) in
+  let putn = let (c) => concat (f "_put") (c * w) in
+  let getn = let (c) => concat (f "_get") (c * w) in
+  let row_step = f "_row_step" in
+  let row_fits = f "_row_fits" in
+  let row_at = f "_row_at" in
+  let row_ok = f "_row_ok" in
+  let row_tile = f "_row_tile" in
+  let tile_step = f "_tile_step" in
+  let tile = f "_tile" in
+  let at_apart = f "_at_apart" in
+  let row_abs = f "_row_abs" in
+  let row_frame = f "_row_frame" in
+  let row_same = f "_row_same" in
+  let cell_same = f "_cell_same" in
+  let put_row = f "_put_row" in
+  let get_row = f "_get_row" in
+  let put_tile = f "_put_tile" in
+  let get_tile = f "_get_tile" in
+  let row_put = f "_row_put" in
+  let row_done = f "_row_done" in
+  let rows_region = f "_rows_region" in
+  let row_zero = f "_row_zero" in
+  let row_load = f "_row_load" in
+  let tile_pass0 = f "_tile_pass0" in
+  let tile_load = f "_tile_load" in
+  let tile_store = f "_tile_store" in
+  let tile_pass = f "_tile_pass" in
+  let pass0 = f "_pass0" in
+  let pass = f "_pass" in
+  let kernel = f "_kernel" in
+  let bound = f "_bound" in
+  let step_q = f "_step_q" in
+  let put_q = f "_put_q" in
+  let get_q = f "_get_q" in
+  let span_one = span 1 in
+  let putn_one = putn 1 in
+  let getn_one = getn 1 in
+  let span_top = span checked in
+  let putn_top = putn checked in
+  let getn_top = getn checked in
+  let sh = `( shaped $!a $!m $!k && shaped $!b $!k $!n && bounded $!a && bounded $!b && $!k <= 4096 ) in
+  let shc = `( $sh && fits $!m $!n && len $!c = size $!m $!n ) in
+  let rows = let (p) => fold (let (s) (i) =>
+      `( $s && (forall ($!q in $(i * tn) .. $(i * tn + tn)). good $!acc.[$!q] $!a $!b ($!r0 + $i) ($!j0 + ($!q - $(i * tn))) $p $!m $!n $!k) ))
+    `( true ) (range tm) in
+  let region = let (ilo) (ihi) (jlo) (jhi) (p) =>
+    `( (forall ($!i in $ilo .. $ihi) ($!j in $jlo .. $jhi). good $!c.[at $!i $!j $!m $!n] $!a $!b $!i $!j $p $!m $!n $!k) ) in
+  let outside = `( ($!i < $!r0 || $!r0 + $tm <= $!i || $!j < $!j0 || $!j0 + $tn <= $!j) ) in
+  let off_row = `( ($!i <> $!r || $!j < $!j0 || $!j0 + $tn <= $!j) ) in
+  let each_row = let (g) => fold (let (s) (i) => let c = g i in `( $s; $c )) `( () ) (range tm) in
+  let span_items = map (let (c) =>
+      let h = c / 2 in
+      let whole = span c in
+      let half = span h in
+      `( let $whole ($!x : f32) ($!av : V.simd f32 $w) ($!b : [f32]) ($!j : usize) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+           requires $!off + $(c * w) <= $cells && len $!b <= 16'777'216 && $!j + $(c * w) <= len $!b
+           requires forall ($!l in 0 .. $w). to_bits $!av.lanes.[$!l] = to_bits $!x
+           ensures forall ($!q in $!off .. $!off + $(c * w)). stepped $!acc.[$!q] (old ($!acc.[$!q])) $!x $!b.[$!j + ($!q - $!off)]
+           ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $(c * w) <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+         = $half $!x $!av $!b $!j $!acc $!off;
+           $half $!x $!av $!b ($!j + $(h * w)) $!acc ($!off + $(h * w)) ))
+    levels in
+  let put_items = map (let (c) =>
+      let h = c / 2 in
+      let whole = putn c in
+      let half = putn h in
+      `( let $whole ($!acc : [f32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [f32]) ($!i : usize) : unit
+           requires $!off + $(c * w) <= $cells && len $!c <= 16'777'216 && $!i + $(c * w) <= len $!c
+           ensures len $!c = old (len $!c)
+           ensures forall ($!q in $!i .. $!i + $(c * w)). to_bits $!c.[$!q] = to_bits $!acc.[$!off + ($!q - $!i)]
+           ensures forall ($!q in 0 .. len $!c). $!q < $!i || $!i + $(c * w) <= $!q ==> to_bits $!c.[$!q] = to_bits (old ($!c.[$!q]))
+         = $half $!acc $!off $!c $!i;
+           $half $!acc ($!off + $(h * w)) $!c ($!i + $(h * w)) ))
+    levels in
+  let get_items = map (let (c) =>
+      let h = c / 2 in
+      let whole = getn c in
+      let half = getn h in
+      `( let $whole ($!c : [f32]) ($!i : usize) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+           requires $!off + $(c * w) <= $cells && len $!c <= 16'777'216 && $!i + $(c * w) <= len $!c
+           ensures forall ($!q in $!off .. $!off + $(c * w)). to_bits $!acc.[$!q] = to_bits $!c.[$!i + ($!q - $!off)]
+           ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $(c * w) <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+         = $half $!c $!i $!acc $!off;
+           $half $!c ($!i + $(h * w)) $!acc ($!off + $(h * w)) ))
+    levels in
+  let done_rows = let (p) => fold (let (s) (i) =>
+      `( $s && (forall ($!j in $!j0 .. $!j0 + $tn). good $!c.[at ($!r0 + $i) $!j $!m $!n] $!a $!b ($!r0 + $i) $!j $p $!m $!n $!k) ))
+    `( true ) (range tm) in
+  let put_rows = fold (let (s) (i) =>
+      `( $s && (forall ($!j in $!j0 .. $!j0 + $tn). to_bits $!c.[at ($!r0 + $i) $!j $!m $!n] = to_bits $!acc.[$(i * tn) + ($!j - $!j0)]) ))
+    `( true ) (range tm) in
+  let get_rows = fold (let (s) (i) =>
+      `( $s && (forall ($!q in $(i * tn) .. $(i * tn + tn)). to_bits $!acc.[$!q] = to_bits $!c.[at ($!r0 + $i) ($!j0 + ($!q - $(i * tn))) $!m $!n]) ))
+    `( true ) (range tm) in
+  let row_asserts = let (p) => each_row (let (i) =>
+      `( assert (forall ($!q in $(i * tn) .. $(i * tn + tn)). good $!acc.[$!q] $!a $!b ($!r0 + $i) ($!j0 + ($!q - $(i * tn))) $p $!m $!n $!k) )) in
+  let pass_item = let (first) =>
+    let fname = if first then pass0 else pass in
+    let call = if first
+      then `( $tile_pass0 $!m $!n $!k $!k1 ($!bi * $tm) ($!bj * $tn) $!a $!b $!c )
+      else `( $tile_pass $!m $!n $!k $!k0 $!k1 ($!bi * $tm) ($!bj * $tn) $!a $!b $!c ) in
+    let pre = if first then `( true ) else region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( $!k0 ) in
+    let below = if first then `( true ) else region `( $!bi * $tm ) `( $!m ) `( 0 ) `( $!n ) `( $!k0 ) in
+    let below_in = if first then `( true ) else region `( $!bi * $tm + $tm ) `( $!m ) `( 0 ) `( $!n ) `( $!k0 ) in
+    let right = if first then `( true ) else region `( $!bi * $tm ) `( $!bi * $tm + $tm ) `( $!bj * $tn ) `( $!n ) `( $!k0 ) in
+    `( let $fname ($!m : usize) ($!n : usize) ($!k : usize) ($!k0 : usize) ($!k1 : usize) ($!a : [f32]) ($!b : [f32]) ($!c : borrowed inout mutable [f32]) : unit
+         requires $shc && $!m % $tm = 0 && $!n % $tn = 0 && $!m <= 4096 && $!n <= 4096 && $!k0 <= $!k1 && $!k1 <= $!k
+         requires $pre
+         ensures len $!c = old (len $!c)
+         ensures $(region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( $!k1 ))
+       = for $!bi in 0..$!m / $tm
+           invariant len $!c = old (len $!c)
+           invariant $(region `( 0 ) `( $!bi * $tm ) `( 0 ) `( $!n ) `( $!k1 ))
+           invariant $below
+         do
+           for $!bj in 0..$!n / $tn
+             invariant len $!c = old (len $!c)
+             invariant $(region `( 0 ) `( $!bi * $tm ) `( 0 ) `( $!n ) `( $!k1 ))
+             invariant $(region `( $!bi * $tm ) `( $!bi * $tm + $tm ) `( 0 ) `( $!bj * $tn ) `( $!k1 ))
+             invariant $below_in
+             invariant $right
+           do $call done
+         done ) in
+  concat
+  [ `( let lemma $step_q ($!s0 : [f32; $cells]) ($!acc : [f32; $cells]) ($!off : usize) ($!av : V.simd f32 $w) ($!b : [f32]) ($!j : usize) : unit
+         requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
+         requires forall ($!l in 0 .. $w). stepped $!acc.[$!off + $!l] $!s0.[$!off + $!l] $!av.lanes.[$!l] $!b.[$!j + $!l]
+         ensures forall ($!q in $!off .. $!off + $w). stepped $!acc.[$!q] $!s0.[$!q] $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!off .. $!off + $!l). stepped $!acc.[$!q] $!s0.[$!q] $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+         do (assert stepped $!acc.[$!off + $!l] $!s0.[$!off + $!l] $!av.lanes.[$!l] $!b.[$!j + $!l]) done );
+    `( let lemma $put_q ($!acc : [f32; $cells]) ($!off : usize) ($!c : [f32]) ($!i : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         requires forall ($!l in 0 .. $w). to_bits $!c.[$!i + $!l] = to_bits $!acc.[$!off + $!l]
+         ensures forall ($!q in $!i .. $!i + $w). to_bits $!c.[$!q] = to_bits $!acc.[$!off + ($!q - $!i)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!i .. $!i + $!l). to_bits $!c.[$!q] = to_bits $!acc.[$!off + ($!q - $!i)]
+         do (assert to_bits $!c.[$!i + $!l] = to_bits $!acc.[$!off + $!l]) done );
+    `( let lemma $get_q ($!c : [f32]) ($!i : usize) ($!acc : [f32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         requires forall ($!l in 0 .. $w). to_bits $!acc.[$!off + $!l] = to_bits $!c.[$!i + $!l]
+         ensures forall ($!q in $!off .. $!off + $w). to_bits $!acc.[$!q] = to_bits $!c.[$!i + ($!q - $!off)]
+       = for $!l in 0 .. $w
+           invariant forall ($!q in $!off .. $!off + $!l). to_bits $!acc.[$!q] = to_bits $!c.[$!i + ($!q - $!off)]
+         do (assert to_bits $!acc.[$!off + $!l] = to_bits $!c.[$!i + $!l]) done );
+    `( let $step ($!av : V.simd f32 $w) ($!b : [f32]) ($!j : usize) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
+         ensures forall ($!q in $!off .. $!off + $w). stepped $!acc.[$!q] (old ($!acc.[$!q])) $!av.lanes.[$!q - $!off] $!b.[$!j + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+       = let $!bv : V.simd f32 $w = V.load $!b $!j in
+         let $!s : V.simd f32 $w = V.load $!acc $!off in
+         V.store $!acc $!off (V.fma $!av $!bv $!s);
+         $step_q (old $!acc) $!acc $!off $!av $!b $!j );
+    `( let $span_one ($!x : f32) ($!av : V.simd f32 $w) ($!b : [f32]) ($!j : usize) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!b <= 16'777'216 && $!j + $w <= len $!b
+         requires forall ($!l in 0 .. $w). to_bits $!av.lanes.[$!l] = to_bits $!x
+         ensures forall ($!q in $!off .. $!off + $w). stepped $!acc.[$!q] (old ($!acc.[$!q])) $!x $!b.[$!j + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+       = $step $!av $!b $!j $!acc $!off );
+    `( let $putn_one ($!acc : [f32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [f32]) ($!i : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         ensures len $!c = old (len $!c)
+         ensures forall ($!q in $!i .. $!i + $w). to_bits $!c.[$!q] = to_bits $!acc.[$!off + ($!q - $!i)]
+         ensures forall ($!q in 0 .. len $!c). $!q < $!i || $!i + $w <= $!q ==> to_bits $!c.[$!q] = to_bits (old ($!c.[$!q]))
+       = let $!v : V.simd f32 $w = V.load $!acc $!off in
+         V.store $!c $!i $!v;
+         $put_q $!acc $!off $!c $!i );
+    `( let $getn_one ($!c : [f32]) ($!i : usize) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+         requires $!off + $w <= $cells && len $!c <= 16'777'216 && $!i + $w <= len $!c
+         ensures forall ($!q in $!off .. $!off + $w). to_bits $!acc.[$!q] = to_bits $!c.[$!i + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $w <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+       = let $!v : V.simd f32 $w = V.load $!c $!i in
+         V.store $!acc $!off $!v;
+         $get_q $!c $!i $!acc $!off ) ]
+  (concat span_items (concat put_items (concat get_items
+  [ `( let $row_step ($!x : f32) ($!b : [f32]) ($!j : usize) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+         requires $!off + $tn <= $cells && len $!b <= 16'777'216 && $!j + $tn <= len $!b
+         ensures forall ($!q in $!off .. $!off + $tn). stepped $!acc.[$!q] (old ($!acc.[$!q])) $!x $!b.[$!j + ($!q - $!off)]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $tn <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+       = let $!av : V.simd f32 $w = V.splat $!x in
+         $span_top $!x $!av $!b $!j $!acc $!off );
+    `( let lemma $row_fits ($!p : usize) ($!j0 : usize) ($!k : usize) ($!n : usize) : unit
+         requires fits $!k $!n && $!p < $!k && $!j0 + $tn <= $!n
+         ensures size $!k $!n <= 16'777'216 && at $!p $!j0 $!k $!n + $tn <= size $!k $!n
+         with fits, size, at
+       = () );
+    `( let lemma $row_at ($!p : usize) ($!j0 : usize) ($!k : usize) ($!n : usize) : unit
+         requires fits $!k $!n && $!p < $!k && $!j0 + $tn <= $!n
+         ensures size $!k $!n <= 16'777'216 && at $!p $!j0 $!k $!n + $tn <= size $!k $!n
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). at $!p $!j $!k $!n = at $!p $!j0 $!k $!n + ($!j - $!j0)
+         with at, fits
+       = $row_fits $!p $!j0 $!k $!n );
+    `( let lemma $row_ok ($!s0 : [f32; $cells]) ($!acc : [f32; $cells]) ($!off : usize) ($!a : [f32]) ($!b : [f32]) ($!i : usize) ($!j0 : usize) ($!p : usize) ($!m : usize) ($!n : usize) ($!k : usize) : unit
+         requires $sh && $!i < $!m && $!j0 + $tn <= $!n && $!p < $!k && $!off + $tn <= $cells
+         requires forall ($!q in $!off .. $!off + $tn). stepped $!acc.[$!q] $!s0.[$!q] $!a.[at $!i $!p $!m $!k] $!b.[at $!p ($!j0 + ($!q - $!off)) $!k $!n]
+         requires forall ($!q in $!off .. $!off + $tn). good $!s0.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k
+         ensures forall ($!q in $!off .. $!off + $tn). good $!acc.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) ($!p + 1) $!m $!n $!k
+       = for $!q in $!off .. $!off + $tn
+           invariant forall ($!u in $!off .. $!q). good $!acc.[$!u] $!a $!b $!i ($!j0 + ($!u - $!off)) ($!p + 1) $!m $!n $!k
+         do cell_step $!acc.[$!q] $!s0.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k done );
+    `( let $row_tile ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!i : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+         requires $sh && $!i < $!m && $!j0 + $tn <= $!n && $!p < $!k && $!off + $tn <= $cells
+         requires forall ($!q in $!off .. $!off + $tn). good $!acc.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k
+         ensures forall ($!q in $!off .. $!off + $tn). good $!acc.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) ($!p + 1) $!m $!n $!k
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $tn <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+       = $row_at $!p $!j0 $!k $!n;
+         $row_step $!a.[at_code $!i $!p $!m $!k] $!b (at_code $!p $!j0 $!k $!n) $!acc $!off;
+         $row_ok (old $!acc) $!acc $!off $!a $!b $!i $!j0 $!p $!m $!n $!k );
+    `( let $tile_step ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!acc : inout mutable [f32; $cells]) : unit
+         requires $sh && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p < $!k
+         requires $(rows `( $!p ))
+         ensures $(rows `( ($!p + 1) ))
+       = $(each_row (let (i) => `( $row_tile $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b $!acc $(i * tn) ))) );
+    `( let $tile ($!m : usize) ($!n : usize) ($!k : usize) ($!p0 : usize) ($!p1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!acc : inout mutable [f32; $cells]) : unit
+         requires $sh && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p0 <= $!p1 && $!p1 <= $!k
+         requires $(rows `( $!p0 ))
+         ensures $(rows `( $!p1 ))
+       = for $!p in $!p0..$!p1
+           invariant $(rows `( $!p ))
+         do $tile_step $!m $!n $!k $!p $!r0 $!j0 $!a $!b $!acc done );
+    `( let lemma $at_apart ($!i : usize) ($!j : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && $!i < $!m && $!j < $!n && $!r < $!m && $!j0 + $tn <= $!n
+         requires $off_row
+         ensures at $!i $!j $!m $!n < at $!r $!j0 $!m $!n || at $!r $!j0 $!m $!n + $tn <= at $!i $!j $!m $!n
+         with at, fits
+       = () );
+    `( let lemma $row_abs ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && $!r < $!m && $!j0 + $tn <= $!n
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). at $!r $!j $!m $!n = at $!r $!j0 $!m $!n + ($!j - $!j0)
+         with at, fits
+       = () );
+    `( let lemma $cell_same ($!c0 : [f32]) ($!c1 : [f32]) ($!i : usize) ($!j : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c0 = size $!m $!n && len $!c1 = size $!m $!n && $!i < $!m && $!j < $!n && $!r < $!m && $!j0 + $tn <= $!n
+         requires $off_row
+         requires fkept $!c0 $!c1 (at $!r $!j0 $!m $!n) $tn
+         ensures to_bits $!c1.[at $!i $!j $!m $!n] = to_bits $!c0.[at $!i $!j $!m $!n]
+         with fkept
+       = $at_apart $!i $!j $!r $!j0 $!m $!n );
+    `( let lemma $row_same ($!c0 : [f32]) ($!c1 : [f32]) ($!i : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c0 = size $!m $!n && len $!c1 = size $!m $!n && $!i < $!m && $!r < $!m && $!j0 + $tn <= $!n
+         requires fkept $!c0 $!c1 (at $!r $!j0 $!m $!n) $tn
+         ensures forall ($!j in 0 .. $!n). $off_row ==> to_bits $!c1.[at $!i $!j $!m $!n] = to_bits $!c0.[at $!i $!j $!m $!n]
+       = for $!j in 0 .. $!n
+           invariant forall ($!v in 0 .. $!j). ($!i <> $!r || $!v < $!j0 || $!j0 + $tn <= $!v) ==> to_bits $!c1.[at $!i $!v $!m $!n] = to_bits $!c0.[at $!i $!v $!m $!n]
+         do
+           if $off_row then $cell_same $!c0 $!c1 $!i $!j $!r $!j0 $!m $!n
+         done );
+    `( let lemma $row_frame ($!c0 : [f32]) ($!c1 : [f32]) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c0 = size $!m $!n && len $!c1 = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n
+         requires fkept $!c0 $!c1 (at $!r $!j0 $!m $!n) $tn
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $off_row ==> to_bits $!c1.[at $!i $!j $!m $!n] = to_bits $!c0.[at $!i $!j $!m $!n]
+       = for $!i in 0 .. $!m
+           invariant forall ($!u in 0 .. $!i) ($!j in 0 .. $!n). ($!u <> $!r || $!j < $!j0 || $!j0 + $tn <= $!j) ==> to_bits $!c1.[at $!u $!j $!m $!n] = to_bits $!c0.[at $!u $!j $!m $!n]
+         do $row_same $!c0 $!c1 $!i $!r $!j0 $!m $!n done );
+    `( let lemma $row_put ($!acc : [f32; $cells]) ($!off : usize) ($!c : [f32]) ($!lo : usize) ($!r : usize) ($!j0 : usize) ($!m : usize) ($!n : usize) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         requires $!lo = at $!r $!j0 $!m $!n && len $!c <= 16'777'216 && $!lo + $tn <= len $!c
+         requires forall ($!q in $!lo .. $!lo + $tn). to_bits $!c.[$!q] = to_bits $!acc.[$!off + ($!q - $!lo)]
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). to_bits $!c.[at $!r $!j $!m $!n] = to_bits $!acc.[$!off + ($!j - $!j0)]
+       = for $!j in $!j0 .. $!j0 + $tn
+           invariant forall ($!v in $!j0 .. $!j). to_bits $!c.[at $!r $!v $!m $!n] = to_bits $!acc.[$!off + ($!v - $!j0)]
+         do at_off $!r $!j0 $!j $!m $!n;
+            (assert to_bits $!c.[$!lo + ($!j - $!j0)] = to_bits $!acc.[$!off + ($!j - $!j0)]) done );
+    `( let $put_row ($!m : usize) ($!n : usize) ($!r : usize) ($!j0 : usize) ($!acc : [f32; $cells]) ($!off : usize) ($!c : borrowed inout mutable [f32]) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         ensures len $!c = old (len $!c)
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). to_bits $!c.[at $!r $!j $!m $!n] = to_bits $!acc.[$!off + ($!j - $!j0)]
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $off_row ==> to_bits $!c.[at $!i $!j $!m $!n] = to_bits (old ($!c.[at $!i $!j $!m $!n]))
+       = $row_fits $!r $!j0 $!m $!n;
+         $putn_top $!acc $!off $!c (at_code $!r $!j0 $!m $!n);
+         $row_put $!acc $!off $!c (at_code $!r $!j0 $!m $!n) $!r $!j0 $!m $!n;
+         fkept_intro (old $!c) $!c (at_code $!r $!j0 $!m $!n) $tn;
+         $row_frame (old $!c) $!c $!r $!j0 $!m $!n );
+    `( let $get_row ($!m : usize) ($!n : usize) ($!r : usize) ($!j0 : usize) ($!c : [f32]) ($!acc : inout mutable [f32; $cells]) ($!off : usize) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         ensures forall ($!q in $!off .. $!off + $tn). to_bits $!acc.[$!q] = to_bits $!c.[at $!r ($!j0 + ($!q - $!off)) $!m $!n]
+         ensures forall ($!q in 0 .. $cells). $!q < $!off || $!off + $tn <= $!q ==> to_bits $!acc.[$!q] = to_bits (old ($!acc.[$!q]))
+       = $row_at $!r $!j0 $!m $!n;
+         $getn_top $!c (at_code $!r $!j0 $!m $!n) $!acc $!off );
+    `( let $put_tile ($!m : usize) ($!n : usize) ($!r0 : usize) ($!j0 : usize) ($!acc : [f32; $cells]) ($!c : borrowed inout mutable [f32]) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n
+         ensures len $!c = old (len $!c)
+         ensures $put_rows
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> to_bits $!c.[at $!i $!j $!m $!n] = to_bits (old ($!c.[at $!i $!j $!m $!n]))
+       = $(each_row (let (i) => `( $put_row $!m $!n ($!r0 + $i) $!j0 $!acc $(i * tn) $!c ))) );
+    `( let $get_tile ($!m : usize) ($!n : usize) ($!r0 : usize) ($!j0 : usize) ($!c : [f32]) ($!acc : inout mutable [f32; $cells]) : unit
+         requires fits $!m $!n && len $!c = size $!m $!n && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n
+         ensures $get_rows
+       = $(each_row (let (i) => `( $get_row $!m $!n ($!r0 + $i) $!j0 $!c $!acc $(i * tn) ))) );
+    `( let lemma $row_zero ($!acc : [f32; $cells]) ($!off : usize) ($!m : usize) ($!n : usize) ($!k : usize) ($!i : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) : unit
+         requires $sh && $!i < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells
+         requires forall ($!q in $!off .. $!off + $tn). zero $!acc.[$!q]
+         ensures forall ($!q in $!off .. $!off + $tn). good $!acc.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) 0 $!m $!n $!k
+       = for $!q in $!off .. $!off + $tn
+           invariant forall ($!u in $!off .. $!q). good $!acc.[$!u] $!a $!b $!i ($!j0 + ($!u - $!off)) 0 $!m $!n $!k
+         do cell_zero $!acc.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) $!m $!n $!k done );
+    `( let lemma $row_load ($!acc : [f32; $cells]) ($!off : usize) ($!c : [f32]) ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!i : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) : unit
+         requires $shc && $!i < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells && $!p <= $!k
+         requires forall ($!q in $!off .. $!off + $tn). to_bits $!acc.[$!q] = to_bits $!c.[at $!i ($!j0 + ($!q - $!off)) $!m $!n]
+         requires forall ($!j in $!j0 .. $!j0 + $tn). good $!c.[at $!i $!j $!m $!n] $!a $!b $!i $!j $!p $!m $!n $!k
+         ensures forall ($!q in $!off .. $!off + $tn). good $!acc.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k
+       = () );
+    `( let lemma $row_done ($!acc : [f32; $cells]) ($!off : usize) ($!c : [f32]) ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!i : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) : unit
+         requires $shc && $!i < $!m && $!j0 + $tn <= $!n && $!off + $tn <= $cells && $!p <= $!k
+         requires forall ($!j in $!j0 .. $!j0 + $tn). to_bits $!c.[at $!i $!j $!m $!n] = to_bits $!acc.[$!off + ($!j - $!j0)]
+         requires forall ($!q in $!off .. $!off + $tn). good $!acc.[$!q] $!a $!b $!i ($!j0 + ($!q - $!off)) $!p $!m $!n $!k
+         ensures forall ($!j in $!j0 .. $!j0 + $tn). good $!c.[at $!i $!j $!m $!n] $!a $!b $!i $!j $!p $!m $!n $!k
+       = () );
+    `( let lemma $rows_region ($!c : [f32]) ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p <= $!k
+         requires $(done_rows `( $!p ))
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!p ))
+       = () );
+    `( let $tile_load ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!c : [f32]) ($!acc : inout mutable [f32; $cells]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p <= $!k
+         requires $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!p ))
+         ensures $(rows `( $!p ))
+       = $get_tile $!m $!n $!r0 $!j0 $!c $!acc;
+         $(each_row (let (i) => `( $row_load $!acc $(i * tn) $!c $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b ))) );
+    `( let $tile_store ($!m : usize) ($!n : usize) ($!k : usize) ($!p : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!acc : [f32; $cells]) ($!c : borrowed inout mutable [f32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!p <= $!k
+         requires $(rows `( $!p ))
+         ensures len $!c = old (len $!c)
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!p ))
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> to_bits $!c.[at $!i $!j $!m $!n] = to_bits (old ($!c.[at $!i $!j $!m $!n]))
+       = $put_tile $!m $!n $!r0 $!j0 $!acc $!c;
+         $(each_row (let (i) => `( $row_done $!acc $(i * tn) $!c $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b )));
+         $rows_region $!c $!m $!n $!k $!p $!r0 $!j0 $!a $!b );
+    `( let $tile_pass0 ($!m : usize) ($!n : usize) ($!k : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!c : borrowed inout mutable [f32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k1 <= $!k
+         ensures len $!c = old (len $!c)
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k1 ))
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> to_bits $!c.[at $!i $!j $!m $!n] = to_bits (old ($!c.[at $!i $!j $!m $!n]))
+       = let $!acc : mutable [f32; $cells] = $!zeros in
+         $(each_row (let (i) => `( $row_zero $!acc $(i * tn) $!m $!n $!k ($!r0 + $i) $!j0 $!a $!b )));
+         $tile $!m $!n $!k 0 $!k1 $!r0 $!j0 $!a $!b $!acc;
+         $put_tile $!m $!n $!r0 $!j0 $!acc $!c;
+         $(each_row (let (i) => `( $row_done $!acc $(i * tn) $!c $!m $!n $!k $!k1 ($!r0 + $i) $!j0 $!a $!b )));
+         $rows_region $!c $!m $!n $!k $!k1 $!r0 $!j0 $!a $!b );
+    `( let $tile_pass ($!m : usize) ($!n : usize) ($!k : usize) ($!k0 : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [f32]) ($!b : [f32]) ($!c : borrowed inout mutable [f32]) : unit
+         requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k0 <= $!k1 && $!k1 <= $!k
+         requires $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k0 ))
+         ensures len $!c = old (len $!c)
+         ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k1 ))
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> to_bits $!c.[at $!i $!j $!m $!n] = to_bits (old ($!c.[at $!i $!j $!m $!n]))
+       = let $!acc : mutable [f32; $cells] = $!zeros in
+         $tile_load $!m $!n $!k $!k0 $!r0 $!j0 $!a $!b $!c $!acc;
+         $tile $!m $!n $!k $!k0 $!k1 $!r0 $!j0 $!a $!b $!acc;
+         $tile_store $!m $!n $!k $!k1 $!r0 $!j0 $!a $!b $!acc $!c );
+    pass_item true;
+    pass_item false;
+    `( let lemma $bound ($!m : usize) ($!n : usize) ($!k : usize) ($!a : [f32]) ($!b : [f32]) ($!c : [f32]) : unit
+         requires $shc
+         requires $(region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( $!k ))
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). (finite $!c.[at $!i $!j $!m $!n] && V.near (to_real $!c.[at $!i $!j $!m $!n]) (dotr $!a $!b $!i $!j $!k $!m $!n $!k) (gamma2 (real $!k) * dota $!a $!b $!i $!j $!k $!m $!n $!k + 4.0 * real $!k * tiny f32))
+       = for $!i in 0 .. $!m
+           invariant forall ($!u in 0 .. $!i) ($!j in 0 .. $!n). (finite $!c.[at $!u $!j $!m $!n] && V.near (to_real $!c.[at $!u $!j $!m $!n]) (dotr $!a $!b $!u $!j $!k $!m $!n $!k) (gamma2 (real $!k) * dota $!a $!b $!u $!j $!k $!m $!n $!k + 4.0 * real $!k * tiny f32))
+         do
+           for $!j in 0 .. $!n
+             invariant forall ($!u in 0 .. $!i) ($!v in 0 .. $!n). (finite $!c.[at $!u $!v $!m $!n] && V.near (to_real $!c.[at $!u $!v $!m $!n]) (dotr $!a $!b $!u $!v $!k $!m $!n $!k) (gamma2 (real $!k) * dota $!a $!b $!u $!v $!k $!m $!n $!k + 4.0 * real $!k * tiny f32))
+             invariant forall ($!v in 0 .. $!j). (finite $!c.[at $!i $!v $!m $!n] && V.near (to_real $!c.[at $!i $!v $!m $!n]) (dotr $!a $!b $!i $!v $!k $!m $!n $!k) (gamma2 (real $!k) * dota $!a $!b $!i $!v $!k $!m $!n $!k + 4.0 * real $!k * tiny f32))
+           do good_means $!c.[at $!i $!j $!m $!n] $!a $!b $!i $!j $!k $!m $!n $!k done
+         done );
+    `( let $kernel ($!m : usize) ($!n : usize) ($!k : usize) ($!a : [f32]) ($!b : [f32]) ($!c : borrowed inout mutable [f32]) : unit
+         requires $shc && $!m % $tm = 0 && $!n % $tn = 0 && $!m <= 4096 && $!n <= 4096 && $!k <= 4096
+         ensures len $!c = old (len $!c)
+         ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). (finite $!c.[at $!i $!j $!m $!n] && V.near (to_real $!c.[at $!i $!j $!m $!n]) (dotr $!a $!b $!i $!j $!k $!m $!n $!k) (gamma2 (real $!k) * dota $!a $!b $!i $!j $!k $!m $!n $!k + 4.0 * real $!k * tiny f32))
+       = let $!first : usize = if $!k < $tk then $!k else $tk in
+         $pass0 $!m $!n $!k 0 $!first $!a $!b $!c;
+         for $!kb in 1..($!k + $(tk - 1)) / $tk
+           invariant len $!c = old (len $!c)
+           invariant $(region `( 0 ) `( $!m ) `( 0 ) `( $!n ) `( (if $!k < $!kb * $tk then $!k else $!kb * $tk) ))
+         do
+           let $!k0 : usize = $!kb * $tk in
+           let $!k1 : usize = if $!k < $!k0 + $tk then $!k else $!k0 + $tk in
+           $pass $!m $!n $!k $!k0 $!k1 $!a $!b $!c
+         done;
+         $bound $!m $!n $!k $!a $!b $!c );
+    `( let $name ($!m : usize) ($!n : usize) ($!k : usize) ($!a : [f32]) ($!b : [f32]) ($!c : out mutable [f32]) : unit
+         requires $!m <= 4096 && $!n <= 4096 && $!k <= 4096
+         requires len $!a = $!m * $!k && len $!b = $!k * $!n && len $!c = $!m * $!n
+         requires $!m % $tm = 0 && $!n % $tn = 0
+         requires forall ($!q in 0 .. len $!a). finite $!a.[$!q] && V.near (to_real $!a.[$!q]) 0.0 1.0e6
+         requires forall ($!q in 0 .. len $!b). finite $!b.[$!q] && V.near (to_real $!b.[$!q]) 0.0 1.0e6
+       = bounded_intro $!a;
+         bounded_intro $!b;
+         size_is $!m $!k (len $!a);
+         size_is $!k $!n (len $!b);
+         size_is $!m $!n (len $!c);
+         $kernel $!m $!n $!k $!a $!b $!c ) ])))
+
+tiled_sgemm_simd "sgemm_4x16" 4 16 (target_value "vector_bits" / 32) 64

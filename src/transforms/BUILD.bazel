@@ -1,15 +1,18 @@
 load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//tools:copts.bzl", "PIA_MLIR_COPTS")
 
 # IR transformations shared by the verifier and code generation.
 cc_library(
     name = "transforms",
     srcs = ["ScalarizeRecords.cpp"],
     hdrs = ["ScalarizeRecords.h"],
+    copts = PIA_MLIR_COPTS,
     strip_include_prefix = "/src",
     visibility = ["//visibility:public"],
     deps = [
         "//src/dialect",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:FuncTransforms",
         "@llvm-project//mlir:IR",

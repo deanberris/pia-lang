@@ -1,0 +1,26 @@
+(* What a derived bound cannot be (ADR 0038, step 6): `~=` without
+   `within` asks piac to derive the bound from the body, which needs a
+   bound on each parameter the body uses, a body of `+`, `-`, `*`,
+   negation, literals and `let ... in`, and a postcondition.
+// RUN: not piac --emit=mlir --no-lint %s 2>&1 | FileCheck %s
+*)
+let unbounded (a : f32) : f32
+  requires finite a
+  ensures result ~= to_real a + 1.0
+= a + 1.0
+(* CHECK: tolerance_errors.pia:[[@LINE-2]]:{{[0-9]+}}: error: cannot derive a bound for '~=': the parameter 'a' has no bound; give it one in a precondition, 'a ~= c within r'; write 'within' and a bound (ADR 0038)
+*)
+
+let divides (a : f32) : f32
+  requires a ~= 1.0 within 0.5
+  ensures result ~= 1.0 / to_real a
+= 1.0 / a
+(* CHECK: tolerance_errors.pia:[[@LINE-2]]:{{[0-9]+}}: error: cannot derive a bound for '~=': only '+', '-', '*', negation, literals, parameters and 'let ... in' are followed so far; write 'within' and a bound (ADR 0038)
+*)
+
+let asks (a : f32) : f32
+  requires a ~= 0.0
+  ensures finite result
+= a
+(* CHECK: tolerance_errors.pia:[[@LINE-3]]:{{[0-9]+}}: error: '~=' without 'within' asks for a derived bound, which only a function's 'ensures' can have; write 'within' and a bound (ADR 0038)
+*)

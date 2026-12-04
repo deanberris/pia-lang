@@ -12,7 +12,7 @@ CrowdStrike's [root cause analysis][rca] traces it to a count: a template
 that defined 21 input fields, fed by code that supplied 20.
 
 This page is a literate Pia file,
-[`docs/cases/crowdstrike.pia.md`](https://github.com/deanberris/pia-lang/blob/main/docs/cases/crowdstrike.pia.md).
+[`docs/cases/crowdstrike.pia.md`](https://github.com/pia-language/pia-lang/blob/main/docs/cases/crowdstrike.pia.md).
 The `pia` blocks are the fixed program, which the test suite proves, and
 the other code blocks are the broken versions, each checked to fail
 exactly as shown.
@@ -74,10 +74,10 @@ let matches (wild : [bool]) (want : [u32]) (inputs : [u32]) : bool
 
 ```console
 $ piac --verify interpreter.pia
-interpreter.pia:6:8: proved: the index is within bounds [smt]
+interpreter.pia:6:8: proved: the index is within bounds [presburger]
 interpreter.pia:6:33: failed: the index is within bounds
   counterexample: len wild = 9223372036854775936, len want = 9223372036854775936, len inputs = 0, index = 9223372036854775934, length = 0
-interpreter.pia:6:47: proved: the index is within bounds [smt]
+interpreter.pia:6:47: proved: the index is within bounds [presburger]
 2 proved, 1 failed, 0 skipped
 ```
 
@@ -163,7 +163,7 @@ $ piac --verify crowdstrike.pia.md
 ...
 crowdstrike.pia.md:139:3: proved: the postcondition holds [smt]
 ...
-crowdstrike.pia.md:156:3: proved: the precondition of 'matches' holds [smt]
+crowdstrike.pia.md:156:3: proved: the precondition of 'matches' holds [presburger]
 10 proved, 0 failed, 0 skipped
 ```
 
@@ -178,7 +178,7 @@ The real interpreter matches strings against regular expressions, and the
 template's field count comes from a definitions file rather than the type
 of an array. Pia's verifier handles neither yet. The count can still be
 checked at compile time once modules export interfaces with contracts
-([M8](https://github.com/deanberris/pia-lang/issues/9)): the Template Type
+([M8](https://github.com/pia-language/pia-lang/issues/9)): the Template Type
 would be an exported symbol whose field count is a constant, and the
 sensor would be proved against it.
 

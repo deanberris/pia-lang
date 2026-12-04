@@ -1,0 +1,29 @@
+(* A reduce of Pia.Exec needs a monoid (ADR 0106, section 3), and its
+   laws are proved at each instance from its combine: keeping the
+   right-hand side is associative and has a left identity but no right
+   one, so the law that fails is named, at the instance's combine.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Exec.pia
+// RUN: not piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Exec.Fork
+
+let last = type u32
+
+(*
+// CHECK-NOT: failed: the law 'assoc'
+// CHECK-NOT: failed: the law 'left_id'
+// CHECK: exec_laws.pia:[[@LINE+3]]:1: failed: the law 'right_id' of Pia.Exec.Monoid<last> holds
+// CHECK-NEXT: counterexample:
+*)
+let combine (a : last) (b : last) : last
+  ensures result = b
+= b
+
+let empty : last = last 0
+
+let as_last (x : u32) : last = last x
+
+let latest (xs : [u32]) (cuts : out mutable [usize]) (parts : out mutable [last]) : last
+  requires len cuts = len parts + 1 && len parts >= 1
+= Pia.Exec.fork (len xs) cuts;
+  Pia.Exec.reduce as_last xs cuts parts

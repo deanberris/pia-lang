@@ -1,0 +1,99 @@
+(* Pia.Math.Log: the binary logarithms that cost bounds are written with
+   (ADR 0062, section 6), as C++ states binary search's complexity in "at
+   most log2(n) + 1 comparisons".
+
+   `bits m` is the number of binary digits of `m`: 0 for 0, and
+   floor (log2 m) + 1 otherwise. `log2` is the floor of the binary
+   logarithm and `clog2` its ceiling, both of `m >= 1`. They are spec
+   functions over `usize`, the type of a cost counter, defined in closed
+   form by the count of leading zeros, so their laws are bit-vector facts
+   that Z3 proves without induction. A bound uses the lemmas rather than
+   the definitions: `bits_half` says halving takes one digit off, which is
+   what each step of a binary search spends, and `bits_mono` that a
+   smaller number has no more digits. `bits` is @opaque (ADR 0063): an
+   importer's goals see each call as a number of at most 64 and use the
+   lemmas, so the solver never unfolds the count of leading zeros at
+   every call; `with Pia.Math.Log.bits` reveals it, as each lemma here
+   does. *)
+module Pia.Math.Log : Bits
+
+interface Bits = sig
+  let spec bits : (m : usize) -> usize
+    ensures result <= 64
+  let spec log2 : (m : usize) -> usize
+    requires m >= 1
+  let spec clog2 : (m : usize) -> usize
+    requires m >= 1
+  let lemma bits_zero : (m : usize) -> unit
+    ensures bits m = 0 <==> m = 0
+  let lemma bits_range : (m : usize) -> unit
+    requires m >= 1
+    ensures bits m >= 1
+    ensures m >> (bits m - 1) = 1
+  let lemma bits_half : (m : usize) -> unit
+    requires m >= 1
+    ensures bits (m / 2) + 1 = bits m
+  let lemma bits_mono : (a : usize) -> (b : usize) -> unit
+    requires a <= b
+    ensures bits a <= bits b
+  let lemma bits_pow : (k : usize) -> unit
+    requires k < 64
+    ensures bits (1 << k) = k + 1
+  let lemma log2_bits : (m : usize) -> unit
+    requires m >= 1
+    ensures log2 m + 1 = bits m
+    ensures 1 << log2 m <= m
+    ensures log2 m < 63 ==> m < 1 << (log2 m + 1)
+  let lemma clog2_bits : (m : usize) -> unit
+    requires m >= 1
+    ensures clog2 m = bits (m - 1)
+    ensures clog2 m < 64 ==> m <= 1 << clog2 m
+    ensures m >= 2 ==> 1 << (clog2 m - 1) < m
+end
+
+(* The leading zeros of a 64-bit word: `usize` is 64 bits on every
+   target Pia has (ADR 0049). Each lemma takes its contract from the
+   interface (ADR 0077); a spec function states its own, which is what
+   its definition is proved against. *)
+let spec bits (m : usize) : usize @opaque
+  ensures result <= 64
+= let w : u64 = m in
+  let z : usize = clz w in
+  64 - z
+
+let spec log2 (m : usize) : usize
+  requires m >= 1
+  with bits
+= bits m - 1
+
+let spec clog2 (m : usize) : usize
+  requires m >= 1
+= bits (m - 1)
+
+let lemma bits_zero (m : usize) : unit
+  with bits
+= ()
+
+let lemma bits_range (m : usize) : unit
+  with bits
+= ()
+
+let lemma bits_half (m : usize) : unit
+  with bits
+= ()
+
+let lemma bits_mono (a : usize) (b : usize) : unit
+  with bits
+= ()
+
+let lemma bits_pow (k : usize) : unit
+  with bits
+= ()
+
+let lemma log2_bits (m : usize) : unit
+  with bits
+= ()
+
+let lemma clog2_bits (m : usize) : unit
+  with bits
+= ()

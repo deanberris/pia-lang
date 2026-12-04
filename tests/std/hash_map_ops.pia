@@ -1,0 +1,41 @@
+(* The set operators over maps, by key (ADR 0105, section 4): `for e in
+   a & b` visits the entries whose keys both maps have, and values fold
+   from left to right, so each such entry has b's value. `extend m (a |
+   b) ?` builds the union into m.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Hash.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/HashMap.pia
+// RUN: piac --verify --no-lint --iface-path=%t %s | FileCheck %s
+*)
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Core.Hash.Hash
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.HashMap.HashMaps
+
+(* The sum of b's values over the keys both maps have. *)
+let shared (r : region) (a : borrowed Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) (b : borrowed Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) : u64
+  requires Pia.Mem.HashMap.valid a && Pia.Mem.HashMap.valid b
+= let t : mutable u64 = 0 in
+  for e in a & b invariant t <= 4294967295 do
+    assert Pia.Mem.HashMap.stored a.keys a.tags e.key;
+    assert Pia.Mem.HashMap.paired b.keys b.vals b.tags e.key e.value;
+    t <- (if t < 4294967295 - 65535 && e.value < 65535 then t + e.value else t)
+  done;
+  t
+
+(* Every key of either map, in m. *)
+let union (r : region) (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) (a : borrowed Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) (b : borrowed Pia.Mem.HashMap.flat_hash_map u16 u32 (Pia.Mem.Alloc.bump u16 r) (Pia.Mem.Alloc.bump u32 r) (Pia.Mem.Alloc.bump u8 r) r) : result unit Pia.Mem.Alloc.oom
+  requires Pia.Mem.HashMap.valid m && Pia.Mem.HashMap.valid a && Pia.Mem.HashMap.valid b
+  requires Pia.Mem.HashMap.stored a.keys a.tags 1 && Pia.Mem.HashMap.stored b.keys b.tags 2
+= Pia.Mem.HashMap.extend m (a | b)?;
+  assert Pia.Mem.HashMap.stored m.keys m.tags 1 && Pia.Mem.HashMap.stored m.keys m.tags 2;
+  Ok ()
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

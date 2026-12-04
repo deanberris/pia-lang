@@ -1,0 +1,36 @@
+(* `@keeps` (ADR 0103): a callee that writes a lender's elements in place,
+   or its fields that hold no buffer, keeps every loan taken from it, so a
+   caller may pass the lender while a loan is live. It may pass the lender
+   on to another `@keeps` parameter.
+// RUN: piac --verify %s 2>&1 | FileCheck %s
+*)
+
+let pool = type { cap : u8; mem : [u8] }
+let ticket = type { n : u8 }
+
+let lend (p : borrowed pool) : borrowed(p) ticket = { n = p.cap }
+
+let bump (@keeps p : inout mutable pool) : unit
+  ensures p.cap = 1
+= p.cap <- 1
+
+let poke (@keeps p : inout mutable pool) : unit
+  requires len p.mem > 0
+  ensures p.mem.[0] = 7
+= p.mem.[0] <- 7
+
+let both (@keeps p : inout mutable pool) : unit
+  requires len p.mem > 0
+  ensures p.cap = 1
+= poke p; bump p
+
+let kept (x : u8) (m : [u8]) : u8
+  ensures result = x
+=
+  let p : mutable pool = { cap = x; mem = m } in
+  let t = lend p in
+  bump p;
+  t.n
+
+(* CHECK: 6 proved, 0 failed
+*)

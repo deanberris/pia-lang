@@ -1,0 +1,18 @@
+(* Imports InheritTypes.Core whose shown types were defined only in its
+   interface (#602). *)
+module UseInheritTypes : Api
+
+import InheritTypes.Core as IT
+
+interface Api = sig
+  let sum_point : (a : u32) -> (b : u32) -> u32
+    requires a <= 1000 && b <= 1000
+    ensures result = a + b
+end
+
+let sum_point (a : u32) (b : u32) : u32
+= let p : IT.point = IT.mk_point a b in
+  let bnd : IT.bounded = IT.mk_bounded 5 in
+  let _t : IT.tag = IT.flip Red in
+  let _ = bnd.n in
+  p.x + p.y

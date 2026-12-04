@@ -430,4 +430,4 @@ The order follows what the flagship demo needs, then general programs:
 9. **RC11 mode** for `relaxed` atomics.
 10. **Deadlock freedom for channel communication**: channel topology and the forest lemma, then inferred protocols with compatibility checks and pattern lemmas, then the waits-for deadlock check in the model checker.
 
-Each step is a GitHub issue under the tracking issue [#74](https://github.com/deanberris/pia-lang/issues/74): #75 to #83 for steps 1 to 9, and #111, #112 and #113 for step 10.
+Each step is a GitHub issue under the tracking issue [#74](https://github.com/pia-language/pia-lang/issues/74): #75 to #83 for steps 1 to 9, and #111, #112 and #113 for step 10.

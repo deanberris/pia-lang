@@ -1,0 +1,32 @@
+(* A write to a lender ends its loans (ADR 0103): a lent value may be
+   passed `inout` only to a `@keeps` parameter, and a `@keeps` parameter
+   may not have a buffer it holds replaced, by assignment or by passing it
+   on to a parameter that is not `@keeps`. Its elements may be written.
+// RUN: not piac --emit=mlir %s 2>&1 | FileCheck %s
+*)
+
+let pool = type { cap : u8; mem : [u8] }
+let ticket = type { n : u8 }
+
+let lend (p : borrowed pool) : borrowed(p) ticket = { n = p.cap }
+let bump (p : inout mutable pool) : unit = p.cap <- 1
+
+(* CHECK: borrow_keeps_errors.pia:[[@LINE+5]]:{{[0-9]+}}: error: 'p' is lent to 't', so it cannot be passed to 'bump', whose 'p' is not '@keeps' and so may move what it lent, here; 't' is used later, at {{[0-9]+:[0-9]+}}, and a borrow lasts until its last use
+*)
+let written_while_lent (x : u8) (m : [u8]) : u8 =
+  let p : mutable pool = { cap = x; mem = m } in
+  let t = lend p in
+  bump p;
+  t.n
+
+(* CHECK: borrow_keeps_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'p' is '@keeps', so its field 'mem' cannot be replaced: that may move a buffer its caller's loans view; write the buffer's elements instead (ADR 0103)
+*)
+let swap (@keeps p : inout mutable pool) (q : [u8]) : unit = p.mem <- q
+
+(* CHECK: borrow_keeps_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'p' is '@keeps', so it cannot be assigned: that may move a buffer its caller's loans view; write the buffer's elements instead (ADR 0103)
+*)
+let reset (@keeps p : inout mutable pool) (q : [u8]) : unit = p <- { cap = 0; mem = q }
+
+(* CHECK: borrow_keeps_errors.pia:[[@LINE+2]]:{{[0-9]+}}: error: 'p' is '@keeps', so it cannot be passed to 'bump', whose 'p' is not '@keeps': that may move a buffer its caller's loans view; write the buffer's elements instead (ADR 0103)
+*)
+let pass_on (@keeps p : inout mutable pool) : unit = bump p

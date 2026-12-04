@@ -1,0 +1,37 @@
+(* Pia.Scalar through its interface (ADR 0091, step 1): a client proves
+   facts about a tiled fold over the theory alone, so they hold in every
+   model, i32, i8 into i32 and f32 alike.
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Scalar.pia
+// RUN: not piac --verify --iface-path=%t %s 2>&1 | FileCheck %s
+*)
+import Pia.Scalar.Scalar as S
+
+let spec fold (c : S.Fold.acc) (a : S.Fold.vec) (b : S.Fold.vec) (lo : usize) (hi : usize) : S.Fold.acc = S.Fold.fold c a b lo hi
+let spec step (c : S.Fold.acc) (a : S.Fold.vec) (b : S.Fold.vec) (i : usize) : S.Fold.acc = S.Fold.step c (S.Fold.at a i) (S.Fold.at b i)
+let spec size (v : S.Fold.vec) : usize = S.Fold.size v
+
+(* A k of 64 in tiles of 16: four folds, each from the last.
+// CHECK: scalar_use.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds
+*)
+let lemma four_tiles (c : S.Fold.acc) (a : S.Fold.vec) (b : S.Fold.vec) : unit
+  requires 64 <= size a && 64 <= size b
+  ensures fold c a b 0 64 = fold (fold (fold (fold c a b 0 16) a b 16 32) a b 32 48) a b 48 64
+= S.fold_split c a b 0 48 64;
+  S.fold_split c a b 0 32 48;
+  S.fold_split c a b 0 16 32
+
+(* The first two steps, from the axioms.
+// CHECK: scalar_use.pia:[[@LINE+4]]:{{[0-9]+}}: proved: the postcondition holds
+*)
+let lemma two_steps (c : S.Fold.acc) (a : S.Fold.vec) (b : S.Fold.vec) : unit
+  requires 2 <= size a && 2 <= size b
+  ensures fold c a b 0 2 = step (step c a b 0) a b 1
+= S.fold_one c a b 0
+
+(* A tile that runs past the vectors is no fold of them: k is 48 here,
+   so the split's precondition fails.
+// CHECK: scalar_use.pia:[[@LINE+4]]:{{[0-9]+}}: failed: the precondition of 'Pia.Scalar.fold_split' holds
+*)
+let lemma past_the_end (c : S.Fold.acc) (a : S.Fold.vec) (b : S.Fold.vec) : unit
+  requires 48 <= size a && 48 <= size b
+= S.fold_split c a b 0 48 64

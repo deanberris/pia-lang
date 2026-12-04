@@ -1,0 +1,18 @@
+(* Pia.Mem.BtreeRebalance (ADR 0092, step 2, #661): borrowing and
+   merging between neighbouring leaves, with the parent's separators,
+   proved once for every ordered key type.
+// RUN: FileCheck %s < %S/../../lib/Pia/Mem/btree_rebalance.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Option.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Map.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Btree.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeSplit.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeGrow.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/BtreeRebalance.pia
+*)
+
+(*
+// CHECK-NOT: failed
+// CHECK: 2891 proved, 0 failed, 0 skipped
+*)

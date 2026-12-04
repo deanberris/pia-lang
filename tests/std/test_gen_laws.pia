@@ -1,0 +1,51 @@
+(* Pia.Test.Gen's laws (ADR 0093, step 5): a theory's sorts give a case
+   space. `G.laws Stack` builds the terms of `stack` from its constructors,
+   `Stack.empty` and `Stack.push` (and the variable `s`, any stack), to
+   depth 2, gives `x` the edges of u8, and proves each axiom at each
+   combination, one lemma per row.
+// RUN: mkdir -p %t && piac --emit=interface -o %t %S/../../lib/Pia/Test/Gen.pia
+// RUN: piac --verify --iface-path=%t %s | FileCheck %s
+// RUN: piac --dump-expanded --iface-path=%t %s | FileCheck --check-prefix=AST %s
+// RUN: not piac --verify --iface-path=%t %S/Inputs/test_gen_laws_trusted.pia 2>&1 | FileCheck --check-prefix=TRUSTED %S/Inputs/test_gen_laws_trusted.pia
+*)
+import Pia.Test.Gen.Gen as G
+
+let theory Stack = sig
+  let sort stack
+  let spec empty : stack
+  let spec push : (s : stack) -> (x : u8) -> stack
+  let spec depth : (s : stack) -> u8
+  let axiom empty_depth ensures depth empty = 0
+  let axiom push_depth (s : stack) (x : u8)
+    requires depth s < 255
+    ensures depth (push s x) = depth s + 1
+end
+
+let small = type { n : u8 }
+
+let model counts : Stack = struct
+  let sort stack = small
+  let spec empty : small = { n = 0 }
+  let spec push (s : small) (x : u8) : small = { n = if s.n < 255 then s.n + 1 else 255 }
+  let spec depth (s : small) : u8 = s.n
+end
+
+G.laws Stack
+
+(* AST:  (LetItem "Stack_empty_depth_law_1" [lemma]
+   AST:        (Attribute "case"
+   AST-NEXT:     (Name "law"
+   AST-NEXT:     (Name "Stack.empty_depth")
+   AST:  (LetItem "Stack_push_depth_law_1" [lemma]
+   AST:      (Param "x"
+   AST:      (Param "s"
+   AST:          (TypeName "Stack.stack")
+   AST:  (LetItem "Stack_push_depth_law_40" [lemma]
+   AST-NOT: (LetItem "Stack_push_depth_law_41"
+*)
+
+(* CHECK: proved: case 1: 'Stack.empty_depth' holds of these values [smt]
+   CHECK: proved: case 40: 'Stack.push_depth' holds of these values [smt]
+   CHECK-NOT: failed
+   CHECK: 44 proved, 0 failed, 0 skipped
+*)

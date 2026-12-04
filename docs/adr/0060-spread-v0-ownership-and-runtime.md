@@ -2,11 +2,11 @@
 
 Date: 2026-11-24
 
-Status: Proposed
+Status: Accepted (2026-11-27)
 
 ## Context
 
-M12 ([#13](https://github.com/deanberris/pia-lang/issues/13)) starts with `spread`, the parallel loop of [ADR 0014](0014-concurrency-model.md). Today `spread` parses, and the `pia_par` dialect has a `spread` op over a tiled grid, but IRGen rejects it, there is no runtime, and nothing proves that its iterations do not race. The first program that needs it is sediment transport over basins ([ADR 0055](0055-sediment-transport-in-fixed-point.md), section 6): cells in different basins never exchange mass, so each basin can run its steps on its own core.
+M12 ([#13](https://github.com/pia-language/pia-lang/issues/13)) starts with `spread`, the parallel loop of [ADR 0014](0014-concurrency-model.md). Today `spread` parses, and the `pia_par` dialect has a `spread` op over a tiled grid, but IRGen rejects it, there is no runtime, and nothing proves that its iterations do not race. The first program that needs it is sediment transport over basins ([ADR 0055](0055-sediment-transport-in-fixed-point.md), section 6): cells in different basins never exchange mass, so each basin can run its steps on its own core.
 
 [docs/concurrency.md](../concurrency.md) says how races are ruled out in general: every pair of possibly concurrent accesses is justified by ownership, shared reading, proved disjointness, a lock, atomicity or ordering, and disjointness goes to FPL ([ADR 0020](0020-presburger-for-affine-goals.md)) for affine indices and to Z3 otherwise. Two things are left open for a first version:
 
@@ -76,6 +76,6 @@ With frames, a basin's conservation law `rsum bed lo hi + rsum load lo hi + ... 
 
 ## Questions for Dean
 
-1. The ownership rule (section 1): one predicate per written buffer, the identity by default and `@owns(buf, owner)` for an owner array. Is `@owns` the spelling you want, or would you rather write it in the header, as in `spread b in 0 .. nb owning label do`?
+1. The ownership rule (section 1): one predicate per written buffer, the identity by default and `@owns(buf, owner)` for an owner array. Is `@owns` the spelling you want, or would you rather write it in the header, as in `spread b in 0 .. nb owning label do`? Answered 2026-11-27 by Dean: `@owns(buf, owner)`.
 2. ~~The runtime (section 2): MLIR's async runtime as a trusted v0, replaced by `Pia.Task` later, or a small pthreads runtime of our own now?~~ Answered 2026-11-24: MLIR's async runtime, trusted.
 3. ~~Frames (section 3): `reads` clauses on spec functions, with a generated frame lemma, or (the weaker choice) per-iteration totals computed at run time, so that the global conservation law becomes a run-time check rather than a proof?~~ Answered 2026-11-24: `reads` frames on spec functions.
