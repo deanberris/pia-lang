@@ -56,6 +56,24 @@
 // or `-` for none:
 //
 //   proved lean sum_nonneg <hash> Proofs.sum_nonneg <toolchain> propext
+//
+// Format 4 adds what the optimiser was allowed to believe (ADR 0098,
+// section 5), after the other lines: the `--optimise-from` policy, `proved`
+// or `trusted`,
+//
+//   optimise-from trusted
+//
+// and, with `trusted`, each fact codegen used whose goal rests on a trusted
+// item: its kind, the line and column in the module's source it is about,
+// the parameter it names or `-`, the function, and the trusted items, each
+// in the trust report's words, separated by `; `:
+//
+//   trusted fact nowrap 26:36 - in next rests on the contract of the extern
+//   'small'
+//
+// A binary built with the opt-in says so in its own certificate, so whoever
+// links it can see what it trusts beyond its proofs. Formats 1 to 3 do not
+// say, and read with no policy.
 
 #ifndef PIA_CERT_CERTIFICATE_H
 #define PIA_CERT_CERTIFICATE_H
@@ -68,7 +86,7 @@
 namespace pia::cert {
 
 // The newest format this code reads and writes.
-inline constexpr unsigned kFormat = 3;
+inline constexpr unsigned kFormat = 4;
 
 // The Pia ABI version (docs/abi.md, ADR 0073): the calling convention, the
 // canonical interface serialisation and what a certificate means. Bump it
@@ -106,6 +124,16 @@ struct LeanFact {
   std::vector<std::string> axioms; // what `#print axioms` reports
 };
 
+// A fact the optimiser used that rests on a trusted item (ADR 0098,
+// section 5), kept only under `--optimise-from=trusted`.
+struct TrustedFact {
+  std::string kind;     // `nowrap`, `apart`, `ensures`, ...
+  std::string function; // the function it is in or about
+  unsigned line = 0, column = 0;
+  std::string subject;            // the parameter it names, or empty
+  std::vector<std::string> items; // the trusted items its goals used
+};
+
 struct Certificate {
   std::string module; // empty for a program without a header
   unsigned abi = 0;   // the Pia ABI version; 0 in formats 1 and 2
@@ -117,6 +145,10 @@ struct Certificate {
   std::vector<Interface> provides, requires_;
   std::vector<Trusted> trusted;
   std::vector<LeanFact> lean;
+  // The `--optimise-from` policy, `proved` or `trusted`, or empty when the
+  // certificate does not say (formats 1 to 3).
+  std::string optimiseFrom;
+  std::vector<TrustedFact> trustedFacts;
 };
 
 // The SHA-256 of an interface artifact's text, in lowercase hex.
