@@ -23,6 +23,11 @@
    inlined (#627): the proof took the product as rounded.
    CHECK: // kernel pia_kernel_3
    CHECK: = spvFAdd(
+
+   A licensed product that escapes into an `if` keeps its kernel's adds
+   from fusing (#887): the proof took the `if` as a rounded float.
+   CHECK: // kernel pia_kernel_4
+   CHECK: = spvFAdd(
 *)
 module GpuFloats : Kernels
 
@@ -34,6 +39,8 @@ interface Kernels @abi(c) = sig
   let clamp_diff : (a : [f32]) -> (b : [f32]) -> (c : out mutable [f32]) -> i32
     requires len a = len c && len b = len c
   let muladd_call : (a : [f32]) -> (b : [f32]) -> (k : f32) -> (c : out mutable [f32]) -> i32
+    requires len a = len c && len b = len c
+  let muladd_chosen : (a : [f32]) -> (b : [f32]) -> (k : f32) -> (c : out mutable [f32]) -> i32
     requires len a = len c && len b = len c
 end
 
@@ -67,4 +74,11 @@ let prod (x : f32) (y : f32) : f32 @fp(contract)
 let muladd_call (a : [f32]) (b : [f32]) (k : f32) (c : out mutable [f32]) : i32 @fp(contract)
 = status (spread i in 0 .. len c @place(gpu) do
     c.[i] <- prod a.[i] b.[i] + k
+  done)
+
+(* The product through an `if` whose arms are the same. *)
+let muladd_chosen (a : [f32]) (b : [f32]) (k : f32) (c : out mutable [f32]) : i32 @fp(contract)
+= status (spread i in 0 .. len c @place(gpu) do
+    let p = a.[i] * b.[i] in
+    c.[i] <- (if k > 0.0 then p else p) + k
   done)
