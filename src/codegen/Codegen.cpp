@@ -4865,6 +4865,15 @@ std::string hostCpu() {
   return name.str();
 }
 
+std::string defaultCpu(const std::string &triple) {
+  llvm::Triple t(triple);
+  if (t.isAArch64())
+    return t.isOSDarwin() ? kAppleSiliconCpu : "generic";
+  if (t.getArch() == llvm::Triple::x86_64)
+    return kLinuxX86Cpu;
+  return "generic";
+}
+
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
                           unsigned optLevel, unsigned vectorBits,
                           unsigned maskedBits, bool debugInfo) {
@@ -5140,6 +5149,19 @@ std::unique_ptr<llvm::TargetMachine> targetMachine(const Options &options,
   // a multiply and an add into an FMA only when both carry the `contract`
   // fast-math flag, which IRGen never sets, and it never flushes
   // subnormals unless a function asks for it.
+  // A CPU the backend does not know would only be a warning from LLVM,
+  // which then builds for a target with no features: on AArch64 that has
+  // no FP or SIMD, so every float operation becomes a soft-float call
+  // (#882). Asking a subtarget with no CPU named does not warn.
+  std::unique_ptr<llvm::MCSubtargetInfo> probe(
+      target->createMCSubtargetInfo(triple, "", ""));
+  if (probe && !probe->isCPUStringValid(options.cpu)) {
+    error = "'" + options.cpu + "' is not a CPU of " + options.triple +
+            " (name one with --cpu, or leave --cpu out for the target's "
+            "default, " +
+            defaultCpu(options.triple) + ")";
+    return nullptr;
+  }
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
       triple, options.cpu, "", llvm::TargetOptions(), llvm::Reloc::PIC_,
       std::nullopt, level));

@@ -1,0 +1,32 @@
+(* Cross-compiling to arm64 with `--target` and no `--cpu` (#882). The
+   CPU comes from the named target (`apple-m1` on arm64 Apple, `generic`
+   on other AArch64), never from the host piac runs on: an x86_64 host's
+   `x86-64-v3` is no AArch64 CPU, and LLVM, warning only, then built for a
+   target with no FP or SIMD, so every f32 add was a call to `__addsf3`.
+   A `--cpu` the target does not know is an error. `--link` chooses its
+   CPU the same way.
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: piac --emit=asm --target=arm64-apple-macosx14.0.0 %s 2>&1 | FileCheck %s
+// RUN: piac --emit=asm --target=aarch64-unknown-linux-gnu %s 2>&1 | FileCheck %s
+// RUN: not piac --emit=asm --target=aarch64-unknown-linux-gnu --cpu=x86-64-v3 %s 2>&1 | FileCheck %s --check-prefix=BAD
+// RUN: piac --emit=obj -o %t/x.o --bitcode=%t/x.bc --target=aarch64-unknown-linux-gnu %s
+// RUN: piac --link --emit=asm -o %t/linked.s --target=aarch64-unknown-linux-gnu %t/x.bc 2>&1 | FileCheck %s --check-prefix=LINK --allow-empty
+// RUN: FileCheck %s < %t/linked.s
+*)
+module Cross.X : Xs
+
+interface Xs = sig
+  let plus : (a : f32) -> (b : f32) -> f32
+end
+
+let plus (a : f32) (b : f32) : f32 = a + b
+
+(*
+// CHECK-NOT: not a recognized processor
+// CHECK-NOT: addsf3
+// CHECK: fadd s0, s0, s1
+// CHECK-NOT: addsf3
+// BAD: 'x86-64-v3' is not a CPU of aarch64-unknown-linux-gnu
+// BAD-NOT: addsf3
+// LINK-NOT: not a recognized processor
+*)
