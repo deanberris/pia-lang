@@ -362,7 +362,7 @@ tests/codegen/lower_proved.pia proves a matmul and an elementwise add this way, 
 
 ## Debug info
 
-`piac -g` writes DWARF debug info, so gdb and lldb can stop at a line of a Pia file, step through it, and show its parameters and locals with their Pia types (#658). Today that is line tables, variables, types and the facts the optimiser was given:
+`piac -g` writes DWARF debug info, so gdb and lldb can stop at a line of a Pia file, step through it, and show its parameters and locals with their Pia types (#658). [Debugging Pia in gdb and lldb](debugging.md) shows both at work; this section is how it is made. Today that is line tables, variables, types and the facts the optimiser was given:
 
 - The object has one compile unit for the Pia file. DWARF has no language code for Pia, so the unit says C, which both debuggers print values in without a plugin. Its producer is `clang LLVM (piac)`: gdb trusts the line table to find the end of a function's prologue only for a producer that starts `clang`, as rustc's does.
 - Each function has a subprogram with its Pia name, such as `total`. A function with a C entry point has two: the entry point, whose symbol is the source name, and the body it calls, whose symbol is the link symbol (`__pia$Lines$total` in a module) and whose name is `total`, with the symbol as its linkage name. `break total` stops in the entry point, and a backtrace shows the body by its symbol. A breakpoint on a line, `break lines.pia:22`, is the usual way in.

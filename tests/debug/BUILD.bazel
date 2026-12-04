@@ -40,6 +40,8 @@ exports_files([
     "simd_main.c",
     "debugger_test.sh",
     "lines_main.c",
+    "shapes.pia",
+    "shapes_main.c",
     "types.pia",
     "types_main.c",
 ])
