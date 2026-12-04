@@ -93,6 +93,14 @@ constexpr llvm::StringLiteral kInterpreted[] = {
 // Marks the declaration of a module's spec function in a query.
 constexpr llvm::StringLiteral kSpecFunAttr = "pia.spec_fun";
 
+// A function's loop invariants, in one fixed order, by which a tracked
+// query names the invariant it assumes (#758).
+llvm::SmallVector<Operation *> invariantOps(mlir::func::FuncOp fn) {
+  llvm::SmallVector<Operation *> out;
+  fn.walk([&](contract::InvariantOp inv) { out.push_back(inv); });
+  return out;
+}
+
 // Every spec function of the module is declared for every query, but one
 // the query never applies is dropped before export. Z3's search depends on
 // what a query declares, so a function a library adds must not change the
@@ -771,6 +779,11 @@ class Encoder {
   const std::set<std::string> &opaqueHidden() const { return opaqueHidden_; }
   void setVacuity(bool v) { vacuity_ = v; }
   void setProbes(bool v) { probes_ = v; }
+  // Narrowing the trusted class (ADR 0098, #758): the facts a query takes
+  // from the function's own proof, each earlier goal, each loop invariant
+  // and each callee's `ensures`, are tracked like axioms, so that an unsat
+  // core names every one the proof used.
+  void setTrackPremises(bool v) { trackPremises_ = v; }
 
   // The consistency check of a trusted theory (ADR 0036): every axiom of
   // `theory`, and, by the relevance closure, the axioms of the theories
@@ -793,6 +806,9 @@ class Encoder {
   const std::vector<std::string> &sentAssumes() const { return sentAssumes_; }
   const std::vector<std::string> &sentContracts() const {
     return sentContracts_;
+  }
+  const std::vector<std::string> &untrackedContracts() const {
+    return untrackedContracts_;
   }
   const std::set<std::string> &sorts() const { return sorts_; }
   // The declarations of the datatypes the query uses (ADR 0047).
@@ -1555,6 +1571,30 @@ class Encoder {
     return assertTerm(implies(pathCondition(), t));
   }
 
+  // Names an assumption by what justifies it, `goal k`, `invariant n` or
+  // `contract f`, when premises are tracked (#758). `#m` keeps two
+  // assertions of the same premise apart, as for an `assume`.
+  void labelPremise(Operation *as, const std::string &premise) {
+    if (!trackPremises_ || !as)
+      return;
+    as->setAttr(
+        "pia.premise",
+        b_.getStringAttr(premise + "#" + std::to_string(++premiseLabels_)));
+  }
+
+  // A loop invariant assumed in or after its loop rests on the goals that
+  // prove it on entry and after each iteration, which may come later in
+  // the walk: it is named by its index among the function's invariants.
+  void assumeInvariant(contract::InvariantOp inv, Value p) {
+    Operation *as = assume(p);
+    if (!trackPremises_)
+      return;
+    if (invariantIds_.empty())
+      for (auto [k, op] : llvm::enumerate(invariantOps(fn_)))
+        invariantIds_[op] = k;
+    labelPremise(as, "invariant " + std::to_string(invariantIds_.lookup(inv)));
+  }
+
   // What a goal before the target assumes, when not its own term: an
   // invariant on entry is proved with its loads' ranges as hypotheses but
   // assumed as written, so the queries after it are the same as without.
@@ -1581,7 +1621,8 @@ class Encoder {
     }
     if (index != target_) {
       if (!probe)
-        assume(assumeAs_ ? assumeAs_ : term);
+        labelPremise(assume(assumeAs_ ? assumeAs_ : term),
+                     "goal " + std::to_string(index));
       return;
     }
     for (auto &[label, value] : witnesses) {
@@ -2085,7 +2126,8 @@ class Encoder {
     // Inside an iteration, the invariant is assumed. The loop proves it on
     // entry and after each iteration.
     if (auto inv = mlir::dyn_cast<contract::InvariantOp>(op)) {
-      if (Value p = term(inv.getPredicate())) assume(p);
+      if (Value p = term(inv.getPredicate()))
+        assumeInvariant(inv, p);
       return true;
     }
 
@@ -4425,7 +4467,8 @@ class Encoder {
     }
     for (auto inv : invariants) {
       Demand d = at(exit, results, forOp.getResults());
-      if (Value p = demand(inv.getPredicate(), d)) assume(p);
+      if (Value p = demand(inv.getPredicate(), d))
+        assumeInvariant(inv, p);
     }
     return true;
   }
@@ -4527,7 +4570,8 @@ class Encoder {
     }
     Demand d = at(finals);
     for (auto inv : invariants)
-      if (Value p = demand(inv.getPredicate(), d)) assume(p);
+      if (Value p = demand(inv.getPredicate(), d))
+        assumeInvariant(inv, p);
     if (Value c = demand(cond.getCondition(), d)) assume(notOf(c));
     for (auto [r, v] : llvm::zip(w.getResults(), cond.getArgs())) {
       if (Value t = demand(v, d))
@@ -4854,7 +4898,8 @@ class Encoder {
     bool assumed = false;
     callee.walk([&](contract::EnsuresOp e) {
       if (Value p = demand(e.getPredicate(), post)) {
-        assume(guard ? implies(guard, p) : p);
+        labelPremise(assume(guard ? implies(guard, p) : p),
+                     "contract " + callee.getSymName().str());
         assumed = true;
       }
     });
@@ -5525,7 +5570,17 @@ class Encoder {
         else facts = andOf(facts, p);
       });
       ensuresStack_.pop_back();
-      if (ok && unknowns_ == before) define(implies(pre, facts));
+      if (ok && unknowns_ == before) {
+        define(implies(pre, facts));
+        // The query rests on the callee's contract (ADR 0098). The fact is
+        // a definition, which may be asserted under a quantifier, so it is
+        // never tracked: a narrowed proof keeps it as a premise (#758).
+        std::string name = callee.getSymName().str();
+        if (!llvm::is_contained(sentContracts_, name))
+          sentContracts_.push_back(name);
+        if (!llvm::is_contained(untrackedContracts_, name))
+          untrackedContracts_.push_back(name);
+      }
     }
     // Only spec functions unfold their body past here; an imported or
     // ordinary pure function is known only by its contract (#375).
@@ -6066,6 +6121,7 @@ class Encoder {
   std::vector<std::string> sentAxioms_;
   std::vector<std::string> sentAssumes_;
   std::vector<std::string> sentContracts_; // callees whose ensures it assumed
+  std::vector<std::string> untrackedContracts_; // those as definitions
   unsigned minFuel_ = 0;  // a lemma's @fuel (ADR 0036, tactics)
   bool truncated_ = false;  // an unfolding stopped at the fuel (#188)
   // ADR 0063: the opaque functions revealed where the walk is, how many
@@ -6085,6 +6141,9 @@ class Encoder {
   std::vector<Hidden> hiddenCalls_;
   std::set<std::string> opaqueHidden_;
   bool probes_ = false;   // reachability probes on match arms (#685)
+  bool trackPremises_ = false; // label derived premises (#758)
+  unsigned premiseLabels_ = 0;
+  llvm::DenseMap<Operation *, unsigned> invariantIds_;
   bool vacuity_ = false;  // the target's hypotheses, without its negation
 };
 
@@ -6160,6 +6219,7 @@ struct Query {
   std::vector<std::string> axioms;  // the axioms it was given
   std::vector<std::string> assumes;  // the `assume`s it asserts
   std::vector<std::string> contracts; // callees whose ensures it assumes
+  std::vector<std::string> untrackedContracts; // of those, never tracked
   // A generic's proof over sorts (ADR 0043): its axioms are requirement
   // contracts, proved at each type, so which ones a proof used is not
   // reported, and the query is solved once.
@@ -6168,6 +6228,10 @@ struct Query {
   // and how many assertions there are: for tracking unsat cores.
   std::map<unsigned, std::string> axiomAsserts;
   unsigned asserts = 0;
+  // With premises tracked (#758): the assertions of earlier goals, loop
+  // invariants and callees' contracts, by index, likewise. They are not
+  // named in `smtlib`, so the query is solved exactly as without them.
+  std::map<unsigned, std::string> premiseAsserts;
   // The query without assertion names, whose assertions Z3 lists in the
   // order they are written (named ones it may not), for tracking.
   std::string plain;
@@ -6191,9 +6255,14 @@ std::string axiomOf(llvm::StringRef label) {
 std::string scriptOf(const std::string &smtlib);
 
 std::unique_ptr<z3::solver> tracked(z3::context &ctx, z3::solver &parsed,
-                                    const Query &q, const z3::params &p) {
+                                    const Query &q, const z3::params &p,
+                                    bool premises = false) {
   (void)parsed;
-  if (q.axiomAsserts.empty() || q.plain.empty()) return nullptr;
+  std::map<unsigned, std::string> labels = q.axiomAsserts;
+  if (premises)
+    labels.insert(q.premiseAsserts.begin(), q.premiseAsserts.end());
+  if (labels.empty() || q.plain.empty())
+    return nullptr;
   z3::solver reread(ctx);
   try {
     reread.from_string(scriptOf(q.plain).c_str());
@@ -6205,8 +6274,8 @@ std::unique_ptr<z3::solver> tracked(z3::context &ctx, z3::solver &parsed,
   auto s = std::make_unique<z3::solver>(ctx);
   s->set(p);
   for (unsigned i = 0; i < as.size(); ++i) {
-    auto it = q.axiomAsserts.find(i);
-    if (it == q.axiomAsserts.end())
+    auto it = labels.find(i);
+    if (it == labels.end())
       s->add(as[i]);
     else
       s->add(as[i], ctx.bool_const(("axiom!" + it->second).c_str()));
@@ -6325,7 +6394,8 @@ Query buildQuery(
     mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width, int target,
     std::vector<Goal> &goals, bool allAxioms = false, bool vacuity = false,
     bool presburgerStage = false,
-    const std::function<bool(const std::string &)> &known = nullptr) {
+    const std::function<bool(const std::string &)> &known = nullptr,
+    bool trackPremises = false) {
   mlir::MLIRContext *ctx = module.getContext();
   OpBuilder b(ctx);
   mlir::OwningOpRef<mlir::ModuleOp> scratch =
@@ -6342,6 +6412,7 @@ Query buildQuery(
   b.setInsertionPointToEnd(block);
   Encoder enc(module, fn, width, target, b, goals);
   enc.setVacuity(vacuity);
+  enc.setTrackPremises(trackPremises);
   // Every query of a function raises the same goals, probes included, so
   // a goal's index means the same in each (#685).
   enc.setProbes(module->hasAttr(kProbeArms));
@@ -6365,6 +6436,7 @@ Query buildQuery(
   q.genericProof = fn->hasAttr("pia.generic_proof");
   q.assumes = enc.sentAssumes();
   q.contracts = enc.sentContracts();
+  q.untrackedContracts = enc.untrackedContracts();
   if (target < 0) return q;
   std::map<unsigned, std::string> axiomNames;
   unsigned k = 0;
@@ -6372,6 +6444,8 @@ Query buildQuery(
     if (auto a = mlir::dyn_cast<mlir::smt::AssertOp>(op)) {
       if (auto n = a->getAttrOfType<mlir::StringAttr>("pia.axiom"))
         axiomNames[k] = n.getValue().str();
+      if (auto n = a->getAttrOfType<mlir::StringAttr>("pia.premise"))
+        q.premiseAsserts[k] = n.getValue().str();
       ++k;
     }
   q.axiomAsserts = axiomNames;
@@ -6385,7 +6459,7 @@ Query buildQuery(
   else {
     std::string text = interpretedSMTLIB(q.smtlib);
     std::string recs = enc.datatypeDecls();
-    if (!axiomNames.empty())
+    if (!axiomNames.empty() || !q.premiseAsserts.empty())
       q.plain = withDatatypes(declareSorts(text, enc.sorts()), recs);
     q.smtlib = withDatatypes(
         declareSorts(nameAxioms(text, axiomNames), enc.sorts()), recs);
@@ -7337,6 +7411,8 @@ struct PendingJob {
   mlir::func::FuncOp witnessFn = nullptr;
   int witnessGoal = -1;
   unsigned witnessWidth = 0;
+  // Label its premises for narrowing the trusted class (#758).
+  bool trackPremises = false;
 };
 
 // Encodes each pending goal's queries into its job: the goal's own, the
@@ -7368,9 +7444,10 @@ void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
           goalHash(keyed(scriptOf(smtlib), job.strategy), options);
       return llvm::sys::fs::exists(cachePath(options, key));
     };
-    job.query = buildQuery(
-        module, p.fn, p.width, static_cast<int>(p.goal), unused,
-        /*allAxioms=*/false, /*vacuity=*/false, options.presburger, known);
+    job.query =
+        buildQuery(module, p.fn, p.width, static_cast<int>(p.goal), unused,
+                   /*allAxioms=*/false, /*vacuity=*/false, options.presburger,
+                   known, p.trackPremises);
     job.script = scriptOf(job.query.smtlib);
     if (!job.query.theories)
       return;
@@ -7719,6 +7796,237 @@ void probeArms(mlir::ModuleOp module, const std::vector<Probe> &probes,
 constexpr unsigned long long kVacuityMinBudget = 1'000'000;
 constexpr unsigned long long kVacuityFactor = 10;
 
+std::vector<std::set<std::string>>
+trustItems(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
+           const std::set<std::string> &trustedFunctions);
+
+// Narrowing the trusted class (ADR 0098, #758). A goal's premises are
+// everything its query was given, which is sound but coarse: a goal that
+// never needed an `assume` before it, or a trusted callee's contract,
+// still loses its facts. A trusted goal is solved again with every premise
+// tracked: the `assume`s, theory axioms and callees' `ensures`, and also
+// the function's earlier goals and loop invariants, which a proof can use
+// in place of any of them. Its premises are then what the unsat core
+// names, with each goal or invariant as `goal <id>`, and classifyTrust
+// closes over those. A goal whose tracked solve does not finish in its
+// budget keeps every premise, as before. A callee's contract used as the
+// definition of a pure call is never tracked, so it stays a premise.
+//
+// Solving again costs about what the proof did, so only the goals a fact
+// rests on by itself are narrowed: a result that fits its type (`nowrap`),
+// a callee's precondition at a call (`apart`, `range`, `dereferenceable`
+// and the assumes of a `requires`) and a loop invariant (its assume). Then
+// each trusted goal their cores name, in rounds, since a fact is only as
+// good as those. The facts that rest on every goal of a function, and a
+// function's trust as a callee, stay as they were unless every goal of the
+// function was narrowed.
+constexpr unsigned long long kNarrowMinBudget = 1'000'000;
+constexpr unsigned long long kNarrowFactor = 4;
+
+// The goals a fact rests on by itself (narrowTrust).
+bool narrowsFact(contract::ObligationKind k) {
+  using contract::ObligationKind;
+  return k == ObligationKind::nooverflow || k == ObligationKind::requires_ ||
+         k == ObligationKind::invariant;
+}
+
+template <typename Proof>
+void narrowTrust(mlir::ModuleOp module, const std::vector<Proof> &proofs,
+                 const std::map<Operation *, std::vector<Operation *>> &goalOps,
+                 std::vector<Outcome> &outcomes, const Options &options,
+                 Stats &st) {
+  std::vector<std::set<std::string>> items = trustItems(module, outcomes, {});
+  // The proof of each trusted goal, by function and goal id.
+  std::map<std::pair<std::string, int64_t>, std::vector<const Proof *>> trusted;
+  for (const Proof &pr : proofs) {
+    if (pr.outcome >= outcomes.size() || items[pr.outcome].empty())
+      continue;
+    const Outcome &o = outcomes[pr.outcome];
+    if (o.status == Status::Proved && !o.generic &&
+        o.function == mlir::func::FuncOp(pr.fn).getSymName().str())
+      trusted[{o.function, o.goal}].push_back(&pr);
+  }
+  if (trusted.empty())
+    return;
+  std::vector<const Proof *> work;
+  std::set<std::pair<std::string, int64_t>> asked;
+  for (auto &[key, prs] : trusted) {
+    bool fact = llvm::any_of(prs, [&](const Proof *pr) {
+      return narrowsFact(outcomes[pr->outcome].kind);
+    });
+    if (!fact)
+      continue;
+    asked.insert(key);
+    work.insert(work.end(), prs.begin(), prs.end());
+  }
+  // Each function's invariant ops, so that a core's `invariant n` becomes
+  // `goal <id>`, as `goal k` does by goalOps.
+  std::map<Operation *, llvm::SmallVector<Operation *>> invariants;
+  auto idOf = [](Operation *op) -> std::optional<int64_t> {
+    if (mlir::isa<mlir::func::FuncOp>(op))
+      return -1;
+    if (auto g = op->getAttrOfType<mlir::IntegerAttr>("pia.goal"))
+      return g.getInt();
+    return std::nullopt;
+  };
+  struct Result {
+    bool asked = false;
+    bool found = false;
+    std::vector<std::string> premises;
+    unsigned long long cost = 0;
+  };
+  auto narrow = [&](const Proof &pr, Result &res) {
+    mlir::func::FuncOp fn = pr.fn;
+    const Outcome &o = outcomes[pr.outcome];
+    auto ops = goalOps.find(fn.getOperation());
+    if (ops == goalOps.end())
+      return;
+    const std::vector<Operation *> &goalsOf = ops->second;
+    const llvm::SmallVector<Operation *> &invariantsOf =
+        invariants.at(fn.getOperation());
+    // The proof's own query, labelled when it was encoded, unless the goal
+    // was proved by the fallback with every axiom, or found trusted only
+    // through a core of another goal.
+    Query q;
+    if (pr.tracked && !o.fallback) {
+      q = *pr.tracked;
+    } else {
+      std::vector<Goal> unused;
+      q = buildQuery(module, fn, pr.width, static_cast<int>(pr.goal), unused,
+                     /*allAxioms=*/o.fallback, /*vacuity=*/false,
+                     /*presburgerStage=*/false, nullptr,
+                     /*trackPremises=*/true);
+    }
+    if (q.smtlib.empty() || !q.reached || q.genericProof)
+      return;
+    res.asked = true;
+    std::vector<std::string> core;
+    // The proof cache keeps each core under its own key, so a warm build
+    // does not solve again (ADR 0032).
+    std::string key;
+    unsigned long long cachedCost = 0;
+    bool labelled = !q.axiomAsserts.empty() || !q.premiseAsserts.empty();
+    if (!options.cacheDir.empty() && labelled) {
+      // The labels are not in `smtlib`, so they are part of the key.
+      std::string text = "narrowed premises\n" + q.smtlib;
+      for (auto &[i, label] : q.premiseAsserts)
+        text += std::to_string(i) + " " + label + "\n";
+      key = goalHash(text, options);
+    }
+    if (!key.empty() && cacheLookup(options, key, cachedCost, &core)) {
+      // Found: `core` is what the solve below gave.
+    } else if (labelled) {
+      unsigned long long budget = std::max<unsigned long long>(
+          kNarrowMinBudget, kNarrowFactor * o.cost);
+      if (options.rlimit)
+        budget = std::min<unsigned long long>(budget, options.rlimit);
+      z3::context ctx;
+      z3::params p(ctx);
+      p.set("timeout", std::min(options.timeoutMs, kTrackedTimeoutMs));
+      p.set("rlimit", static_cast<unsigned>(
+                          std::min<unsigned long long>(budget, UINT_MAX)));
+      try {
+        z3::solver plain(ctx);
+        std::unique_ptr<z3::solver> t =
+            tracked(ctx, plain, q, p, /*premises=*/true);
+        if (!t)
+          return;
+        unsigned long long before = rlimitCount(*t);
+        z3::check_result r = t->check();
+        res.cost = rlimitCount(*t) - before;
+        if (r != z3::unsat)
+          return;
+        core = coreAxioms(*t);
+      } catch (const z3::exception &) {
+        return;
+      }
+      if (!key.empty())
+        cacheStore(options, key, res.cost, &core);
+    }
+    std::set<std::string> premises;
+    auto goalPremise = [&](Operation *op) {
+      if (!op)
+        return false;
+      std::optional<int64_t> id = idOf(op);
+      if (!id)
+        return false;
+      premises.insert("goal " + std::to_string(*id));
+      return true;
+    };
+    for (const std::string &c : core) {
+      llvm::StringRef r(c);
+      unsigned k = 0;
+      if (r.starts_with("assume ") || r.starts_with("contract ")) {
+        premises.insert(c);
+      } else if (r.consume_front("goal ")) {
+        if (r.getAsInteger(10, k) || k >= goalsOf.size() ||
+            !goalPremise(goalsOf[k]))
+          return;
+      } else if (r.consume_front("invariant ")) {
+        if (r.getAsInteger(10, k) || k >= invariantsOf.size() ||
+            !goalPremise(invariantsOf[k]))
+          return;
+      } else {
+        premises.insert("axiom " + c);
+      }
+    }
+    for (const std::string &c : q.untrackedContracts)
+      premises.insert("contract " + c);
+    res.found = true;
+    res.premises.assign(premises.begin(), premises.end());
+  };
+  unsigned threads = options.jobs
+                         ? options.jobs
+                         : std::max(1u, std::thread::hardware_concurrency());
+  if (!module.getContext()->isMultithreadingEnabled())
+    threads = 1;
+  if (threads > 1)
+    module->walk([](mlir::Block *block) { block->recomputeOpOrder(); });
+  while (!work.empty()) {
+    // Listed before the workers start, which only read them.
+    for (const Proof *pr : work) {
+      mlir::func::FuncOp fn = pr->fn;
+      auto [it, fresh] = invariants.try_emplace(fn.getOperation());
+      if (fresh)
+        it->second = invariantOps(fn);
+    }
+    std::vector<Result> results(work.size());
+    std::atomic<size_t> next{0};
+    auto worker = [&] {
+      for (size_t k; (k = next.fetch_add(1)) < work.size();)
+        narrow(*work[k], results[k]);
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < std::min<size_t>(threads, work.size()); ++t)
+      pool.emplace_back(worker);
+    worker();
+    for (std::thread &t : pool)
+      t.join();
+    std::vector<const Proof *> more;
+    for (size_t k = 0; k < work.size(); ++k) {
+      Result &res = results[k];
+      st.trustCores += res.asked;
+      st.trustCoreCost += res.cost;
+      if (!res.found)
+        continue;
+      ++st.trustNarrowed;
+      Outcome &o = outcomes[work[k]->outcome];
+      for (const std::string &p : res.premises) {
+        llvm::StringRef r(p);
+        int64_t id = 0;
+        if (!r.consume_front("goal ") || r.getAsInteger(10, id))
+          continue;
+        auto it = trusted.find({o.function, id});
+        if (it != trusted.end() && asked.insert(it->first).second)
+          more.insert(more.end(), it->second.begin(), it->second.end());
+      }
+      o.premises = std::move(res.premises);
+      o.narrowed = true;
+    }
+    work = std::move(more);
+  }
+}
+
 template <typename Proof>
 void checkVacuity(mlir::ModuleOp module, const std::vector<Proof> &proofs,
                   std::vector<Outcome> &outcomes, std::vector<Operation *> &opOf,
@@ -7999,9 +8307,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     mlir::func::FuncOp fn;
     size_t goal;
     unsigned width;
+    // The goal's query with its premises labelled, kept for narrowing the
+    // trusted class (#758), so that it is not encoded again.
+    std::shared_ptr<const Query> tracked = nullptr;
   };
   std::vector<Proof> proofs;
   std::vector<Probe> probes;
+  // Each function's goal ops, by their index in its walk (#758).
+  std::map<Operation *, std::vector<Operation *>> goalOps;
   if (options.probeArms)
     module->setAttr(kProbeArms, mlir::UnitAttr::get(module.getContext()));
   // Each function's witness copy in a model (ADR 0036), and its goals.
@@ -8042,8 +8355,23 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
                      << " (fallback, every axiom)\n"
                      << withStrategy(job.fallback->smtlib, job.strategy)
                      << "\n";
-      if (options.checkVacuity)
-        proofs.push_back({job.outcome, p.fn, p.goal, p.width});
+      if (options.checkVacuity || options.narrowTrust) {
+        std::shared_ptr<const Query> kept;
+        if (p.trackPremises) {
+          // Only what a tracked solve reads.
+          auto t = std::make_shared<Query>();
+          t->smtlib = job.query.smtlib;
+          t->reached = job.query.reached;
+          t->genericProof = job.query.genericProof;
+          t->axiomAsserts = job.query.axiomAsserts;
+          t->premiseAsserts = job.query.premiseAsserts;
+          t->asserts = job.query.asserts;
+          t->plain = job.query.plain;
+          t->untrackedContracts = job.query.untrackedContracts;
+          kept = std::move(t);
+        }
+        proofs.push_back({job.outcome, p.fn, p.goal, p.width, std::move(kept)});
+      }
     }
     pending.clear();
   };
@@ -8208,6 +8536,8 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     // own, does not pass without saying so.
     std::vector<Outcome> keptOutcomes;
     std::vector<Operation *> keptOps;
+    // Where each kept outcome moves, for the proofs that name it.
+    std::vector<size_t> movedTo(outcomes.size(), SIZE_MAX);
     for (size_t i = 0; i < outcomes.size(); ++i) {
       bool drop = false;
       if (auto f = module.lookupSymbol<mlir::func::FuncOp>(outcomes[i].function))
@@ -8228,11 +8558,19 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       }
       if (drop)
         continue;
+      movedTo[i] = keptOutcomes.size();
       keptOutcomes.push_back(std::move(outcomes[i]));
       keptOps.push_back(opOf[i]);
     }
     outcomes = std::move(keptOutcomes);
     opOf = std::move(keptOps);
+    std::vector<Proof> keptProofs;
+    for (Proof pr : proofs)
+      if (pr.outcome < movedTo.size() && movedTo[pr.outcome] != SIZE_MAX) {
+        pr.outcome = movedTo[pr.outcome];
+        keptProofs.push_back(pr);
+      }
+    proofs = std::move(keptProofs);
   };
   for (size_t idx = 0; idx < fnOrder.size(); ++idx) {
     if (idx == firstPass) settleGenerics();
@@ -8334,6 +8672,11 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
     unsigned width = encodingWidth(module, fn);
     std::vector<Goal> goals;
     buildQuery(module, fn, width, -1, goals);
+    if (options.narrowTrust) {
+      std::vector<Operation *> &ops = goalOps[fn.getOperation()];
+      for (const Goal &g : goals)
+        ops.push_back(g.op);
+    }
     for (size_t i = 0; i < goals.size(); ++i) {
       Goal &g = goals[i];
       // A probe is solved after the proofs, on its own budget, and only
@@ -8371,6 +8714,7 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         // on --jobs threads (encodePending). Only what needs this walk's
         // shared state is found here: the goal in the witness copy.
         PendingJob p{jobs.size(), fn, i, width};
+        p.trackPremises = options.narrowTrust && narrowsFact(g.kind);
         if (auto w = witnessOf.find(fn.getSymName().str());
             w != witnessOf.end()) {
           mlir::func::FuncOp wf = w->second;
@@ -8494,13 +8838,16 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         st.notParametric.push_back(
             {parts[0].str(), parts[1].str(), parts[2].str()});
     }
+  if (options.narrowTrust)
+    narrowTrust(module, proofs, goalOps, outcomes, options, st);
   if (stats) *stats = st;
   return outcomes;
 }
 
-void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
-                   const std::set<std::string> &trustedFunctions) {
-  mlir::MLIRContext *ctx = module.getContext();
+// The trusted items each proved outcome may rest on (classifyTrust).
+std::vector<std::set<std::string>>
+trustItems(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
+           const std::set<std::string> &trustedFunctions) {
   // The proofs of each generic, by the name its instances give it.
   std::map<std::string, std::vector<std::string>> proofsOf;
   for (auto f : module.getOps<mlir::func::FuncOp>())
@@ -8510,17 +8857,43 @@ void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
   // a contract is as good as the proof behind it.
   std::set<std::string> trusted;
   std::vector<std::set<std::string>> items(outcomes.size());
+  // The outcomes of each goal op, by function and `pia.goal`, which a
+  // narrowed proof names as `goal <id>` (#758).
+  std::map<std::pair<std::string, int64_t>, std::vector<size_t>> byGoal;
+  for (size_t i = 0; i < outcomes.size(); ++i)
+    byGoal[{outcomes[i].function, outcomes[i].goal}].push_back(i);
+  auto trustedAxiom = [&](const std::string &a) {
+    auto f = module.lookupSymbol<mlir::func::FuncOp>(a);
+    return f && f->hasAttr(PiaDialect::getAxiomAttrName()) &&
+           !f->hasAttr("pia.modelled");
+  };
   auto itemsOf = [&](const Outcome &o) {
     std::set<std::string> out;
-    for (const std::string &a : o.axioms)
-      if (auto f = module.lookupSymbol<mlir::func::FuncOp>(a))
-        if (f->hasAttr(PiaDialect::getAxiomAttrName()) &&
-            !f->hasAttr("pia.modelled"))
+    if (!o.narrowed)
+      for (const std::string &a : o.axioms)
+        if (trustedAxiom(a))
           out.insert("the axiom '" + a + "'");
     for (const std::string &p : o.premises) {
       llvm::StringRef r(p);
       if (r.starts_with("assume ")) {
         out.insert("the '" + r.split('#').first.str() + "'");
+        continue;
+      }
+      if (r.consume_front("axiom ")) {
+        if (trustedAxiom(r.str()))
+          out.insert("the axiom '" + r.str() + "'");
+        continue;
+      }
+      // A goal of the function the proof used is as good as its own
+      // proof: it carries over what that rests on.
+      if (r.consume_front("goal ")) {
+        int64_t id = 0;
+        if (r.getAsInteger(10, id))
+          continue;
+        auto it = byGoal.find({o.function, id});
+        if (it != byGoal.end())
+          for (size_t j : it->second)
+            out.insert(items[j].begin(), items[j].end());
         continue;
       }
       if (!r.consume_front("contract "))
@@ -8550,16 +8923,29 @@ void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
                          "'");
     return out;
   };
+  // Items only grow, so this ends.
   for (bool changed = true; changed;) {
     changed = false;
     for (size_t i = 0; i < outcomes.size(); ++i) {
       if (outcomes[i].status != Status::Proved)
         continue;
-      items[i] = itemsOf(outcomes[i]);
+      std::set<std::string> now = itemsOf(outcomes[i]);
+      if (now.size() != items[i].size()) {
+        items[i] = std::move(now);
+        changed = true;
+      }
       if (!items[i].empty() && trusted.insert(outcomes[i].function).second)
         changed = true;
     }
   }
+  return items;
+}
+
+void classifyTrust(mlir::ModuleOp module, const std::vector<Outcome> &outcomes,
+                   const std::set<std::string> &trustedFunctions) {
+  mlir::MLIRContext *ctx = module.getContext();
+  std::vector<std::set<std::string>> items =
+      trustItems(module, outcomes, trustedFunctions);
   // Each goal op, and each function with a trusted goal about it as a
   // whole, lists the trusted items its proofs may rest on.
   std::map<std::string, llvm::DenseMap<int64_t, Operation *>> ops;
