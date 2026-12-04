@@ -159,6 +159,43 @@ public:
     return {};
   }
 
+  // A record whose `@lower` is a vector, such as `simd f32 4`. A local
+  // one lives in a buffer of its lanes, which each lowered op loads whole
+  // and stores back (ArrayResults.cpp makes it from the call that computes
+  // it), so it is described as an array is: its storage, behind the
+  // buffer's data pointer. To the debugger it is a struct of its `lanes`
+  // field, an array marked as a vector as clang describes a vector type,
+  // so gdb prints `{lanes = {1, 2, 3, 4}}` and `print v.lanes[2]` reads
+  // one lane.
+  Layout vector(pia::RecordType r, llvm::StringRef field) {
+    std::optional<unsigned> i = r.fieldIndex(field);
+    auto a = i ? mlir::dyn_cast<pia::ArrayType>(r.getFieldTypes()[*i])
+               : pia::ArrayType();
+    Layout e = a ? get(a.getElementType()) : Layout();
+    if (!e.scalar())
+      return {};
+    uint64_t k = a.getLength(), bits = e.size * k;
+    auto count = mlir::IntegerAttr::get(mlir::IntegerType::get(ctx_, 64), k);
+    DITypeAttr lanes = mlir::LLVM::DICompositeTypeAttr::get(
+        ctx_, llvm::dwarf::DW_TAG_array_type, /*name=*/{}, /*file=*/{},
+        /*line=*/0, /*scope=*/{}, e.type, mlir::LLVM::DIFlags::Vector, bits,
+        /*align=*/0, /*dataLocation=*/{}, /*rank=*/{}, /*allocated=*/{},
+        /*associated=*/{}, /*identifier=*/{}, /*discriminator=*/{},
+        {mlir::LLVM::DISubrangeAttr::get(ctx_, count, {}, {}, {})});
+    Layout l;
+    l.array = composite(
+        llvm::dwarf::DW_TAG_structure_type, sema::typeName(r), {}, bits,
+        {mlir::cast<mlir::LLVM::DINodeAttr>(
+            derived(llvm::dwarf::DW_TAG_member, field, lanes, bits, 0))});
+    l.size = l.align = ptrBits_;
+    l.type =
+        derived(llvm::dwarf::DW_TAG_pointer_type, "", l.array, ptrBits_, 0);
+    Piece p;
+    p.element = e.pieces[0].llvm;
+    l.pieces.push_back(std::move(p));
+    return l;
+  }
+
 private:
   mlir::StringAttr str(llvm::StringRef s) {
     return mlir::StringAttr::get(ctx_, s);
@@ -376,7 +413,11 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
     if (fresh) {
       Types types(ctx, local.meta.getAs<mlir::DictionaryAttr>("cases"),
                   ptrBits);
-      vars.push_back({local.root.str(), types.get(local.type), 0, 0, file, {}});
+      auto lanes = local.meta.getAs<mlir::StringAttr>("vector");
+      auto r = mlir::dyn_cast<pia::RecordType>(local.type);
+      Layout layout = lanes && r ? types.vector(r, lanes.getValue())
+                                 : types.get(local.type);
+      vars.push_back({local.root.str(), std::move(layout), 0, 0, file, {}});
     }
     return vars[it->second].layout.type ? it->second : none;
   };

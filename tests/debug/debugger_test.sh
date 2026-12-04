@@ -4,7 +4,8 @@
 # file, shows the loop's locals on its second iteration, and steps into the
 # Pia function that line calls, whose parameters it shows. types.pia stops
 # in `f` and prints its record, distinct, slice, variant and array
-# parameters. gdb on Linux, lldb on macOS. CI runs it after the tests, on
+# parameters, and simd.pia its `simd f32 4` local's lanes. gdb on
+# Linux, lldb on macOS. CI runs it after the tests, on
 # the piac they built.
 #
 #   tests/debug/debugger_test.sh <piac>
@@ -15,7 +16,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" .
+cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" \
+  "$here/simd.pia" "$here/simd_main.c" .
 "$piac" --emit=obj -g -O0 --no-lint -o lines.o lines.pia
 cc -g -O0 -o lines lines_main.c lines.o
 "$piac" --emit=obj -g -O0 --no-lint -o types.o types.pia
@@ -82,4 +84,30 @@ while IFS= read -r line; do
 done <<EOF
 $expect
 EOF
+
+# A `simd f32 4` local, through its buffer: the debugger prints its lanes,
+# and one lane by index.
+mkdir -p iface
+"$piac" --emit=interface -o iface "$here/../../lib/Pia/Simd.pia"
+"$piac" --emit=obj -O0 --no-lint --iface-path=iface -o simd_lib.o \
+  "$here/../../lib/Pia/Simd.pia"
+"$piac" --emit=obj -g -O0 --no-lint --iface-path=iface -o simd.o simd.pia
+cc -g -O0 -o simd simd_main.c simd.o simd_lib.o
+# The stop is in `pick`, and the locals are `lanes`'s, a frame up, once
+# both hold their lanes.
+if [ "$(uname)" = Darwin ]; then
+  dsymutil simd
+  lldb --batch -o "breakpoint set --name pick" -o run -o up \
+    -o 'frame variable v w' -o 'expression -- w.lanes[2]' -o kill \
+    ./simd > simd.txt 2>&1 || true
+else
+  gdb -nx -batch -ex 'break pick' -ex run -ex up -ex 'print v' \
+    -ex 'print w' -ex 'print w.lanes[2]' -ex kill ./simd > simd.txt 2>&1 || true
+fi
+cat simd.txt
+grep -Eq 'lanes = [{(]1, 2, 3, 4[})]|\[0\] = 1' simd.txt ||
+  { echo "FAIL: simd.pia: v's lanes are not 1, 2, 3, 4"; exit 1; }
+grep -Eq 'lanes = [{(]1, 2, 9, 4[})]|\[2\] = 9' simd.txt ||
+  { echo "FAIL: simd.pia: w's lanes are not 1, 2, 9, 4"; exit 1; }
+grep -Eq '= 9$' simd.txt || { echo "FAIL: simd.pia: w.lanes[2] is not 9"; exit 1; }
 echo "PASS"

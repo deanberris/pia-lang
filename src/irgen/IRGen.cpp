@@ -1039,6 +1039,11 @@ class Gen {
     debugCases(t, cases);
     if (!cases.empty())
       meta.push_back(b_.getNamedAttr("cases", b_.getDictionaryAttr(cases)));
+    // A record whose `@lower` is a `vector<...>`, such as `simd f32 4`, is
+    // one vector value once lowered, not its fields (ADR 0087).
+    if (const sema::TypeResolver::TypeLowering *tl = typeLowering(t);
+        tl && tl->vector)
+      meta.push_back(b_.getNamedAttr("vector", b_.getStringAttr(tl->field)));
     debugPiece(v, name.str(), b_.getDictionaryAttr(meta), t);
   }
 

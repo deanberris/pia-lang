@@ -9,8 +9,10 @@ lit_tests(
     srcs = [
         "facts.pia",
         "lines.pia",
+        "simd.pia",
         "types.pia",
     ],
+    data = ["//lib/Pia:Simd.pia"],
     tools = [
         "//tools/pia-cert",
         "//tools/piac",
@@ -31,6 +33,8 @@ sh_test(
 )
 
 exports_files([
+    "simd.pia",
+    "simd_main.c",
     "debugger_test.sh",
     "lines_main.c",
     "types.pia",
