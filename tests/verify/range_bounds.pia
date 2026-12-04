@@ -1,0 +1,50 @@
+(* A literal bound beside a bound of range type joins its range instead
+   of taking its type, so `0 .. n` with `n : int{1..31}` is accepted and
+   ranges over int{0..31} (#491). Before, `0` had to fit in int{1..31}.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+
+(* The loop variable starts below n's range. *)
+let place (n : int{1..31}) : u64 ensures result = n =
+  let c : mutable u64 = 0 in
+  for i in 0 .. n invariant c = i do
+    c <- c + 1
+  done;
+  c
+
+(* The literal may also be the upper bound, above the other's range. *)
+let up (lo : int{1..9}) : u8 ensures result + lo = 20 =
+  let c : mutable u8 = 0 in
+  for i in lo .. 20 invariant c + lo = i do
+    c <- c + 1
+  done;
+  c
+
+(* So does a quantifier's range. *)
+let all_below (n : int{1..31}) : bool
+  ensures result = (forall (k in 0 .. n). k <= n)
+= true
+
+(* i is in int{0..31}, which does not fit in int{1..31}: the join is the
+   loop variable's type, and the loop's bounds say the rest. *)
+let narrow (n : int{1..31}) (dst : out mutable [int{1..31}; 32]) : unit =
+  for i in 0 .. n do
+    dst.[i] <- i
+  done
+
+(* Expected report, in order.
+// CHECK: range_bounds.pia:10:19: proved: the loop invariant holds on entry [presburger]
+// CHECK: range_bounds.pia:11:12: proved: '+' does not overflow usize [presburger]
+// CHECK: range_bounds.pia:10:19: proved: the loop invariant holds after each iteration [presburger]
+// CHECK: range_bounds.pia:8:34: proved: the postcondition holds [presburger]
+// CHECK: range_bounds.pia:18:21: proved: the loop invariant holds on entry [presburger]
+// CHECK: range_bounds.pia:19:12: proved: '+' does not overflow u8 [presburger]
+// CHECK: range_bounds.pia:18:21: proved: the loop invariant holds after each iteration [presburger]
+// CHECK: range_bounds.pia:16:30: proved: the postcondition holds [smt]
+// CHECK: range_bounds.pia:25:3: proved: the postcondition holds [smt]
+// CHECK: range_bounds.pia:31:7: proved: the index fits in int{0..31} [presburger]
+// CHECK: range_bounds.pia:32:16: failed: the value fits in int{1..31}
+// CHECK-NEXT: counterexample: n = {{-?[0-9]+}}, value = {{-?[0-9]+}}
+// CHECK: range_bounds.pia:32:5: proved: the index is within bounds [intervals]
+// CHECK: 11 proved, 1 failed, 0 skipped
+*)
