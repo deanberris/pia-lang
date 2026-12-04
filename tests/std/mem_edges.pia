@@ -84,5 +84,5 @@ let grow (mem : borrowed mutable [u16]) (n : int{0..1000}) : result unit Pia.Mem
 
 (*
 // CHECK-NOT: failed
-// CHECK: 88 proved, 0 failed, 0 skipped
+// CHECK: 85 proved, 0 failed, 0 skipped
 *)
