@@ -18,6 +18,10 @@ C_OPTS = [
     "//conditions:default": ["-mcpu=apple-m1"],
 })
 
+# CI builds with ThinLTO (.bazelrc, config optimised); the benchmark's
+# programs turn it off, since piac does no LTO across a C driver.
+FEATURES = ["-thin_lto"]
+
 # piac's -O3, which runs LLVM's -O3 pipeline on the lowered module.
 PIA_OPT_LEVEL = 3
 

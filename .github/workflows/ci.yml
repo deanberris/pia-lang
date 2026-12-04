@@ -459,9 +459,13 @@ jobs:
 
       # Prebuilt binaries from main (and manual runs) let cloud sessions and
       # users run `pia repl` and `piac --verify` without building LLVM, MLIR
-      # and Z3 from source. CI builds with -c opt (.bazelrc, config ci), which
-      # emits no debug info; stripping drops the symbol tables. Packaged as a
-      # tarball so execute bits survive GitHub's artifact zip.
+      # and Z3 from source. CI builds them optimised with debug info and split
+      # DWARF (.bazelrc, config optimised). The main tarball's binaries keep
+      # their symbol tables, so a backtrace names functions; the debug
+      # tarball has each one's line tables (`<tool>.debug`, which the binary
+      # names in its .gnu_debuglink) and its split DWARF (`<tool>.dwp`), which
+      # gdb and lldb load from beside the binary. Packaged as tarballs so
+      # execute bits survive GitHub's artifact zip.
       # The published piac knows its version (src/version, ADR 0073), and
       # on pull requests the stamp is checked, so the step that publishes
       # it on main cannot be the first to find it broken.
@@ -471,7 +475,8 @@ jobs:
           # Stamp.inc is named as a target too: under BuildBuddy's
           # --remote_download_toplevel only top-level outputs reach bazel-bin.
           if [ "${{ github.event_name }}" = push ] || [ "${{ github.event_name }}" = workflow_dispatch ]; then
-            env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel build --config=ci --config=release //tools/piac //src/version:stamp_inc
+            env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel build --config=ci --config=release //tools/piac //src/version:stamp_inc \
+              //tools/piac:piac.dwp //tools/pia:pia.dwp //tools/pia-lsp:pia-lsp.dwp
           else
             env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel build --config=ci --config=release //src/version:stamp_inc
           fi
@@ -494,23 +499,34 @@ jobs:
           stage="${{ runner.temp }}/pia-linux-x86_64"
           rm -rf "$stage"
           mkdir -p "$stage"
-          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac bazel-bin/tools/pia-lsp/pia-lsp "$stage/"
-          chmod 755 "$stage/pia" "$stage/piac" "$stage/pia-lsp"
-          strip "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          debug="${{ runner.temp }}/pia-linux-x86_64-debug"
+          rm -rf "$debug"
+          mkdir -p "$debug"
+          for tool in pia piac pia-lsp; do
+            cp -L "bazel-bin/tools/$tool/$tool" "$stage/"
+            chmod 755 "$stage/$tool"
+            cp -L "bazel-bin/tools/$tool/$tool.dwp" "$debug/"
+            objcopy --only-keep-debug "$stage/$tool" "$debug/$tool.debug"
+            strip --strip-debug "$stage/$tool"
+            (cd "$debug" && objcopy --add-gnu-debuglink="$tool.debug" "$stage/$tool")
+          done
           printf 'let f (x : i32) : i32\n  ensures result = x\n= x\n' > "${{ runner.temp }}/smoke.pia"
           "$stage/piac" --version
           "$stage/piac" --version | grep -q '^piac [0-9]'
           "$stage/piac" --verify "${{ runner.temp }}/smoke.pia"
           printf 'let sum (a : u8) (b : u8) : u16 = a + b\nsum 1 2\n' | "$stage/pia" repl
           tar -czf "${{ runner.temp }}/pia-linux-x86_64.tar.gz" -C "$stage" pia piac pia-lsp
-          ls -lh "$stage/pia" "$stage/piac" "$stage/pia-lsp" "${{ runner.temp }}/pia-linux-x86_64.tar.gz"
+          tar -czf "${{ runner.temp }}/pia-linux-x86_64-debug.tar.gz" -C "$debug" .
+          ls -lh "$stage" "$debug" "${{ runner.temp }}"/pia-linux-x86_64*.tar.gz
 
       - name: Upload binaries
         if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@v4
         with:
           name: pia-linux-x86_64
-          path: ${{ runner.temp }}/pia-linux-x86_64.tar.gz
+          path: |
+            ${{ runner.temp }}/pia-linux-x86_64.tar.gz
+            ${{ runner.temp }}/pia-linux-x86_64-debug.tar.gz
           retention-days: 14
           compression-level: 0
 
@@ -550,7 +566,8 @@ jobs:
           mkdir -p "${{ runner.temp }}/debug-piac"
           cp -L bazel-bin/tools/piac/piac "${{ runner.temp }}/debug-piac/piac"
           chmod 755 "${{ runner.temp }}/debug-piac/piac"
-          strip "${{ runner.temp }}/debug-piac/piac"
+          # Keep the symbol table, so a backtrace names functions.
+          strip --strip-debug "${{ runner.temp }}/debug-piac/piac"
           tar -czf "${{ runner.temp }}/debug-piac.tar.gz" -C "${{ runner.temp }}/debug-piac" piac
 
       - name: Upload piac for debugging
@@ -1020,7 +1037,7 @@ jobs:
 
       - name: Generate checksums
         run: |
-          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-linux-x86_64-debug.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Update latest prerelease
@@ -1037,7 +1054,7 @@ jobs:
           Prebuilt \`pia\`, \`piac\` and \`pia-lsp\` binaries from \`main\` commit ${GITHUB_SHA}.
 
           - Workflow run: ${run_url}
-          - Assets: \`pia-linux-x86_64.tar.gz\`, \`pia-macos-arm64.tar.gz\`, \`SHA256SUMS.txt\`
+          - Assets: \`pia-linux-x86_64.tar.gz\`, \`pia-macos-arm64.tar.gz\`, \`SHA256SUMS.txt\`, and \`pia-linux-x86_64-debug.tar.gz\`, the Linux binaries' debug info: unpack it beside them for gdb
 
           Download with GitHub CLI:
           \`\`\`sh
@@ -1078,6 +1095,7 @@ jobs:
 
           gh release upload latest \
             dist/pia-linux-x86_64.tar.gz \
+            dist/pia-linux-x86_64-debug.tar.gz \
             dist/pia-macos-arm64.tar.gz \
             dist/SHA256SUMS.txt \
             --clobber
@@ -1135,11 +1153,12 @@ jobs:
           RELEASE: ${{ inputs.release }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-linux-x86_64-debug.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
           gh release create "v$RELEASE" \
             --target "${GITHUB_SHA}" \
             --title "Pia $RELEASE" \
             --notes-file "docs/releases/$RELEASE.md" \
             dist/pia-linux-x86_64.tar.gz \
+            dist/pia-linux-x86_64-debug.tar.gz \
             dist/pia-macos-arm64.tar.gz \
             dist/SHA256SUMS.txt

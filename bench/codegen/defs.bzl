@@ -6,7 +6,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_configure_binary")
 load("//tools/piac:pia.bzl", "pia_object")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
-load(":flags.bzl", "C_OPTS", "PIA_OPT_LEVEL", "RUST_OPTS", "ZIG_OPTS")
+load(":flags.bzl", "C_OPTS", "FEATURES", "PIA_OPT_LEVEL", "RUST_OPTS", "ZIG_OPTS")
 
 def codegen_benchmark(
         name,
@@ -42,17 +42,18 @@ def codegen_benchmark(
         name = name + "_pia",
         srcs = [driver, ":" + name + "_pia_obj"],
         copts = C_OPTS,
+        features = FEATURES,
         target_compatible_with = PIA_TARGETS,
     )
     programs = [":" + name + "_pia"]
     if control:
-        cc_binary(name = name + "_control", srcs = [control], copts = C_OPTS)
+        cc_binary(name = name + "_control", srcs = [control], copts = C_OPTS, features = FEATURES)
         programs.append(":" + name + "_control")
     if c:
-        cc_binary(name = name + "_c", srcs = [c], copts = C_OPTS)
+        cc_binary(name = name + "_c", srcs = [c], copts = C_OPTS, features = FEATURES)
         programs.append(":" + name + "_c")
     if cpp:
-        cc_binary(name = name + "_cpp", srcs = [cpp], copts = C_OPTS + ["-std=c++20"])
+        cc_binary(name = name + "_cpp", srcs = [cpp], copts = C_OPTS + ["-std=c++20"], features = FEATURES)
         programs.append(":" + name + "_cpp")
     if rust:
         rust_binary(
