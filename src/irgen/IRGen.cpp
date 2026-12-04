@@ -1743,6 +1743,23 @@ class Gen {
                   b_.getStringAttr("the model '" + o->second.first +
                                    "' meets the axiom '" + o->second.second +
                                    "'"));
+    // The model check's proof that a sort's type has a value (ADR 0102,
+    // section 1): a witness's postcondition, or, with no witness, a lemma
+    // whose hypotheses the verifier shows satisfiable (`pia.carrier`).
+    if (auto c = theoryInfo_.carriers.find(sig.name);
+        c != theoryInfo_.carriers.end()) {
+      fn->setAttr("pia.obligation",
+                  b_.getStringAttr("the model '" + c->second.first +
+                                   "' gives the sort '" + c->second.second +
+                                   "' a type with a value"));
+      if (!theoryInfo_.named.count(sig.name))
+        fn->setAttr("pia.carrier", b_.getUnitAttr());
+      else
+        fn->setAttr("pia.case_failure",
+                    b_.getStringAttr("the value '@witness' names is not one "
+                                     "of the sort's type: it breaks the "
+                                     "type's refinements or invariant"));
+    }
     // A concept's law at a type says which law it is (requirementsUnmet).
     if (auto l = lawClaims_.find(sig.name); l != lawClaims_.end()) {
       fn->setAttr("pia.obligation", b_.getStringAttr(l->second));
@@ -3216,7 +3233,7 @@ class Gen {
       const std::string &item = entry.first;
       const std::string &model = entry.second;
       if (theoryInfo_.obligations.count(item) ||
-          theoryInfo_.witnesses.count(item))
+          theoryInfo_.carriers.count(item) || theoryInfo_.witnesses.count(item))
         continue;
       auto f = module_.lookupSymbol<mlir::func::FuncOp>(item);
       if (!f) continue;

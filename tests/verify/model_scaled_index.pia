@@ -30,5 +30,6 @@ end
 
 (*
 // CHECK: model_scaled_index.pia:20:5: proved: the model 'flat' meets the axiom 'Pairs.first_square' [smt]
-// CHECK: 35 proved, 0 failed, 0 skipped
+// CHECK: model_scaled_index.pia:24:3: proved: the model 'flat' gives the sort 'Pairs.pairs' a type with a value [smt]
+// CHECK: 36 proved, 0 failed, 0 skipped
 *)
