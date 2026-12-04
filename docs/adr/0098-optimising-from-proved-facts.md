@@ -162,6 +162,7 @@ A build without `-g` carries none of this, and nothing is added to `.text`. This
 4. **Facts in Pia IR and debug info** (section 6):
    - the schema entries and the proof table's class column, with ADR 0079's step that writes the IR;
    - `DW_TAG_LLVM_annotation`s, `.debug_pia_facts` and `pia-cert facts`, with #658 (`piac -g`).
+   - As built (#658): a fact names whether it is about the whole function (`about = "function"`), so codegen need not guess from its location. A fact whose function or parameter has no DIE, such as one about a contract helper's parameter, is a section record too, so none is lost. The section is module assembly, since LLVM loads any global with a named section; on Mach-O it is `__PIA,__facts` from the start, as the linker leaves `__DWARF` out of a binary and `dsymutil` copies only the sections it knows. `pia-cert facts` joins an op's fact to the first address the line table gives its place (docs/abi.md, "Facts in debug info"; `tests/debug/facts.pia`).
    - Tests: a module read back keeps its facts and decisions; a `-g` build lists a dropped fact with its reason; `.text` is the same with and without `-g`.
 5. #679 to #683 each add a kind of fact on this footing, and #684 and #685 cross modules.
 

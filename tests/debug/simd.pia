@@ -1,0 +1,36 @@
+(* `piac -g` describes a `simd t k` local (#658). Its record's `@lower`
+   is a vector, and the local lives in a buffer of its lanes, so it is
+   described through that buffer's data pointer as a struct of its
+   `lanes`, an array marked as a vector, as clang describes a vector
+   type: gdb prints `v = {lanes = {1, 2, 3, 4}}`. debugger_test.sh stops in
+   `pick`, which is not inlined at -O0, and reads `lanes`'s locals a frame
+   up. The RUN lines are at the
+   end, so the code's line numbers stay put.
+*)
+module DebugSimd : Ops
+
+import Pia.Simd.Vectors as V
+
+interface Ops @abi(c) = sig
+  let lanes : (a : [f32; 4]) -> (x : f32) -> f32
+end
+
+let pick (w : V.simd f32 4) : f32 = V.lane w 3
+
+let lanes (a : [f32; 4]) (x : f32) : f32
+= let v : V.simd f32 4 = V.load a 0 in
+  let w : V.simd f32 4 = V.with_lane v 2 x in
+  pick w
+
+(*
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Simd.pia
+// RUN: piac --emit=llvm --no-lint -g -O0 --iface-path=%t %s | FileCheck %s
+
+// CHECK: #dbg_declare(ptr {{%[0-9]+}}, [[V:![0-9]+]], !DIExpression(DW_OP_deref),
+// CHECK: [[LANES:![0-9]+]] = !DICompositeType(tag: DW_TAG_array_type, baseType: {{![0-9]+}}, size: 128, flags: DIFlagVector, elements:
+// CHECK: [[MEMBER:![0-9]+]] = !DIDerivedType(tag: DW_TAG_member, name: "lanes", baseType: [[LANES]], size: 128)
+// CHECK: [[SIMD:![0-9]+]] = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "Pia.Simd.simd<f32, 4>", size: 128,
+// CHECK-DAG: [[V]] = !DILocalVariable(name: "v", scope: {{.*}}line: 21, type: [[SIMD]])
+// CHECK-DAG: !DILocalVariable(name: "w", scope: {{.*}}line: 22, type: [[SIMD]])
+*)

@@ -1,0 +1,86 @@
+(* `piac -g` describes a box over a concept (#658, ADR 0046's cache-line
+   box). Its words are its descriptor's address, which a debugger prints
+   with the descriptor's symbol, `<pia$t$rect$Shape>`, so it says what the
+   box holds; the lease; and the inline storage, a union of each type the
+   module boxes, so `print b.object.rect` reads the object. debugger_test.sh
+   stops in `peek`, which is not inlined at -O0. The RUN lines are at the
+   end, so the code's line numbers stay put.
+*)
+module DebugBox : Calls
+
+interface Calls @abi(c) = sig
+  let square = type { side : u8 }
+  let rect = type { w : u8; h : u8 }
+  let both : (sq : borrowed mutable [square]) -> (rc : borrowed mutable [rect]) -> u32
+    requires len sq = 1 && len rc = 1
+end
+
+
+let oom = type | OutOfMemory
+let bump = let (t : type) (r : region) => type { mem : borrowed(r) mutable [t]; used : usize }
+
+let alloc (t : type) (r : region) (m : inout mutable bump t r) (n : usize) : result (borrowed(r) out mutable [t]) oom
+  requires m.used <= len m.mem
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures (match result with
+           | Ok b -> len b = n
+           | Err _ -> true)
+= if n <= len m.mem - m.used then
+    (let start = m.used in
+     m.used <- start + n;
+     Ok m.mem.[start .. start + n])
+  else Err OutOfMemory
+
+let box = let (@unsized t : type) (r : region) => type { slot : borrowed(r) mutable [t]; state : int }
+
+let make (t : type) (r : region) (m : inout mutable bump t r) (v : t) : result (box t r) oom
+  requires m.used <= len m.mem
+  ensures m.used <= len m.mem && len m.mem = old (len m.mem)
+  ensures (match result with
+           | Ok b -> len b.slot = 1 && b.state = 1
+           | Err _ -> true)
+= let s = alloc m 1? in
+  s.[0] <- v;
+  Ok { slot = s; state = 1 }
+
+let meta Shape (t : type) : concept = sig
+  let area : (s : t) -> u32 ensures result <= 10000
+  let fits : (s : t) -> (w : u32) -> bool requires w > 0
+  let lemma bounded (a : t) ensures area a <= 10000
+end
+
+let area (s : square) : u32 ensures result <= 10000 =
+  if s.side <= 100 then s.side * s.side else 10000
+let fits (s : square) (w : u32) : bool requires w > 0 = s.side <= w
+
+let area (s : rect) : u32 ensures result <= 10000 =
+  if s.w <= 100 && s.h <= 100 then s.w * s.h else 10000
+
+let fits (s : rect) (w : u32) : bool requires w > 0 = s.w <= w
+
+let peek (b : box Shape) : u32
+  requires full b
+  ensures result <= 10000
+= area b
+
+let both (sq : borrowed mutable [square]) (rc : borrowed mutable [rect]) : u32
+= let ms : mutable bump square = { mem = sq; used = 0 } in
+  let mr : mutable bump rect = { mem = rc; used = 0 } in
+  match make ms { side = 3 } with
+  | Ok a ->
+    (match make mr { w = 2; h = 5 } with
+     | Ok r -> let s = widen a in let b = widen r in peek s + peek b
+     | Err _ -> 0)
+  | Err _ -> 0
+
+(*
+// RUN: piac --emit=llvm --no-lint -g -O0 %s | FileCheck %s
+
+// CHECK-DAG: [[DESC:![0-9]+]] = !DIDerivedType(tag: DW_TAG_member, name: "descriptor", baseType: {{![0-9]+}}, size: 64)
+// CHECK-DAG: [[SQ:![0-9]+]] = !DIDerivedType(tag: DW_TAG_member, name: "square", baseType: {{![0-9]+}}, size: 8)
+// CHECK-DAG: [[RC:![0-9]+]] = !DIDerivedType(tag: DW_TAG_member, name: "rect", baseType: {{![0-9]+}}, size: 16)
+// CHECK-DAG: [[UNION:![0-9]+]] = distinct !DICompositeType(tag: DW_TAG_union_type, name: "box_Shape.object", size: {{[0-9]+}}, elements:
+// CHECK-DAG: !DIDerivedType(tag: DW_TAG_member, name: "object", baseType: [[UNION]], size: {{[0-9]+}}, offset: 192)
+// CHECK-DAG: [[BOX:![0-9]+]] = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "box_Shape", size: {{512|1024}}, elements:
+// CHECK-DAG: !DILocalVariable(name: "b", arg: 1, scope: {{.*}}type: [[BOX]]{{[,)]}}
+*)
