@@ -273,11 +273,21 @@ import Pia.Mem.BtreeRange.Ranges
 import Pia.Mem.BtreeMap.BtreeMaps
 
 let btrees (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : result unit Pia.Mem.Alloc.oom =
-  let hk = Pia.Mem.Heap.make sp 0 1 1 1 1? in
-  let hv = Pia.Mem.Heap.make sp 1 1 1 1 1? in
-  let hu = Pia.Mem.Heap.make sp 2 1 1 1 1? in
-  let hz = Pia.Mem.Heap.make sp 3 1 1 1 1? in
-  let hb = Pia.Mem.Heap.make sp 4 1 1 1 1? in
+  match Pia.Mem.Heap.make sp 0 1 1 1 1 with
+  | Err e -> Err e
+  | Ok hk ->
+  match Pia.Mem.Heap.make sp 1 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Err e)
+  | Ok hv ->
+  match Pia.Mem.Heap.make sp 2 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Err e)
+  | Ok hu ->
+  match Pia.Mem.Heap.make sp 3 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Err e)
+  | Ok hz ->
+  match Pia.Mem.Heap.make sp 4 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Pia.Mem.Heap.close hz; Err e)
+  | Ok hb ->
   let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Heap.typed u16 r) (Pia.Mem.Heap.typed u8 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r) =
     Pia.Mem.BtreeMap.with_capacity<u16, u8> (Pia.Mem.Heap.of_heap<u16> hk) (Pia.Mem.Heap.of_heap<u8> hv)
       (Pia.Mem.Heap.of_heap<u32> hu) (Pia.Mem.Heap.of_heap<usize> hz) (Pia.Mem.Heap.of_heap<bool> hb) 1? in
