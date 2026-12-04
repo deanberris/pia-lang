@@ -62,13 +62,13 @@
    eight `vpmulld` on `ymm`s, with no load or store of an accumulator.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Simd.pia
-// RUN: piac --verify --proof-cache=%t/pc --iface-path=%t %s | FileCheck %s
-// RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --proof-cache=%t/pc --iface-path=%t -o %t/arm.s %s
+// RUN: piac --emit=asm -O2 --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 --proof-cache=%t/pc --report=%t/goals --iface-path=%t -o %t/arm.s %s
+// RUN: FileCheck %s < %t/goals
 // RUN: FileCheck --check-prefix=NEON %s < %t/arm.s
 // RUN: grep -c fmla.4s %t/arm.s | FileCheck --check-prefix=FMAS %s
 // RUN: grep -c "	mla.4s" %t/arm.s | FileCheck --check-prefix=MLAS %s
 // RUN: piac --emit=asm -O2 --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 --proof-cache=%t/pc --iface-path=%t %s | FileCheck --check-prefix=AVX %s
-// CHECK: 1011 proved, 0 failed, 0 skipped
+// CHECK: 1014 proved, 0 failed, 0 skipped
 
    The inner loops: from the first multiply-add to the branch nothing
    touches the stack and nothing is called. Each kernel has two loops of
@@ -259,6 +259,7 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
   let row_done = f "_row_done" in
   let rows_region = f "_rows_region" in
   let row_zero = f "_row_zero" in
+  let tile_zero = f "_tile_zero" in
   let row_load = f "_row_load" in
   let tile_pass0 = f "_tile_pass0" in
   let tile_load = f "_tile_load" in
@@ -565,13 +566,18 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
        = $put_tile $!m $!n $!r0 $!j0 $!acc $!c;
          $(each_row (let (i) => `( $row_done $!acc $(i * tn) $!c $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b )));
          $rows_region $!c $!m $!n $!k $!p $!r0 $!j0 $!a $!b );
+    `( let lemma $tile_zero ($!m : usize) ($!n : usize) ($!k : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!acc : [i32; $cells]) : unit
+         requires $sh && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n
+         requires forall ($!q in 0 .. $cells). $!acc.[$!q] = 0
+         ensures $(rows `( 0 ))
+       = $(each_row (let (i) => `( $row_zero $!acc $(i * tn) $!m $!n $!k ($!r0 + $i) $!j0 $!a $!b ))) );
     `( let $tile_pass0 ($!m : usize) ($!n : usize) ($!k : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit
          requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k1 <= $!k
          ensures len $!c = old (len $!c)
          ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k1 ))
          ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> $!c.[at $!i $!j $!m $!n] = old ($!c.[at $!i $!j $!m $!n])
        = let $!acc : mutable [i32; $cells] = $!zeros in
-         $(each_row (let (i) => `( $row_zero $!acc $(i * tn) $!m $!n $!k ($!r0 + $i) $!j0 $!a $!b )));
+         $tile_zero $!m $!n $!k $!r0 $!j0 $!a $!b $!acc;
          $tile $!m $!n $!k 0 $!k1 $!r0 $!j0 $!a $!b $!acc;
          $tile_store $!m $!n $!k $!k1 $!r0 $!j0 $!a $!b $!acc $!c );
     `( let $tile_pass ($!m : usize) ($!n : usize) ($!k : usize) ($!k0 : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit

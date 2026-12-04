@@ -1743,7 +1743,7 @@ class Encoder {
                      claim ? claim.getValue().str() : "the obligation holds"});
     }
     if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
-      if (auto callee = module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
+      if (auto callee = calleeOf(call))
         if (!callee.isExternal())
           for (auto r : callee.getBody().front().getOps<contract::RequiresOp>()) {
             (void)r;
@@ -3233,8 +3233,7 @@ class Encoder {
                   ExactDivOp, ExactCmpOp>(op))
       return true;
     if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
-      if (auto callee =
-              module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
+      if (auto callee = calleeOf(call))
         if (callee->hasAttr("pia.lemma") || callee->hasAttr("pia.spec") ||
             callee->hasAttr("pia.spec_from"))
           return true;
@@ -4121,7 +4120,7 @@ class Encoder {
   bool callWrites(mlir::func::CallOp call, unsigned i) {
     if (!mlir::isa<ArrayType, SliceType>(call.getOperand(i).getType()))
       return false;
-    auto callee = module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+    auto callee = calleeOf(call);
     if (!callee || callee.isExternal()) return true;
     // An `unsafe` call may have written any buffer it was given (#55).
     if (call->hasAttr("pia.unsafe")) return true;
@@ -4644,7 +4643,7 @@ class Encoder {
   // preconditions are goals, and its postconditions are assumed about a
   // fresh result.
   bool stepCall(mlir::func::CallOp call) {
-    auto callee = module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+    auto callee = calleeOf(call);
     // `=` on a generic's type parameter is equality in its sort (ADR 0043).
     if (callee && callee->hasAttr("pia.generic_eq")) {
       Value a = term(call.getOperand(0)), b = term(call.getOperand(1));
@@ -6201,6 +6200,10 @@ unsigned productBits(Type lhs, Type rhs) {
 
 unsigned encodingWidth(mlir::ModuleOp module, mlir::func::FuncOp fn) {
   unsigned need = 0;
+  // The walk below meets every call of every function `fn` reaches, and a
+  // module's lookupSymbol scans all its operations: in a file of a few
+  // hundred functions that made this a seventh of verifying it (#878).
+  mlir::SymbolTable symbols(module);
   llvm::SmallPtrSet<Operation *, 8> seen;
   llvm::SmallVector<mlir::func::FuncOp> work{fn};
   while (!work.empty()) {
@@ -6222,8 +6225,8 @@ unsigned encodingWidth(mlir::ModuleOp module, mlir::func::FuncOp fn) {
         need = std::max(need, bits + shift);
       }
       if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
-        if (auto callee =
-                module.lookupSymbol<mlir::func::FuncOp>(call.getCallee()))
+        if (auto callee = symbols.lookup<mlir::func::FuncOp>(
+                call.getCalleeAttr().getAttr()))
           work.push_back(callee);
     });
   }
