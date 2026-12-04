@@ -835,7 +835,7 @@ There is no vtable and no hidden allocation. In compiled code a `box Shape` is o
 
 ## Control flow
 
-`if ... then ... else` is an expression. `&&`, `||` and `==>` short-circuit, so a guard protects what follows it:
+`if ... then ... else` is an expression. `&&`, `||` and `==>` short-circuit, so a guard protects what follows it, and a variable the right operand writes, through an `inout` argument or an assignment, keeps its old value where the right operand was skipped (`tests/verify/short_circuit_writes.pia`):
 
 ```ocaml
 let starts_with_zero (xs : [u8]) : bool = len xs > 0 && xs.[0] = 0

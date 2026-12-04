@@ -6224,18 +6224,14 @@ class Gen {
   R genGuarded(const Node &link, const std::string &op, TV a, const Node &rhs,
                bool whenFalse, Operand &operand, bool rhsWhen = true) {
     Location l = loc(link);
-    std::set<std::string> assigned;
-    collectAssigned(rhs, assigned);
-    if (!assigned.empty())
-      return fail(rhs, "an assignment on the right of '" + op +
-                           "' is not supported");
     auto rhsBlock = std::make_unique<Block>();
     auto constBlock = std::make_unique<Block>();
-    // What a function with a cost clause spends in the right operand
-    // comes out of the `scf.if` with its value (ADR 0062).
-    std::vector<BindingPtr> spent;
-    for (const Counter &k : costs_)
-      spent.push_back(k.spent);
+    // The right operand runs on one path only, so what it writes comes out
+    // of the `scf.if` with its value, as from an `if` branch: the locals it
+    // assigns, the variables it passes to an `inout` parameter (#865), and
+    // what a function with a cost clause spends (ADR 0062). On the other
+    // path they keep their values from before.
+    std::vector<BindingPtr> spent = carried({&rhs});
     llvm::SmallVector<Value> before = values(spent);
     {
       OpBuilder::InsertionGuard guard(b_);
