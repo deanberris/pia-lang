@@ -1,0 +1,33 @@
+(* A `for` loop's bounds may be negative (#888): `for i in -3 .. n` runs
+   `i` from -3 to n - 1 in the bounds' own type, with no goal that a bound
+   is not negative.
+// RUN: piac --verify %s | FileCheck %s
+*)
+
+(* The reproduction from #888. *)
+let around (n : i8) : unit requires n > 0 =
+  for i in -3 .. n do () done
+
+(* Both bounds negative, and the invariant sees `i` below zero. *)
+let below (n : i32) : i32
+  requires n > -100 && n < 0
+  ensures result < 0
+=
+  let s : mutable i32 = 0 in
+  for i in -100 .. n invariant s <= -(i + 100) && s >= (i + 100) * -100 do
+    s <- s + i
+  done;
+  s
+
+(* A negative variable bound, counting the iterations. *)
+let span (lo : i16) (hi : i16) : i32
+  requires lo <= hi
+  ensures result = hi - lo
+=
+  let c : mutable i32 = 0 in
+  for i in lo .. hi invariant c = i - lo do c <- c + 1 done;
+  c
+
+(* Expected report: each bound gives no goal, and each goal is reported once.
+// CHECK-NOT: the index is not negative
+*)

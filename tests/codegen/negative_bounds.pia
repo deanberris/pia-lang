@@ -1,0 +1,35 @@
+(* `for` loops over negative bounds run in the bounds' own type (#888):
+   the bounds go to scf.for sign-extended, and the loop variable reads
+   back as the signed value it was. negative_bounds_test.c checks the
+   counts and sums against C.
+// RUN: piac --verify %s | FileCheck %s
+*)
+module NegativeBounds : Loops
+
+interface Loops @abi(c) = sig
+  let span : (lo : i16) -> (hi : i16) -> i32
+    requires lo <= hi
+    ensures result = hi - lo
+  let sum_from : (lo : i16) -> (hi : i16) -> i32
+    requires lo <= hi
+end
+
+(* How many times the loop runs, from `lo` up to `hi - 1`. *)
+let span (lo : i16) (hi : i16) : i32 =
+  let c : mutable i32 = 0 in
+  for i in lo .. hi invariant c = i - lo do c <- c + 1 done;
+  c
+
+(* The sum of `lo .. hi`, so a wrong sign on `i` shows. *)
+let sum_from (lo : i16) (hi : i16) : i32 =
+  let s : mutable i32 = 0 in
+  for i in lo .. hi
+    invariant s >= (i - lo) * -32768 && s <= (i - lo) * 32767
+  do
+    s <- s + i
+  done;
+  s
+
+(* Expected report.
+// CHECK: 0 failed, 0 skipped
+*)

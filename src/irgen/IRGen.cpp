@@ -760,6 +760,15 @@ class Gen {
     return create<ToIndexOp>(l, b_.getIndexType(), v);
   }
 
+  // A `for` loop's bound as an index, which may be negative when its type
+  // is signed.
+  Value loopBound(Location l, Value v) {
+    auto op = create<ToIndexOp>(l, b_.getIndexType(), v);
+    if (mlir::cast<IntType>(v.getType()).isSigned())
+      op.setLoopBound(true);
+    return op;
+  }
+
   // Cost bounds (ADR 0062): the counters that the function being generated
   // bounds, each with its clause, its bound at the parameters' entry values
   // and the local that `spent c` reads.
@@ -16213,8 +16222,11 @@ class Gen {
     auto bounds = genRange(iterable);
     if (!bounds) return std::nullopt;
     Type t = bounds->first.type;
-    Value lb = toIndex(l, bounds->first.value);
-    Value ub = toIndex(l, bounds->second.value);
+    // The bounds may be negative, as in `for i in -3 .. n`: scf.for compares
+    // them signed, and `i` reads back in t, so they need no proof that they
+    // are not negative (#888).
+    Value lb = loopBound(l, bounds->first.value);
+    Value ub = loopBound(l, bounds->second.value);
     Value step;
     if (stepNode.kind != NodeKind::None) {
       R s = genExpr(stepNode, t);

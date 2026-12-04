@@ -1716,7 +1716,7 @@ class Encoder {
     if (auto c = mlir::dyn_cast<FloatToIntOp>(op))
       out.push_back({ObligationKind::nooverflow, floatFitsClaim(c)});
     if (auto t = mlir::dyn_cast<ToIndexOp>(op))
-      if (t.getInput().getType().isSigned())
+      if (t.getInput().getType().isSigned() && !t.getLoopBound())
         out.push_back({ObligationKind::nooverflow, "the index is not negative"});
     if (auto f = mlir::dyn_cast<FromIndexOp>(op))
       if (!f.getType().contains(APInt::getMaxValue(64).zext(kBoundWidth)))
@@ -2278,7 +2278,7 @@ class Encoder {
                floatFits(x, fi.getInput().getType(), fi.getType()), false, {});
       }
       if (auto ti = mlir::dyn_cast<ToIndexOp>(op)) {
-        if (ti.getInput().getType().isSigned())
+        if (ti.getInput().getType().isSigned() && !ti.getLoopBound())
           if (Value x = term(ti.getInput()))
             goal(ObligationKind::nooverflow, op, "the index is not negative",
                  cmp(P::sge, x, bv(0)), false, {{"index", x}});
@@ -4232,6 +4232,14 @@ class Encoder {
     }
   }
 
+  // Whether a loop bound can be negative: only a signed `for` bound can.
+  static bool mayBeNegative(Value bound) {
+    auto t = bound.getDefiningOp<ToIndexOp>();
+    if (!t)
+      return false;
+    return valueRange(t.getInput()).first.isNegative();
+  }
+
   bool stepFor(mlir::scf::ForOp forOp) {
     using P = mlir::smt::BVCmpPredicate;
     Value lb = term(forOp.getLowerBound()), ub = term(forOp.getUpperBound());
@@ -4440,10 +4448,16 @@ class Encoder {
     Value exit = declare(bvType(), "", false);
     Value ran = cmp(P::slt, lb, ub);
     assume(implies(notOf(ran), eq(exit, lb)));
-    assume(implies(ran, andOf(andOf(cmp(P::sge, exit, ub),
-                                    cmp(P::slt, bvBin("sub", exit, ub), st)),
-                              eq(bvBin("srem", bvBin("sub", exit, lb), st),
-                                 bv(0)))));
+    // `exit - ub < st` wraps when `ub` is negative and `exit` large, which
+    // leaves `exit` unbounded (#888), so a loop whose upper bound can be
+    // negative says `exit < ub + st`, which cannot wrap since the bounds
+    // fit in 64 bits. Other loops keep the query they had.
+    Value past = mayBeNegative(forOp.getUpperBound())
+                     ? cmp(P::slt, exit, bvBin("add", ub, st))
+                     : cmp(P::slt, bvBin("sub", exit, ub), st);
+    assume(implies(
+        ran, andOf(andOf(cmp(P::sge, exit, ub), past),
+                   eq(bvBin("srem", bvBin("sub", exit, lb), st), bv(0)))));
     // With a step of one that is `exit = ub`, said outright in a function
     // with a cost bound (ADR 0062): its bounds multiply loop variables, as
     // in `spent iterations <= i * m`, and Z3 bit-blasts two products it
