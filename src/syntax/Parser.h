@@ -32,6 +32,10 @@ using OperatorTable = std::map<std::string, Fixity, std::less<>>;
 // The source of the prelude every program imports (src/syntax/Prelude.cpp).
 std::string_view preludeSource();
 
+// The prelude's `litmus` and its events (ADR 0052), declared only for a
+// program that calls `litmus`.
+std::string_view litmusPreludeSource();
+
 // The fixities the prelude declares.
 const OperatorTable &preludeOperators();
 

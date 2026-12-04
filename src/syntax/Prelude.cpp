@@ -199,6 +199,16 @@ let meta machine (sort : string) (states : type_decl) (start : expr) (edges : li
   let mname = concat sort "_states" in
   [ `( let theory machine_theory = sig $members end )
   ; `( let model $mname : machine_theory = struct $model end ) ]
+)pia";
+  return source;
+}
+
+// The litmus metaprograms (ADR 0052, sections 4 and 5), declared only for
+// a program that calls `litmus`. They are a quarter of the prelude, and
+// parsing and declaring them for every program made each compile's parse
+// and expansion a quarter more instructions.
+std::string_view litmusPreludeSource() {
+  static constexpr std::string_view source = R"pia(
 (* Litmus tests (ADR 0052, section 4). `litmus "mp" [thread [...]; ...]
    "forbidden" [is "r1" 1; ...]` is a lemma about every consistent RC11
    execution of the threads: "forbidden" and "allowed" claim that no
