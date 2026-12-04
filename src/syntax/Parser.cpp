@@ -496,10 +496,13 @@ class Parser {
     n->flags = flags;
     take();
     n->add(params());
+    std::vector<std::pair<std::string, NodePtr>> patterns;
+    patterns.swap(paramPatterns_);
     n->add(retAnnot());
     Node *contracts = n->add(makeNode(N::Contracts, loc()));
     while (atContract()) contracts->add(contract());
     bindResultNames(*n->kids[1], *contracts);
+    bindParamPieces(patterns, *contracts);
     // `with f, g`: reveal opaque spec functions in the body (ADR 0063).
     if (at(K::With))
       contracts->add(reveal(/*clause=*/true));
@@ -541,7 +544,10 @@ class Parser {
       body = splitBodyFromContract(*contracts);
       if (!body) fail("expected '=' and a definition");
     }
-    n->add(withHandle(std::move(body)));
+    body = withHandle(std::move(body));
+    for (auto it = patterns.rbegin(); it != patterns.rend(); ++it)
+      body = takeApart(it->first, std::move(it->second), std::move(body));
+    n->add(std::move(body));
 
     if (allowIn && accept(K::In)) {
       n->kind = N::LetIn;
@@ -551,6 +557,105 @@ class Parser {
       fail("expected 'in'");
     }
     return n;
+  }
+
+  // The name of a parameter taken apart by `pat`, at `position`: `x0_y0`
+  // for `(x0, y0)`; a pattern of fewer than two names is named by its
+  // position, `p1`, so the name is not one it binds.
+  static std::string patternParamName(const Node &pat, size_t position) {
+    std::vector<std::string> names;
+    binders(pat, names);
+    if (names.size() < 2)
+      return "p" + std::to_string(position);
+    std::string name;
+    for (const std::string &b : names)
+      name += (name.empty() ? "" : "_") + b;
+    return name;
+  }
+
+  // The names a pattern binds, in order.
+  static void binders(const Node &p, std::vector<std::string> &out) {
+    if (p.kind == N::PVar) {
+      if (p.text != "_")
+        out.push_back(p.text);
+      return;
+    }
+    if (p.kind == N::PField && (p.kids.empty() || p.kids[0]->kind == N::None)) {
+      out.push_back(p.text);
+      return;
+    }
+    for (const NodePtr &k : p.kids)
+      binders(*k, out);
+  }
+
+  // Each name a pattern binds, with the field path it reads.
+  static void paths(const Node &p, std::vector<std::string> path,
+                    std::map<std::string, std::vector<std::string>> &out) {
+    if (p.kind == N::PVar) {
+      if (p.text != "_")
+        out[p.text] = path;
+      return;
+    }
+    if (p.kind == N::PTyped) {
+      paths(*p.kids[0], path, out);
+      return;
+    }
+    if (p.kind != N::PRecord)
+      return;
+    for (const NodePtr &f : p.kids) {
+      std::vector<std::string> sub = path;
+      sub.push_back(f->text);
+      if (f->kids.empty() || f->kids[0]->kind == N::None)
+        out[f->text] = sub;
+      else
+        paths(*f->kids[0], sub, out);
+    }
+  }
+
+  // A function's contracts may name the pieces of a parameter taken apart
+  // by a pattern: `x0` there is `x0_y0._0`.
+  static void
+  bindParamPieces(const std::vector<std::pair<std::string, NodePtr>> &patterns,
+                  Node &contracts) {
+    for (const auto &[param, pat] : patterns) {
+      std::map<std::string, std::vector<std::string>> pieces;
+      paths(*pat, {}, pieces);
+      for (NodePtr &c : contracts.kids)
+        for (NodePtr &k : c->kids)
+          renamePieces(k, param, pieces);
+    }
+  }
+
+  static void
+  renamePieces(NodePtr &n, const std::string &param,
+               const std::map<std::string, std::vector<std::string>> &pieces) {
+    if (n->kind == N::Name && n->flags.empty()) {
+      auto it = pieces.find(n->text);
+      if (it != pieces.end()) {
+        NodePtr e = makeNode(N::Name, n->loc, param);
+        for (const std::string &f : it->second) {
+          auto fld = makeNode(N::Field, n->loc, f);
+          fld->add(std::move(e));
+          e = std::move(fld);
+        }
+        n = std::move(e);
+        return;
+      }
+    }
+    for (NodePtr &k : n->kids)
+      renamePieces(k, param, pieces);
+  }
+
+  // `let p = name in body`, as `match name with | p -> body`.
+  static NodePtr takeApart(const std::string &name, NodePtr pat, NodePtr body) {
+    auto m = makeNode(N::Match, pat->loc);
+    m->flags = "let";
+    m->add(makeNode(N::Name, pat->loc, name));
+    auto arm = makeNode(N::Arm, pat->loc);
+    arm->add(std::move(pat));
+    arm->add(std::move(body));
+    m->add(std::move(arm));
+    return m;
   }
 
   // `: (q : u32, r : u32)` names a tuple result's elements for the
@@ -648,6 +753,23 @@ class Parser {
         paramContracts(*p);
         expect(K::RParen, "')' after the parameter's type");
         ps->add(std::move(p));
+      } else if (at(K::LParen) &&
+                 (kind(1) == K::LParen || kind(1) == K::LBrace ||
+                  kind(1) == K::LBraceAdj)) {
+        // `((x, y) : (f32, f32))`: a parameter taken apart by a pattern
+        // (ADR 0112, section 2). The parameter is named after its
+        // pieces, and `let` takes it apart at the top of the body.
+        take();
+        SourceLoc at = loc();
+        NodePtr pat = patternAtom();
+        checkIrrefutable(*pat);
+        expect(K::Colon, "':' and the parameter's type after its pattern");
+        std::string name = patternParamName(*pat, ps->kids.size());
+        auto p = makeNode(N::Param, at, name);
+        p->add(annot());
+        expect(K::RParen, "')' after the parameter's type");
+        ps->add(std::move(p));
+        paramPatterns_.emplace_back(name, std::move(pat));
       } else if (atKeepsParam()) {
         // `(@keeps m : inout mutable t)`: the callee proves that every loan
         // taken from the argument survives the call (ADR 0103).
@@ -882,6 +1004,8 @@ class Parser {
         auto law = makeNode(N::SigLemma, start,
                             std::string(expect(K::Ident, "a law's name").text));
         law->add(params());
+        if (!paramPatterns_.empty())
+          fail("a law's parameters are names; take them apart in its body");
         Node *cs = law->add(makeNode(N::Contracts, loc()));
         while (atContract()) cs->add(contract());
         n.add(std::move(law));
@@ -1603,11 +1727,13 @@ class Parser {
   void checkIrrefutable(const Node &p) const {
     switch (p.kind) {
     case N::PLit:
-      throw ParseError{p.loc, "a 'let' pattern cannot hold a literal, "
+      throw ParseError{p.loc, "a pattern in a 'let', a parameter or a "
+                              "'for' cannot hold a literal, "
                               "since it must match every value; use "
                               "'match' to test a value"};
     case N::PCtor:
-      throw ParseError{p.loc, "a 'let' pattern cannot name a constructor, "
+      throw ParseError{p.loc, "a pattern in a 'let', a parameter or a "
+                              "'for' cannot name a constructor, "
                               "since it must match every value; use "
                               "'match' to test a value"};
     default:
@@ -1624,6 +1750,7 @@ class Parser {
 
   NodePtr lambda(bool elemBody) {
     auto n = makeNode(N::Lambda, loc());
+    std::vector<std::pair<std::string, NodePtr>> lambdaPatterns;
     take();  // let
     // `let [lo, borrowed keys, inout count] (x : u8) => ...` (ADR 0044,
     // section 6): what the lambda captures, and how. A bare name is
@@ -1661,7 +1788,19 @@ class Parser {
           take();
           p->flags = "unsized";
         }
-        p->add(pattern());
+        NodePtr pat = pattern();
+        // `let ((k, v) : (u8, u8)) => k`: a parameter taken apart by a
+        // pattern (ADR 0112, section 2), named after its pieces as a
+        // function's is.
+        if (pat->kind == N::PRecord) {
+          checkIrrefutable(*pat);
+          std::string name =
+              patternParamName(*pat, lambdaPatterns.size() + n->kids.size());
+          auto v = makeNode(N::PVar, pat->loc, name);
+          lambdaPatterns.emplace_back(name, std::move(pat));
+          pat = std::move(v);
+        }
+        p->add(std::move(pat));
         if (accept(K::Colon))
           p->add(annot());
         else
@@ -1686,7 +1825,15 @@ class Parser {
       n->add(std::move(cs));
     }
     expect(K::FatArrow, "'=>' after the parameters");
-    n->add(elemBody ? elem() : seq());
+    NodePtr body = elemBody ? elem() : seq();
+    if (!lambdaPatterns.empty()) {
+      for (NodePtr &k : n->kids)
+        if (k->kind == N::Contracts)
+          bindParamPieces(lambdaPatterns, *k);
+      for (auto it = lambdaPatterns.rbegin(); it != lambdaPatterns.rend(); ++it)
+        body = takeApart(it->first, std::move(it->second), std::move(body));
+    }
+    n->add(std::move(body));
     return n;
   }
 
@@ -1796,7 +1943,17 @@ class Parser {
         bool spread = at(K::Spread);
         take();
         auto n = makeNode(spread ? N::Spread : N::For, start);
-        n->add(pattern());
+        // `for k, v in pairs`: each element taken apart by a pattern
+        // (ADR 0112, section 2), bound whole to a hidden name first.
+        NodePtr forPat = topPattern();
+        if (forPat->kind == N::PRecord || forPat->kind == N::PTyped) {
+          checkIrrefutable(*forPat);
+          n->add(makeNode(N::PVar, forPat->loc,
+                          "#each" + std::to_string(forPat->loc.offset)));
+        } else {
+          n->add(std::move(forPat));
+          forPat = nullptr;
+        }
         expect(K::In, "'in'");
         {
           // Nothing in a loop's header is a match arm, so `|` is the
@@ -1822,7 +1979,18 @@ class Parser {
           forAttrs = attrs();
         n->add(loopAnnots(spread));
         expect(K::Do, "'do'");
-        n->add(withHandle(seq()));
+        NodePtr loopBody = withHandle(seq());
+        if (forPat) {
+          std::string each = n->kids[0]->text;
+          std::map<std::string, std::vector<std::string>> pieces;
+          paths(*forPat, {}, pieces);
+          for (NodePtr &k : n->kids)
+            if (k->kind == N::LoopAnnots)
+              for (NodePtr &a : k->kids)
+                renamePieces(a, each, pieces);
+          loopBody = takeApart(each, std::move(forPat), std::move(loopBody));
+        }
+        n->add(std::move(loopBody));
         expect(K::Done, "'done'");
         if (forAttrs && !forAttrs->kids.empty())
           n->add(std::move(forAttrs));
@@ -2549,6 +2717,9 @@ class Parser {
   bool clauseEnded_ = false;   // the predicate has ended at a body `=`
   bool bitOr_ = false;         // `|` is bitwise or here (binaryInfo)
   bool tolerance_ = false;     // `within` ends the real of a `~=`
+  // The patterns of the parameters `params()` just read, by the names it
+  // gave them, which `let` takes apart at the top of the body.
+  std::vector<std::pair<std::string, NodePtr>> paramPatterns_;
 };
 
 }  // namespace

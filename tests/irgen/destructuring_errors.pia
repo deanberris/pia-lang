@@ -69,3 +69,13 @@ let drops_linear (p : moved (tok, u32)) : u32
   n
 (* CHECK: destructuring_errors.pia:[[@LINE-2]]:7: error: '_' drops element 0, which is @linear; bind it and consume it
 *)
+
+let param_arity ((a, b) : (u32, u32, u32)) : u32
+= a
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:18: error: this pattern takes 2 elements apart, but (u32, u32, u32) has 3
+*)
+
+let param_owned ((t, n) : (tok, u32)) : u32
+= spend t
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:19: error: 't_n' is borrowed by this function, so 't' cannot take tok out of it; bind it 'borrowed', or take 't_n' as 'moved'
+*)

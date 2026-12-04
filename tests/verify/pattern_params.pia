@@ -1,0 +1,61 @@
+(* Patterns in parameters and `for` (ADR 0112, section 2): a parameter
+   may be taken apart where it is declared, its type written whole, and
+   its contracts may name the pieces; a `for` takes each item apart.
+// RUN: piac --verify %s | FileCheck %s
+*)
+
+let point = type { x : u32; y : u32 }
+
+(* The parameter is `x0_y0`, named after its pieces, in interfaces and
+   callers; its contracts name the pieces. *)
+let span ((x0, y0) : (u32, u32)) ((x1, y1) : (u32, u32)) : u32
+  requires x0 <= x1 && y0 <= y1 && x1 - x0 <= 1000 && y1 - y0 <= 1000
+  ensures result = (x1 - x0) + (y1 - y0)
+= (x1 - x0) + (y1 - y0)
+
+let across (a : int{0..100}) : u32
+  ensures result = 2 * a
+= span (0, 0) (a, a)
+
+(* A record pattern; a single piece is named by position, `p0`. *)
+let right ({ x; _ } : point) : u32
+  ensures result = x
+= x
+
+(* A `moved` parameter's @linear pieces are consumed by name. *)
+let tok = type { id : u32 } @linear
+let spend (t : moved tok) : u32 = match t with | { id } -> id
+
+let both ((a, b) : moved (tok, tok)) : u32
+= let x = spend a in
+  let y = spend b in
+  if x > y then x else y
+
+(* A lambda's parameter, too. *)
+let pass (f : (u32, u32) -> u32) (t : (u32, u32)) : u32 = f t
+
+let halves (a : u32) : u32
+= pass (let ((x, y) : (u32, u32)) : u32 => x / 2 + y / 2) (a, a)
+
+(* A walk whose items are pairs takes each apart. *)
+let pairs = type { ks : [u8; 4]; vs : [u8; 4]; n : int{0..4} }
+
+let spec cursor (b : pairs) (c : usize) : bool = c <= b.n
+let begin (b : pairs) : usize ensures cursor b result = 0
+let more (b : pairs) (c : usize) : bool requires cursor b c ensures result <==> c < b.n = c < b.n
+let item (b : pairs) (c : usize) : (u8, u8) requires cursor b c && c < b.n ensures result.0 = b.ks.[c] && result.1 = b.vs.[c] = (b.ks.[c], b.vs.[c])
+let advance (b : pairs) (c : usize) : usize requires cursor b c && c < b.n ensures cursor b result && result = c + 1 = c + 1
+let spec left (b : pairs) (c : usize) : usize requires cursor b c = b.n - c
+
+let small (b : pairs) : bool
+  requires forall (i in 0 .. 4). b.ks.[i] < 10 && b.vs.[i] < 10
+= let ok : mutable bool = true in
+  for k, v in b do
+    assert k < 10 && v < 10;
+    ok <- ok && k + v < 20
+  done;
+  ok
+
+(*
+// CHECK: 0 failed, 0 skipped
+*)

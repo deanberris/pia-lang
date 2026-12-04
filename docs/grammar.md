@@ -179,6 +179,8 @@ handled   = seq [ "handle" [ "|" ] arm { "|" arm } ] ;
 binder    = IDENT | SPLICE_IDENT ;
 param     = IDENT | SPLICE_IDENT
           | "(" [ "spec" ] ( IDENT | SPLICE_IDENT ) ":" annot { contract } ")"
+          | "(" ( "(" tpat "," tpat { "," tpat } ")" | "{" pfield { ";" pfield } [ ";" ] "}" ) ":" annot ")"
+                     (* taken apart by a pattern, ADR 0112 *)
           | "(" ")" | "(" "..." ")" ;
 ret_annot = ":" annot { attribute } | attribute { attribute } ;
 contract  = "requires" stmt | "ensures" stmt | "decreases" stmt
@@ -338,7 +340,7 @@ binder_mode  = "moved" | "borrowed" [ "inout" ] | "inout" ;
 top_pattern  = pattern { "," pattern } ;                            (* a tuple without parentheses *)
 ```
 
-A tuple pattern takes a tuple apart element by element, and a record pattern a record field by field; they nest, and a name in either may carry a type, `(q : u32)`. A tuple pattern must have as many elements as the tuple. In a `match`, an element or field may be a literal, which the arm tests, and the last arm must match every value. In a `let` every piece must match every value. A record pattern names every field, or ends with `; _` to leave the rest, as in `{ at; _ }`. A binder may carry a mode, as parameters do: `moved x` takes the element out of the value, `borrowed x` refers to it in place, and `inout x` (or `borrowed inout x`) refers to it writably, writing it back after its last use; a plain name copies the element, or takes it out when it cannot be copied. `_` is an ordinary identifier pattern that binds nothing. `p as x` matches `p` and also binds `x` to the whole value, as in a handler arm `| NoEntry as e -> Err (Wrapped e)`.
+A tuple pattern takes a tuple apart element by element, and a record pattern a record field by field; they nest, and a name in either may carry a type, `(q : u32)`. A tuple pattern must have as many elements as the tuple. In a `match`, an element or field may be a literal, which the arm tests, and the last arm must match every value. In a `let` every piece must match every value. A record pattern names every field, or ends with `; _` to leave the rest, as in `{ at; _ }`. A parameter, a lambda's parameter or a `for` may take its value apart with a pattern that matches every value: `let span ((x0, y0) : (u32, u32)) = ...`, `let ((k, v) : (u8, u8)) => k`, `for k, v in pairs do ... done`. The parameter's type is written whole, so signatures and interfaces do not change, and its contracts, or the loop's invariants, may name the pieces. The parameter itself is named after its pieces, `x0_y0`, or by its position, `p0`, when the pattern binds fewer than two names. A binder may carry a mode, as parameters do: `moved x` takes the element out of the value, `borrowed x` refers to it in place, and `inout x` (or `borrowed inout x`) refers to it writably, writing it back after its last use; a plain name copies the element, or takes it out when it cannot be copied. `_` is an ordinary identifier pattern that binds nothing. `p as x` matches `p` and also binds `x` to the whole value, as in a handler arm `| NoEntry as e -> Err (Wrapped e)`.
 
 ### Modules and interfaces
 
@@ -391,7 +393,6 @@ The grammar is ambiguous in a few places. Each one is settled by a rule, and eac
 
 These are in the design's direction but have no syntax yet. Each will get an ADR when it is needed.
 
-- Patterns in parameters and `for` ([ADR 0112](adr/0112-core-tuples-and-multiple-results.md), section 2)
 - Guards on match arms (`when`)
 - Placement and task-graph syntax beyond `spread` and `@place` (M12)
 - Doc comments
