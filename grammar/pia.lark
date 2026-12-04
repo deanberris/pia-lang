@@ -330,6 +330,7 @@ quoted_items: (let_item | meta_operator) (SEP? (let_item | meta_operator))*
              | TRUE                          -> plit
              | FALSE                         -> plit
              | SPLICE_IDENT                  -> psplice
+             | binder_mode IDENT             -> pmode
              | LPAREN pattern COLON type RPAREN -> ptyped
              | LPAREN pattern RPAREN
              | LPAREN tpat (COMMA tpat)+ RPAREN -> ptuple
@@ -342,7 +343,11 @@ tpat: pattern (COLON type)?
 ?top_pattern: pattern
             | pattern (COMMA pattern)+ -> ptuple
 pfields: pfield (SEMI pfield)* SEMI?
+// `_` as the last field leaves the fields the pattern does not name.
 pfield: IDENT (EQ pattern)?
+      | binder_mode IDENT
+// How a binder takes its element (ADR 0112, section 2).
+binder_mode: MOVED | BORROWED INOUT? | INOUT
 
 // ---------------------------------------------------------------- modules
 

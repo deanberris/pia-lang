@@ -25,6 +25,7 @@ python3 tools/codemap/outline.py --grep <word> src/irgen/IRGen.cpp
 - **No workarounds in public APIs.** When a concept is missing, build it or ask; never thread a stand-in through a signature. Containers take their allocator once, at construction, never per call.
 - **Benchmarks do like-for-like work.** The Pia side frees what it allocates, does not presize, starts empty, and does everything the C, C++ or Rust side does. Every comparison gives build times beside run times (below).
 - **A proof that runs out of memory calls for a theory, not only a smaller goal** (Dean, 2026-12-03). When proofs exhaust memory or their queries balloon, look for one layer's internals leaking into another's goals, and write a theory that constrains and layers the checking: prove the lower layer against the theory once, and let the upper layer reason only through it.
+- **File a perf bug the moment you find it** (Dean, 2026-12-04). A proof that is slow or times out, a counter past its gate, a gap to C, C++ or Rust, a slow phase, or a `perf-accept` line for a cost this PR did not cause: open a GitHub issue before you move on, not at the end of the task. Search open `performance` issues first and add to the one that covers it. Label it `performance`, one `area: …` label (`verifier`, `irgen`, `frontend`, `codegen`, `library`, `repl`, `gpu`, `bench`), and a priority and `release: …` label when you know them. Give the repro, the numbers before and after, and the commit or PR. A daily triage ranks the open ones so they get worked on.
 
 **House rules:**
 

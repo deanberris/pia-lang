@@ -23,6 +23,9 @@ Rule keepsLoans();
 // ADR 0103, section 4: a map's `insert m k v` gives k's spot, not a bool.
 Rule insertGivesSpot();
 
+// ADR 0112: a record pattern names every field, or ends with `; _`.
+Rule recordPatternRest();
+
 } // namespace pia::migrate
 
 #endif // PIA_MIGRATE_RULES_RULES_H

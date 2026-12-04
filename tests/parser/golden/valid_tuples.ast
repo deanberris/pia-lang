@@ -312,4 +312,94 @@
       )
     )
   )
+  (LetItem "modes"
+    (Params
+      (Param "p"
+        (Annot
+          (Modifiers "inout mutable")
+          (TypeApp
+            (TypeName "__pia_tuple2")
+            (TypeName "u32")
+            (TypeName "u32")
+          )
+          (None)
+        )
+      )
+      (Param "s"
+        (Annot
+          (Modifiers)
+          (TypeName "spot")
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeName "u32")
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts)
+    (Match [let]
+      (Name "p")
+      (Arm
+        (PRecord [tuple]
+          (PField "_0"
+            (PVar "a" [moved])
+          )
+          (PField "_1"
+            (PVar "b" [borrowed])
+          )
+        )
+        (Match [let]
+          (Name "s")
+          (Arm
+            (PRecord [rest]
+              (PField "at"
+                (PVar "at" [borrowed])
+              )
+              (PField "found"
+                (PVar "f" [inout])
+              )
+            )
+            (Match [let]
+              (Name "p")
+              (Arm
+                (PRecord [tuple]
+                  (PField "_0"
+                    (PVar "c" [inout])
+                  )
+                  (PField "_1"
+                    (PVar "_")
+                  )
+                )
+                (Match [let]
+                  (Name "p")
+                  (Arm
+                    (PVar "d" [inout])
+                    (Match
+                      (Name "p")
+                      (Arm
+                        (PRecord [tuple]
+                          (PField "_0"
+                            (PVar "x" [moved])
+                          )
+                          (PField "_1"
+                            (PVar "_")
+                          )
+                        )
+                        (Name "x")
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
 )

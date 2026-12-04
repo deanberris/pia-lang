@@ -508,7 +508,7 @@ let give_masked (t : type) (r : region) (p : inout mutable slab t r) (b : moved 
   ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) (b.i & m)
   with taken
 = match b with
-  | { slot; i = k } ->
+  | { slot; i = k; _ } ->
     let i = k & m in
     agreeing p i;
     let s = i >> 9 in
