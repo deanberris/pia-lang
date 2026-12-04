@@ -45,7 +45,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | Contracts are exact mathematics | [verifier](verifier.md#goals) | [spec_exact](../tests/verify/spec_exact.pia), [contract_equality](../tests/verify/contract_equality.pia), [contract_guards](../tests/verify/contract_guards.pia) |
 | Goals proved by intervals, before Z3 | [verifier](verifier.md#intervals-first) | [intervals](../tests/verify/intervals.pia) |
 | Affine goals (subscripts, overlapping views, `spread` ownership) decided by MLIR's Presburger library before Z3 | [verifier](verifier.md#presburger), [ADR 0020](adr/0020-presburger-for-affine-goals.md) | [presburger](../tests/verify/presburger.pia), [arg_overlap](../tests/verify/arg_overlap.pia), [spread](../tests/verify/spread.pia) |
-| How products are encoded, exact division facts, int-blasting | [verifier](verifier.md#encoding), [ADR 0066](adr/0066-int-blasting-for-nonlinear-goals.md) | [widths](../tests/verify/widths.pia), [division_facts](../tests/verify/division_facts.pia), [int_blast](../tests/verify/int_blast.pia) |
+| How products are encoded, exact division facts, int-blasting | [verifier](verifier.md#encoding), [ADR 0066](adr/0066-int-blasting-for-nonlinear-goals.md) | [widths](../tests/verify/widths.pia), [division_facts](../tests/verify/division_facts.pia), [int_blast](../tests/verify/int_blast.pia), [int_blast_reals](../tests/verify/int_blast_reals.pia) |
 | Loop invariants and `decreases` | [verifier](verifier.md#loops), [verifier](verifier.md#termination) | [loops](../tests/verify/loops.pia), [int_measures](../tests/verify/int_measures.pia), [range_bounds](../tests/verify/range_bounds.pia) |
 | `for` loops over negative bounds, in the bounds' own type | [tour](tour.md#control-flow) | [negative_bounds](../tests/verify/negative_bounds.pia), [negative_bounds run](../tests/codegen/negative_bounds.pia) |
 | Mutual recursion: a `decreases` goal at each call within a cycle of functions | [verifier](verifier.md#termination) | [mutual_recursion](../tests/verify/mutual_recursion.pia) |
@@ -75,7 +75,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | `--check-vacuity` | [verifier](verifier.md#theories) | [vacuity](../tests/verify/vacuity.pia) |
 | Parallel, sliced and cached proving | [verifier](verifier.md#parallel-sliced-and-cached-proving) | [parallel](../tests/verify/parallel.pia) |
 | Each goal's Z3 resource count and clause count, `--solver-cost`, and `costly_goal` on either (`--costly-goal`, `--costly-clauses`) | [verifier](verifier.md#parallel-sliced-and-cached-proving), [idioms](idioms.md#decomposed-reasoning), [ADR 0113](adr/0113-count-the-clauses-z3-makes.md) | [costly](../tests/lint/costly.pia), [costly_clauses](../tests/lint/costly_clauses.pia) |
-| Solver strategies `@solver` and tactics `@by` | [verifier](verifier.md#solver-strategies-and-tactics) | [solver](../tests/verify/solver.pia), [tactics](../tests/verify/tactics.pia) |
+| Solver strategies `@solver` and tactics `@by` | [verifier](verifier.md#solver-strategies-and-tactics) | [solver](../tests/verify/solver.pia), [tactics](../tests/verify/tactics.pia), [solver_failure](../tests/verify/solver_failure.pia) |
 | `--emit=mlir` with proved ops marked | [getting started](getting-started.md#piac-at-a-glance) | [emit](../tests/verify/emit.pia) |
 
 ## Theories

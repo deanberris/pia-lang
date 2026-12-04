@@ -642,6 +642,8 @@ let lemma product (x : real) (y : real) : unit @solver(nlsat)
 
 A strategy changes only how a query is solved. Any tactic Z3 runs is sound, so `unsat` is still a proof, and a strategy that gives up leaves the goal failed, never proved. The strategy is part of the proof cache's key, so a goal proved one way is not taken as proved another way. The unsat core that says which axioms or `assume`s a goal used ([Trust](#theories)) is still found with Z3's default solver.
 
+An error inside Z3, such as an assertion of its own that fails, fails only the goal it was solving, as `failed: ... [the solver failed: <Z3's message>]`; every other goal is still reported. piac carries a fix for one such Z3 bug: int-blasting (`(using-params smt :bv.solver 2)`) a query that mixes bit-vectors and reals freed a term it still used ([#371](https://github.com/pia-language/pia-lang/issues/371)).
+
 **Tactics.** `@by(t args)` on a lemma runs the metaprogram `t` on the lemma's goal and returns proof steps, which go before the lemma's body and are proved like steps written by hand ([meta.md](meta.md#tactics)):
 
 - a lemma call, `l x`, whose precondition is a goal and whose postcondition is known afterwards;
