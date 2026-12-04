@@ -832,11 +832,11 @@ class Gen {
   // become `scf.if` results and loop-carried values.
   std::vector<BindingPtr> carried(std::initializer_list<const Node *> nodes) {
     std::set<std::string> names;
+    Pending pending;
     for (const Node *n : nodes)
-      if (n) {
-        collectWrites(*n, names);
-        collectThreaded(*n, names);
-      }
+      if (n)
+        collectWrites(*n, names, pending);
+    resolve(pending, names);
     std::vector<BindingPtr> out;
     for (const std::string &name : names) {
       BindingPtr b = lookup(name);
@@ -850,22 +850,54 @@ class Gen {
     return out;
   }
 
-  // The locals that `n` assigns (`collectAssigned`), and the containers
+  // The names whose bindings `collectWrites` reads.
+  // `carried` runs at every `if` and loop, so it walks nested code once per
+  // level, and a lookup searches every scope out to the function's: each
+  // name is looked up once per walk, not once per use (#851).
+  struct Pending {
+    // Assigned locals not bound in the walk: a ref or spot's container.
+    std::set<std::string> refMaps;
+    // Arguments that may be closures: what a closure writes.
+    std::set<std::string> closures;
+  };
+
+  void resolve(const Pending &pending, std::set<std::string> &out) {
+    for (const std::string &name : pending.refMaps)
+      if (BindingPtr b = lookup(name); b && b->refMap)
+        out.insert(b->refMap->text);
+    for (const std::string &name : pending.closures)
+      if (BindingPtr b = lookup(name); b && !b->refs.empty()) {
+        out.insert(name);
+        for (auto &[field, target] : b->refs)
+          out.insert(target->name);
+      }
+  }
+
+  // The locals that `root` assigns (`collectAssigned`); the containers
   // that `m.[k] <- y`, and `r <- y` through a ref or spot bound from one,
-  // write in `n`: each is a call that rebinds the container (ADR 0103).
-  // One walk for both, since `carried` runs at every `if` and loop and so
-  // walks nested code once per level.
-  void collectWrites(const Node &root, std::set<std::string> &out) {
+  // write in `root`: each is a call that rebinds the container (ADR 0103);
+  // and the variables passed to a threaded parameter of a call, which the
+  // call rebinds (`threaded`). One walk for all three, since `carried` runs
+  // at every `if` and loop and so walks nested code once per level.
+  void collectWrites(const Node &root, std::set<std::string> &out,
+                     Pending &pending) {
     // Refs and spots bound inside `root`, not bound yet, by their
     // containers: names are never shadowed, so one map serves. A node is
     // seen before its kids, so a binding before the writes in its body.
     std::map<std::string, std::string> inner;
+    // Each callee's threaded positions, found once per walk.
+    std::map<std::string, std::vector<size_t>> byCallee;
+    // Its own stack: an operand can be a chain of thousands of operators.
     std::vector<const Node *> todo{&root};
     while (!todo.empty()) {
       const Node &n = *todo.back();
       todo.pop_back();
       for (const syntax::NodePtr &k : n.kids)
         todo.push_back(k.get());
+      if (n.kind == NodeKind::Apply && !n.kids.empty()) {
+        collectCall(n, byCallee, out, pending);
+        continue;
+      }
       if (n.kind == NodeKind::LetIn && n.kids.size() > 3) {
         const Node &v = *n.kids[3];
         if (v.kind == NodeKind::Index && !v.kids.empty() &&
@@ -888,73 +920,83 @@ class Gen {
       out.insert(place.text);
       if (auto it = inner.find(place.text); it != inner.end())
         out.insert(it->second);
-      else if (BindingPtr b = lookup(place.text); b && b->refMap)
-        out.insert(b->refMap->text);
+      else
+        pending.refMaps.insert(place.text);
     }
   }
 
-  // The variables passed to a threaded parameter of a call in `n`, which
-  // the call rebinds (`threaded`).
-  void collectThreaded(const Node &n, std::set<std::string> &out) {
+  // The variables that call `n` rebinds: those passed to a threaded
+  // parameter, and a closure that writes a capture with what it writes.
+  void collectCall(const Node &n,
+                   std::map<std::string, std::vector<size_t>> &byCallee,
+                   std::set<std::string> &out, Pending &pending) {
+    if (n.kids[0]->kind == NodeKind::Name) {
+      const std::string &callee = n.kids[0]->text;
+      auto it = byCallee.find(callee);
+      if (it == byCallee.end())
+        it = byCallee.emplace(callee, threadedArgs(callee)).first;
+      for (size_t i : it->second) {
+        if (i + 1 >= n.kids.size())
+          continue;
+        // `f g.small` rebinds `g`.
+        const Node *a = n.kids[i + 1].get();
+        while (a->kind == NodeKind::Field && !a->kids.empty())
+          a = a->kids[0].get();
+        if (a->kind == NodeKind::Name)
+          out.insert(a->text);
+      }
+    }
+    // A closure that writes a capture is threaded through each use, and so
+    // is what it writes (ADR 0044, section 6).
+    for (const syntax::NodePtr &k : n.kids) {
+      if (k->kind == NodeKind::Name && k->flags.empty())
+        pending.closures.insert(k->text);
+      if (k->kind == NodeKind::Lambda)
+        for (const syntax::NodePtr &c : k->kids)
+          if (c->kind == NodeKind::Captures)
+            for (const syntax::NodePtr &cap : c->kids)
+              if (cap->flags == "inout")
+                out.insert(cap->text);
+    }
+  }
+
+  // The positions of the arguments that a call of `name` threads: its
+  // `inout` and `out` parameters, over every overload.
+  std::vector<size_t> threadedArgs(const std::string &name) {
     // A function that takes a function is kept apart from the overloads,
     // and instantiated for each function passed, but threads its `inout`
     // arguments all the same.
-    std::vector<sema::FuncSig *> callees;
-    if (n.kind == NodeKind::Apply && !n.kids.empty() &&
-        n.kids[0]->kind == NodeKind::Name) {
-      callees = overloadSet(n.kids[0]->text);
-      if (auto h = findHof(n.kids[0]->text); h != hofs_.end())
-        for (sema::FuncSig &sig : h->second)
-          callees.push_back(&sig);
+    std::vector<sema::FuncSig *> callees = overloadSet(name);
+    if (auto h = findHof(name); h != hofs_.end())
+      for (sema::FuncSig &sig : h->second)
+        callees.push_back(&sig);
+    std::vector<size_t> through;
+    for (sema::FuncSig *sig : callees) {
+      if ((sig->isGeneric() || !sig->fnParams.empty()) && sig->item) {
+        // A generic's parameters are resolved per instance, so read the
+        // modifiers from its syntax. Type parameters are deduced, so a
+        // call passes no argument for them; `carried` drops buffers by
+        // the caller's types.
+        size_t arg = 0;
+        for (const syntax::NodePtr &p : sig->item->kids[0]->kids) {
+          if (p->kind != NodeKind::Param)
+            continue;
+          if (llvm::is_contained(sig->typeParams, p->text))
+            continue;
+          const Node *annot = p->kids.empty() ? nullptr : p->kids[0].get();
+          const Node *mods =
+              annot && !annot->kids.empty() ? annot->kids[0].get() : nullptr;
+          if (mods && (sema::hasModifier(mods->text, "inout") ||
+                       sema::hasModifier(mods->text, "out")))
+            through.push_back(arg);
+          ++arg;
+        }
+      } else {
+        std::vector<size_t> t = threaded(*sig);
+        through.insert(through.end(), t.begin(), t.end());
+      }
     }
-    if (!callees.empty())
-      for (sema::FuncSig *sig : callees) {
-        std::vector<size_t> through;
-        if ((sig->isGeneric() || !sig->fnParams.empty()) && sig->item) {
-          // A generic's parameters are resolved per instance, so read the
-          // modifiers from its syntax. Type parameters are deduced, so a
-          // call passes no argument for them; `carried` drops buffers by
-          // the caller's types.
-          size_t arg = 0;
-          for (const syntax::NodePtr &p : sig->item->kids[0]->kids) {
-            if (p->kind != NodeKind::Param) continue;
-            if (llvm::is_contained(sig->typeParams, p->text)) continue;
-            const Node *annot = p->kids.empty() ? nullptr : p->kids[0].get();
-            const Node *mods =
-                annot && !annot->kids.empty() ? annot->kids[0].get() : nullptr;
-            if (mods && (sema::hasModifier(mods->text, "inout") ||
-                         sema::hasModifier(mods->text, "out")))
-              through.push_back(arg);
-            ++arg;
-          }
-        } else {
-          through = threaded(*sig);
-        }
-        for (size_t i : through) {
-          if (i + 1 >= n.kids.size()) continue;
-          // `f g.small` rebinds `g`.
-          const Node *a = n.kids[i + 1].get();
-          while (a->kind == NodeKind::Field && !a->kids.empty())
-            a = a->kids[0].get();
-          if (a->kind == NodeKind::Name) out.insert(a->text);
-        }
-      }
-    // A closure that writes a capture is threaded through each use, and
-    // so is what it writes (ADR 0044, section 6).
-    if (n.kind == NodeKind::Apply)
-      for (const syntax::NodePtr &k : n.kids) {
-        if (k->kind == NodeKind::Name && k->flags.empty())
-          if (BindingPtr b = lookup(k->text); b && !b->refs.empty()) {
-            out.insert(k->text);
-            for (auto &[field, target] : b->refs) out.insert(target->name);
-          }
-        if (k->kind == NodeKind::Lambda)
-          for (const syntax::NodePtr &c : k->kids)
-            if (c->kind == NodeKind::Captures)
-              for (const syntax::NodePtr &cap : c->kids)
-                if (cap->flags == "inout") out.insert(cap->text);
-      }
-    for (const syntax::NodePtr &k : n.kids) collectThreaded(*k, out);
+    return through;
   }
 
   static llvm::SmallVector<Value> values(const std::vector<BindingPtr> &bs) {
@@ -1594,6 +1636,7 @@ class Gen {
     overflow_ = OverflowMode::proof;
     fpFlags_ = mlir::arith::FastMathFlags::none;
     fuel_ = 0;
+    claim_.clear();
     opaque_ = false;
     owns_.clear();
     variadic_.reset();
@@ -1769,6 +1812,14 @@ class Gen {
       if (fuel_)
         fn->setAttr(PiaDialect::getFuelAttrName(),
                     b_.getI64IntegerAttr(fuel_));
+      // `@claim("...")` names what a lemma's postcondition says, for the
+      // report, as a litmus test's lemmas do (ADR 0052).
+      if (!claim_.empty())
+        fn->setAttr("pia.obligation", b_.getStringAttr(claim_));
+    }
+    if (!claim_.empty() && !isLemma) {
+      fail(item, "@claim applies only to a lemma");
+      return;
     }
 
     // A parameter whose record type refines its fields holds them: the
@@ -3256,6 +3307,16 @@ class Gen {
           fail(*a, "@overflow takes proof, wrap, saturate or trap");
           return false;
         }
+        continue;
+      }
+      // A string, or the name a metaprogram splices from one.
+      if (a->text == "claim" && a->kids.size() == 1 &&
+          (a->kids[0]->kind == NodeKind::StringLit ||
+           a->kids[0]->kind == NodeKind::Name)) {
+        const std::string &t = a->kids[0]->text;
+        claim_ = a->kids[0]->kind == NodeKind::StringLit && t.size() >= 2
+                     ? t.substr(1, t.size() - 2)
+                     : t;
         continue;
       }
       // `@fp(reassoc)`, `@fp(contract)` or both (ADR 0012): the licence
@@ -5794,7 +5855,11 @@ class Gen {
       if (!c)
         return std::nullopt;
       Type elem = c->second.getElementType();
-      return TV{create<AtomicLoadOp>(l, elem, *o, c->first).getResult(), elem};
+      auto load = create<AtomicLoadOp>(l, elem, *o, c->first);
+      // `@ordered` asks for what acquire and seq_cst already give.
+      if (orderedNode_ == &n && *o == O::relaxed)
+        load.setOrdered(true);
+      return TV{load.getResult(), elem};
     }
     if (name == "atomic_store") {
       if (!arity(3, "atomic_store release c v"))
@@ -5929,6 +5994,23 @@ class Gen {
 
   // `@wrap e`, `@trap e`, `@saturate e`, `@proof e`: `e` under that
   // overflow mode (docs/design.md). The parser writes it `#overflow m e`.
+  // `@ordered (atomic_load relaxed c)`: the load is ordered before every
+  // later access of its thread (ADR 0052, notes from step 3). The parser
+  // writes it `#ordered e`, and it applies to an atomic load only.
+  R genOrderedExpr(const Node &n, Type expected) {
+    const Node &inner = *n.kids[1];
+    if (inner.kind != NodeKind::Apply || inner.kids.empty() ||
+        inner.kids[0]->kind != NodeKind::Name ||
+        inner.kids[0]->text != "atomic_load")
+      return fail(n, "'@ordered' applies to an atomic load, as in "
+                     "'@ordered (atomic_load relaxed c)'");
+    const Node *saved = orderedNode_;
+    orderedNode_ = &inner;
+    R r = genExpr(inner, expected);
+    orderedNode_ = saved;
+    return r;
+  }
+
   R genModeExpr(const Node &n, Type expected) {
     auto m = symbolizeOverflowMode(n.kids[1]->text);
     if (!m)
@@ -6601,6 +6683,8 @@ class Gen {
       return genMatchBuiltin(n);
     if (fn.flags == "prelude" && fn.text == "#overflow" && argc == 2)
       return genModeExpr(n, expected);
+    if (fn.flags == "prelude" && fn.text == "#ordered" && argc == 1)
+      return genOrderedExpr(n, expected);
     if (!local && isAtomicBuiltin(fn.text))
       return genAtomic(n, fn.text, expected,
                        statedNode_ == &n ? statedMode_ : std::nullopt);
@@ -19255,8 +19339,10 @@ class Gen {
   // The expression an `@wrap`-style mode was written on, and the mode: an
   // atomic add takes only a mode stated on itself (ADR 0052).
   const Node *statedNode_ = nullptr;
+  const Node *orderedNode_ = nullptr; // the load `@ordered` was written on
   std::optional<OverflowMode> statedMode_;
   unsigned fuel_ = 0;  // @fuel(n) on the function being generated
+  std::string claim_;  // @claim("...") on the lemma being generated
   bool opaque_ = false; // @opaque on it (ADR 0063)
   // @variadic(n) on the foreign declaration being generated (ADR 0051).
   std::optional<unsigned> variadic_;

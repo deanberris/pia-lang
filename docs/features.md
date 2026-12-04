@@ -48,7 +48,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | How products are encoded, exact division facts, int-blasting | [verifier](verifier.md#encoding), [ADR 0066](adr/0066-int-blasting-for-nonlinear-goals.md) | [widths](../tests/verify/widths.pia), [division_facts](../tests/verify/division_facts.pia), [int_blast](../tests/verify/int_blast.pia) |
 | Loop invariants and `decreases` | [verifier](verifier.md#loops), [verifier](verifier.md#termination) | [loops](../tests/verify/loops.pia), [int_measures](../tests/verify/int_measures.pia) 
 | Mutual recursion: a `decreases` goal at each call within a cycle of functions | [verifier](verifier.md#termination) | [mutual_recursion](../tests/verify/mutual_recursion.pia) |
-| Spec functions and lemmas | [verifier](verifier.md#spec-functions-and-lemmas) | [specs](../tests/verify/specs.pia), [pure_calls](../tests/verify/pure_calls.pia), [fuel_counterexamples](../tests/verify/fuel_counterexamples.pia) |
+| Spec functions and lemmas | [verifier](verifier.md#spec-functions-and-lemmas) | [specs](../tests/verify/specs.pia), [pure_calls](../tests/verify/pure_calls.pia), [fuel_counterexamples](../tests/verify/fuel_counterexamples.pia), [quantified_defs](../tests/verify/quantified_defs.pia) |
 | Opaque spec functions, `@opaque` and `with f` | [verifier](verifier.md#spec-functions-and-lemmas), [ADR 0063](adr/0063-opaque-spec-functions.md) | [opaque](../tests/verify/opaque.pia), [opaque_generic](../tests/verify/opaque_generic.pia), [opaque_nested](../tests/verify/opaque_nested.pia) |
 | A written buffer argument overlaps no other buffer argument, proved at each call; such parameters are `noalias` in LLVM | [tour](tour.md#parameter-modifiers), [codegen](codegen.md#vectorisation) | [arg_overlap](../tests/verify/arg_overlap.pia), [noalias](../tests/codegen/noalias.pia) |
 | Functions whose loops and calls are proved to end are `willreturn` in LLVM, and every function is `nounwind` | [codegen](codegen.md#what-llvm-may-assume-about-a-call) | [effects](../tests/codegen/effects.pia), [effects_unproved](../tests/codegen/effects_unproved.pia) |
@@ -155,6 +155,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | `box t`, and `box` over a concept | [tour](tour.md#boxes-over-concepts), [Pia.Mem](library.md#memory), [ADR 0046](adr/0046-box-over-a-type-or-a-concept.md) | [box](../tests/verify/box.pia), [box_errors](../tests/verify/box_errors.pia), [box_concept](../tests/verify/box_concept.pia) |
 | Buffers whose elements hold slices or boxes, `@linear` | [ADR 0048](adr/0048-buffers-whose-elements-hold-slices.md) | [slice_buffers](../tests/verify/slice_buffers.pia), [vec_boxes](../tests/verify/vec_boxes.pia) |
 | Atomics | [codegen](codegen.md#atomics), [ADR 0052](adr/0052-atomics.md) | [atomics](../tests/verify/atomics.pia) |
+| The memory model: RC11 with C++20 release sequences and `@ordered` loads, litmus tests, and the x86-TSO and Armv8 hardware models checked against it on the compiled instructions | [theories](theories.md#the-memory-model-rc11), [ADR 0052](adr/0052-atomics.md) | [mp](../tests/memory/mp.pia), [lb](../tests/memory/lb.pia), [ordered](../tests/codegen/ordered.pia) |
 
 ## Modules and concurrency
 

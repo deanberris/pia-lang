@@ -1,3 +1,4 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
 
 # `piac -g` (#658). The lit tests check the debug info in the LLVM IR on any
@@ -10,6 +11,19 @@ lit_tests(
         "types.pia",
     ],
     tools = ["//tools/piac"],
+)
+
+# -g changes no code (step 4): every codegen test file that compiles on its
+# own has the same -O3 instructions with and without it.
+sh_test(
+    name = "text_test",
+    size = "large",
+    srcs = ["text_test.sh"],
+    args = ["$(rootpath //tools/piac)"] + ["$(rootpaths //tests/codegen:sources)"],
+    data = [
+        "//tests/codegen:sources",
+        "//tools/piac",
+    ],
 )
 
 exports_files([
