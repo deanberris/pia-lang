@@ -7982,7 +7982,7 @@ void narrowTrust(mlir::ModuleOp module, const std::vector<Proof> &proofs,
     // The proof cache keeps each core under its own key, so a warm build
     // does not solve again (ADR 0032).
     std::string key;
-    unsigned long long cachedCost = 0;
+    SolverCost cachedCost;
     bool labelled = !q.axiomAsserts.empty() || !q.premiseAsserts.empty();
     if (!options.cacheDir.empty() && labelled) {
       // The labels are not in `smtlib`, so they are part of the key.
@@ -8003,15 +8003,17 @@ void narrowTrust(mlir::ModuleOp module, const std::vector<Proof> &proofs,
       p.set("timeout", std::min(options.timeoutMs, kTrackedTimeoutMs));
       p.set("rlimit", static_cast<unsigned>(
                           std::min<unsigned long long>(budget, UINT_MAX)));
+      SolverCost spent;
       try {
         z3::solver plain(ctx);
         std::unique_ptr<z3::solver> t =
             tracked(ctx, plain, q, p, /*premises=*/true);
         if (!t)
           return;
-        unsigned long long before = rlimitCount(*t);
+        SolverCost before = solverCost(*t);
         z3::check_result r = t->check();
-        res.cost = rlimitCount(*t) - before;
+        spent = solverCost(*t) - before;
+        res.cost = spent.rlimit;
         if (r != z3::unsat)
           return;
         core = coreAxioms(*t);
@@ -8019,7 +8021,7 @@ void narrowTrust(mlir::ModuleOp module, const std::vector<Proof> &proofs,
         return;
       }
       if (!key.empty())
-        cacheStore(options, key, res.cost, &core);
+        cacheStore(options, key, spent, &core);
     }
     std::set<std::string> premises;
     auto goalPremise = [&](Operation *op) {
