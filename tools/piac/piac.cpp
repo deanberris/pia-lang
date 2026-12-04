@@ -1124,6 +1124,9 @@ std::vector<pia::cert::TrustedFact> trustedFactsUsed(mlir::ModuleOp module) {
     });
     if (auto name = e.getAs<mlir::StringAttr>("name"))
       f.subject = name.getValue().str();
+    if (auto goals = e.getAs<mlir::ArrayAttr>("goals"))
+      for (auto g : goals.getAsRange<mlir::StringAttr>())
+        f.goals.push_back(g.getValue().str());
     if (auto items = e.getAs<mlir::ArrayAttr>("trusted"))
       for (auto i : items.getAsRange<mlir::StringAttr>())
         f.items.push_back(i.getValue().str());

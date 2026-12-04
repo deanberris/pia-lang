@@ -92,7 +92,13 @@ void dump(const Certificate &c) {
               << f.column;
     if (!f.subject.empty())
       std::cout << " of '" << f.subject << "'";
-    std::cout << " in '" << f.function << "' rests on ";
+    std::cout << " in '" << f.function << "'";
+    for (size_t i = 0; i < f.goals.size(); ++i)
+      std::cout << (i                     ? ", "
+                    : f.goals.size() == 1 ? " (goal "
+                                          : " (goals ")
+                << f.goals[i];
+    std::cout << (f.goals.empty() ? "" : ")") << " rests on ";
     for (size_t i = 0; i < f.items.size(); ++i)
       std::cout << (i ? "; " : "") << f.items[i];
     std::cout << (f.items.empty() ? "nothing named\n" : "\n");

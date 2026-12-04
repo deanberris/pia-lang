@@ -79,28 +79,50 @@ bool readLean(std::istringstream &words, const std::string &name,
   return true;
 }
 
+// The parts of `list`, separated by `; `, or none for `-`.
+std::vector<std::string> splitList(llvm::StringRef list) {
+  std::vector<std::string> out;
+  if (list == "-")
+    return out;
+  llvm::SmallVector<llvm::StringRef> parts;
+  list.split(parts, "; ");
+  for (llvm::StringRef p : parts)
+    out.push_back(p.str());
+  return out;
+}
+
+// `items` separated by `; `, or `-` for none.
+std::string joinList(const std::vector<std::string> &items) {
+  std::string out;
+  for (const std::string &i : items)
+    out += (out.empty() ? "" : "; ") + i;
+  return out.empty() ? "-" : out;
+}
+
 // The rest of a `trusted fact <kind> <line>:<col> <subject> in <function>
-// rests on <items>` line, whose first two words are already read and whose
-// third, the kind, is `kind`. A generic instance's name has spaces, as in
-// `sum<i32, 8>`, so the function runs up to ` rests on `, and the items,
-// split at `; `, or `-` for none, are the rest of the line.
+// by <goals> rests on <items>` line, whose first two words are already
+// read and whose third, the kind, is `kind`. A generic instance's name has
+// spaces, as in `sum<i32, 8>`, so the function runs up to the last ` by `
+// before ` rests on `.
 bool readTrustedFact(std::istringstream &words, const std::string &kind,
                      Certificate &c) {
   std::string at, subject, in, rest;
   words >> at >> subject >> in;
   std::getline(words >> std::ws, rest);
-  auto [function, items] = llvm::StringRef(rest).split(" rests on ");
+  auto [head, items] = llvm::StringRef(rest).split(" rests on ");
+  auto [function, goals] = head.rsplit(" by ");
   auto [line, column] = llvm::StringRef(at).split(':');
-  TrustedFact f{kind, function.str(), 0, 0, subject == "-" ? "" : subject, {}};
+  TrustedFact f{kind,
+                function.str(),
+                0,
+                0,
+                subject == "-" ? "" : subject,
+                splitList(goals),
+                splitList(items)};
   if (kind.empty() || subject.empty() || in != "in" || function.empty() ||
-      items.empty() || line.getAsInteger(10, f.line) ||
+      goals.empty() || items.empty() || line.getAsInteger(10, f.line) ||
       column.getAsInteger(10, f.column))
     return false;
-  llvm::SmallVector<llvm::StringRef> parts;
-  items.split(parts, "; ");
-  if (items != "-")
-    for (llvm::StringRef p : parts)
-      f.items.push_back(p.str());
   c.trustedFacts.push_back(std::move(f));
   return true;
 }
@@ -159,15 +181,12 @@ std::string encode(const Certificate &c) {
             " " + f.toolchain + " " + joined(f.axioms) + "\n";
   if (!c.optimiseFrom.empty())
     body += "optimise-from " + c.optimiseFrom + "\n";
-  for (const TrustedFact &f : c.trustedFacts) {
+  for (const TrustedFact &f : c.trustedFacts)
     body += "trusted fact " + f.kind + " " + std::to_string(f.line) + ":" +
             std::to_string(f.column) + " " +
             (f.subject.empty() ? "-" : f.subject) + " in " + f.function +
-            " rests on ";
-    for (size_t i = 0; i < f.items.size(); ++i)
-      body += (i ? "; " : "") + f.items[i];
-    body += f.items.empty() ? "-\n" : "\n";
-  }
+            " by " + joinList(f.goals) + " rests on " + joinList(f.items) +
+            "\n";
   std::string out(kMagic, 4);
   putU32(out, kFormat);
   putU32(out, uint32_t(body.size()));

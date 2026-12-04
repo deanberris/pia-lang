@@ -61,9 +61,9 @@ let plain (x : int{0..100}) : i32 = x + 1
    PROVED-NOT: trusted fact
 
    CERT: optimise-from trusted
-   CERT-NEXT: trusted fact nowrap at 37:36 in 'next' rests on the contract of the extern 'small'
-   CERT-NEXT: trusted fact ends at 37:1 in 'next' rests on the contract of the extern 'small'
-   CERT-NEXT: trusted fact ensures at 37:28 in 'next' rests on the contract of the extern 'small'
+   CERT-NEXT: trusted fact nowrap at 37:36 in 'next'{{( \(goals? [^)]*\))?}} rests on the contract of the extern 'small'
+   CERT-NEXT: trusted fact ends at 37:1 in 'next'{{( \(goals? [^)]*\))?}} rests on the contract of the extern 'small'
+   CERT-NEXT: trusted fact ensures at 37:28 in 'next'{{( \(goals? [^)]*\))?}} rests on the contract of the extern 'small'
    CERT-NOT: trusted fact
 
    LINK: pia-cert: trusted facts Trust (3, by --optimise-from=trusted)

@@ -65,11 +65,13 @@
 //
 // and, with `trusted`, each fact codegen used whose goal rests on a trusted
 // item: its kind, the line and column in the module's source it is about,
-// the parameter it names or `-`, the function, and the trusted items, each
-// in the trust report's words, separated by `; `:
+// the parameter it names or `-`, the function, the ids of the goals it
+// rests on (ADR 0079's obligation ids), and the trusted items, each in the
+// trust report's words. Goals and items are separated by `; `, or `-` for
+// none, since a generic instance's name, and so its goals', has spaces:
 //
-//   trusted fact nowrap 26:36 - in next rests on the contract of the extern
-//   'small'
+//   trusted fact nowrap 26:36 - in next by next/0 rests on the contract of
+//   the extern 'small'
 //
 // A binary built with the opt-in says so in its own certificate, so whoever
 // links it can see what it trusts beyond its proofs. Formats 1 to 3 do not
@@ -131,6 +133,7 @@ struct TrustedFact {
   std::string function; // the function it is in or about
   unsigned line = 0, column = 0;
   std::string subject;            // the parameter it names, or empty
+  std::vector<std::string> goals; // the goal ids it rests on, `f/0`
   std::vector<std::string> items; // the trusted items its goals used
 };
 
