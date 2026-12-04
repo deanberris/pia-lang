@@ -798,6 +798,25 @@ class Gen {
     return b;
   }
 
+  // Whether `name` is a function a binding may not reuse: in code from
+  // another module, one of that module's (#870), since the importer's own
+  // names are not in scope where the code was written.
+  bool ownFunction(const std::string &name) {
+    if (adlModule_.empty() || name.find('.') != std::string::npos)
+      return overloads_.count(name);
+    return overloads_.count(adlModule_ + "." + name);
+  }
+
+  // Whether some concept requires a function named `name`.
+  bool isRequirementName(const std::string &name) {
+    for (const auto &[cname, c] : concepts_)
+      if (c && c->kids.size() > 3)
+        for (const syntax::NodePtr &r : c->kids[3]->kids)
+          if (r->kind != NodeKind::SigInclude && r->text == name)
+            return true;
+    return false;
+  }
+
   // Pia has no shadowing (ADR 0022): a binding written in the source may not
   // reuse the name of a local in scope, a function, a type or a core
   // builtin. Names a quote binds carry a `#` and are always fresh.
@@ -805,7 +824,8 @@ class Gen {
     if (name.find('#') != std::string::npos) return true;
     std::string what;
     if (lookup(name)) what = "a local of the same name";
-    else if (overloads_.count(name)) what = "the function '" + name + "'";
+    else if (ownFunction(name))
+      what = "the function '" + name + "'";
     else if (consts_.count(name)) what = "the constant '" + name + "'";
     else if (embeds_.count(name))
       what = "the embedded blob '" + name + "'";
@@ -9011,6 +9031,10 @@ class Gen {
   // that module's by their own names too.
   std::map<std::string, std::vector<sema::FuncSig>>::iterator findHof(
       const std::string &name) {
+    // A name that module defines is its own, never the importer's (#870).
+    if (!adlModule_.empty() && name.find('.') == std::string::npos)
+      if (auto own = hofs_.find(adlModule_ + "." + name); own != hofs_.end())
+        return own;
     auto h = hofs_.find(name);
     if (h == hofs_.end() && !adlModule_.empty() &&
         name.find('.') == std::string::npos)
@@ -9052,11 +9076,25 @@ class Gen {
       return false;
     };
     size_t adapters = out.size();
+    // In code from another module, a name that module defines means its
+    // own functions, as it did where it was written and proved: a
+    // function of the importer's with the same name is no candidate
+    // (#870), or it could capture the call. A name some concept requires
+    // is the exception, since a type meets the concept through a function
+    // of the importer's, such as `before` at u16 (tests/modules/generics).
+    const std::vector<std::string> *own = nullptr;
+    if (!adlModule_.empty() && name.find('.') == std::string::npos &&
+        !isRequirementName(name))
+      if (auto m = overloads_.find(adlModule_ + "." + name);
+          m != overloads_.end())
+        own = &m->second;
     auto it = overloads_.find(name);
     if (it != overloads_.end())
       for (const std::string &symbol : it->second)
-        if (auto s = sigs_.find(symbol); s != sigs_.end())
-          if (!adapters || !replaced(s->second)) out.push_back(&s->second);
+        if (!own || llvm::is_contained(*own, symbol))
+          if (auto s = sigs_.find(symbol); s != sigs_.end())
+            if (!adapters || !replaced(s->second))
+              out.push_back(&s->second);
     // In a generic body, the requirements its constraints promise.
     if (auto r = promisedFns_.find(name); r != promisedFns_.end())
       for (sema::FuncSig *sig : r->second) out.push_back(sig);
