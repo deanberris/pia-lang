@@ -4210,6 +4210,25 @@ class Encoder {
   }
   llvm::SmallVector<Value> bodyLoadRanges_;
   llvm::DenseMap<Value, Value> goalVersion_;
+  llvm::DenseMap<Value, Value> plainVersion_; // goalVersion_ reversed
+
+  // Erases an op of the query, and forgets the goal versions in it or of
+  // it, so that no later op at the same address finds a stale one.
+  void eraseTerm(Operation *op) {
+    op->walk([&](Operation *in) {
+      for (Value r : in->getResults()) {
+        if (Value g = goalVersion_.lookup(r)) {
+          plainVersion_.erase(g);
+          goalVersion_.erase(r);
+        }
+        if (Value q = plainVersion_.lookup(r)) {
+          goalVersion_.erase(q);
+          plainVersion_.erase(r);
+        }
+      }
+    });
+    op->erase();
+  }
   // An invariant after an iteration keeps its plain encoding, as it keeps
   // its loads unclamped (demandInvariant): the invariant assumed before the
   // iteration already says what it needs of the elements it reads, and the
@@ -4260,11 +4279,7 @@ class Encoder {
             def && def->getBlock() == block && !llvm::is_contained(work, def) &&
             !llvm::is_contained(operands, def))
           operands.push_back(def);
-      o->walk([&](Operation *in) {
-        for (Value r : in->getResults())
-          goalVersion_.erase(r);
-      });
-      o->erase();
+      eraseTerm(o);
       work.append(operands);
     }
   }
@@ -5968,7 +5983,7 @@ class Encoder {
           range = andOf(range, def);
           continue;
         }
-        def.getDefiningOp()->erase();
+        eraseTerm(def.getDefiningOp());
       }
       pendingDefs_.resize(mark);
       --quantifierDepth_;
@@ -5997,11 +6012,7 @@ class Encoder {
                   .getOperation();
     if (failed) {
       // The caller treats the quantifier as an unknown bool.
-      q->walk([&](Operation *in) {
-        for (Value r : in->getResults())
-          goalVersion_.erase(r);
-      });
-      q->erase();
+      eraseTerm(q);
       return Value();
     }
     if (goalBody) {
@@ -6014,6 +6025,7 @@ class Encoder {
       dropFrom(copied.lookup(plain));
       dropFrom(goalBody);
       goalVersion_[q->getResult(0)] = g->getResult(0);
+      plainVersion_[g->getResult(0)] = q->getResult(0);
     }
     // The definitions are facts for every value of the bound variables,
     // whatever the quantifier's polarity, so they are also asserted on
@@ -6053,7 +6065,7 @@ class Encoder {
       };
       auto facts = create<mlir::smt::ForallOp>(mlir::TypeRange(sorts), defsOnly);
       if (again) {
-        facts->erase();
+        eraseTerm(facts);
       } else {
         if (quantifierDepth_ > 0)
           nestedDefs_.insert(facts.getResult());
@@ -6171,7 +6183,7 @@ class Encoder {
                                            llvm::ArrayRef<llvm::StringRef>(nameRefs),
                                            patterns);
       if (failed || unknowns_ != before) {
-        q->erase();
+        eraseTerm(q);
         continue;
       }
       named(q.getResult(), static_cast<unsigned>(k));
