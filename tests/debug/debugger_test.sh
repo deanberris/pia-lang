@@ -17,6 +17,18 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
+# gdb on Ubuntu asks debuginfod for the system libraries' debug info, a
+# download that once hung this script on CI past its 5 minutes; Pia's own
+# debug info is all it needs. Each run is bounded too, so a hang fails
+# here, with what the debugger printed, rather than at the step's limit.
+DEBUGINFOD_URLS=
+export DEBUGINFOD_URLS
+if [ "$(uname)" != Darwin ]; then
+  gdb_path=$(command -v gdb)
+  gdb() {
+    timeout 60 "$gdb_path" -iex 'set debuginfod enabled off' "$@"
+  }
+fi
 cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" \
   "$here/simd.pia" "$here/simd_main.c" "$here/box.pia" "$here/box_main.c" .
 "$piac" --emit=obj -g -O0 --no-lint -o lines.o lines.pia
