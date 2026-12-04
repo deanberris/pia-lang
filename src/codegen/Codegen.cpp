@@ -4316,7 +4316,8 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
   auto record = [&](llvm::StringRef kind, Class c,
                     llvm::ArrayRef<mlir::Attribute> items,
                     llvm::ArrayRef<mlir::Attribute> ids, Location loc,
-                    mlir::func::FuncOp fn, std::optional<unsigned> arg) {
+                    mlir::func::FuncOp fn, std::optional<unsigned> arg,
+                    bool whole = false) {
     llvm::SmallVector<mlir::NamedAttribute> e{
         b.getNamedAttr("kind", b.getStringAttr(kind)),
         b.getNamedAttr("class", b.getStringAttr(className(c))),
@@ -4324,6 +4325,10 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
         b.getNamedAttr("goals", b.getArrayAttr(ids)),
         b.getNamedAttr("loc", loc),
         b.getNamedAttr("function", b.getStringAttr(fn.getSymName()))};
+    // A fact about the function as a whole, rather than one op or
+    // parameter in it, goes on its subprogram in debug info (#658).
+    if (whole)
+      e.push_back(b.getNamedAttr("about", b.getStringAttr("function")));
     if (!items.empty())
       e.push_back(b.getNamedAttr("trusted", b.getArrayAttr(items)));
     if (arg) {
@@ -4425,7 +4430,7 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
       fn->setAttr(kFact, b.getDictionaryAttr(
                              {b.getNamedAttr("kind", b.getStringAttr("ends")),
                               b.getNamedAttr("goals", b.getArrayAttr(ids))}));
-    record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt);
+    record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt, true);
 
     // `unreachable` (#685): a `match` arm or error handler the verifier's
     // probe showed cannot run, from the function's code, contracts and
@@ -4586,7 +4591,7 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
         load->setAttr(kRange, *range);
     });
     if (loads)
-      record("load_range", c, items, ids, fn.getLoc(), fn, std::nullopt);
+      record("load_range", c, items, ids, fn.getLoc(), fn, std::nullopt, true);
     // An `ensures` that bounds the result, such as `result <= 100`,
     // narrows it, at every return.
     std::optional<llvm::APInt> lo, hi;
@@ -4609,7 +4614,7 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
         if (keeps(c))
           fn.setResultAttr(0, mlir::LLVM::LLVMDialect::getRangeAttrName(),
                            *range);
-        record("range", c, items, ids, fn.getLoc(), fn, std::nullopt);
+        record("range", c, items, ids, fn.getLoc(), fn, std::nullopt, true);
       }
   }
   // `ensures` (#684): what a callee's `ensures` says of its result is a
@@ -5079,7 +5084,8 @@ std::unique_ptr<llvm::TargetMachine> targetMachine(const Options &options,
     llvm::InitializeAllTargets();
     llvm::InitializeAllTargetMCs();
     llvm::InitializeAllAsmPrinters();
-    // `@ordered` is inline assembly, which the integrated assembler parses.
+    // `@ordered` is inline assembly, which the integrated assembler parses,
+    // as is `.debug_pia_facts` (DebugInfo.cpp), module assembly.
     llvm::InitializeAllAsmParsers();
     return true;
   }();
@@ -5488,8 +5494,12 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
                                         std::string &error, bool optimise) {
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm) return nullptr;
-  // The facts' list was for debug info (ADR 0098, section 6); LLVM IR has
-  // no meaning for it.
+  // The facts' list is for debug info (ADR 0098, section 6), which
+  // finishDebugInfo completes; LLVM IR has no meaning for it. Reading it
+  // copies every fact, so only a build with -g does.
+  std::vector<Fact> facts;
+  if (options.debugInfo)
+    facts = readFacts(module);
   module->removeAttr("pia.resolved_facts");
   std::vector<std::string> tso = tsoSources(module);
   std::unique_ptr<llvm::Module> m = mlir::translateModuleToLLVMIR(module, llvmCtx);
@@ -5511,7 +5521,7 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   m->setDataLayout(tm->createDataLayout());
   lowerOrdered(*m);
   markEffects(*m);
-  finishDebugInfo(*m, tm->getTargetTriple());
+  finishDebugInfo(*m, tm->getTargetTriple(), facts);
   if (optimise) {
     runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
     if (!checkTso(*m, tagged, error))

@@ -440,7 +440,13 @@ jobs:
         if: steps.test.outcome == 'success'
         timeout-minutes: 5
         run: |
-          command -v gdb > /dev/null || sudo apt-get install -y -qq gdb > /dev/null
+          # Bounded, with a line before each part, since a run once sat
+          # silent here for the step's whole 5 minutes.
+          if ! command -v gdb > /dev/null; then
+            echo "installing gdb"
+            sudo timeout 120 apt-get install -y -qq -o DPkg::Lock::Timeout=60 gdb > /dev/null
+          fi
+          echo "running tests/debug/debugger_test.sh"
           tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
 
       # The library and examples stay migrated (ADR 0073, section 5): a

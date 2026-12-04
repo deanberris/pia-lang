@@ -6616,6 +6616,19 @@ struct JobStats {
   bool intBlasted = false;
   bool presburger = false; // FPL proved it (ADR 0020)
   unsigned long long cost = 0;
+  unsigned long long clauses = 0; // ADR 0113
+};
+
+// Z3's two deterministic counts of a solve (ADR 0113): its resource count,
+// and the clauses it made. The clauses include the circuits Z3 bit-blasts
+// for a divider lazily, during the search, which the resource count does
+// not count: a goal can take minutes at a low resource count, but not with
+// few clauses.
+struct SolverCost {
+  unsigned long long rlimit = 0, clauses = 0;
+  SolverCost operator-(const SolverCost &o) const {
+    return {rlimit - o.rlimit, clauses - o.clauses};
+  }
 };
 
 // The declarations and assertions of a query; the solver is asked for the
@@ -6723,15 +6736,21 @@ std::string cachePath(const Options &options, const std::string &key) {
 // An entry is `proved <cost>`, and for a goal proved with theory axioms a
 // second line `axioms <name>,...`: the unsat core (ADR 0036).
 bool cacheLookup(const Options &options, const std::string &key,
-                 unsigned long long &cost,
-                 std::vector<std::string> *core = nullptr,
+                 SolverCost &cost, std::vector<std::string> *core = nullptr,
                  bool *presburger = nullptr) {
   auto buf = llvm::MemoryBuffer::getFile(cachePath(options, key));
   if (!buf) return false;
   llvm::StringRef text = (*buf)->getBuffer().trim();
   if (!text.consume_front("proved ")) return false;
   auto [first, rest] = text.split('\n');
-  if (first.trim().getAsInteger(10, cost)) return false;
+  // "proved <cost> <clauses>"; an entry written before ADR 0113 has no
+  // clause count, and reads as none.
+  auto [rlimit, clauses] = first.trim().split(' ');
+  cost = SolverCost();
+  if (rlimit.getAsInteger(10, cost.rlimit))
+    return false;
+  if (!clauses.empty() && clauses.trim().getAsInteger(10, cost.clauses))
+    return false;
   // A goal the Presburger stage proved says so on its own line.
   bool byFpl = rest.consume_front("by presburger");
   rest = rest.ltrim();
@@ -6747,8 +6766,7 @@ bool cacheLookup(const Options &options, const std::string &key,
 
 // Written to a unique file and renamed into place, so concurrent builds
 // sharing a cache never see a partial entry.
-void cacheStore(const Options &options, const std::string &key,
-                unsigned long long cost,
+void cacheStore(const Options &options, const std::string &key, SolverCost cost,
                 const std::vector<std::string> *core = nullptr,
                 bool presburger = false) {
   std::string path = cachePath(options, key);
@@ -6760,7 +6778,7 @@ void cacheStore(const Options &options, const std::string &key,
     return;
   {
     llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
-    os << "proved " << cost << "\n";
+    os << "proved " << cost.rlimit << " " << cost.clauses << "\n";
     if (presburger)
       os << "by presburger\n";
     if (core && !core->empty()) {
@@ -6781,6 +6799,27 @@ unsigned long long rlimitCount(z3::solver &solver) {
       return st.is_uint(i) ? st.uint_value(i)
                            : static_cast<unsigned long long>(st.double_value(i));
   return 0;
+}
+
+// Z3's resource count and clause count so far in the solver's context
+// (ADR 0113). The SMT core counts its clauses as "mk clause", and the SAT
+// solver that the bit-vector tactic hands a quantifier-free query to
+// counts them by their size.
+SolverCost solverCost(z3::solver &solver) {
+  SolverCost c;
+  z3::stats st = solver.statistics();
+  for (unsigned i = 0; i < st.size(); ++i) {
+    std::string key = st.key(i);
+    unsigned long long v =
+        st.is_uint(i) ? st.uint_value(i)
+                      : static_cast<unsigned long long>(st.double_value(i));
+    if (key == "rlimit count")
+      c.rlimit = v;
+    else if (key == "mk clause" || key == "sat mk clause 2ary" ||
+             key == "sat mk clause 3ary" || key == "sat mk clause nary")
+      c.clauses += v;
+  }
+  return c;
 }
 
 // The budget of the abstract attempt in `solve`: enough for the linear
@@ -7025,6 +7064,19 @@ void solve(const Job &job, const Options &options, Outcome &out,
   }
   z3::solver &full = *made;
   full.set(p);
+  // What a finished query spent, added to the goal's totals.
+  auto charge = [&](SolverCost spent) {
+    js.cost += spent.rlimit;
+    js.clauses += spent.clauses;
+    return spent;
+  };
+  // A proof's counts, reported with reportCost.
+  auto report = [&](SolverCost spent) {
+    if (!options.reportCost)
+      return;
+    out.cost = spent.rlimit;
+    out.clauses = spent.clauses;
+  };
   try {
     full.from_string(job.script.c_str());
   } catch (const z3::exception &e) {
@@ -7051,12 +7103,12 @@ void solve(const Job &job, const Options &options, Outcome &out,
       z3::params tp(ctx);
       tp.set("timeout", std::min(options.timeoutMs, kTrackedTimeoutMs));
       t->set(tp);
-      unsigned long long before = rlimitCount(*t);
+      SolverCost before = solverCost(*t);
       z3::check_result r = t->check();
       // Only a finished solve counts: what one that ran out of time spent
       // depends on the machine, and cost must not (ADR 0032).
       if (r == z3::unsat) {
-        js.cost += rlimitCount(*t) - before;
+        charge(solverCost(*t) - before);
         return coreAxioms(*t);
       }
     }
@@ -7081,13 +7133,13 @@ void solve(const Job &job, const Options &options, Outcome &out,
   std::string key;
   if (!options.cacheDir.empty()) {
     key = goalHash(keyed(job.script, job.strategy), options);
-    unsigned long long cost = 0;
+    SolverCost cost;
     std::vector<std::string> core;
     if (cacheLookup(options, key, cost, &core)) {
       js.cached = true;
       out.status = Status::Proved;
       out.method = "smt";
-      if (options.reportCost) out.cost = cost;
+      report(cost);
       out.axiomsUsed = core;
       return;
     }
@@ -7108,9 +7160,9 @@ void solve(const Job &job, const Options &options, Outcome &out,
     witness.set(p);
     try {
       witness.from_string(job.witnessScript.c_str());
-      unsigned long long before = rlimitCount(witness);
+      SolverCost before = solverCost(witness);
       z3::check_result w = witness.check();
-      js.cost += rlimitCount(witness) - before;
+      charge(solverCost(witness) - before);
       // A witness query that stopped unfolding at the fuel is not
       // complete: its model may give a recursive spec function a value
       // its definition does not, so it is not a counterexample (#188).
@@ -7149,16 +7201,15 @@ void solve(const Job &job, const Options &options, Outcome &out,
                                           : kAbstractRlimit));
       abs.set(ap);
       abs.from_string(abstracted.c_str());
-      unsigned long long before = rlimitCount(abs);
+      SolverCost before = solverCost(abs);
       z3::check_result r = abs.check();
-      unsigned long long now = rlimitCount(abs);
-      js.cost += now - before;
+      SolverCost spent = charge(solverCost(abs) - before);
       if (r == z3::unsat) {
         out.status = Status::Proved;
         out.method = "smt";
-        if (options.reportCost) out.cost = now - before;
+        report(spent);
         if (!key.empty() && (options.trackAxioms || out.axiomsUsed.empty()))
-          cacheStore(options, key, now - before, &out.axiomsUsed);
+          cacheStore(options, key, spent, &out.axiomsUsed);
         return;
       }
     } catch (const z3::exception &) {
@@ -7196,52 +7247,49 @@ void solve(const Job &job, const Options &options, Outcome &out,
       ip.set("smt.bv.solver", 2u);
       blast.set(ip);
       blast.from_string(job.script.c_str());
-      unsigned long long before = rlimitCount(blast);
+      SolverCost before = solverCost(blast);
       z3::check_result r = blast.check();
-      unsigned long long now = rlimitCount(blast);
-      js.cost += now - before;
+      SolverCost spent = charge(solverCost(blast) - before);
       if (r == z3::unsat) {
         js.intBlasted = true;
         out.status = Status::Proved;
         out.method = "smt";
-        if (options.reportCost)
-          out.cost = now - before;
+        report(spent);
         if (!key.empty() && (options.trackAxioms || out.axiomsUsed.empty()))
-          cacheStore(options, key, now - before, &out.axiomsUsed);
+          cacheStore(options, key, spent, &out.axiomsUsed);
         return;
       }
     } catch (const z3::exception &) {
     }
   if (last != &witness) try {
-    unsigned long long before = rlimitCount(*first);
-    result = first->check();
-    unsigned long long now = rlimitCount(*first);
-    js.cost += now - before;
-    if (result == z3::unsat) {
-      out.status = Status::Proved;
-      out.method = "smt";
-      if (options.reportCost) out.cost = now - before;
-      if ((!q.axioms.empty() && !q.genericProof) || !q.assumes.empty())
-        out.axiomsUsed = used(full, q);
-      if (!key.empty() && (options.trackAxioms || out.axiomsUsed.empty()))
-        cacheStore(options, key, now - before, &out.axiomsUsed);
-      return;
-    }
+      SolverCost before = solverCost(*first);
+      result = first->check();
+      SolverCost now = solverCost(*first);
+      SolverCost spent = charge(now - before);
+      if (result == z3::unsat) {
+        out.status = Status::Proved;
+        out.method = "smt";
+        report(spent);
+        if ((!q.axioms.empty() && !q.genericProof) || !q.assumes.empty())
+          out.axiomsUsed = used(full, q);
+        if (!key.empty() && (options.trackAxioms || out.axiomsUsed.empty()))
+          cacheStore(options, key, spent, &out.axiomsUsed);
+        return;
+      }
     if (first != &full) {
       // The slice may have dropped an assumption the proof needs, such as
       // a contradictory path condition: decide the whole query.
       js.unsliced = true;
-      before = now;
+      before = solverCost(full);
       result = full.check();
-      now = rlimitCount(full);
-      js.cost += now - before;
+      spent = charge(solverCost(full) - before);
       if (result == z3::unsat) {
         out.status = Status::Proved;
         out.method = "smt";
-        if (options.reportCost) out.cost = now - before;
+        report(spent);
         if (!q.assumes.empty()) out.axiomsUsed = used(full, q);
         if (!key.empty() && (options.trackAxioms || out.axiomsUsed.empty()))
-          cacheStore(options, key, now - before, &out.axiomsUsed);
+          cacheStore(options, key, spent, &out.axiomsUsed);
         return;
       }
     }
@@ -7261,13 +7309,13 @@ void solve(const Job &job, const Options &options, Outcome &out,
     std::string fkey;
     if (!options.cacheDir.empty()) {
       fkey = goalHash(keyed(job.fallbackScript, job.strategy), options);
-      unsigned long long cost = 0;
+      SolverCost cost;
       std::vector<std::string> core;
       if (cacheLookup(options, fkey, cost, &core)) {
         js.cached = true;
         out.status = Status::Proved;
         out.method = "smt";
-        if (options.reportCost) out.cost = cost;
+        report(cost);
         out.axiomsUsed = core;
         return;
       }
@@ -7275,17 +7323,16 @@ void solve(const Job &job, const Options &options, Outcome &out,
     fallback.set(p);
     try {
       fallback.from_string(job.fallbackScript.c_str());
-      unsigned long long before = rlimitCount(fallback);
+      SolverCost before = solverCost(fallback);
       result = fallback.check();
-      unsigned long long now = rlimitCount(fallback);
-      js.cost += now - before;
+      SolverCost spent = charge(solverCost(fallback) - before);
       if (result == z3::unsat) {
         out.status = Status::Proved;
         out.method = "smt";
-        if (options.reportCost) out.cost = now - before;
+        report(spent);
         out.axiomsUsed = used(fallback, *job.fallback);
         if (!fkey.empty() && (options.trackAxioms || out.axiomsUsed.empty()))
-          cacheStore(options, fkey, now - before, &out.axiomsUsed);
+          cacheStore(options, fkey, spent, &out.axiomsUsed);
         return;
       }
     } catch (const z3::exception &e) {
@@ -7389,7 +7436,7 @@ void solveStaged(const Job &job, const Options &options, Outcome &out,
   std::string key;
   if (!options.cacheDir.empty() && !options.presburgerCheck) {
     key = goalHash(keyed(job.script, job.strategy), options);
-    unsigned long long cost = 0;
+    SolverCost cost;
     bool byFpl = false;
     if (cacheLookup(options, key, cost, nullptr, &byFpl)) {
       if (!byFpl) {
@@ -7426,7 +7473,7 @@ void solveStaged(const Job &job, const Options &options, Outcome &out,
   out.counterexample.clear();
   out.axiomsUsed = fplPremises(q);
   if (!key.empty())
-    cacheStore(options, key, 0, nullptr, /*presburger=*/true);
+    cacheStore(options, key, SolverCost(), nullptr, /*presburger=*/true);
 }
 
 // An SMT goal listed by verifyModule whose queries are not encoded yet.
@@ -7549,8 +7596,10 @@ unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
       solveStaged(jobs[i], options, out, js[i]);
       // A failed goal's cost is every query it took to find that it fails,
       // which the proved paths do not record for it.
-      if (options.reportCost && out.status == Status::Failed && !out.cost)
+      if (options.reportCost && out.status == Status::Failed && !out.cost) {
         out.cost = js[i].cost;
+        out.clauses = js[i].clauses;
+      }
       out.ms = std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - begin)
                    .count();
@@ -7568,6 +7617,7 @@ unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
     st.intBlasted += j.intBlasted;
     st.presburger += j.presburger;
     st.cost += j.cost;
+    st.clauses += j.clauses;
   }
   return threads;
 }
@@ -7932,7 +7982,7 @@ void narrowTrust(mlir::ModuleOp module, const std::vector<Proof> &proofs,
     // The proof cache keeps each core under its own key, so a warm build
     // does not solve again (ADR 0032).
     std::string key;
-    unsigned long long cachedCost = 0;
+    SolverCost cachedCost;
     bool labelled = !q.axiomAsserts.empty() || !q.premiseAsserts.empty();
     if (!options.cacheDir.empty() && labelled) {
       // The labels are not in `smtlib`, so they are part of the key.
@@ -7953,15 +8003,17 @@ void narrowTrust(mlir::ModuleOp module, const std::vector<Proof> &proofs,
       p.set("timeout", std::min(options.timeoutMs, kTrackedTimeoutMs));
       p.set("rlimit", static_cast<unsigned>(
                           std::min<unsigned long long>(budget, UINT_MAX)));
+      SolverCost spent;
       try {
         z3::solver plain(ctx);
         std::unique_ptr<z3::solver> t =
             tracked(ctx, plain, q, p, /*premises=*/true);
         if (!t)
           return;
-        unsigned long long before = rlimitCount(*t);
+        SolverCost before = solverCost(*t);
         z3::check_result r = t->check();
-        res.cost = rlimitCount(*t) - before;
+        spent = solverCost(*t) - before;
+        res.cost = spent.rlimit;
         if (r != z3::unsat)
           return;
         core = coreAxioms(*t);
@@ -7969,7 +8021,7 @@ void narrowTrust(mlir::ModuleOp module, const std::vector<Proof> &proofs,
         return;
       }
       if (!key.empty())
-        cacheStore(options, key, res.cost, &core);
+        cacheStore(options, key, spent, &core);
     }
     std::set<std::string> premises;
     auto goalPremise = [&](Operation *op) {
@@ -8434,9 +8486,11 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       solver.set(p);
       try {
         solver.from_string(script.c_str());
-        unsigned long long before = rlimitCount(solver);
+        SolverCost before = solverCost(solver);
         z3::check_result r = solver.check();
-        st.cost += rlimitCount(solver) - before;
+        SolverCost spent = solverCost(solver) - before;
+        st.cost += spent.rlimit;
+        st.clauses += spent.clauses;
         if (r == z3::sat) {
           c.status = "consistent";
         } else if (r == z3::unknown) {

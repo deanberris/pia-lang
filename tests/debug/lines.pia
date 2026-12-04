@@ -44,10 +44,10 @@ let total (n : int{0..1000}) : int{0..1000000} =
 // VARS: [[SLOT:%[0-9]+]] = alloca i16
 // VARS-NEXT: store i16 %1, ptr [[SLOT]]
 // VARS-NEXT: #dbg_declare(ptr [[SLOT]], [[I:![0-9]+]]
-// VARS-DAG: [[I]] = !DILocalVariable(name: "i", arg: 2, {{.*}}line: 14, type: [[IT:![0-9]+]])
+// VARS-DAG: [[I]] = !DILocalVariable(name: "i", arg: 2, {{.*}}line: 14, type: [[IT:![0-9]+]]{{[,)]}}
 // VARS-DAG: [[IT]] = !DIBasicType(name: "int{0..999}", size: 16, encoding: DW_ATE_unsigned)
 // VARS-DAG: !DILocalVariable(name: "t", arg: 1, {{.*}}line: 14,
-// VARS-DAG: !DILocalVariable(name: "t", scope: {{.*}}line: 18, type: [[TT:![0-9]+]])
+// VARS-DAG: !DILocalVariable(name: "t", scope: {{.*}}line: 18, type: [[TT:![0-9]+]]{{[,)]}}
 // VARS-DAG: [[TT]] = !DIBasicType(name: "int{0..1000000}", size: 32, encoding: DW_ATE_unsigned)
 // VARS-DAG: !DILocalVariable(name: "i", scope: {{.*}}line: 19,
 // VARS-DAG: !DILocalVariable(name: "n", arg: 1, {{.*}}line: 17,
