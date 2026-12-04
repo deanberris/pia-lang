@@ -113,5 +113,5 @@ let run (sq : borrowed mutable [square]) (rc : borrowed mutable [rect]) (xs : bo
   push v (widen c);
   total v
 
-(* CHECK: 71 proved, 1 failed, 0 skipped
+(* CHECK: 74 proved, 1 failed, 0 skipped
 *)

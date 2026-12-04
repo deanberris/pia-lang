@@ -1,7 +1,8 @@
 (* Importers of Pia.Mem instantiate its allocator, box and vec at their own
-   types, and prove those instances (ADR 0043): a vector of u16 grown
-   past its first capacity, a box of u32 emptied and filled again, a box
-   of a type with its own drop, and a bump that runs out.
+   types, whose instances the module's proofs over sorts discharge (ADR
+   0043, #770): a vector of u16 grown past its first capacity, a box of
+   u32 emptied and filled again, a box of a type with its own drop, and a
+   bump that runs out.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Box.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Vec.pia
@@ -83,5 +84,5 @@ let grow (mem : borrowed mutable [u16]) (n : int{0..1000}) : result unit Pia.Mem
 
 (*
 // CHECK-NOT: failed
-// CHECK: 119 proved, 0 failed, 0 skipped
+// CHECK: 85 proved, 0 failed, 0 skipped
 *)

@@ -8330,6 +8330,28 @@ static bool returns(mlir::ModuleOp module, mlir::func::FuncOp f, int depth = 4) 
 // and every other call to the same function. A call the instance resolves
 // differently, such as to a more specific overload at its types, makes it
 // a body of its own, proved at its types (ADR 0043, step 2).
+// An instance's name as a report shows it: a function parameter's
+// stand-in, `type#standin#f#p#type`, is written as the parameter, `p`.
+static std::string shownInstance(llvm::StringRef name) {
+  std::string out;
+  while (!name.empty()) {
+    size_t at = name.find("type#standin#");
+    if (at == llvm::StringRef::npos)
+      break;
+    out += name.take_front(at).str();
+    name = name.drop_front(at + strlen("type#standin#"));
+    size_t end = name.find("#type");
+    if (end == llvm::StringRef::npos) {
+      out += name.str();
+      return out;
+    }
+    llvm::StringRef param = name.take_front(end);
+    out += param.contains('#') ? param.rsplit('#').second.str() : param.str();
+    name = name.drop_front(end + strlen("#type"));
+  }
+  return out + name.str();
+}
+
 static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
                                 const std::string &generic,
                                 const std::set<std::string> &provedOnce) {
@@ -8357,6 +8379,12 @@ static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
       if (!returns(module, a)) return false;
       continue;
     }
+    // A requirement that writes or returns a record, which the proof calls
+    // on its contract (#770): the instance calls the function that meets
+    // it, whose contract the use check proved implies the requirement's,
+    // and which, like any callee, its own proof showed returns.
+    if (b->hasAttr("pia.generic_proof") && b->hasAttr("pia.requirement"))
+      continue;
     if (b->hasAttr("pia.generic_proof")) {
       std::string base = b.getSymName().split('<').first.str();
       auto of = a->getAttrOfType<mlir::StringAttr>("pia.instance_of");
@@ -8833,8 +8861,9 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         out.kind = contract::ObligationKind::ensures;
         out.where = formatLoc(fn.getLoc());
         out.function = fn.getSymName().str();
-        out.claim = "'" + fn.getSymName().str() + "' is an instance of " +
-                    "the generic proof of '" + inst.getValue().str() + "'";
+        out.claim = "'" + shownInstance(fn.getSymName()) +
+                    "' is an instance of " + "the generic proof of '" +
+                    inst.getValue().str() + "'";
         out.generic = true;
         out.status = Status::Proved;
         out.method = "generic";

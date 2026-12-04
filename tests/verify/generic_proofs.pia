@@ -111,9 +111,10 @@ let lex_u8 (xs : [u8]) (ys : [u8]) : bool = lex_compare<u8> xs ys
 let lex_i32 (xs : [i32]) (ys : [i32]) : bool = lex_compare<i32> xs ys
 let lex_u64 (xs : [u64]) (ys : [u64]) : bool = lex_compare<u64> xs ys
 
-(* A generic that makes a value of a generic type over t is proved at each
-   instance, and the report says why.
-// CHECK-DAG: generic_proofs.pia:[[@LINE+3]]:1: not proved generically: 'first' is proved at each instance, since it returns a value of pick<t> [generic]
+(* A generic that makes a value of a variant over t is proved over sorts
+   too: the variant is its fields there, t's over its sort (#770).
+// CHECK-DAG: generic_proofs.pia:[[@LINE+5]]:3: proved: the postcondition holds [generic]
+// CHECK-DAG: generic_proofs.pia:[[@LINE+3]]:1: proved: 'first<u8>' is an instance of the generic proof of 'first' [generic]
 *)
 let pick = let (t : type) => type | One of t | Neither
 let first (t : type) (a : t) : pick t
@@ -152,9 +153,7 @@ let twice (a : u16) : u16 = a / 2
 let again (t : type) (a : t) : t = twice a
 let half (a : u16) : u16 = again<u16> a
 
-(* A generic that is proved only at its instances is still proved there:
-   first<u8>'s postcondition, and what picked uses of it.
-// CHECK-DAG: generic_proofs.pia:120:3: proved: the postcondition holds [presburger]
+(* A caller of first uses the contract its proof over sorts showed.
 // CHECK-DAG: generic_proofs.pia:[[@LINE+3]]:3: proved: the postcondition holds [presburger]
 *)
 let picked (a : u8) : bool
