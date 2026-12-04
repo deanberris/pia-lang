@@ -9,7 +9,7 @@
    prover chose the direct overload of `area`, since it proved the box
    holds a file. Every goal is proved.
 // RUN: piac --verify --no-lint %s | FileCheck %s --check-prefix=PROVED
-// PROVED: 41 proved, 0 failed, 0 skipped
+// PROVED: 43 proved, 0 failed, 0 skipped
 // RUN: piac --emit=llvm --no-lint -O0 %s | FileCheck %s --check-prefix=DIRECT
 // DIRECT-LABEL: define {{.*}} @"__pia$BoxDrop$kept"(
 // DIRECT: call i32 @"area(box_Shape)#2"(

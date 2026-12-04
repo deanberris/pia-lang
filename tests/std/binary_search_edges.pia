@@ -1,7 +1,7 @@
 (* Importers of Pia.Core.Algo.BinarySearch search ranges they know are
    sorted, by `<` at u8 and by Ord at i32, and get C++'s meaning from the
    interface alone: sortedness gives each search its partition
-   precondition, and equal_range, proved at its instances here, spans
+   precondition, and equal_range, proved once in its module (#770), spans
    exactly the equivalent elements.
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Fn.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
@@ -52,5 +52,5 @@ let range_ord (xs : [i32]) (v : i32) : usize
 (* Every goal is proved.
 // CHECK-NOT: failed
 // CHECK-DAG: 'Pia.Core.Algo.BinarySearch.lower_bound#line{{[0-9]+}}[lambda@binary_search_edges.pia:{{[0-9:]+}}]<u8>' is an instance of the generic proof of 'Pia.Core.Algo.BinarySearch.lower_bound#line{{[0-9]+}}#proof' [generic]
-// CHECK: 54 proved, 0 failed, 0 skipped
+// CHECK: 48 proved, 0 failed, 0 skipped
 *)

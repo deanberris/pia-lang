@@ -169,6 +169,10 @@ interface HashMaps = sig
     ensures forall (i in 0 .. len tags). tags.[i] = 0
   (** No full slot holds a key the same as x: x is not stored. *)
   let lemma stored_none : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (x : k) -> unit
+  (** A key the same as a stored key is stored too. *)
+  let lemma stored_same : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> unit
+    requires len tags = len ks
+    ensures forall (y : k) (z : k). stored ks tags y && same y z ==> stored ks tags z
   (** The full slot j pairs its key with its value. *)
   let lemma paired_at : (k : type where Pia.Core.Hash.Hash k) -> (t : type) -> (ks : [k]) -> (vs : [t]) -> (tags : [u8]) -> (j : usize) -> (x : k) -> unit
   (** Some full slot of ks.[0 .. i] holds a key the same as x. *)
@@ -1017,6 +1021,15 @@ let lemma paired_at (k : type where Pia.Core.Hash.Hash k) (t : type) (ks : [k]) 
   with paired
 = ()
 
+(* A key the same as a stored one is stored too, since `same` is an
+   equivalence (Eq's laws). Over a type parameter, where `same` is not
+   equality, a proof needs this to move between keys (#770). *)
+let lemma stored_same (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) : unit
+  requires len tags = len ks
+  ensures forall (y : k) (z : k). stored ks tags y && same y z ==> stored ks tags z
+  with stored
+= ()
+
 (* Some full slot of ks.[0 .. i] holds a key the same as x. *)
 let spec early (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (i : usize) (x : k) : bool @opaque
   requires len tags = len ks && i <= len ks
@@ -1701,10 +1714,12 @@ let update (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
            | Err _ -> forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z)
   ensures forall (z : k). stored (old m.keys) (old m.tags) z && same x z = false ==> stored m.keys m.tags z
   ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || same e.key z
-= if same e.key x then (update m x { val = e.val }; Ok ())
+= if same e.key x then (update m x { val = e.val }; stored_same m.keys m.tags; Ok ())
   else
-    (let added = insert m e.key e.val? in
+    (assert (same x e.key = false);
+     let added = insert m e.key e.val? in
      let y = take m x in
+     assert (stored m.keys m.tags e.key);
      Ok ())
 
 (* Every key of xs.[0 .. i] that the table ks0, tags0 stored, the table
@@ -1842,7 +1857,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
     (if failed || src.tags.[i] = 0 then ()
      else
        (match insert m src.keys.[i] src.vals.[i] with
-        | Ok _ -> ()
+        | Ok _ -> stored_same m.keys m.tags
         | Err _ -> failed <- true))
   done;
   early_all src.keys src.vals src.tags;
@@ -1866,6 +1881,8 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
            | Err _ -> true)
 = early_none a.keys a.vals a.tags;
   early_none b.keys b.vals b.tags;
+  stored_same a.keys a.tags;
+  stored_same b.keys b.tags;
   let failed : mutable bool = false in
   for j in 0 .. len b.keys
     invariant valid m
@@ -1880,7 +1897,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
         let x = b.keys.[j] in
         if op = 2 || (op = 0) = contains a x then
           (match insert m x b.vals.[j] with
-           | Ok _ -> ()
+           | Ok _ -> stored_same m.keys m.tags
            | Err _ -> failed <- true)
         else ()))
   done;
@@ -1899,7 +1916,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
         let x = a.keys.[i] in
         if op = 2 || contains b x = false then
           (match insert m x a.vals.[i] with
-           | Ok _ -> ()
+           | Ok _ -> stored_same m.keys m.tags
            | Err _ -> failed <- true)
         else ()))
   done;
@@ -2341,10 +2358,12 @@ let update (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
            | Err _ -> forall (z : k). stored s.keys s.tags z = stored (old s.keys) (old s.tags) z)
   ensures forall (z : k). stored (old s.keys) (old s.tags) z && same x z = false ==> stored s.keys s.tags z
   ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || same y z
-= if same y x then Ok ()
+= if same y x then (stored_same s.keys s.tags; Ok ())
   else
-    (let added = insert s y? in
+    (assert (same x y = false);
+     let added = insert s y? in
      let z = take s x in
+     assert (stored s.keys s.tags y);
      Ok ())
 
 (* Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when
@@ -2427,7 +2446,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
     (if failed || src.tags.[i] = 0 then ()
      else
        (match insert s src.keys.[i] with
-        | Ok _ -> ()
+        | Ok _ -> stored_same s.keys s.tags
         | Err _ -> failed <- true))
   done;
   early_all src.keys src.keys src.tags;
@@ -2449,6 +2468,8 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
            | Err _ -> true)
 = early_none a.keys a.keys a.tags;
   early_none b.keys b.keys b.tags;
+  stored_same a.keys a.tags;
+  stored_same b.keys b.tags;
   let failed : mutable bool = false in
   for i in 0 .. len a.keys
     invariant valid s
@@ -2463,7 +2484,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
         let x = a.keys.[i] in
         if op = 2 || (op = 0) = contains b x then
           (match insert s x with
-           | Ok _ -> ()
+           | Ok _ -> stored_same s.keys s.tags
            | Err _ -> failed <- true)
         else ()))
   done;
@@ -2483,7 +2504,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
         if contains a x then ()
         else
           (match insert s x with
-           | Ok _ -> ()
+           | Ok _ -> stored_same s.keys s.tags
            | Err _ -> failed <- true)))
   done;
   early_all b.keys b.keys b.tags;
