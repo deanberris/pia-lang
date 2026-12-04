@@ -34,12 +34,18 @@ test --test_output=errors
 
 # CI logs: no progress bar, and a progress line at most once a minute.
 common:ci --curses=no --show_progress_rate_limit=60
+# CI builds piac, and everything else, optimised (#893). Every lit test runs
+# the target configuration's piac, as do the proof benchmark, the binaries
+# fetch-piac.sh downloads and the releases, and an unoptimised piac spends
+# up to 8 times as long building and encoding goals: on
+# tests/std/btree_map_edges.pia, 65 s against 8 s. LLVM, MLIR and Z3 come
+# from the remote cache, so a change to Pia recompiles only Pia, at -O2.
+build:ci -c opt
 
 # Release builds: optimised, with ThinLTO across Pia, LLVM, MLIR and Z3,
 # for the targets and for the tools Bazel runs (piac in pia_object). The
-# first build compiles everything again as LLVM bitcode, so day-to-day work
-# stays on the default fastbuild, and --config=lto is for releases and the
-# build-time benchmark.
+# first build compiles everything again as LLVM bitcode, so --config=lto is
+# for the build-time benchmark; CI and releases build with -c opt alone.
 build:lto -c opt
 build:lto --copt=-flto=thin --linkopt=-flto=thin
 build:lto --host_copt=-flto=thin --host_linkopt=-flto=thin
@@ -47,6 +53,7 @@ build:lto --host_copt=-flto=thin --host_linkopt=-flto=thin
 # Stamped builds: piac's version from git (src/version, ADR 0073), for the
 # binaries CI publishes. Only those are stamped, since a stamped piac
 # changes with every commit and so would every test that runs it.
+build:release -c opt
 build:release --stamp
 build:release --workspace_status_command=src/version/workspace_status.sh
 
@@ -100,6 +107,9 @@ common:cloud --config=rbe
 common:cloud --credential_helper=remote.buildbuddy.io=%workspace%/tools/cloud/buildbuddy-credential-helper
 common:cloud --experimental_remote_downloader=grpcs://remote.buildbuddy.io
 common:cloud --build_metadata=ROLE=CLOUD
+# Optimised, as CI builds (config ci), so a session shares CI's remote cache
+# and its tests run with the piac CI tests.
+build:cloud -c opt
 # Bazel's build event upload does not use credential helpers, so cloud
 # builds send no results to BuildBuddy's UI; logs stay in the session.
 common:cloud --bes_backend= --bes_results_url=

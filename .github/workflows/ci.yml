@@ -459,10 +459,9 @@ jobs:
 
       # Prebuilt binaries from main (and manual runs) let cloud sessions and
       # users run `pia repl` and `piac --verify` without building LLVM, MLIR
-      # and Z3 from source. Linux builds with --fission=dbg,fastbuild, so debug
-      # info already lives in .dwo files that are not shipped; stripping drops
-      # the remaining symbol tables. Packaged as a tarball so execute bits
-      # survive GitHub's artifact zip.
+      # and Z3 from source. CI builds with -c opt (.bazelrc, config ci), which
+      # emits no debug info; stripping drops the symbol tables. Packaged as a
+      # tarball so execute bits survive GitHub's artifact zip.
       # The published piac knows its version (src/version, ADR 0073), and
       # on pull requests the stamp is checked, so the step that publishes
       # it on main cannot be the first to find it broken.
