@@ -5209,9 +5209,9 @@ class Gen {
       if (!whole && shapes.size() == 1 && !release)
         for (const RecordBind &b : shapes[0].binds)
           if (consumes(b))
-            moved_[part(root, full(b))] =
-                Move{b.at, "moved out by a pattern", false, n.kids[0].get(),
-                     false, loopDepth_};
+            moved_[part(root, full(b))] = Move{b.at,  "moved out by a pattern",
+                                               false, n.kids[0].get(),
+                                               false, loopDepth_};
     }
     auto fieldPath = [&](const std::vector<std::string> &path,
                          syntax::SourceLoc l) {
@@ -6477,7 +6477,8 @@ class Gen {
       }
       size_t before = out.size();
       for (const sema::FuncSig *s : set)
-        if (isOpaqueItem(*s->item)) out.push_back(s->name);
+        if (isOpaqueItem(*s->item))
+          out.push_back(s->name);
       if (out.size() == before) {
         fail(f, "'" + f.text +
                     "' is not @opaque, so its definition is "
@@ -14239,8 +14240,8 @@ class Gen {
                 "loop, or move it after the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "moved to '" + sig.name + "'", false, &arg,
-                     false, loopDepth_};
+    moved_[b] = Move{
+        arg.loc, "moved to '" + sig.name + "'", false, &arg, false, loopDepth_};
     return true;
   }
 
@@ -14357,7 +14358,7 @@ class Gen {
                "loop, or bind it inside the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg, true,
+    moved_[b] = Move{arg.loc,   "emptied by '" + name + "'", false, &arg, true,
                      loopDepth_};
     lastEmptied_ = {b, &arg};
     return true;
@@ -16047,8 +16048,8 @@ class Gen {
     // is used: only `drop r` moves it (ADR 0103).
     if (!(isLinear(b->type) || hasDrop(b->type)) || isRefType(b->type))
       return;
-    moved_[b] = Move{n.loc, "consumed by its use as a value", false, &n, false,
-                     loopDepth_};
+    moved_[b] = Move{
+        n.loc, "consumed by its use as a value", false, &n, false, loopDepth_};
   }
 
   // `n` was only borrowed: a field read, `len`, or an argument of a
