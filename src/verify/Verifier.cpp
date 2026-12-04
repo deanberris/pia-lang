@@ -1636,7 +1636,8 @@ class Encoder {
     // hold at all, so it asserts them without the negated goal.
     goalAssert_ = create<mlir::smt::AssertOp>(
         vacuity_ ? andOf(pathCondition(), boolConst(true))
-                 : andOf(pathCondition(), notOf(term)));
+                 : andOf(pathCondition(),
+                         notOf(afterIteration_ ? term : goalTerm(term))));
     done_ = true;
   }
 
@@ -3769,6 +3770,9 @@ class Encoder {
           it && clampLoads_ && quantifierDepth_ == clampDepth_ &&
           &arrays != &arrays_)
         loadRanges_.push_back(inRange(x, it));
+      if (auto it = mlir::dyn_cast<IntType>(ld.getType());
+          it && bodyLoadBlock_ && b_.getInsertionBlock() == bodyLoadBlock_)
+        bodyLoadRanges_.push_back(elementRange(ld, x, it));
       out.push_back(x);
       return true;
     }
@@ -4177,6 +4181,93 @@ class Encoder {
   bool clampLoads_ = false;
   int clampDepth_ = 0;
   llvm::SmallVector<Value> loadRanges_;
+
+  // A load in a quantifier's body names a bound variable, so it gets no
+  // range fact where it is read, as a load in code does: `forall (k in
+  // 0..n). 0 <= pos.[k]` failed for a [usize] (#330). Every element a
+  // buffer holds is in its type's range, so a `forall` that is the goal
+  // assumes it of each element its body reads. Only as the goal: an
+  // assumed `forall` with those hypotheses would say nothing of an element
+  // whose range the query never states, and a fact for every element of
+  // every array read made some proofs four times as costly. So each
+  // `forall` has a second encoding, its goal version (goalVersion_), which
+  // goal() negates in place of the plain one. bodyLoadBlock_ is the body
+  // of the quantifier collecting the loads read in it; a nested one
+  // collects its own.
+  mlir::Block *bodyLoadBlock_ = nullptr;
+  // An unsigned element that is only compared needs only its lower
+  // bound, 0; its upper bound matters where arithmetic on it could pass
+  // the bit-vector's width, as `pos.[k] + 1` can. With both bounds on
+  // every element, a B+ tree precondition (BtreeInsert.pia's routes_by)
+  // timed out; with the lower bound alone it costs 1M, against 7.5M
+  // before.
+  Value elementRange(LoadOp ld, Value x, IntType it) {
+    bool compared = llvm::all_of(
+        ld->getUsers(), [](Operation *u) { return mlir::isa<CmpOp>(u); });
+    if (compared && it.getLo().isZero())
+      return cmp(mlir::smt::BVCmpPredicate::sle, bv(0), x);
+    return inRange(x, it);
+  }
+  llvm::SmallVector<Value> bodyLoadRanges_;
+  llvm::DenseMap<Value, Value> goalVersion_;
+  // An invariant after an iteration keeps its plain encoding, as it keeps
+  // its loads unclamped (demandInvariant): the invariant assumed before the
+  // iteration already says what it needs of the elements it reads, and the
+  // extra hypotheses made those goals cost ten times as much
+  // (sediment_order.pia's offsets).
+  bool afterIteration_ = false;
+
+  // `t` as a goal: each `forall` in it where it is not negated is its goal
+  // version.
+  Value goalTerm(Value t) {
+    if (Value g = goalVersion_.lookup(t))
+      return g;
+    Operation *def = t.getDefiningOp();
+    if (auto i = mlir::dyn_cast_or_null<mlir::smt::ImpliesOp>(def)) {
+      Value c = goalTerm(i.getRhs());
+      return c == i.getRhs() ? t : implies(i.getLhs(), c);
+    }
+    if (mlir::isa_and_nonnull<mlir::smt::AndOp, mlir::smt::OrOp>(def)) {
+      llvm::SmallVector<Value> parts;
+      bool changed = false;
+      for (Value o : def->getOperands()) {
+        parts.push_back(goalTerm(o));
+        changed = changed || parts.back() != o;
+      }
+      if (!changed)
+        return t;
+      if (mlir::isa<mlir::smt::AndOp>(def))
+        return create<mlir::smt::AndOp>(boolType(), parts);
+      return create<mlir::smt::OrOp>(boolType(), parts);
+    }
+    return t;
+  }
+
+  // Erases `root`, which nothing uses, and each op of the same block that
+  // nothing uses once it is gone: the goal version's terms in the plain
+  // encoding, and the plain ones in the goal version.
+  void dropFrom(Value root) {
+    Operation *top = root.getDefiningOp();
+    mlir::Block *block = top->getBlock();
+    llvm::SmallVector<Operation *> work{top};
+    while (!work.empty()) {
+      Operation *o = work.pop_back_val();
+      if (!o->use_empty())
+        continue;
+      llvm::SmallVector<Operation *> operands;
+      for (Value v : o->getOperands())
+        if (Operation *def = v.getDefiningOp();
+            def && def->getBlock() == block && !llvm::is_contained(work, def) &&
+            !llvm::is_contained(operands, def))
+          operands.push_back(def);
+      o->walk([&](Operation *in) {
+        for (Value r : in->getResults())
+          goalVersion_.erase(r);
+      });
+      o->erase();
+      work.append(operands);
+    }
+  }
   Value demandInvariant(Value p, Demand &d, Value &plain) {
     bool saved = clampLoads_;
     int savedDepth = clampDepth_;
@@ -4406,9 +4497,11 @@ class Encoder {
       Value next = bvBin("add", i, st);
       for (auto inv : invariants) {
         Demand d = at(next, yields, body.getTerminator()->getOperands());
+        afterIteration_ = true;
         goal(ObligationKind::invariant, inv,
              "the loop invariant holds after each iteration",
              demandPredicate(inv.getPredicate(), d), false);
+        afterIteration_ = false;
         if (done_) break;
       }
       for (auto m : measures) {
@@ -4536,9 +4629,11 @@ class Encoder {
       if (ok) {
         for (auto inv : invariants) {
           Demand d = at(yields);
+          afterIteration_ = true;
           goal(ObligationKind::invariant, inv,
                "the loop invariant holds after each iteration",
                demandPredicate(inv.getPredicate(), d), false);
+          afterIteration_ = false;
           if (done_) break;
         }
         for (auto [m, now] : llvm::zip(measures, nows)) {
@@ -5830,6 +5925,7 @@ class Encoder {
       sorts.push_back(s);
     }
     bool failed = false, hadDefs = false;
+    Value goalBody, plain;
     auto build = [&](OpBuilder &ob, Location, mlir::ValueRange vars) -> Value {
       OpBuilder::InsertionGuard guard(b_);
       b_.setInsertionPoint(ob.getInsertionBlock(), ob.getInsertionPoint());
@@ -5847,11 +5943,18 @@ class Encoder {
       }
       auto yield = mlir::cast<contract::YieldOp>(body.getTerminator());
       size_t mark = pendingDefs_.size();
+      mlir::Block *savedLoadBlock = bodyLoadBlock_;
+      size_t loadMark = bodyLoadRanges_.size();
+      bodyLoadBlock_ = ob.getInsertionBlock();
       Value p = demand(yield.getPredicate(), d);
+      bodyLoadBlock_ = savedLoadBlock;
       if (!p) {
         failed = true;
         p = boolConst(true);
       }
+      llvm::SmallVector<Value> loads(bodyLoadRanges_.begin() + loadMark,
+                                     bodyLoadRanges_.end());
+      bodyLoadRanges_.resize(loadMark);
       // Spec definitions instantiated at the bound variables hold for every
       // value of them, so they join the range as hypotheses. A nested
       // quantifier's definitions, which are themselves a `forall`, do not:
@@ -5869,7 +5972,22 @@ class Encoder {
       }
       pendingDefs_.resize(mark);
       --quantifierDepth_;
-      return isForall ? implies(range, p) : andOf(range, p);
+      if (!isForall)
+        return andOf(range, p);
+      plain = implies(range, p);
+      // The goal version: its elements in range, and any `forall` in its
+      // body the goal version too. Built beside the plain body, and kept
+      // only in the goal version's copy of it.
+      if (!failed) {
+        Value g = goalTerm(p);
+        if (!loads.empty() || g != p) {
+          Value inRanges = boolConst(true);
+          for (Value l : loads)
+            inRanges = andOf(inRanges, l);
+          goalBody = implies(range, implies(inRanges, g));
+        }
+      }
+      return plain;
     };
     Operation *q =
         isForall
@@ -5879,8 +5997,23 @@ class Encoder {
                   .getOperation();
     if (failed) {
       // The caller treats the quantifier as an unknown bool.
+      q->walk([&](Operation *in) {
+        for (Value r : in->getResults())
+          goalVersion_.erase(r);
+      });
       q->erase();
       return Value();
+    }
+    if (goalBody) {
+      mlir::IRMapping copied;
+      OpBuilder::InsertionGuard guard(b_);
+      b_.setInsertionPointAfter(q);
+      Operation *g = b_.clone(*q, copied);
+      g->getRegion(0).front().getTerminator()->setOperand(
+          0, copied.lookup(goalBody));
+      dropFrom(copied.lookup(plain));
+      dropFrom(goalBody);
+      goalVersion_[q->getResult(0)] = g->getResult(0);
     }
     // The definitions are facts for every value of the bound variables,
     // whatever the quantifier's polarity, so they are also asserted on
