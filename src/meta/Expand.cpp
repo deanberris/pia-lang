@@ -46,6 +46,23 @@ const Node &preludeProgram() {
   return *prelude;
 }
 
+const Node &litmusProgram() {
+  static const NodePtr litmus = [] {
+    Diagnostics diags;
+    return syntax::parseProgram(syntax::litmusPreludeSource(), diags,
+                                syntax::preludeOperators());
+  }();
+  return *litmus;
+}
+
+// Whether `program` calls the prelude's `litmus`, which is declared only
+// then.
+bool callsLitmus(const Node &program) {
+  return syntax::containsNode(program, [](const Node &n) {
+    return n.kind == NodeKind::Name && n.text == "litmus";
+  });
+}
+
 // The type names that resolve without a definition (docs/irgen.md, "Types").
 bool isBuiltinType(const std::string &name) {
   static const std::set<std::string> names = {
@@ -188,6 +205,8 @@ class Expander {
         instances_[item->text] = item->text;
     }
     declare(preludeProgram(), /*isPrelude=*/true);
+    if (callsLitmus(program_))
+      declare(litmusProgram(), /*isPrelude=*/true);
     declare(program_, /*isPrelude=*/false);
     if (!options_.reexpand)
       checkListedMetaprograms();
