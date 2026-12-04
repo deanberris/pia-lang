@@ -5,7 +5,7 @@
              auto n = ctx.get_enode(e);
              auto x = n->get_arg(0)->get_expr();
 -            auto bv2int = bv.mk_ubv2int(e);
-+            // pia-lang (#371): held by expr_ref, since a term no one holds
++            // pia-lang (#371, Z3Prover/z3#11959): held by expr_ref, since a term no one holds
 +            // a reference to can be freed while it is internalized: the
 +            // arithmetic solver holds it, and lets go of it, while it
 +            // linearizes it, and then reads it after it is freed.

@@ -71,7 +71,7 @@ bazel_dep(name = "z3", version = "5.4.1")
 # reference to them, so int-blasting a query that mixes bit-vectors and reals
 # freed a term while the arithmetic solver still used it: an ASSERTION
 # VIOLATION in ast.cpp, then a segfault. intblast_term_refs.patch holds them;
-# drop it once upstream does.
+# drop it once upstream fixes https://github.com/Z3Prover/z3/issues/11959.
 archive_override(
     module_name = "z3",
     integrity = "sha256-WQAsyGrrhFeYpssgD48J5SBbIM1/qwMWvvsuNV45bIM=",
