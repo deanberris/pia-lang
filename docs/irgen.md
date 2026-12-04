@@ -82,7 +82,7 @@ An arm may carry contracts between its pattern and `->` ([ADR 0035](adr/0035-sub
 ## Control flow
 
 - `if c then a else b` lowers to `scf.if` with the joined result type. An `if` without `else` must have type unit.
-- `&&`, `||` and `==>` in code short-circuit, so they lower to `scf.if`. This keeps `i < len xs && xs.[i] <> x` from loading out of bounds.
+- `&&`, `||` and `==>` in code short-circuit, so they lower to `scf.if`. This keeps `i < len xs && xs.[i] <> x` from loading out of bounds. What the right operand writes, an assigned local or a variable passed to an `inout` parameter, is a result of the `scf.if`, as it is of an `if` with an assignment in one branch.
 - `for i in lo..hi step s do ... done` lowers to `scf.for` over `index`. The bounds are joined to one type, and `i` is bound with `pia.from_index` at that type. The range is half-open. Two literal bounds are `usize`.
 - `while c do ... done` lowers to `scf.while`. The condition is computed in the `before` region.
 - `a; b` evaluates `a` for its effects. `a` may not be a `result`: a result is never dropped unexamined, and neither is a loop body's value.

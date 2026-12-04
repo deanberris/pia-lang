@@ -87,6 +87,9 @@ VERIFY_EXEMPT = {
     # A completeness regression: a constant array passed as a slice is the
     # same term in a spec and in code, also under a quantifier.
     "const_array_views.pia",
+    # A solver crash regression (#655): Z3's int-blasting of a model that
+    # reads an array at a multiplied index (third_party/z3).
+    "model_scaled_index.pia",
 }
 
 # Public pages with Pia examples that tests/docs does not run, and why.
