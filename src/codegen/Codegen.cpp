@@ -5265,8 +5265,11 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm) return nullptr;
   // The facts' list is for debug info (ADR 0098, section 6), which
-  // finishDebugInfo completes; LLVM IR has no meaning for it.
-  std::vector<Fact> facts = readFacts(module);
+  // finishDebugInfo completes; LLVM IR has no meaning for it. Reading it
+  // copies every fact, so only a build with -g does.
+  std::vector<Fact> facts;
+  if (options.debugInfo)
+    facts = readFacts(module);
   module->removeAttr("pia.resolved_facts");
   std::unique_ptr<llvm::Module> m = mlir::translateModuleToLLVMIR(module, llvmCtx);
   if (!m) {
