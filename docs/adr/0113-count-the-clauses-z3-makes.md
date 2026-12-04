@@ -2,7 +2,7 @@
 
 Date: 2026-12-03
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-04)
 
 Amends [ADR 0099](0099-continuous-performance-and-quality-gates.md) (counters gate, clocks trend) and [ADR 0032](0032-parallel-sliced-cached-proving.md) (proof build time as a tracked benchmark).
 
