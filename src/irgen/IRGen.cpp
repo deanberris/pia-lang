@@ -11192,40 +11192,8 @@ class Gen {
       n = std::max(n, inInterfaces[name]);
     for (const auto &[symbol, path] : exports_) {
       const std::string &name = sigs_.at(symbol).source();
-      linkNames_[symbol] = listed[name] == 1 ? name : importedSymbol(symbol);
+      linkNames_[symbol] = listed[name] == 1 ? name : symbol;
     }
-  }
-
-  // An overload's symbol as an importer spells it: the module's own types
-  // among its parameter types carry the module's name, `take(M.heap, usize)`,
-  // since the importer reads them from the interface.
-  std::string importedSymbol(const std::string &symbol) const {
-    size_t open = symbol.find('(');
-    if (open == std::string::npos || moduleName_.empty())
-      return symbol;
-    std::string out = symbol.substr(0, open);
-    for (size_t i = open; i < symbol.size();) {
-      char c = symbol[i];
-      bool starts = std::isalpha(static_cast<unsigned char>(c)) || c == '_';
-      if (!starts) {
-        out += c;
-        ++i;
-        continue;
-      }
-      size_t j = i;
-      while (j < symbol.size() &&
-             (std::isalnum(static_cast<unsigned char>(symbol[j])) ||
-              symbol[j] == '_' || symbol[j] == '\''))
-        ++j;
-      std::string word = symbol.substr(i, j - i);
-      bool dotted = i > 0 && symbol[i - 1] == '.';
-      bool local = !dotted && (j == symbol.size() || symbol[j] != '.') &&
-                   llvm::any_of(typeItems_,
-                                [&](const auto &t) { return t.first == word; });
-      out += local ? moduleName_ + "." + word : word;
-      i = j;
-    }
-    return out;
   }
 
   // `@abi(c)` and `@within(Prefix)` are an interface's attributes.
