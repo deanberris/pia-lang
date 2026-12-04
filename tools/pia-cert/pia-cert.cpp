@@ -80,6 +80,19 @@ void dump(const Certificate &c) {
       std::cout << " " << a;
     std::cout << (f.axioms.empty() ? " none)\n" : ")\n");
   }
+  // Built with --optimise-from=trusted, and the trusted facts it used
+  // (ADR 0098, section 5).
+  if (c.optimiseTrusted)
+    std::cout << "optimise trusted\n";
+  for (const pia::cert::TrustedFact &f : c.facts) {
+    std::cout << "fact " << f.kind << " in " << f.where;
+    for (size_t i = 0; i < f.goals.size(); ++i)
+      std::cout << (i ? ", " : " (goals ") << f.goals[i];
+    std::cout << (f.goals.empty() ? "" : ")") << " rests on";
+    for (size_t i = 0; i < f.items.size(); ++i)
+      std::cout << (i ? "; " : " ") << f.items[i];
+    std::cout << "\n";
+  }
 }
 
 std::string range(const pia::cert::Range &r) {

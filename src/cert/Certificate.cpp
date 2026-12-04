@@ -79,6 +79,27 @@ bool readLean(std::istringstream &words, const std::string &name,
   return true;
 }
 
+// The rest of a `fact <kind> <where> <goals> <items>` line, whose first two
+// words are already read as `kind` and `where`; the items are the rest of
+// the line, separated by `; `.
+bool readFact(std::istringstream &words, const std::string &kind,
+              const std::string &where, Certificate &c) {
+  std::string goals, rest;
+  words >> goals;
+  std::getline(words, rest);
+  llvm::StringRef items = llvm::StringRef(rest).trim();
+  if (kind.empty() || where.empty() || goals.empty() || items.empty())
+    return false;
+  TrustedFact f{kind, where, {}, {}};
+  if (goals != "-")
+    for (llvm::StringRef g : llvm::split(goals, ','))
+      f.goals.push_back(g.str());
+  for (llvm::StringRef i : llvm::split(items, "; "))
+    f.items.push_back(i.str());
+  c.facts.push_back(std::move(f));
+  return true;
+}
+
 std::string joined(const std::vector<std::string> &items) {
   std::string out;
   for (const std::string &i : items)
@@ -131,8 +152,19 @@ std::string encode(const Certificate &c) {
   for (const LeanFact &f : c.lean)
     body += "proved lean " + f.name + " " + f.statement + " " + f.theorem +
             " " + f.toolchain + " " + joined(f.axioms) + "\n";
+  if (c.optimiseTrusted)
+    body += "optimise trusted\n";
+  for (const TrustedFact &f : c.facts) {
+    std::string items;
+    for (const std::string &i : f.items)
+      items += (items.empty() ? "" : "; ") + i;
+    body += "fact " + f.kind + " " + f.where + " " + joined(f.goals) + " " +
+            items + "\n";
+  }
   std::string out(kMagic, 4);
-  putU32(out, kFormat);
+  // The lowest format that holds what it says (ADR 0073), so an object
+  // built with the default reads with tools that know format 3.
+  putU32(out, c.optimiseTrusted || !c.facts.empty() ? kFormat : 3);
   putU32(out, uint32_t(body.size()));
   return out + body;
 }
@@ -188,6 +220,12 @@ std::optional<Certificate> decode(std::string_view bytes, std::string &error) {
       continue;
     } else if (kind == "proved" && name == "lean" && format >= 3 &&
                readLean(words, hash, c)) {
+      continue;
+    } else if (kind == "optimise" && format >= 4 && name == "trusted" &&
+               hash.empty() && !c.optimiseTrusted) {
+      c.optimiseTrusted = true;
+    } else if (kind == "fact" && format >= 4 &&
+               readFact(words, name, hash, c)) {
       continue;
     } else {
       error = "the certificate has a malformed line: '" + line + "'";

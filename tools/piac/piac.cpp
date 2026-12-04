@@ -1170,6 +1170,33 @@ int generateCode(mlir::ModuleOp module, const std::string &mode,
       cert->trusted.push_back({"native_decide", lemma, p.statement, compiler});
     }
     cert->engines = proofEngines(outcomes, stats, anyLean);
+    // A build that optimised from trusted facts says so, with each fact it
+    // used and what that rests on (ADR 0098, section 5).
+    if (options.trustedFacts) {
+      cert->optimiseTrusted = true;
+      if (auto list =
+              module->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts"))
+        for (auto e : list.getAsRange<mlir::DictionaryAttr>()) {
+          auto cls = e.getAs<mlir::StringAttr>("class");
+          auto kept = e.getAs<mlir::BoolAttr>("kept");
+          if (!cls || cls.getValue() != "trusted" || !kept || !kept.getValue())
+            continue;
+          pia::cert::TrustedFact f;
+          f.kind = e.getAs<mlir::StringAttr>("kind").getValue().str();
+          f.where = e.getAs<mlir::StringAttr>("function").getValue().str();
+          if (auto name = e.getAs<mlir::StringAttr>("name"))
+            if (!name.getValue().empty())
+              f.where += ":" + name.getValue().str();
+          if (auto goals = e.getAs<mlir::ArrayAttr>("goals"))
+            for (auto g : goals.getAsRange<mlir::StringAttr>())
+              f.goals.push_back(g.getValue().str());
+          if (auto items = e.getAs<mlir::ArrayAttr>("trusted"))
+            for (auto i : items.getAsRange<mlir::StringAttr>())
+              f.items.push_back(i.getValue().str());
+          if (!f.items.empty())
+            cert->facts.push_back(std::move(f));
+        }
+    }
     options.certificate = pia::cert::encode(*cert);
   }
 

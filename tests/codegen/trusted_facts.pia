@@ -10,6 +10,10 @@
 // RUN: piac -O0 --emit=llvm --no-lint --optimise-from=trusted %s | FileCheck %s --check-prefix=TRUSTED
 // RUN: piac --verify --no-lint --trust-report %s | FileCheck %s --check-prefix=REPORT
 // RUN: piac --verify --no-lint --trust-report --optimise-from=trusted %s | FileCheck %s --check-prefix=USED
+// RUN: piac --emit=obj --no-lint -o %t.o %s
+// RUN: pia-cert dump %t.o | FileCheck %s --check-prefix=CERT
+// RUN: piac --emit=obj --no-lint --optimise-from=trusted -o %t.trusted.o %s
+// RUN: pia-cert dump %t.trusted.o | FileCheck %s --check-prefix=CERTT
 *)
 
 module Trust : Kernels
@@ -39,10 +43,19 @@ let plain (x : int{0..100}) : i32 = x + 1
 
    REPORT: trusted: the contract of the foreign function 'small'
    REPORT: 1 trusted item
-   REPORT: trusted_facts.pia:26:36: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
-   REPORT-NEXT: trusted_facts.pia:26:1: trusted fact: 'ends' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
-   REPORT-NEXT: trusted_facts.pia:26:28: trusted fact: 'ensures' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT: trusted_facts.pia:{{[0-9]+}}:36: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT-NEXT: trusted_facts.pia:{{[0-9]+}}:1: trusted fact: 'ends' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT-NEXT: trusted_facts.pia:{{[0-9]+}}:28: trusted fact: 'ensures' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
    REPORT-NEXT: 3 facts rest on a trusted item
 
    USED: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; used, by --optimise-from=trusted
+
+   An object built with the default records no policy; one built with the
+   opt-in records it and the fact it used (ADR 0098, section 5).
+   CERT: module Trust
+   CERT-NOT: optimise
+   CERT-NOT: fact
+   CERTT: optimise trusted
+   CERTT: fact nowrap in next (goals next/0) rests on the contract of the extern 'small'
+   CERTT: fact ensures in next rests on the contract of the extern 'small'
 *)

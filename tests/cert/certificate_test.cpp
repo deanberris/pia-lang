@@ -107,6 +107,43 @@ TEST(Certificate, LeanLinesNeedFormat3) {
       decode(raw(3, "module M\nproved lean l " + kHash + " T\n"), error));
 }
 
+// A build with --optimise-from=trusted records it and the trusted facts
+// it used, in format 4; one without stays in format 3 (ADR 0098).
+TEST(Certificate, TrustedFactsRoundTripInFormat4) {
+  Certificate c = make("Trust");
+  EXPECT_EQ(encode(c)[4], char(3));
+  c.optimiseTrusted = true;
+  c.facts.push_back(
+      {"nowrap", "next", {"next/0"}, {"the contract of the extern 'small'"}});
+  c.facts.push_back(
+      {"apart", "scale:dst", {}, {"the 'assume f.pia:3:1'", "the axiom 'a'"}});
+  std::string bytes = encode(c);
+  EXPECT_EQ(bytes[4], char(4));
+  std::string error;
+  std::optional<Certificate> d = decode(bytes, error);
+  ASSERT_TRUE(d) << error;
+  EXPECT_TRUE(d->optimiseTrusted);
+  ASSERT_EQ(d->facts.size(), 2u);
+  EXPECT_EQ(d->facts[0].kind, "nowrap");
+  EXPECT_EQ(d->facts[0].where, "next");
+  EXPECT_EQ(d->facts[0].goals, std::vector<std::string>{"next/0"});
+  EXPECT_EQ(d->facts[0].items,
+            std::vector<std::string>{"the contract of the extern 'small'"});
+  EXPECT_TRUE(d->facts[1].goals.empty());
+  EXPECT_EQ(d->facts[1].items.size(), 2u);
+  EXPECT_EQ(encode(*d), bytes);
+}
+
+TEST(Certificate, FactLinesNeedFormat4) {
+  std::string error;
+  std::string lines = "module M\noptimise trusted\nfact nowrap f f/0 an "
+                      "item\n";
+  EXPECT_FALSE(decode(raw(3, lines), error));
+  EXPECT_TRUE(decode(raw(4, lines), error)) << error;
+  EXPECT_FALSE(decode(raw(4, "module M\nfact nowrap f f/0\n"), error));
+  EXPECT_FALSE(decode(raw(4, "module M\noptimise proved\n"), error));
+}
+
 TEST(Certificate, LinkNeedsOneAbiAndTarget) {
   EXPECT_TRUE(checkLink({{"a.o", make("A")}, {"b.o", make("B")}}).empty());
 

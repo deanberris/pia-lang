@@ -56,6 +56,19 @@
 // or `-` for none:
 //
 //   proved lean sum_nonneg <hash> Proofs.sum_nonneg <toolchain> propext
+//
+// Format 4 records an object built with `--optimise-from=trusted` (ADR
+// 0098, section 5): an `optimise trusted` line, then a `fact` line for each
+// fact the optimiser used whose proof rests on a trusted item, with its
+// kind, where it applies (the function, and for a parameter its name after
+// a colon), the goals it rests on, or `-`, and the rest of the line the
+// trusted items, separated by `; `:
+//
+//   optimise trusted
+//   fact nowrap next next/0 the contract of the extern 'small'
+//
+// An object built with the default, `proved`, uses no such fact, so its
+// certificate has neither line and stays in format 3.
 
 #ifndef PIA_CERT_CERTIFICATE_H
 #define PIA_CERT_CERTIFICATE_H
@@ -68,7 +81,7 @@
 namespace pia::cert {
 
 // The newest format this code reads and writes.
-inline constexpr unsigned kFormat = 3;
+inline constexpr unsigned kFormat = 4;
 
 // The Pia ABI version (docs/abi.md, ADR 0073): the calling convention, the
 // canonical interface serialisation and what a certificate means. Bump it
@@ -106,6 +119,14 @@ struct LeanFact {
   std::vector<std::string> axioms; // what `#print axioms` reports
 };
 
+// A fact the optimiser used whose proof rests on a trusted item (ADR 0098).
+struct TrustedFact {
+  std::string kind;               // `nowrap`, `apart`, `ensures`
+  std::string where;              // `f`, or `f:dst` for a parameter
+  std::vector<std::string> goals; // `f/0`
+  std::vector<std::string> items; // what it rests on, as the trust report
+};
+
 struct Certificate {
   std::string module; // empty for a program without a header
   unsigned abi = 0;   // the Pia ABI version; 0 in formats 1 and 2
@@ -117,6 +138,9 @@ struct Certificate {
   std::vector<Interface> provides, requires_;
   std::vector<Trusted> trusted;
   std::vector<LeanFact> lean;
+  // `--optimise-from=trusted`, and the trusted facts it used (format 4).
+  bool optimiseTrusted = false;
+  std::vector<TrustedFact> facts;
 };
 
 // The SHA-256 of an interface artifact's text, in lowercase hex.
