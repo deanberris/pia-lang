@@ -41,7 +41,7 @@ let spin (x : u32) : int{0..9} =
 
    LIST: pia.resolved_facts = [
    LIST-SAME: {arg = 0 : i64, class = "proved", function = "scale", goals = [], kept = true, kind = "range", loc = #loc{{[0-9]*}}, name = "p"}
-   LIST-SAME: {class = "proved", function = "percent", goals = ["percent/0"], kept = true, kind = "range", loc = #loc{{[0-9]*}}}
-   LIST-SAME: {class = "proved", function = "sum", goals = [{{.*}}], kept = true, kind = "load_range", loc = #loc{{[0-9]*}}}
-   LIST-SAME: {class = "unproved", function = "spin", goals = [{{.*}}], kept = false, kind = "range", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {about = "function", class = "proved", function = "percent", goals = ["percent/0"], kept = true, kind = "range", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {about = "function", class = "proved", function = "sum", goals = [{{.*}}], kept = true, kind = "load_range", loc = #loc{{[0-9]*}}}
+   LIST-SAME: {about = "function", class = "unproved", function = "spin", goals = [{{.*}}], kept = false, kind = "range", loc = #loc{{[0-9]*}}}
 *)

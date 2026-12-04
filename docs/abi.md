@@ -123,6 +123,16 @@ Putting the certificate in `__TEXT` means every arm64 macOS image already protec
 
 Embedding the interfaces in `__pia_iface` means `piac` can import directly from a `.dylib`, with no separate `.piai` file to ship or keep in sync. The interface hash is recomputed from these bytes by the audit tool, so the embedded interface and the certificate cannot silently disagree.
 
+### Facts in debug info
+
+A `piac -g` object carries the facts codegen decided on ([ADR 0098](adr/0098-optimising-from-proved-facts.md), section 6), kept and dropped, in its debug info. Without `-g` it carries none, and with it the code is the same.
+
+- A fact about a function is a `DW_TAG_LLVM_annotation` child of its `DW_TAG_subprogram`, and a fact about a parameter one of its `DW_TAG_formal_parameter`. `DW_AT_name` is `pia.fact` and `DW_AT_const_value` the fact's text.
+- Every other fact is a record of the section `.debug_pia_facts` on ELF, which is not loaded and which `strip -g` removes, or `__PIA,__facts` on Mach-O, which the linker keeps in the binary. The section is text. Each object's part starts with a version line, `pia-facts 1`, so a linked binary's has one for each object with facts. Then each record is a line of four fields split by tabs: the symbol of the function the fact is in; its place, `file:line:col`, with the file as the line table names it; what it is about, `op`, `function` or `param <name>`; and the fact's text.
+- A fact's text is `<kind>; <class>; <decision>; goals <ids>`, then `; trusted: <items>` when it rests on trusted items. The class is `proved`, `trusted` or `unproved`. The decision is `kept`, `kept, by --optimise-from=trusted`, or `dropped:` and why. The goal ids are ADR 0079's, `function/index`, or `none`.
+
+`pia-cert facts <file>...` reads both and prints each fact at its place. A reader of version 1 refuses a section of another version.
+
 ## Layer 1: witness symbols
 
 For every interface `I` a library provides, it exports one data symbol, a **witness**:

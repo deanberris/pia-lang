@@ -360,7 +360,7 @@ tests/codegen/lower_proved.pia proves a matmul and an elementwise add this way, 
 
 ## Debug info
 
-`piac -g` writes DWARF debug info, so gdb and lldb can stop at a line of a Pia file, step through it, and show its parameters and locals with their Pia types (#658). Today that is line tables, variables and types:
+`piac -g` writes DWARF debug info, so gdb and lldb can stop at a line of a Pia file, step through it, and show its parameters and locals with their Pia types (#658). Today that is line tables, variables, types and the facts the optimiser was given:
 
 - The object has one compile unit for the Pia file. DWARF has no language code for Pia, so the unit says C, which both debuggers print values in without a plugin. Its producer is `clang LLVM (piac)`: gdb trusts the line table to find the end of a function's prologue only for a producer that starts `clang`, as rustc's does.
 - Each function has a subprogram with its Pia name, such as `total`. A function with a C entry point has two: the entry point, whose symbol is the source name, and the body it calls, whose symbol is the link symbol (`__pia$Lines$total` in a module) and whose name is `total`, with the symbol as its linkage name. `break total` stops in the entry point, and a backtrace shows the body by its symbol. A breakpoint on a line, `break lines.pia:22`, is the usual way in.
@@ -370,6 +370,14 @@ tests/codegen/lower_proved.pia proves a matmul and an elementwise add this way, 
 - gdb and lldb print values as C does, so an 8-bit integer, such as a `u8` or an `int{-5..5}`, prints with its character beside it: `y = -1 '\377'`. `print/d` prints the number alone.
 - On macOS the object has DWARF 4, which Apple's `dsymutil` and lldb expect, and on Linux DWARF 5. Run `dsymutil` on a macOS program to get its `.dSYM`.
 - `piac --link` keeps each module's debug info, since it comes in that module's bitcode.
+- The facts codegen decided on ([ADR 0098](adr/0098-optimising-from-proved-facts.md), section 6) are in the debug info, the ones it dropped as well as the ones it gave LLVM, each with its kind, class, goals and trusted items, and for a dropped one why: `ends; unproved; dropped: it rests on a goal that was not proved; goals drain/0 drain/1`. A fact about a whole function (`ends`, its result's `range`, `load_range`) is a `DW_TAG_LLVM_annotation` named `pia.fact` under its subprogram, and a parameter's (`range`, `apart`, `dereferenceable`) one under its variable; debuggers that do not know the tag skip it. A fact about one op (`nowrap`, `assume`, `ensures`, `unreachable`) has no DIE, so it is a record of the `.debug_pia_facts` section, with its function's symbol and its place as the line table has it, and so is any fact whose function or parameter has no DIE. `strip -g` removes the section with the rest of the debug info. On macOS it is `__PIA,__facts`, since the linker leaves debug sections out of a binary and `dsymutil` copies only the ones it knows. The format is in [abi.md](abi.md#facts-in-debug-info). `pia-cert facts` lists them all, sorted by place, an op's with the first address the line table gives it:
+
+  ```sh
+  piac --emit=obj -g -O0 --allow-unproved=drain -o facts.o facts.pia
+  pia-cert facts facts.o                   # a binary on Linux
+  pia-cert facts prog prog.dSYM/Contents/Resources/DWARF/prog   # on macOS
+  ```
+
 - In Bazel, `bazel build -c dbg` builds Pia as it builds C and C++: `pia_library`, `pia_link` and `pia_object` pass `-g -O0` (a `pia_object` with an `opt_level` keeps its level), so a `pia_binary` steps line by line in a debugger. piac itself is a tool and stays optimised. On macOS lldb reads the debug info from the object files Bazel keeps in `bazel-out`, through the binary's debug map; run `dsymutil` on the binary to get a `.dSYM` that travels with it.
 
 ```sh
@@ -378,7 +386,7 @@ cc -g -o lines main.c lines.o
 gdb -ex 'break lines.pia:22' -ex run -ex 'info locals' ./lines
 ```
 
-Debug info is added after MLIR's passes, so it cannot change what they do: a name rides on a location, never on an op, and the debug records are added once MLIR is done. `-O0` keeps every line and variable as written; at `-O3` lines move with the code and values are optimised out, as in C. `-g` leaves the code unchanged: `tests/debug/text_test.sh` compiles every codegen test file at `-O3` to assembly with and without `-g`, and fails if any instruction differs. The facts proved about a variable (ADR 0098), `simd` vectors and boxes come next. tests/debug/lines.pia and tests/debug/types.pia check the debug info in the LLVM IR, and `tests/debug/debugger_test.sh`, which CI runs on Linux with gdb and on macOS with lldb, stops at a line of lines.pia, reads the loop's locals and steps into the function that line calls, whose parameters it reads, then stops in types.pia's `f` and prints its record, distinct, slice, variant and array parameters.
+Debug info is added after MLIR's passes, so it cannot change what they do: a name rides on a location, never on an op, and the debug records are added once MLIR is done. `-O0` keeps every line and variable as written; at `-O3` lines move with the code and values are optimised out, as in C. `-g` leaves the code unchanged: `tests/debug/text_test.sh` compiles every codegen test file at `-O3` to assembly with and without `-g`, and fails if any instruction differs. `simd` vectors and boxes come next. tests/debug/lines.pia and tests/debug/types.pia check the debug info in the LLVM IR, tests/debug/facts.pia the facts in it and what `pia-cert facts` reads back, and `tests/debug/debugger_test.sh`, which CI runs on Linux with gdb and on macOS with lldb, stops at a line of lines.pia, reads the loop's locals and steps into the function that line calls, whose parameters it reads, then stops in types.pia's `f` and prints its record, distinct, slice, variant and array parameters.
 
 ## Tests
 

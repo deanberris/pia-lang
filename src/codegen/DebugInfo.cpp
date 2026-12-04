@@ -2,6 +2,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -585,6 +586,147 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
   }
 }
 
+// The first line of `.debug_pia_facts`, naming its format's version. Each
+// object's section starts with it, so a linked binary's has it once for
+// each object that had facts.
+constexpr llvm::StringLiteral kFactsVersion = "pia-facts 1";
+
+// The function each fact is about, by the LLVM symbol of its body. A fact
+// names the function as resolveFacts saw it; lowering then renames a public
+// function's body `__pia$M$f` or `__pia_f` and gives the name to its C
+// entry point, which only calls the body.
+std::map<std::string, std::string>
+bodies(llvm::ArrayRef<llvm::StringRef> symbols) {
+  std::map<std::string, std::string> out;
+  for (llvm::StringRef symbol : symbols)
+    if (llvm::StringRef name = piaName(symbol); name != symbol)
+      out[name.str()] = symbol.str();
+  for (llvm::StringRef symbol : symbols)
+    out.try_emplace(symbol.str(), symbol.str());
+  return out;
+}
+
+// Each parameter's facts as `pia.fact` annotations of its variable, found
+// by its source name among the function's variables, which Pia does not
+// let shadow it. A DILocalVariable is uniqued, so it is replaced, in every
+// debug record that names it and in the subprogram's retained nodes.
+// Returns the facts placed.
+std::set<const Fact *>
+annotateParameters(llvm::Module &m, llvm::ArrayRef<Fact> facts,
+                   const std::map<std::string, std::string> &body) {
+  llvm::LLVMContext &ctx = m.getContext();
+  std::map<std::pair<llvm::Function *, std::string>, std::vector<const Fact *>>
+      byParameter;
+  for (const Fact &f : facts) {
+    if (!f.arg || f.whole)
+      continue;
+    auto it = body.find(f.function);
+    llvm::Function *fn = it == body.end() ? nullptr : m.getFunction(it->second);
+    if (fn && fn->getSubprogram())
+      byParameter[{fn, f.name}].push_back(&f);
+  }
+  std::set<const Fact *> placed;
+  for (auto &[key, list] : byParameter) {
+    llvm::Function *fn = key.first;
+    const std::string &name = key.second;
+    llvm::DISubprogram *sub = fn->getSubprogram();
+    llvm::SmallVector<llvm::Metadata *> notes;
+    for (const Fact *f : list)
+      notes.push_back(
+          llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "pia.fact"),
+                                  llvm::MDString::get(ctx, describe(*f))}));
+    llvm::DenseMap<llvm::DILocalVariable *, llvm::DILocalVariable *> renamed;
+    auto replace = [&](llvm::DILocalVariable *v) -> llvm::DILocalVariable * {
+      if (!v || v->getArg() == 0 || v->getName() != name ||
+          v->getScope() != sub)
+        return nullptr;
+      llvm::DILocalVariable *&to = renamed[v];
+      if (!to)
+        to = llvm::DILocalVariable::get(
+            ctx, v->getScope(), v->getName(), v->getFile(), v->getLine(),
+            v->getType(), v->getArg(), v->getFlags(), v->getAlignInBits(),
+            llvm::MDTuple::get(ctx, notes));
+      return to;
+    };
+    for (llvm::Instruction &i : llvm::instructions(*fn)) {
+      for (llvm::DbgVariableRecord &r :
+           llvm::filterDbgVars(i.getDbgRecordRange()))
+        if (llvm::DILocalVariable *to = replace(r.getVariable()))
+          r.setVariable(to);
+      if (auto *d = llvm::dyn_cast<llvm::DbgVariableIntrinsic>(&i))
+        if (llvm::DILocalVariable *to = replace(d->getVariable()))
+          llvm::cast<llvm::CallInst>(d)->setArgOperand(
+              1, llvm::MetadataAsValue::get(ctx, to));
+    }
+    if (renamed.empty())
+      continue;
+    if (auto retained = sub->getRetainedNodes(); retained.get()) {
+      llvm::SmallVector<llvm::Metadata *> nodes;
+      for (llvm::MDNode *n : retained) {
+        auto *v = llvm::dyn_cast<llvm::DILocalVariable>(n);
+        auto it = v ? renamed.find(v) : renamed.end();
+        nodes.push_back(it == renamed.end() ? n : it->second);
+      }
+      sub->replaceRetainedNodes(llvm::MDTuple::get(ctx, nodes));
+    }
+    placed.insert(list.begin(), list.end());
+  }
+  return placed;
+}
+
+// The facts no DIE holds, which is every op's, and any whose function or
+// parameter has none, in a section of their own: text, a version line,
+// then a record per fact (docs/abi.md, "Facts in debug info"). Its name
+// starts with `.debug_`, so `strip -g` removes it with the rest. Mach-O's
+// linker leaves the `__DWARF` segment out of a binary, and dsymutil copies
+// only the sections it knows into a `.dSYM`, so there it goes in a segment
+// of Pia's own (ADR 0098, section 6). It is data, read by `pia-cert facts`
+// and never by code.
+void addFactSection(llvm::Module &m, const llvm::Triple &triple,
+                    llvm::ArrayRef<Fact> facts,
+                    const std::map<std::string, std::string> &body,
+                    const std::set<const Fact *> &parameters) {
+  std::string text;
+  for (const Fact &f : facts) {
+    auto it = body.find(f.function);
+    llvm::Function *fn = it == body.end() ? nullptr : m.getFunction(it->second);
+    std::string about = "op";
+    if (f.whole) {
+      if (fn && fn->getSubprogram())
+        continue;
+      about = "function";
+    } else if (f.arg) {
+      if (parameters.count(&f))
+        continue;
+      about = "param " + f.name;
+    }
+    text += (fn ? fn->getName().str() : f.function) + "\t" + f.file + ":" +
+            std::to_string(f.line) + ":" + std::to_string(f.col) + "\t" +
+            about + "\t" + describe(f) + "\n";
+  }
+  if (text.empty())
+    return;
+  // A global with a named section is allocated, loaded with the program,
+  // so the section is assembly, which marks it as debug info is marked:
+  // not loaded, and kept by the linker.
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << (triple.isOSBinFormatMachO()
+             ? "\t.pushsection __PIA,__facts\n"
+             : "\t.pushsection .debug_pia_facts,\"\",@progbits\n");
+  std::string all = std::string(kFactsVersion) + "\n" + text;
+  llvm::StringRef rest = all;
+  while (!rest.empty()) {
+    auto [line, next] = rest.split('\n');
+    os << "\t.ascii \"";
+    os.write_escaped(line, /*UseHexEscapes=*/false);
+    os << "\\n\"\n";
+    rest = next;
+  }
+  os << "\t.popsection\n";
+  m.appendModuleInlineAsm(out);
+}
+
 // The compile unit's producer. gdb trusts the line table's
 // `prologue_end` to skip a function's prologue only for a producer that
 // starts "clang " (`producer_is_llvm`), and otherwise reads the machine
@@ -593,6 +735,73 @@ void addVariables(mlir::LLVM::LLVMFuncOp f, mlir::LLVM::DISubprogramAttr sub,
 constexpr llvm::StringLiteral kProducer = "clang LLVM (piac)";
 
 } // namespace
+
+std::vector<Fact> readFacts(mlir::ModuleOp module) {
+  std::vector<Fact> out;
+  auto list = module->getAttrOfType<mlir::ArrayAttr>("pia.resolved_facts");
+  if (!list)
+    return out;
+  auto strings = [](mlir::ArrayAttr a) {
+    std::vector<std::string> v;
+    if (a)
+      for (mlir::Attribute e : a)
+        if (auto s = mlir::dyn_cast<mlir::StringAttr>(e))
+          v.push_back(s.str());
+    return v;
+  };
+  for (mlir::Attribute a : list) {
+    auto d = mlir::dyn_cast<mlir::DictionaryAttr>(a);
+    if (!d)
+      continue;
+    auto text = [&](llvm::StringRef key) {
+      auto s = d.getAs<mlir::StringAttr>(key);
+      return s ? s.str() : std::string();
+    };
+    Fact f;
+    f.kind = text("kind");
+    f.cls = text("class");
+    f.function = text("function");
+    f.name = text("name");
+    f.whole = text("about") == "function";
+    if (auto kept = d.getAs<mlir::BoolAttr>("kept"))
+      f.kept = kept.getValue();
+    if (auto arg = d.getAs<mlir::IntegerAttr>("arg"))
+      f.arg = unsigned(arg.getInt());
+    if (auto loc = d.getAs<mlir::LocationAttr>("loc"))
+      if (mlir::FileLineColLoc at = fileLoc(loc)) {
+        f.file = at.getFilename().str();
+        f.line = at.getLine();
+        f.col = at.getColumn();
+      }
+    f.goals = strings(d.getAs<mlir::ArrayAttr>("goals"));
+    f.trusted = strings(d.getAs<mlir::ArrayAttr>("trusted"));
+    out.push_back(std::move(f));
+  }
+  return out;
+}
+
+std::string describe(const Fact &f) {
+  std::string s = f.kind + "; " + f.cls + "; ";
+  if (f.kept)
+    s += f.cls == "trusted" ? "kept, by --optimise-from=trusted" : "kept";
+  else if (f.cls == "trusted")
+    s += "dropped: it rests on a trusted item, without "
+         "--optimise-from=trusted";
+  else
+    s += "dropped: it rests on a goal that was not proved";
+  s += "; goals";
+  for (const std::string &g : f.goals)
+    s += " " + g;
+  if (f.goals.empty())
+    s += " none";
+  for (size_t i = 0; i < f.trusted.size(); ++i)
+    s += (i ? ", " : "; trusted: ") + f.trusted[i];
+  // One record per line in `.debug_pia_facts`, its fields split by tabs.
+  for (char &c : s)
+    if (c == '\t' || c == '\n')
+      c = ' ';
+  return s;
+}
 
 void addDebugScopes(mlir::ModuleOp module, bool optimised) {
   mlir::MLIRContext *ctx = module.getContext();
@@ -606,6 +815,19 @@ void addDebugScopes(mlir::ModuleOp module, bool optimised) {
       llvm::dwarf::DW_LANG_C11, file, mlir::StringAttr::get(ctx, kProducer),
       optimised, mlir::LLVM::DIEmissionKind::Full);
   module->setLoc(mlir::FusedLoc::get(ctx, {module.getLoc()}, unit));
+
+  // Facts about a whole function, as `pia.fact` annotations of its
+  // subprogram, which debuggers that do not know them skip.
+  std::vector<llvm::StringRef> symbols;
+  for (auto f : module.getOps<mlir::LLVM::LLVMFuncOp>())
+    symbols.push_back(f.getSymName());
+  std::map<std::string, std::string> body = bodies(symbols);
+  std::map<std::string, llvm::SmallVector<mlir::LLVM::DINodeAttr>> notes;
+  for (const Fact &fact : readFacts(module))
+    if (auto it = body.find(fact.function); fact.whole && it != body.end())
+      notes[it->second].push_back(mlir::LLVM::DIAnnotationAttr::get(
+          ctx, mlir::StringAttr::get(ctx, "pia.fact"),
+          mlir::StringAttr::get(ctx, describe(fact))));
 
   auto noType =
       mlir::LLVM::DISubroutineTypeAttr::get(ctx, llvm::dwarf::DW_CC_normal, {});
@@ -632,7 +854,7 @@ void addDebugScopes(mlir::ModuleOp module, bool optimised) {
         name == symbol ? mlir::StringAttr()
                        : mlir::StringAttr::get(ctx, symbol),
         where, line, line, flags, noType, /*retainedNodes=*/{},
-        /*annotations=*/{});
+        notes[symbol.str()]);
     f->setLoc(mlir::FusedLoc::get(ctx, {f.getLoc()}, sub));
     addVariables(f, sub, file, optimised);
   }
@@ -646,7 +868,8 @@ void addDebugScopes(mlir::ModuleOp module, bool optimised) {
   (void)pm.run(module);
 }
 
-void finishDebugInfo(llvm::Module &module, const llvm::Triple &triple) {
+void finishDebugInfo(llvm::Module &module, const llvm::Triple &triple,
+                     llvm::ArrayRef<Fact> facts) {
   if (module.debug_compile_units().empty())
     return;
   // Apple's tools (dsymutil, lldb) and clang on Darwin default to DWARF 4;
@@ -662,6 +885,15 @@ void finishDebugInfo(llvm::Module &module, const llvm::Triple &triple) {
       if (llvm::isa<llvm::CallBase>(i) && !i.getDebugLoc())
         i.setDebugLoc(llvm::DILocation::get(module.getContext(), 0, 0, sub));
   }
+  if (facts.empty())
+    return;
+  std::vector<llvm::StringRef> symbols;
+  for (llvm::Function &f : module)
+    if (!f.isDeclaration())
+      symbols.push_back(f.getName());
+  std::map<std::string, std::string> body = bodies(symbols);
+  std::set<const Fact *> parameters = annotateParameters(module, facts, body);
+  addFactSection(module, triple, facts, body, parameters);
 }
 
 } // namespace pia::codegen

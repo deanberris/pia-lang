@@ -19,6 +19,11 @@
 //       --require-released         refuse objects from an unstamped piac
 //   pia-cert advisories [--advisories=<dir>]
 //                                  list the advisories this check applies
+//   pia-cert facts <file>...       list the facts a `piac -g` build wrote
+//                                  into the files' debug info (ADR 0098),
+//                                  kept and dropped, each at its source
+//                                  place with its first address; on macOS,
+//                                  pass the binary and its .dSYM's DWARF
 //
 // Exit status: 0 when the check passes, 1 when it fails, 2 on bad usage
 // or an object or advisory that cannot be read.
@@ -33,6 +38,7 @@
 
 #include "cert/Advisory.h"
 #include "cert/Certificate.h"
+#include "cert/Facts.h"
 
 namespace {
 
@@ -44,7 +50,8 @@ int usage() {
                "       pia-cert check [--stamp=<file>] [--advisories=<dir>]\n"
                "                      [--accept-advisory=<id>:<module>]\n"
                "                      [--require-released] <object>...\n"
-               "       pia-cert advisories [--advisories=<dir>]\n";
+               "       pia-cert advisories [--advisories=<dir>]\n"
+               "       pia-cert facts <file>...\n";
   return 2;
 }
 
@@ -117,7 +124,8 @@ int main(int argc, char **argv) {
   if (argc < 2)
     return usage();
   std::string command = argv[1];
-  if (command != "dump" && command != "check" && command != "advisories")
+  if (command != "dump" && command != "check" && command != "advisories" &&
+      command != "facts")
     return usage();
   std::string stamp;
   bool requireReleased = false;
@@ -131,7 +139,8 @@ int main(int argc, char **argv) {
       paths.push_back(arg);
       continue;
     }
-    if (arg.rfind("--advisories=", 0) == 0 && command != "dump") {
+    if (arg.rfind("--advisories=", 0) == 0 && command != "dump" &&
+        command != "facts") {
       std::string error;
       if (!pia::cert::readAdvisories(arg.substr(13), advisories, error)) {
         std::cerr << "pia-cert: " << error << "\n";
@@ -165,6 +174,19 @@ int main(int argc, char **argv) {
   }
   if (paths.empty() || (command == "dump" && paths.size() != 1))
     return usage();
+  if (command == "facts") {
+    std::vector<pia::cert::DebugFact> facts;
+    for (const std::string &path : paths) {
+      std::string error;
+      if (!pia::cert::readFacts(path, facts, error)) {
+        std::cerr << "pia-cert: " << path << ": " << error << "\n";
+        return 2;
+      }
+    }
+    for (const pia::cert::DebugFact &f : facts)
+      std::cout << pia::cert::format(f) << "\n";
+    return 0;
+  }
   // An acceptance must name a known advisory, so a typo does not let a
   // module through silently later, when an advisory with that id appears.
   for (const auto &entry : accepted) {
