@@ -51,7 +51,7 @@ let twice (t : type) (r : region) (a : type where Pia.Mem.Pool.Freeing a t r) (m
 (* 0, 1 when the typed take failed, or 2 when it gave too few. *)
 let typed (r : region) (h : moved H.heap r) : int{0..2}
   requires H.ok h
-= let m : mutable H.typed u64 = { bytes = h } in
+= let m : mutable H.typed u64 = H.of_heap<u64> h in
   let seven : u64 = 7 in
   match twice m seven with
   | Err _ -> 1

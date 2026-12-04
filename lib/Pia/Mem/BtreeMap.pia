@@ -1101,10 +1101,6 @@ let lemma root_w (k : type where Pia.Core.Order.Ord k) (sepsa : [k]) (kidsa : [u
 (* Copies a leaf stack and its positions into longer buffers, zeros
    after. *)
 let copy_stack (sa : [u32]) (pa : [u32]) (sb : borrowed inout mutable [u32]) (pb : borrowed inout mutable [u32]) : unit
-  requires len sa <= len sb && len pa <= len pb
-  ensures len sb = old (len sb) && len pb = old (len pb)
-  ensures forall (i in 0 .. len sa). sb.[i] = sa.[i]
-  ensures forall (n in 0 .. len pa). pb.[n] = pa.[n]
 =
   for i in 0 .. len sb
     invariant len sb = old (len sb) && (forall (e in 0 .. i). e >= len sa || sb.[e] = sa.[e])
@@ -1341,6 +1337,14 @@ let give_z (r : region) (a : type where Pia.Mem.Pool.Freeing a usize r) (g : ino
 = match p with
   | { deg; ht; cnt } -> (give g deg; give g ht; give g cnt)
 
+(* p's leases and s, apart from them, back to g: the state array goes
+   with the counts' allocator. *)
+let give_zs (r : region) (a : type where Pia.Mem.Pool.Freeing a usize r) (g : inout mutable a) (p : moved zpart r) (s : moved Pia.Mem.Pool.lease usize r) : unit
+  requires ready g && zheld g p && s.owner = owner g && Pia.Mem.Blocks.Blocks.live (blocks g) s.i && zapart p s.i
+  ensures ready g && owner g = old (owner g)
+= give g s;
+  give_z g p
+
 (* The B+ tree's flags: which bounds are open, and which nodes are live. Each is a lease from one allocator. *)
 let bpart = let (r : region) => type { ilop : Pia.Mem.Pool.lease bool r; ihop : Pia.Mem.Pool.lease bool r; ilive : Pia.Mem.Pool.lease bool r; llop : Pia.Mem.Pool.lease bool r; lhop : Pia.Mem.Pool.lease bool r; llive : Pia.Mem.Pool.lease bool r }
 
@@ -1414,6 +1418,14 @@ let give_b (r : region) (a : type where Pia.Mem.Pool.Freeing a bool r) (g : inou
 = match p with
   | { ilop; ihop; ilive; llop; lhop; llive } -> (give g ilop; give g ihop; give g ilive; give g llop; give g lhop; give g llive)
 
+(* p's leases and s, apart from them, back to g: a set's values are
+   flags too. *)
+let give_bs (r : region) (a : type where Pia.Mem.Pool.Freeing a bool r) (g : inout mutable a) (p : moved bpart r) (s : moved Pia.Mem.Pool.lease bool r) : unit
+  requires ready g && bheld g p && s.owner = owner g && Pia.Mem.Blocks.Blocks.live (blocks g) s.i && bapart p s.i
+  ensures ready g && owner g = old (owner g)
+= give g s;
+  give_b g p
+
 
 (* An ordered map as a B+ tree over two pools of nodes, each array from
    its element type's allocator. C++: std::map. *)
@@ -1451,11 +1463,13 @@ let spec valid (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type where
 (* The map's model: it has a key equivalent to x. *)
 let spec holds (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) : bool @opaque
   requires valid m
+  with valid, shaped
 = Pia.Mem.Btree.has m.kp.keys.slot m.zp.cnt.slot m.bp.llive.slot x
 
 (* The map has a key equivalent to x, with value y. *)
 let spec holds_value (k : type where Pia.Core.Order.Ord k) (v : type) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (r : region) (m : btree_map k v ka va ua za ba r) (x : k) (y : v) : bool @opaque
   requires valid m
+  with valid, shaped
 = Pia.Mem.BtreeInsert.maps m.kp.keys.slot m.vals.slot m.zp.cnt.slot m.bp.llive.slot x y
 
 (* Gives every lease of the map back to its allocator. *)
@@ -1472,8 +1486,7 @@ let free (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : typ
     give_k a kp;
     give b vals;
     give_u u up;
-    give_z z zp;
-    give z st;
+    give_zs z zp st;
     give_b c bp
 
 (* The map's arrays, just taken, set up as an empty map: the one
@@ -1775,7 +1788,6 @@ let insert (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : t
                      && (forall (z : k). holds m z ==> holds (old m) z || Pia.Mem.Map.equiv x z)
                      && (b ==> holds_value m x y)
            | Err _ -> forall (z : k). holds m z = holds (old m) z)
-  with valid, shaped, holds, holds_value
 = place m x y false
 
 (* Gives x the value y, adding x when the map has no key equivalent to it;
@@ -1788,7 +1800,6 @@ let assign (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : t
                      && (forall (z : k). holds (old m) z ==> holds m z)
                      && (forall (z : k). holds m z ==> holds (old m) z || Pia.Mem.Map.equiv x z)
            | Err _ -> forall (z : k). holds m z = holds (old m) z)
-  with valid, shaped, holds, holds_value
 = place m x y true
 
 
@@ -1830,11 +1841,13 @@ let spec valid (k : type where Pia.Core.Order.Ord k) (ka : type where Pia.Mem.Po
 (* The set's model: it has a key equivalent to x. *)
 let spec holds (k : type where Pia.Core.Order.Ord k) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (r : region) (m : btree_set k ka ua za ba r) (x : k) : bool @opaque
   requires valid m
+  with valid, shaped
 = Pia.Mem.Btree.has m.kp.keys.slot m.zp.cnt.slot m.bp.llive.slot x
 
 (* The set has a key equivalent to x, with value y. *)
 let spec holds_value (k : type where Pia.Core.Order.Ord k) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (r : region) (m : btree_set k ka ua za ba r) (x : k) (y : bool) : bool @opaque
   requires valid m
+  with valid, shaped
 = Pia.Mem.BtreeInsert.maps m.kp.keys.slot m.vals.slot m.zp.cnt.slot m.bp.llive.slot x y
 
 (* Gives every lease of the set back to its allocator. *)
@@ -1849,10 +1862,8 @@ let free (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia
     let c : mutable ba = c0 in
     give_k a kp;
     give_u u up;
-    give_z z zp;
-    give z st;
-    give_b c bp;
-    give c vals
+    give_zs z zp st;
+    give_bs c bp vals
 
 (* The set's arrays, just taken, set up as an empty set: the one
    place outside the operations where its invariant is revealed. *)
@@ -2135,7 +2146,6 @@ let insert (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where P
                      && (forall (z : k). holds (old m) z ==> holds m z)
                      && (forall (z : k). holds m z ==> holds (old m) z || Pia.Mem.Map.equiv x z)
            | Err _ -> forall (z : k). holds m z = holds (old m) z)
-  with valid, shaped, holds, holds_value
 = place m x true false
 
 
@@ -2163,6 +2173,17 @@ let lemma kept_entries (k : type where Pia.Core.Order.Ord k) (v : type) (ka : [k
   do assert (Pia.Mem.Btree.has ka ca la xs.[j].key)
   done
 
+(* What a map held of xs.[0 .. i], a map holding all it did holds too. *)
+let lemma carried (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m0 : btree_map k v ka va ua za ba r) (m : btree_map k v ka va ua za ba r) (xs : [Pia.Mem.Map.entry k v]) (i : usize) : unit
+  requires valid m0 && valid m && i <= len xs
+  requires forall (z : k). holds m0 z ==> holds m z
+  requires forall (j in 0 .. i). holds m0 xs.[j].key
+  ensures forall (j in 0 .. i). holds m xs.[j].key
+= for j in 0 .. i
+    invariant forall (h in 0 .. j). holds m xs.[h].key
+  do assert (holds m0 xs.[j].key); assert (holds m xs.[j].key)
+  done
+
 (* Adds xs.[i] to a map that holds the keys of xs.[0 .. i]; false when an
    allocation failed. *)
 let absorb (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (va : type where Pia.Mem.Pool.Freeing va v r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m : inout mutable btree_map k v ka va ua za ba r) (xs : [Pia.Mem.Map.entry k v]) (i : usize) : bool
@@ -2171,8 +2192,19 @@ let absorb (k : type where Pia.Core.Order.Ord k) (v : type) (r : region) (ka : t
   ensures valid m
   ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j].key
 = match insert m xs.[i].key xs.[i].value with
-  | Ok _ -> (kept_entries (old m.kp.keys.slot) (old m.zp.cnt.slot) (old m.bp.llive.slot) m.kp.keys.slot m.zp.cnt.slot m.bp.llive.slot xs i; true)
+  | Ok _ -> (carried (old m) m xs i; true)
   | Err _ -> false
+
+(* What a set held of xs.[0 .. i], a set holding all it did holds too. *)
+let lemma carried (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where Pia.Mem.Pool.Freeing ka k r) (ua : type where Pia.Mem.Pool.Freeing ua u32 r) (za : type where Pia.Mem.Pool.Freeing za usize r) (ba : type where Pia.Mem.Pool.Freeing ba bool r) (m0 : btree_set k ka ua za ba r) (m : btree_set k ka ua za ba r) (xs : [k]) (i : usize) : unit
+  requires valid m0 && valid m && i <= len xs
+  requires forall (z : k). holds m0 z ==> holds m z
+  requires forall (j in 0 .. i). holds m0 xs.[j]
+  ensures forall (j in 0 .. i). holds m xs.[j]
+= for j in 0 .. i
+    invariant forall (h in 0 .. j). holds m xs.[h]
+  do assert (holds m0 xs.[j]); assert (holds m xs.[j])
+  done
 
 (* Adds xs.[i] to a set that holds xs.[0 .. i]; false when an allocation
    failed. *)
@@ -2182,7 +2214,7 @@ let absorb (k : type where Pia.Core.Order.Ord k) (r : region) (ka : type where P
   ensures valid m
   ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j]
 = match insert m xs.[i] with
-  | Ok _ -> (kept_keys (old m.kp.keys.slot) (old m.zp.cnt.slot) (old m.bp.llive.slot) m.kp.keys.slot m.zp.cnt.slot m.bp.llive.slot xs i; true)
+  | Ok _ -> (carried (old m) m xs i; true)
   | Err _ -> false
 
 (* absorb when ok, and false otherwise: the step of from_entries' loop. *)

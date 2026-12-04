@@ -49,11 +49,11 @@ let made (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : resu
   let hu = Pia.Mem.Heap.make sp 2 4096 1024 256 16? in
   let hz = Pia.Mem.Heap.make sp 3 4096 1024 256 16? in
   let hb = Pia.Mem.Heap.make sp 4 4096 1024 256 16? in
-  let km : Pia.Mem.Heap.typed u32 r = { bytes = hk } in
-  let vm : Pia.Mem.Heap.typed u64 r = { bytes = hv } in
-  let um : Pia.Mem.Heap.typed u32 r = { bytes = hu } in
-  let zm : Pia.Mem.Heap.typed usize r = { bytes = hz } in
-  let bm : Pia.Mem.Heap.typed bool r = { bytes = hb } in
+  let km : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hk in
+  let vm : Pia.Mem.Heap.typed u64 r = Pia.Mem.Heap.of_heap<u64> hv in
+  let um : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hu in
+  let zm : Pia.Mem.Heap.typed usize r = Pia.Mem.Heap.of_heap<usize> hz in
+  let bm : Pia.Mem.Heap.typed bool r = Pia.Mem.Heap.of_heap<bool> hb in
   Pia.Mem.BtreeMap.with_capacity<u32, u64> km vm um zm bm 1
 
 let bt_run (n : int{0..10000000}) (res : borrowed inout mutable [u64]) : i32

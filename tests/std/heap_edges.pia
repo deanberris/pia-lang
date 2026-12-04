@@ -44,7 +44,7 @@ let run (r : region) (s : borrowed inout mutable G.space r) : i32
 = match H.make s 0 1 1 1 1 with
   | Err _ -> 1
   | Ok h ->
-    let m : mutable H.typed u64 = { bytes = h } in
+    let m : mutable H.typed u64 = H.of_heap<u64> h in
     let seven : u64 = 7 in
     match twice m seven with
     | Err _ -> 2
