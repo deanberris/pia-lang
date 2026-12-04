@@ -93,6 +93,7 @@ nav:
   - JSON: json.md
   - How verification works: verification.md
   - "Theories: teaching the verifier a domain": theories.md
+  - Debugging Pia in gdb and lldb: debugging.md
   - Debugging C++ with the REPL: repl-debugging.md
   - Case studies:
       - Famous bugs, proved away: cases/index.md

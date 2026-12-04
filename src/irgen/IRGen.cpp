@@ -1056,6 +1056,15 @@ class Gen {
     debugPiece(v, name.str(), b_.getDictionaryAttr(meta), t);
   }
 
+  // A loop index used only to index buffers is the induction variable
+  // itself once `from_index` folds away, which drops the name debugName
+  // put on it; the induction variable carries the name too. Codegen
+  // describes it only where its type is the index's lowered width.
+  void debugIndex(mlir::BlockArgument iv, Value named) {
+    if (options_.debugNames && named.getDefiningOp())
+      iv.setLoc(named.getDefiningOp()->getLoc());
+  }
+
   // Each variant `t` holds, by name, with its constructors in tag order.
   void debugCases(Type t, llvm::SmallVectorImpl<mlir::NamedAttribute> &out) {
     if (auto a = mlir::dyn_cast<ArrayType>(t))
@@ -16116,6 +16125,7 @@ class Gen {
       }
       bind(pattern.text, i, t, false);
       debugName(i, pattern.text, t);
+      debugIndex(mlir::cast<mlir::BlockArgument>(forOp.getInductionVar()), i);
       bool ok = genLoopAnnots(annots);
       if (ok)
         countIteration(l);
@@ -16587,6 +16597,7 @@ class Gen {
       }
       bind(pattern.text, i, t, false);
       debugName(i, pattern.text, t);
+      debugIndex(mlir::cast<mlir::BlockArgument>(forOp.getInductionVar()), i);
       sc.iv = i;
       // The iteration starts with its own cells as they were before the
       // loop: no other iteration writes them (ADR 0060).
