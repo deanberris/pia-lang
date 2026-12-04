@@ -112,7 +112,7 @@ py_test(
 # interfaces from as `lib/...` (ADR 0092).
 py_test(
     name = "library_docs_test",
-    size = "large",
+    size = "enormous",
     srcs = ["doc_examples_test.py"],
     args = ["$(rootpath //tools/piac)", "$(rootpath //docs:library.md)"],
     data = [

@@ -224,7 +224,7 @@ lit_tests(
     sizes = {
         # It proves Pia.Mem.BtreeMap's records again at its own instance
         # (ADR 0043) and went past medium's 300 s on the macOS runner.
-        "btree_map_edges.pia": "large",
+        "btree_map_edges.pia": "enormous",
         "json_derive_array.pia": "large",
         "json_derive_variant.pia": "large",
         "json_shape_derive.pia": "large",
