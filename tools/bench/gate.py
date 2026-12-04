@@ -103,7 +103,10 @@ def totals(now, base, gates, accepts):
     groups = {}
     for ident, r in rec.by_id(now).items():
         rl = rec.rule(gates, r["suite"], r["metric"])
-        if "total_threshold" not in rl or ident not in base_ids:
+        # A name the baseline lacks or holds at zero is new, as compare()
+        # has it, so it is left out of the total too: counted, it would
+        # fail the total with no name to blame once drops are locked in.
+        if "total_threshold" not in rl or not base_ids.get(ident, {}).get("value"):
             continue
         g = groups.setdefault((r["suite"], r["metric"]), [0, 0, 0, rl])
         g[0] += r["value"]

@@ -20,8 +20,8 @@ whose tier is `gate`:
   last changed). Otherwise it stays, the regression is listed as unaccepted,
   and every PR keeps failing on it until it is fixed or accepted.
 * **new**: a gated metric the baseline does not have yet for a name it
-  does have, such as the clause count when ADR 0113 added it, takes main's
-  value, so it gates from then on.
+  does have, such as the clause count when ADR 0113 added it, or one whose
+  baseline is zero, takes main's value, so it gates from then on.
 * Anything else, including noise within the threshold, leaves the baseline
   as it is: the ratchet never drifts up on its own.
 
@@ -65,6 +65,14 @@ def plan(now, base, gates, accepts):
                              "change_pct": 0.0})
             continue
         if not b["value"]:
+            # A zero baseline is a name that proved nothing when it was
+            # taken, such as lib/Pia/Test/Gen.pia (#910). The gate treats
+            # it as new, so it takes main's value and gates from then on;
+            # left at zero it would never gate, yet count in its suite's
+            # total once drops elsewhere are locked in.
+            if r["value"]:
+                news.append({"id": ident, "base": 0, "now": r["value"],
+                             "change_pct": 0.0})
             continue
         if b["value"] < rule.get("min_base", 0):
             continue
