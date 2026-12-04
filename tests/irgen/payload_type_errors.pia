@@ -1,0 +1,20 @@
+(* A constructor's payload that is an array is not built yet. In an
+   instance of a generic variant the error is at the use that forms the
+   instance, not in the generic's text, which for `result` is the prelude
+   (#883).
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+
+let pt = type { x : i32 }
+
+(* CHECK: payload_type_errors.pia:[[@LINE+3]]:24: error: a constructor's payload of type [pt; 1] is not supported yet
+// CHECK-NEXT: let read (ok : bool) : result [pt; 1] u8 = Err 1u8
+*)
+let read (ok : bool) : result [pt; 1] u8 = Err 1u8
+
+(* The same in an instance of a generic variant the program defines: at the
+   type that forms it, not at `A of t`.
+// CHECK: payload_type_errors.pia:[[@LINE+3]]:12: error: a constructor's payload of type [pt; 2] is not supported yet
+*)
+let w = let (t : type) => type | A of t | B
+let f (x : w [pt; 2]) : u8 = 0u8
