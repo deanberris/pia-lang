@@ -2701,6 +2701,38 @@ std::string linkSymbol(llvm::StringRef path, llvm::StringRef name) {
   std::replace(p.begin(), p.end(), '.', '$');
   return "__pia$" + p + "$" + cName(name);
 }
+
+// An imported overload's name as its own module spells it (#447). The
+// importer names the module's own types by their path, `get(Repro.A.box)`,
+// where the module says `get(box)`, and an overload's link symbol carries
+// its parameter types, so the path comes off each type the module itself
+// defines. A type of a module nested in it, `Repro.A.Sub.t`, keeps its path,
+// as the module spells it too.
+std::string definerSpelling(llvm::StringRef path, llvm::StringRef name) {
+  size_t open = name.find('(');
+  if (open == llvm::StringRef::npos)
+    return name.str();
+  std::string prefix = (path + ".").str();
+  auto isIdent = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '\'';
+  };
+  std::string out = name.take_front(open).str();
+  for (size_t i = open; i < name.size();) {
+    bool starts = !isIdent(name[i - 1]) && name[i - 1] != '.';
+    if (starts && name.substr(i).starts_with(prefix)) {
+      size_t j = i + prefix.size();
+      while (j < name.size() && isIdent(name[j]))
+        ++j;
+      if (j > i + prefix.size() && (j == name.size() || name[j] != '.')) {
+        out += name.slice(i + prefix.size(), j);
+        i = j;
+        continue;
+      }
+    }
+    out += name[i++];
+  }
+  return out;
+}
 }  // namespace
 
 // Spec state (ADR 0058): the storage of each `let spec` local and each
@@ -3016,8 +3048,9 @@ void eraseContracts(mlir::ModuleOp module) {
     llvm::StringRef local = f.getSymName();
     local.consume_front(from.getValue());
     local.consume_front(".");
-    auto link = mlir::StringAttr::get(module.getContext(),
-                                      linkSymbol(from.getValue(), local));
+    auto link = mlir::StringAttr::get(
+        module.getContext(),
+        linkSymbol(from.getValue(), definerSpelling(from.getValue(), local)));
     (void)mlir::SymbolTable::replaceAllSymbolUses(f, link, module);
     f.setSymName(link);
     f.getBody().getBlocks().clear();
