@@ -356,15 +356,25 @@ interface BtreeMaps = sig
              | Ok p -> bheld g p && len p.ilop.slot = ni && len p.ihop.slot = ni && len p.ilive.slot = ni && len p.llop.slot = nl && len p.lhop.slot = nl && len p.llive.slot = nl
                        && (forall (c : u32). Pia.Mem.Blocks.Blocks.live (old (blocks g)) c ==> Pia.Mem.Blocks.Blocks.live (blocks g) c && bapart p c)
              | Err _ -> forall (c : u32). Pia.Mem.Blocks.Blocks.live (blocks g) c = Pia.Mem.Blocks.Blocks.live (old (blocks g)) c)
+  (** p's leases and s, apart from them, back to g. *)
+  let give_zs : (r : region) -> (a : type where Pia.Mem.Pool.Freeing a usize r) -> (g : inout mutable a) -> (p : moved zpart r) -> (s : moved Pia.Mem.Pool.lease usize r) -> unit
+    requires ready g && zheld g p && s.owner = owner g && Pia.Mem.Blocks.Blocks.live (blocks g) s.i && zapart p s.i
+    ensures ready g && owner g = old (owner g)
   (** Gives p's leases back to g. *)
   let give_b : (r : region) -> (a : type where Pia.Mem.Pool.Freeing a bool r) -> (g : inout mutable a) -> (p : moved bpart r) -> unit
     requires ready g && bheld g p
     ensures ready g && owner g = old (owner g)
     ensures forall (c : u32). Pia.Mem.Blocks.Blocks.live (old (blocks g)) c && bapart p c ==> Pia.Mem.Blocks.Blocks.live (blocks g) c
+  (** p's leases and s, apart from them, back to g. *)
+  let give_bs : (r : region) -> (a : type where Pia.Mem.Pool.Freeing a bool r) -> (g : inout mutable a) -> (p : moved bpart r) -> (s : moved Pia.Mem.Pool.lease bool r) -> unit
+    requires ready g && bheld g p && s.owner = owner g && Pia.Mem.Blocks.Blocks.live (blocks g) s.i && bapart p s.i
+    ensures ready g && owner g = old (owner g)
   (** An ordered map as a B+ tree over two pools of nodes, each array from its element type's allocator. C++: std::map. *)
   let btree_map = let (k : type) (v : type) (ka : type) (va : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; valloc : va; ualloc : ua; zalloc : za; balloc : ba; kp : kpart k r; vals : Pia.Mem.Pool.lease v r; up : upart r; zp : zpart r; bp : bpart r; st : Pia.Mem.Pool.lease usize r; len : usize }
   (** The map's leases are its allocators', live, and apart, and its allocators are ready. *)
   let spec held : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> bool
+  (** The arrays' shape and the B+ tree's invariant over them. *)
+  let spec shaped : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> bool
   (** The map's invariant: both pools route and are in order, the free nodes are free, and the root is a live leaf with no internal node, or the tallest live internal node. Its range is open at both ends. *)
   let spec valid : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (r : region) -> (m : btree_map k v ka va ua za ba r) -> bool
   (** The map's model: it has a key equivalent to x. *)
@@ -376,6 +386,11 @@ interface BtreeMaps = sig
   (** Gives every lease of the map back to its allocator. *)
   let free : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m : moved btree_map k v ka va ua za ba r) -> unit
     requires valid m
+  (** The map's arrays, just taken, set up as an empty map. *)
+  let open_map : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m : moved mutable btree_map k v ka va ua za ba r) -> (ni : usize) -> (nl : usize) -> btree_map k v ka va ua za ba r
+    requires held m && m.len = 0 && ni >= 16 && nl >= 2 && ni <= 268435456 && nl <= 268435456
+    requires len m.kp.seps.slot = 8 * ni && len m.kp.ilo.slot = ni && len m.kp.ihi.slot = ni && len m.kp.keys.slot = 8 * nl && len m.kp.llo.slot = nl && len m.kp.lhi.slot = nl && len m.up.kids.slot = 8 * ni && len m.up.ipar.slot = ni && len m.up.lpar.slot = nl && len m.up.lstk.slot = nl && len m.up.lpos.slot = nl && len m.zp.deg.slot = ni && len m.zp.ht.slot = ni && len m.zp.cnt.slot = nl && len m.bp.ilop.slot = ni && len m.bp.ihop.slot = ni && len m.bp.ilive.slot = ni && len m.bp.llop.slot = nl && len m.bp.lhop.slot = nl && len m.bp.llive.slot = nl && len m.vals.slot = 8 * nl && len m.st.slot = 5
+    ensures valid result && result.len = 0 && (forall (z : k). holds result z = false)
   (** An empty map with room for n entries before it grows. *)
   let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : ka) -> (vm : va) -> (um : ua) -> (zm : za) -> (bm : ba) -> (n : usize) -> result (btree_map k v ka va ua za ba r) Pia.Mem.Alloc.oom
     requires ready km && ready vm && ready um && ready zm && ready bm
@@ -489,6 +504,8 @@ interface BtreeMaps = sig
   let btree_set = let (k : type) (ka : type) (ua : type) (za : type) (ba : type) (r : region) => type { kalloc : ka; ualloc : ua; zalloc : za; balloc : ba; kp : kpart k r; vals : Pia.Mem.Pool.lease bool r; up : upart r; zp : zpart r; bp : bpart r; st : Pia.Mem.Pool.lease usize r; len : usize }
   (** The set's leases are its allocators', live, and apart, and its allocators are ready. *)
   let spec held : (k : type where Pia.Core.Order.Ord k) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (r : region) -> (m : btree_set k ka ua za ba r) -> bool
+  (** The arrays' shape and the B+ tree's invariant over them. *)
+  let spec shaped : (k : type where Pia.Core.Order.Ord k) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (r : region) -> (m : btree_set k ka ua za ba r) -> bool
   (** The set's invariant: both pools route and are in order, the free nodes are free, and the root is a live leaf with no internal node, or the tallest live internal node. Its range is open at both ends. *)
   let spec valid : (k : type where Pia.Core.Order.Ord k) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (r : region) -> (m : btree_set k ka ua za ba r) -> bool
   (** The set's model: it has a key equivalent to x. *)
@@ -500,6 +517,11 @@ interface BtreeMaps = sig
   (** Gives every lease of the set back to its allocator. *)
   let free : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m : moved btree_set k ka ua za ba r) -> unit
     requires valid m
+  (** The set's arrays, just taken, set up as an empty set. *)
+  let open_set : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m : moved mutable btree_set k ka ua za ba r) -> (ni : usize) -> (nl : usize) -> btree_set k ka ua za ba r
+    requires held m && m.len = 0 && ni >= 16 && nl >= 2 && ni <= 268435456 && nl <= 268435456
+    requires len m.kp.seps.slot = 8 * ni && len m.kp.ilo.slot = ni && len m.kp.ihi.slot = ni && len m.kp.keys.slot = 8 * nl && len m.kp.llo.slot = nl && len m.kp.lhi.slot = nl && len m.up.kids.slot = 8 * ni && len m.up.ipar.slot = ni && len m.up.lpar.slot = nl && len m.up.lstk.slot = nl && len m.up.lpos.slot = nl && len m.zp.deg.slot = ni && len m.zp.ht.slot = ni && len m.zp.cnt.slot = nl && len m.bp.ilop.slot = ni && len m.bp.ihop.slot = ni && len m.bp.ilive.slot = ni && len m.bp.llop.slot = nl && len m.bp.lhop.slot = nl && len m.bp.llive.slot = nl && len m.vals.slot = 8 * nl && len m.st.slot = 5
+    ensures valid result && result.len = 0 && (forall (z : k). holds result z = false)
   (** An empty set with room for n keys before it grows. *)
   let with_capacity : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (km : ka) -> (um : ua) -> (zm : za) -> (bm : ba) -> (n : usize) -> result (btree_set k ka ua za ba r) Pia.Mem.Alloc.oom
     requires ready km && ready um && ready zm && ready bm
@@ -605,12 +627,24 @@ interface BtreeMaps = sig
     requires forall (j in 0 .. i). Pia.Mem.Btree.has ka ca la xs.[j].key
     requires forall (z : k). Pia.Mem.Btree.has ka ca la z ==> Pia.Mem.Btree.has kb cb lb z
     ensures forall (j in 0 .. i). Pia.Mem.Btree.has kb cb lb xs.[j].key
+  (** What a map held of xs.[0 .. i], a map holding all it did holds too. *)
+  let lemma carried : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m0 : btree_map k v ka va ua za ba r) -> (m : btree_map k v ka va ua za ba r) -> (xs : [Pia.Mem.Map.entry k v]) -> (i : usize) -> unit
+    requires valid m0 && valid m && i <= len xs
+    requires forall (z : k). holds m0 z ==> holds m z
+    requires forall (j in 0 .. i). holds m0 xs.[j].key
+    ensures forall (j in 0 .. i). holds m xs.[j].key
   (** Adds xs.[i] to a map that holds the keys of xs.[0 .. i]; false when an allocation failed. *)
   let absorb : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (va : type where Pia.Mem.Pool.Freeing va v r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m : inout mutable btree_map k v ka va ua za ba r) -> (xs : [Pia.Mem.Map.entry k v]) -> (i : usize) -> bool
     requires valid m && i < len xs
     requires forall (j in 0 .. i). holds m xs.[j].key
     ensures valid m
     ensures result ==> forall (j in 0 .. i + 1). holds m xs.[j].key
+  (** What a set held of xs.[0 .. i], a set holding all it did holds too. *)
+  let lemma carried : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m0 : btree_set k ka ua za ba r) -> (m : btree_set k ka ua za ba r) -> (xs : [k]) -> (i : usize) -> unit
+    requires valid m0 && valid m && i <= len xs
+    requires forall (z : k). holds m0 z ==> holds m z
+    requires forall (j in 0 .. i). holds m0 xs.[j]
+    ensures forall (j in 0 .. i). holds m xs.[j]
   (** Adds xs.[i] to a set that holds xs.[0 .. i]; false when an allocation failed. *)
   let absorb : (k : type where Pia.Core.Order.Ord k) -> (r : region) -> (ka : type where Pia.Mem.Pool.Freeing ka k r) -> (ua : type where Pia.Mem.Pool.Freeing ua u32 r) -> (za : type where Pia.Mem.Pool.Freeing za usize r) -> (ba : type where Pia.Mem.Pool.Freeing ba bool r) -> (m : inout mutable btree_set k ka ua za ba r) -> (xs : [k]) -> (i : usize) -> bool
     requires valid m && i < len xs

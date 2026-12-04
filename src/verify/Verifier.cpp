@@ -7375,15 +7375,10 @@ void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
           goalHash(keyed(scriptOf(smtlib), job.strategy), options);
       return llvm::sys::fs::exists(cachePath(options, key));
     };
-    static bool trace = getenv("PIA_TRACE_ENCODE");
-    if (trace)
-      llvm::errs() << "TRACE start " << mlir::func::FuncOp(p.fn).getSymName() << " #" << p.goal << "\n";
     job.query = buildQuery(
         module, p.fn, p.width, static_cast<int>(p.goal), unused,
         /*allAxioms=*/false, /*vacuity=*/false, options.presburger, known);
     job.script = scriptOf(job.query.smtlib);
-    if (trace)
-      llvm::errs() << "TRACE done " << job.query.smtlib.size() << "\n";
     if (!job.query.theories)
       return;
     if (p.witnessFn) {
@@ -7457,13 +7452,7 @@ unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
       size_t i = order[k];
       auto begin = std::chrono::steady_clock::now();
       Outcome &out = outcomes[jobs[i].outcome];
-      static bool trace = getenv("PIA_TRACE_ENCODE");
-      if (trace)
-        llvm::errs() << "SOLVE " << out.where << " " << out.claim << " "
-                     << jobs[i].script.size() << "\n";
       solveStaged(jobs[i], options, out, js[i]);
-      if (trace)
-        llvm::errs() << "SOLVED " << out.where << "\n";
       // A failed goal's cost is every query it took to find that it fails,
       // which the proved paths do not record for it.
       if (options.reportCost && out.status == Status::Failed && !out.cost)

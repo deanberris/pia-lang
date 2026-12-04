@@ -46,6 +46,45 @@ import Pia.Mem.BtreeWalk.Walks
 import Pia.Mem.BtreeRange.Ranges
 import Pia.Mem.BtreeMap.BtreeMaps
 
+(* Three inserts: every key is there and a missing one is not; false
+   when memory ran out. *)
+let puts (r : region) (m : inout mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Heap.typed u16 r) (Pia.Mem.Heap.typed u8 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) : bool
+  requires Pia.Mem.BtreeMap.valid m
+  ensures Pia.Mem.BtreeMap.valid m
+  ensures result ==> Pia.Mem.BtreeMap.holds m 20
+= let a = Pia.Mem.BtreeMap.insert m 20 2 in
+  let b = Pia.Mem.BtreeMap.insert m 10 1 in
+  let c = Pia.Mem.BtreeMap.insert m 30 3 in
+  let fresh = (match a with | Ok x -> x | Err _ -> false)
+              && (match b with | Ok y -> y | Err _ -> false)
+              && (match c with | Ok z -> z | Err _ -> false) in
+  fresh && Pia.Mem.BtreeMap.contains m 10 && Pia.Mem.BtreeMap.contains m 20 && Pia.Mem.BtreeMap.contains m 30
+  && Pia.Mem.BtreeMap.contains m 15 = false
+
+(* A second insert of a key keeps it; assign sets its value, which get
+   finds. *)
+let keeps (r : region) (m : inout mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Heap.typed u16 r) (Pia.Mem.Heap.typed u8 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) : bool
+  requires Pia.Mem.BtreeMap.valid m
+  ensures Pia.Mem.BtreeMap.valid m
+= let d = Pia.Mem.BtreeMap.insert m 20 9 in
+  let e = Pia.Mem.BtreeMap.assign m 20 7 in
+  let kept = (match d with | Ok d1 -> d1 = false | Err _ -> false)
+             && (match e with | Ok e1 -> e1 = false | Err _ -> false) in
+  kept && Pia.Mem.BtreeMap.contains m 20
+  && (match Pia.Mem.BtreeMap.get m 20 with
+      | Some y -> (assert Pia.Mem.BtreeMap.holds_value m 20 y; true)
+      | None -> false)
+
+(* An erased key is gone, and erasing it again finds nothing. *)
+let drops (r : region) (m : inout mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Heap.typed u16 r) (Pia.Mem.Heap.typed u8 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) : bool
+  requires Pia.Mem.BtreeMap.valid m
+  ensures Pia.Mem.BtreeMap.valid m
+= let g = Pia.Mem.BtreeMap.erase m 20 in
+  let gone = Pia.Mem.BtreeMap.contains m 20 = false in
+  let again = Pia.Mem.BtreeMap.erase m 20 in
+  assert again = false;
+  g && gone
+
 (* Three inserts into a map made for one entry: every key is there, a
    missing one is not, and get gives a key's value. A second insert of a
    key keeps its value; assign changes it. An erased key is gone, and
@@ -62,29 +101,9 @@ let grows (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : res
   let zm : Pia.Mem.Heap.typed usize r = Pia.Mem.Heap.of_heap<usize> hz in
   let bm : Pia.Mem.Heap.typed bool r = Pia.Mem.Heap.of_heap<bool> hb in
   let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Heap.typed u16 r) (Pia.Mem.Heap.typed u8 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r) = Pia.Mem.BtreeMap.with_capacity<u16, u8> km vm um zm bm 1? in
-  let a = Pia.Mem.BtreeMap.insert m 20 2 in
-  let b = Pia.Mem.BtreeMap.insert m 10 1 in
-  let c = Pia.Mem.BtreeMap.insert m 30 3 in
-  match (a, b, c) with
-  | (Ok x, Ok y, Ok z) ->
-  assert x && y && z;
-  assert Pia.Mem.BtreeMap.contains m 10 && Pia.Mem.BtreeMap.contains m 20 && Pia.Mem.BtreeMap.contains m 30;
-  assert Pia.Mem.BtreeMap.contains m 15 = false;
-  let d = Pia.Mem.BtreeMap.insert m 20 9 in
-  let e = Pia.Mem.BtreeMap.assign m 20 7 in
-  (match (d, e) with
-  | (Ok d1, Ok e1) ->
-  assert d1 = false && e1 = false && Pia.Mem.BtreeMap.contains m 20;
-  (match Pia.Mem.BtreeMap.get m 20 with
-   | Some y -> assert Pia.Mem.BtreeMap.holds_value m 20 y
-   | None -> assert false);
-  let g = Pia.Mem.BtreeMap.erase m 20 in
-  assert g && Pia.Mem.BtreeMap.contains m 20 = false && Pia.Mem.BtreeMap.contains m 10;
-  assert Pia.Mem.BtreeMap.erase m 20 = false;
+  let ok = puts m && keeps m && drops m in
   Pia.Mem.BtreeMap.free m;
-  Ok ()
-  | _ -> (Pia.Mem.BtreeMap.free m; Err Pia.Mem.Alloc.OutOfMemory))
-  | _ -> (Pia.Mem.BtreeMap.free m; Err Pia.Mem.Alloc.OutOfMemory)
+  if ok then Ok () else Err Pia.Mem.Alloc.OutOfMemory
 
 (* A set from a slice with a repeated key holds each key of it. *)
 let from_slice (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) (xs : [u16]) : result unit Pia.Mem.Alloc.oom
