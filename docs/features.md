@@ -154,6 +154,7 @@ Every feature `piac` builds today, with the page that explains it and a working 
 | `box t`, and `box` over a concept | [tour](tour.md#boxes-over-concepts), [Pia.Mem](library.md#memory), [ADR 0046](adr/0046-box-over-a-type-or-a-concept.md) | [box](../tests/verify/box.pia), [box_errors](../tests/verify/box_errors.pia), [box_concept](../tests/verify/box_concept.pia) |
 | Buffers whose elements hold slices or boxes, `@linear` | [ADR 0048](adr/0048-buffers-whose-elements-hold-slices.md) | [slice_buffers](../tests/verify/slice_buffers.pia), [vec_boxes](../tests/verify/vec_boxes.pia) |
 | Atomics | [codegen](codegen.md#atomics), [ADR 0052](adr/0052-atomics.md) | [atomics](../tests/verify/atomics.pia) |
+| The memory model: RC11 with C++20 release sequences and `@ordered` loads, litmus tests, and the x86-TSO and Armv8 hardware models checked against it on the compiled instructions | [theories](theories.md#the-memory-model-rc11), [ADR 0052](adr/0052-atomics.md) | [mp](../tests/memory/mp.pia), [lb](../tests/memory/lb.pia), [ordered](../tests/codegen/ordered.pia) |
 
 ## Modules and concurrency
 
