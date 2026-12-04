@@ -82,6 +82,15 @@ lean_check_test(
 # through a proved clone, invisible where the caller's contract is
 # functional, unsound in place, with no weakest choice across calls, and
 # sound with candidates from any source when a sound oracle accepts them.
+# When piac may take a cached or prebuilt result as a proof against an
+# attacker who writes every file it reads (ADR 0115, decision 8): safe
+# exactly when the goal is piac's own, the evidence binds it, a sound
+# prover issued it, and the attacker cannot make it alone.
+lean_check_test(
+    name = "evidence_test",
+    src = "Evidence.lean",
+)
+
 lean_check_test(
     name = "relax_test",
     src = "Relax.lean",
