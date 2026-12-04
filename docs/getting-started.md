@@ -130,7 +130,7 @@ The [C ABI](codegen.md#c-abi) section of the codegen notes says how slices, arra
 
 ## Contracts written once
 
-When a definition's contract is the same as its interface's, leave it off the definition. A function an interface lists, defined with no `requires`, `ensures`, `costs` or `reads`, takes the interface's contract, with the parameters renamed to the definition's ([ADR 0077](adr/0077-definitions-inherit-interface-contracts.md)). The body is proved against it, and callers in the module use it, so here `five` proves from what `count_to` inherited, even though `count_to`'s loop hides its result from the verifier:
+When a definition's contract is the same as its interface's, leave it off the definition. A function, lemma or spec function an interface lists, defined with no `requires`, `ensures`, `costs` or `reads`, takes the interface's contract, with the parameters renamed to the definition's ([ADR 0077](adr/0077-definitions-inherit-interface-contracts.md)). The body is proved against it, and callers in the module use it, so here `five` proves from what `count_to` inherited, even though `count_to`'s loop hides its result from the verifier:
 
 ```ocaml
 module Counting : Counter
@@ -157,7 +157,7 @@ let five (k : u32) : u32
 = count_to 5
 ```
 
-It is all or nothing: a definition that states any of those clauses states its whole contract, which may be stronger than the interface's, as `clamp`'s is above. A `decreases` measure alone does not count. A goal an inherited clause raises points at the interface's line, where the clause is written. The `repeated_contract` lint flags a definition that states exactly its interface's contract, with a fix that deletes it, and `pia-lsp` shows an inherited contract when you hover over the function. Similarly, a transparent type definition shown in a claimed interface (`let t = type ...`) is brought into the module automatically and need not be repeated in the module body; an abstract type (`let t : type`) still requires a concrete definition in the module.
+It is all or nothing: a definition that states any of those clauses states its whole contract, which may be stronger than the interface's, as `clamp`'s is above. A `decreases` measure alone does not count. A goal an inherited clause raises points at the interface's line, where the clause is written. A spec function is exported with its definition, so its interface artifact states the clauses it took, and an importer that sees it `@opaque` still gets them; a spec function that states its own contract is proved to meet the interface's, as an ordinary function is (`tests/verify/spec_interface.pia`). The `repeated_contract` lint flags a definition that states exactly its interface's contract, with a fix that deletes it, and `pia-lsp` shows an inherited contract when you hover over the function. Similarly, a transparent type definition shown in a claimed interface (`let t = type ...`) is brought into the module automatically and need not be repeated in the module body; an abstract type (`let t : type`) still requires a concrete definition in the module.
 
 ## Use another module
 

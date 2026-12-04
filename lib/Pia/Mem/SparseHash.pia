@@ -1116,7 +1116,6 @@ let lemma rank_all (b : u64) : unit
 (* Logical slot j is full: its group's bit is set, and its packed place
    is inside ks. *)
 let spec pos (bs : [u64]) (ids : [u32]) (j : usize) : usize
-  requires len bs <= 1099511627776 && j < 64 * len bs && len ids = len bs
 = let b = Pia.Mem.Slab.base ids.[j >> 6] in if b < 9223372036854775808 then b + rank bs.[j >> 6] (j & 63) else b
 
 let spec on (n : usize) (bs : [u64]) (ids : [u32]) (j : usize) : bool =
@@ -1371,8 +1370,6 @@ let put (k : type) (t : type) (ks : borrowed inout mutable [k]) (vs : borrowed i
 
 (* x's bucket among m. *)
 let spec bucket (h : u64) (m : usize) : usize
-  requires m > 0
-  ensures result < m
 = let w : u64 = h % m in let r : usize = w in r
 
 (* Slot j is empty, or holds a key at or after its bucket with no empty
@@ -1524,8 +1521,6 @@ let lemma grew_keyed (k : type where Pia.Core.Hash.Hash k) (t : type) (ks0 : [k]
 
 (* How many entries the first g groups hold. *)
 let spec tally (bs : [u64]) (g : usize) : usize
-  requires g <= len bs && len bs <= 1099511627776
-  ensures result <= 64 * g
   decreases g
 = if g = 0 then 0 else tally bs (g - 1) + p64 bs.[g - 1]
 

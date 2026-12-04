@@ -513,14 +513,11 @@ end
 
 (* The bucket of hash h in a table of m buckets. *)
 let spec bucket (h : u64) (m : usize) : usize
-  requires m > 0
-  ensures result < m
 = let w : u64 = h % m in let r : usize = w in r
 
 (* The byte of a hash kept in a full slot: its top seven bits, and the
    high bit set, so it is never 0, the empty slot's. *)
 let spec tag (h : u64) : u8
-  ensures result >= 128
 = let t : u64 = (h >> 57) + 128 in let r : u8 = t in r
 
 (* x's bucket in a table of m buckets. A spec function, so a contract
@@ -546,8 +543,6 @@ let spec stored (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (
 
 (* How many of tags.[0 .. n] are full. *)
 let spec full (tags : [u8]) (n : usize) : usize
-  requires n <= len tags
-  ensures result <= n
   decreases n
 = if n = 0 then 0 else full tags (n - 1) + (if tags.[n - 1] <> 0 then 1 else 0)
 
