@@ -135,13 +135,14 @@ grep -Eq '= 9$' simd.txt || { echo "FAIL: simd.pia: w.lanes[2] is not 9"; exit 1
 
 # A box over a concept: its descriptor's symbol says what it holds, and its
 # object is read through the union of the types the module boxes. The
-# second stop in `peek` is the rect's box.
+# second stop in `peek` is the rect's box. lldb shows an 8-bit integer as
+# a character, as it does C's, so the rect is printed in decimal.
 "$piac" --emit=obj -g -O0 --no-lint -o box.o box.pia
 cc -g -O0 -o box box_main.c box.o
 if [ "$(uname)" = Darwin ]; then
   dsymutil box
   lldb --batch -o "breakpoint set --name peek" -o run -o continue \
-    -o 'frame variable b' -o 'expression -- b.object.rect' -o kill \
+    -o 'frame variable b' -o 'frame variable --format d b.object.rect' -o kill \
     ./box > box.txt 2>&1 || true
 else
   gdb -nx -batch -ex 'break peek' -ex run -ex continue -ex 'print b' \
