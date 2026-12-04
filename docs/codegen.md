@@ -370,6 +370,7 @@ tests/codegen/lower_proved.pia proves a matmul and an elementwise add this way, 
 - gdb and lldb print values as C does, so an 8-bit integer, such as a `u8` or an `int{-5..5}`, prints with its character beside it: `y = -1 '\377'`. `print/d` prints the number alone.
 - On macOS the object has DWARF 4, which Apple's `dsymutil` and lldb expect, and on Linux DWARF 5. Run `dsymutil` on a macOS program to get its `.dSYM`.
 - `piac --link` keeps each module's debug info, since it comes in that module's bitcode.
+- In Bazel, `bazel build -c dbg` builds Pia as it builds C and C++: `pia_library`, `pia_link` and `pia_object` pass `-g -O0` (a `pia_object` with an `opt_level` keeps its level), so a `pia_binary` steps line by line in a debugger. piac itself is a tool and stays optimised. On macOS lldb reads the debug info from the object files Bazel keeps in `bazel-out`, through the binary's debug map; run `dsymutil` on the binary to get a `.dSYM` that travels with it.
 
 ```sh
 piac --emit=obj -g -O0 -o lines.o lines.pia
@@ -377,7 +378,7 @@ cc -g -o lines main.c lines.o
 gdb -ex 'break lines.pia:22' -ex run -ex 'info locals' ./lines
 ```
 
-Debug info is added after MLIR's passes, so it cannot change what they do: a name rides on a location, never on an op, and the debug records are added once MLIR is done. `-O0` keeps every line and variable as written; at `-O3` lines move with the code and values are optimised out, as in C. The facts proved about a variable (ADR 0098), `simd` vectors and boxes come next, then `-g` from Bazel under `-c dbg` and a check that `-g` leaves the code of an `-O3` object unchanged (step 4). tests/debug/lines.pia and tests/debug/types.pia check the debug info in the LLVM IR, and `tests/debug/debugger_test.sh`, which CI runs on Linux with gdb and on macOS with lldb, stops at a line of lines.pia, reads the loop's locals and steps into the function that line calls, whose parameters it reads, then stops in types.pia's `f` and prints its record, distinct, slice, variant and array parameters.
+Debug info is added after MLIR's passes, so it cannot change what they do: a name rides on a location, never on an op, and the debug records are added once MLIR is done. `-O0` keeps every line and variable as written; at `-O3` lines move with the code and values are optimised out, as in C. `-g` leaves the code unchanged: `tests/debug/text_test.sh` compiles every codegen test file at `-O3` to assembly with and without `-g`, and fails if any instruction differs. The facts proved about a variable (ADR 0098), `simd` vectors and boxes come next. tests/debug/lines.pia and tests/debug/types.pia check the debug info in the LLVM IR, and `tests/debug/debugger_test.sh`, which CI runs on Linux with gdb and on macOS with lldb, stops at a line of lines.pia, reads the loop's locals and steps into the function that line calls, whose parameters it reads, then stops in types.pia's `f` and prints its record, distinct, slice, variant and array parameters.
 
 ## Tests
 
