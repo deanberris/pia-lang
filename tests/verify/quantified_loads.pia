@@ -1,0 +1,45 @@
+(* An element read inside a quantifier keeps its type's range, as one read
+   in code does: an element of a [usize] is never negative, whichever side
+   of the comparison it is on (#330). The quantifier's body names its
+   bound variable, so the range is a hypothesis of the quantifier, for
+   each element the body reads.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+let constant_left (pos : [usize]) (n : usize) : unit
+  requires n <= len pos
+= assert (forall (k in 0 .. n). 0 <= pos.[k]);
+  assert (forall (k in 0 .. n). 1 <= pos.[k] + 1);
+  assert (forall (k in 0 .. n). pos.[k] >= 0);
+  assert (forall (k in 0 .. n). pos.[k] + 1 >= 1)
+
+(* Signed elements keep both of their bounds. *)
+let signed (xs : [i8]) (n : usize) : unit
+  requires n <= len xs
+= assert (forall (k in 0 .. n). -128 <= xs.[k] && xs.[k] <= 127)
+
+(* Nested quantifiers: each reads its own elements. *)
+let nested (pos : [usize]) (n : usize) : unit
+  requires n <= len pos
+= assert (forall (i in 0 .. n). forall (j in 0 .. n). 0 <= pos.[i] + pos.[j])
+
+(* An invariant whose quantifier reads the buffer holds on entry at p = 0. *)
+let scan (pos : [usize]) : unit
+  requires len pos > 0
+=
+  let p : mutable usize = 0 in
+  for i in 0 .. len pos
+    invariant forall (k in 0 .. len pos). p <= pos.[k]
+  do
+    p <- 0
+  done
+
+(* The range is a fact about elements, not a bound: this one still fails.
+// CHECK: failed: the assertion holds
+*)
+let not_a_bound (pos : [usize]) (n : usize) : unit
+  requires 0 < n && n <= len pos
+= assert (forall (k in 0 .. n). pos.[k] < 5)
+
+(* Every other goal is proved.
+// CHECK: 8 proved, 1 failed, 0 skipped
+*)
