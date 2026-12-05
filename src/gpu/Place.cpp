@@ -74,15 +74,48 @@ std::string *mslSink = nullptr;
 // placed spread is checked and lowered as far as MSL, and then is the
 // error Gpu_unavailable.
 bool targetHasMetal = true;
+bool kernelDebugInfo = false;
+
+// Takes the `@fp` licence (ADR 0012) off `op`, if it has one.
+void unlicense(Operation *op) {
+  if (auto fm = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+      fm && fm.getValue() != arith::FastMathFlags::none)
+    op->setAttr("fastmath", arith::FastMathFlagsAttr::get(
+                                op->getContext(), arith::FastMathFlags::none));
+}
+
+// Takes out the fences codegen put after each licensed product that
+// escapes into a store, an `if` or anything but arithmetic (#887), which
+// SPIR-V has no op for, and marks the product `pia.escapes` instead, so
+// that `forbidContraction` keeps every add of its kernel from fusing.
+void takeFences(scf::ForOp f) {
+  llvm::SmallVector<mlir::LLVM::ArithmeticFenceOp> fences;
+  f.getBody()->walk(
+      [&](mlir::LLVM::ArithmeticFenceOp fence) { fences.push_back(fence); });
+  for (mlir::LLVM::ArithmeticFenceOp fence : fences) {
+    Value in = fence.getIn();
+    if (Operation *def = in.getDefiningOp())
+      def->setAttr("pia.escapes", mlir::UnitAttr::get(def->getContext()));
+    fence.getResult().replaceAllUsesWith(in);
+    fence.erase();
+  }
+}
 
 // Inlines every call in the spread's body: the GPU has no call stack. A
 // callee must have a body of one block; recursion is cut off by depth.
+// The verifier bounds a licensed operation from its operands as values,
+// so a call's result and a parameter are floats already rounded (#627):
+// an operation that reads one is made strict, so that `forbidContraction`
+// keeps the Metal compiler from fusing it with a product from the other
+// side of the call.
 mlir::LogicalResult inlineCalls(scf::ForOp f, mlir::ModuleOp module) {
   for (int depth = 0; depth < 32; ++depth) {
     llvm::SmallVector<mlir::func::CallOp> calls;
     f.getBody()->walk([&](mlir::func::CallOp c) { calls.push_back(c); });
-    if (calls.empty())
+    if (calls.empty()) {
+      takeFences(f);
       return mlir::success();
+    }
     for (mlir::func::CallOp call : calls) {
       auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
       if (!callee || callee.isExternal())
@@ -98,8 +131,21 @@ mlir::LogicalResult inlineCalls(scf::ForOp f, mlir::ModuleOp module) {
       mlir::IRMapping map;
       for (auto [arg, v] : llvm::zip(body.getArguments(), call.getOperands()))
         map.map(arg, v);
-      for (Operation &op : body.without_terminator())
-        b.clone(op, map);
+      for (Operation &op : body.without_terminator()) {
+        Operation *copy = b.clone(op, map);
+        // Nested regions read parameters too, so the walk covers them.
+        op.walk([&](Operation *inner) {
+          for (Value v : inner->getOperands())
+            if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v);
+                arg && arg.getOwner() == &body) {
+              unlicense(inner == &op ? copy : map.lookup(inner));
+              break;
+            }
+        });
+      }
+      for (Value r : call.getResults())
+        for (Operation *user : r.getUsers())
+          unlicense(user);
       auto ret = mlir::cast<mlir::func::ReturnOp>(body.getTerminator());
       for (auto [r, v] : llvm::zip(call.getResults(), ret.getOperands()))
         r.replaceAllUsesWith(map.lookupOrDefault(v));
@@ -272,6 +318,34 @@ Type heldType(Type t) {
   return t;
 }
 
+// SPIRV-Cross writes a `#line` for every SPIR-V op, most of which make
+// no MSL statement: keep the last before each statement. With `absolute`,
+// a relative path is made absolute, since Metal compiles the kernel in a
+// temporary directory and Xcode must find the `.pia` file.
+std::string tidyLines(llvm::StringRef msl, bool absolute) {
+  std::string out;
+  llvm::StringRef pending;
+  while (!msl.empty()) {
+    auto [line, rest] = msl.split('\n');
+    msl = rest;
+    if (line.starts_with("#line ")) {
+      pending = line;
+      continue;
+    }
+    if (!pending.empty()) {
+      auto [number, quoted] = pending.drop_front(6).split(' ');
+      llvm::SmallString<256> path(quoted.trim('"'));
+      if (absolute && !path.empty() && llvm::sys::path::is_relative(path))
+        (void)llvm::sys::fs::make_absolute(path);
+      out += ("#line " + number + " \"" + path + "\"\n").str();
+      pending = {};
+    }
+    out += line;
+    out += '\n';
+  }
+  return out;
+}
+
 // The SPIR-V environment Metal supports through SPIRV-Cross: 8-, 16- and
 // 64-bit integers in storage buffers.
 mlir::spirv::TargetEnvAttr targetEnv(mlir::MLIRContext *ctx) {
@@ -371,10 +445,20 @@ private:
   // compiler may not optimise, so a product reaches it already rounded.
   // The multiply itself is left alone: SPIRV-Cross would write a decorated
   // one as `fma(l, r, 0)`, which turns a product of -0 into +0.
+  //
+  // A kernel with a licensed product that escapes into a store or an `if`
+  // (`takeFences`) keeps all of its adds from fusing, since the Metal
+  // compiler may forward the product to an add the proof took as reading
+  // a rounded float (#887).
   static void forbidContraction(mlir::gpu::GPUFuncOp kernel) {
     llvm::SmallVector<Operation *> strict;
-    auto licensed = [](arith::FastMathFlags flags) {
-      return arith::bitEnumContainsAll(flags, arith::FastMathFlags::contract);
+    bool escapes = false;
+    kernel.walk([&](arith::MulFOp mul) {
+      escapes = escapes || mul->hasAttr("pia.escapes");
+    });
+    auto licensed = [&](arith::FastMathFlags flags) {
+      return !escapes &&
+             arith::bitEnumContainsAll(flags, arith::FastMathFlags::contract);
     };
     kernel.walk([&](Operation *op) {
       bool fuses = true;
@@ -470,14 +554,16 @@ private:
       return f.emitError("the spread could not be lowered to SPIR-V for the "
                          "GPU");
     llvm::SmallVector<uint32_t> binary;
-    if (mlir::failed(serializeSpirv(*tmp, binary)))
+    if (mlir::failed(serializeSpirv(*tmp, binary, kernelDebugInfo)))
       return mlir::failure();
     std::string msl, error;
     if (!spirvToMsl(std::vector<uint32_t>(binary.begin(), binary.end()), msl,
-                    error))
+                    error, kernelDebugInfo))
       return f.emitError("SPIRV-Cross could not translate the kernel to "
                          "Metal: ")
              << error;
+    if (kernelDebugInfo)
+      msl = tidyLines(msl, /*absolute=*/!mslSink);
     // `piac --emit=msl` stops here, so the kernel can be read, and tested
     // on a host without Metal. The byte stands in for the library.
     if (mslSink) {
@@ -487,7 +573,7 @@ private:
     }
     if (!targetHasMetal)
       return mlir::success();
-    if (!compileMetal(msl, metallib, error))
+    if (!compileMetal(msl, metallib, error, kernelDebugInfo))
       return f.emitError("the kernel did not compile for Metal: ") << error;
     return mlir::success();
   }
@@ -897,8 +983,10 @@ void collectMsl(std::string *sink) { mslSink = sink; }
 
 void setTargetHasMetal(bool has) { targetHasMetal = has; }
 
+void setKernelDebugInfo(bool on) { kernelDebugInfo = on; }
+
 bool compileMetal(const std::string &msl, std::vector<uint8_t> &metallib,
-                  std::string &error) {
+                  std::string &error, bool debugInfo) {
   llvm::SmallString<128> dir;
   if (llvm::sys::fs::createUniqueDirectory("pia-gpu", dir)) {
     error = "cannot make a temporary directory";
@@ -920,9 +1008,14 @@ bool compileMetal(const std::string &msl, std::vector<uint8_t> &metallib,
     } else {
       out << msl;
       out.close();
-      ok = xcrun({"-sdk", "macosx", "metal", "-fno-fast-math", "-c", metal,
-                  "-o", air},
-                 err, error) &&
+      // A line table and the kernel's source in the library, which
+      // Xcode's shader debugger reads; `#line`s name the `.pia` file.
+      llvm::SmallVector<llvm::StringRef> args{"-sdk", "macosx", "metal",
+                                              "-fno-fast-math"};
+      if (debugInfo)
+        args.append({"-gline-tables-only", "-frecord-sources"});
+      args.append({"-c", metal, "-o", air});
+      ok = xcrun(args, err, error) &&
            xcrun({"-sdk", "macosx", "metallib", air, "-o", lib}, err, error);
     }
   }

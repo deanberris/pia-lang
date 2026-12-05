@@ -216,7 +216,7 @@ Every goal of the derived checks and conversions is proved where they are derive
 ```console
 $ piac --verify --iface-path=. shape.pia
 ...
-213 proved, 0 failed, 0 skipped
+208 proved, 0 failed, 0 skipped
 ```
 
 A variant takes `@derive(json, json_dom)` too, untagged: a document conforms when it has one constructor's JSON, `null` for a constructor with no payload, a bool, an integer in its payload's range, or an object that conforms to its record payload. `@derive(json)` has already proved that no two constructors share a JSON shape, so `from_dom` takes the first that fits, and `json_is_<t> s v x`, which it ensures, says x is that constructor with that payload ([tests/std/json_shape_variants.pia](../tests/std/json_shape_variants.pia)). The kinds are opaque, so a function that relies on two of them differing reveals them, `with Pia.Text.Json.Shape.is_null, Pia.Text.Json.Shape.is_bool`.

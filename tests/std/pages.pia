@@ -1,0 +1,22 @@
+(* Pia.Sys.Pages (ADR 0100, amended): mmap and madvise as contracted
+   externs over Pia.Sys.Posix's interface, the same on both targets, so
+   this test proves the one module for both.
+// RUN: mkdir -p %t && piac --emit=interface -o %t %S/../../lib/Pia/Sys/Gen/arm64_macos.pia
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Mem/Alloc.pia
+// RUN: FileCheck %s < %S/../../lib/Pia/Sys/pages.goals
+// RUN: piac --emit=interface -o %t %S/../../lib/Pia/Sys/Pages.pia
+// RUN: FileCheck --check-prefix=IFACE %s < %t/Pia.Sys.Pages.Pages.piai
+*)
+
+(* Every goal is proved, with no warning.
+// CHECK-NOT: warning
+// CHECK-NOT: failed
+// CHECK: 9 proved, 0 failed, 0 skipped
+*)
+
+(* The interface keeps the contracts, and the externs stay inside.
+// IFACE: let map : (r : region) -> (s : borrowed inout mutable space r) -> (n : usize) -> result (borrowed(r) out mutable [u8]) Pia.Mem.Alloc.oom
+// IFACE: ensures (match result with | Ok b -> len b = n | Err _ -> true)
+// IFACE: let release : (b : inout mutable [u8]) -> unit
+// IFACE-NOT: mmap
+*)

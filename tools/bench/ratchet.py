@@ -19,6 +19,9 @@ whose tier is `gate`:
   line (--accepts: the descriptions of the PRs merged since the baselines
   last changed). Otherwise it stays, the regression is listed as unaccepted,
   and every PR keeps failing on it until it is fixed or accepted.
+* **new**: a gated metric the baseline does not have yet for a name it
+  does have, such as the clause count when ADR 0113 added it, or one whose
+  baseline is zero, takes main's value, so it gates from then on.
 * Anything else, including noise within the threshold, leaves the baseline
   as it is: the ratchet never drifts up on its own.
 
@@ -47,12 +50,29 @@ def ratchet_of(rule):
 
 
 def plan(now, base, gates, accepts):
-    """(downs, ups, unaccepted, held): rows of {id, base, now, change_pct}."""
-    downs, ups, unaccepted = [], [], []
+    """(downs, ups, unaccepted, held, news): rows of {id, base, now,
+    change_pct}."""
+    downs, ups, unaccepted, news = [], [], [], []
+    names = {(r["suite"], r["name"]) for r in base.values()}
     for ident, r in sorted(now.items()):
         b = base.get(ident)
         rule = rec.rule(gates, r["suite"], r["metric"])
-        if b is None or not b["value"] or rule.get("tier") != "gate":
+        if rule.get("tier") != "gate":
+            continue
+        if b is None:
+            if (r["suite"], r["name"]) in names:
+                news.append({"id": ident, "base": 0, "now": r["value"],
+                             "change_pct": 0.0})
+            continue
+        if not b["value"]:
+            # A zero baseline is a name that proved nothing when it was
+            # taken, such as lib/Pia/Test/Gen.pia (#910). The gate treats
+            # it as new, so it takes main's value and gates from then on;
+            # left at zero it would never gate, yet count in its suite's
+            # total once drops elsewhere are locked in.
+            if r["value"]:
+                news.append({"id": ident, "base": 0, "now": r["value"],
+                             "change_pct": 0.0})
             continue
         if b["value"] < rule.get("min_base", 0):
             continue
@@ -70,7 +90,7 @@ def plan(now, base, gates, accepts):
                 unaccepted.append(row)
     held = reshuffled(now, base, gates, downs, ups + unaccepted)
     downs = [r for r in downs if r["id"] not in held]
-    return downs, ups, unaccepted, list(held.values())
+    return downs, ups, unaccepted, list(held.values()), news
 
 
 def reshuffled(now, base, gates, downs, rises):
@@ -135,7 +155,8 @@ def pr_body(report):
             ("Unaccepted regressions on main", "unaccepted",
              "the baseline stays; fix them, or a PR accepts them"),
             ("Held", "held", "the suite's total barely moved while names moved both "
-             "ways, so these drops are Z3's search order (#719), not gains")):
+             "ways, so these drops are Z3's search order (#719), not gains"),
+            ("New", "new", "gated metrics the baseline did not have, set to main's value")):
         rows = report.get(key, [])
         if rows:
             lines += ["## %s (%d): %s" % (title, len(rows), note), ""] + table(rows) + [""]
@@ -166,7 +187,8 @@ def main():
 
     gates = rec.load_gates(args.gates)
     accepts = gate.accepted_by(open(args.accepts).read() if args.accepts else "")
-    report = {"down": [], "up": [], "unaccepted": [], "held": [], "files": []}
+    report = {"down": [], "up": [], "unaccepted": [], "held": [], "new": [],
+              "files": []}
     for suite, paths in (("proof", args.proof), ("codegen", args.codegen),
                          ("compiler", args.compiler)):
         if not paths:
@@ -175,31 +197,33 @@ def main():
         data = json.load(open(path))
         base = rec.by_id(rec.READERS[suite](data, gates))
         now = rec.by_id(rec.read(suite, paths, gates))
-        downs, ups, unaccepted, held = plan(now, base, gates, accepts)
-        for row in downs + ups:
+        downs, ups, unaccepted, held, news = plan(now, base, gates, accepts)
+        for row in downs + ups + news:
             s, name, metric = rec.split_id(row["id"])
             set_value(data, s, name, metric, row["now"])
         report["down"] += downs
         report["up"] += ups
         report["unaccepted"] += unaccepted
         report["held"] += held
-        if (downs or ups) and args.write:
+        report["new"] += news
+        if (downs or ups or news) and args.write:
             with open(path, "w") as f:
                 json.dump(data, f, indent=2, sort_keys=True)
                 f.write("\n")
             report["files"].append(os.path.relpath(path, rec.ROOT))
 
     for kind, rows in (("down", report["down"]), ("up", report["up"]),
-                       ("unaccepted", report["unaccepted"]), ("held", report["held"])):
+                       ("unaccepted", report["unaccepted"]), ("held", report["held"]),
+                       ("new", report["new"])):
         for r in rows:
             why = (" accepted: " + r["reason"]) if r.get("reason") else ""
             print("ratchet: %s %s %s -> %s %+.1f%%%s"
                   % (kind, r["id"], gate.human(r["base"]), gate.human(r["now"]),
                      r["change_pct"], why))
     print("ratchet: %d down, %d up (accepted), %d unaccepted regressions, "
-          "%d drops held as a reshuffle%s"
+          "%d drops held as a reshuffle, %d new%s"
           % (len(report["down"]), len(report["up"]), len(report["unaccepted"]),
-             len(report["held"]),
+             len(report["held"]), len(report["new"]),
              "; wrote " + ", ".join(report["files"]) if report["files"] else ""))
 
     if args.out:
@@ -212,7 +236,8 @@ def main():
                             ("Raised (accepted by a merged PR)", report["up"]),
                             ("Unaccepted regressions on main (the baseline stays)",
                              report["unaccepted"]),
-                            ("Held: a reshuffle, not a gain (#719)", report["held"])):
+                            ("Held: a reshuffle, not a gain (#719)", report["held"]),
+                            ("New gated metrics, set to main's value", report["new"])):
             if not rows:
                 continue
             lines += ["**%s**" % title, ""] + table(rows) + [""]

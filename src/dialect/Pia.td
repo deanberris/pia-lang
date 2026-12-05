@@ -470,11 +470,15 @@ def Pia_ToIndexOp : Pia_Op<"to_index", [Pure]> {
   let summary = "use a range-typed integer as an index";
   let description = [{
     Indices are MLIR `index` values. The input must be proved non-negative
-    when its type allows negative values.
+    when its type allows negative values, unless `loop_bound` is set: a
+    `for` loop's bounds may be negative, because `scf.for` compares its
+    bounds and induction variable as signed values and the variable goes
+    back to the bounds' own type through `from_index` (#888).
   }];
-  let arguments = (ins Pia_AnyInt:$input);
+  let arguments = (ins Pia_AnyInt:$input, UnitAttr:$loop_bound);
   let results = (outs Index:$result);
-  let assemblyFormat = "$input attr-dict `:` type($input)";
+  let assemblyFormat =
+      "(`loop_bound` $loop_bound^)? $input attr-dict `:` type($input)";
 }
 
 def Pia_FromIndexOp : Pia_Op<"from_index", [Pure]> {
@@ -1236,10 +1240,17 @@ def Pia_AtomicLoadOp : Pia_AtomicOp<"load"> {
   let description = [{
     `atomic_load o c`. To the verifier, the result is a fresh value of the
     element type, with the type's range assumed (ADR 0052, section 3).
+    `ordered` is `@ordered (atomic_load relaxed c)`: the load is ordered
+    before every later access of its thread, which is what rules out values
+    out of thin air (ADR 0052, notes from step 3).
   }];
-  let arguments = (ins Pia_MemoryOrder:$order, Pia_Atomic:$cell);
+  let arguments = (ins Pia_MemoryOrder:$order, Pia_Atomic:$cell,
+                       UnitAttr:$ordered);
   let results = (outs AnyType:$result);
-  let assemblyFormat = "$order $cell attr-dict `:` qualified(type($cell)) `->` type($result)";
+  let assemblyFormat = [{
+    $order (`ordered` $ordered^)? $cell attr-dict `:` qualified(type($cell))
+    `->` type($result)
+  }];
   let hasVerifier = 1;
 }
 

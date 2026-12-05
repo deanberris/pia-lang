@@ -90,8 +90,6 @@ end
 let vec = let (t : type) (a : type) (r : region) => type { alloc : a; buf : borrowed(r) mutable [t]; len : usize }
 
 let spec phi (n : usize) (c : usize) : usize @opaque
-  ensures result <= n
-  ensures n = 0 ==> result = 0
 = if n <= c then (if c - n <= n then n - (c - n) else 0) else 0
 
 (* The facts about `phi` that `push` uses, each with the interface's

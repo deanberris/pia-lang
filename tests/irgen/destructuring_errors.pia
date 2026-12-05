@@ -70,6 +70,13 @@ let drops_linear (p : moved (tok, u32)) : u32
 (* CHECK: destructuring_errors.pia:[[@LINE-2]]:7: error: '_' drops element 0, which is @linear; bind it and consume it
 *)
 
+(* An `inout` parameter taken apart must be put back whole. *)
+let not_put_back (p : inout mutable (tok, u32)) : u32
+= let a, n = p in
+  spend a
+(* CHECK: destructuring_errors.pia:[[@LINE-2]]:7: error: 'p.0' is taken out of 'p', which is 'inout', so 'p' must be assigned whole before every exit
+*)
+
 let param_arity ((a, b) : (u32, u32, u32)) : u32
 = a
 (* CHECK: destructuring_errors.pia:[[@LINE-2]]:18: error: this pattern takes 2 elements apart, but (u32, u32, u32) has 3

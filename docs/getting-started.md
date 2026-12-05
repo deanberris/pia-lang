@@ -130,7 +130,7 @@ The [C ABI](codegen.md#c-abi) section of the codegen notes says how slices, arra
 
 ## Contracts written once
 
-When a definition's contract is the same as its interface's, leave it off the definition. A function an interface lists, defined with no `requires`, `ensures`, `costs` or `reads`, takes the interface's contract, with the parameters renamed to the definition's ([ADR 0077](adr/0077-definitions-inherit-interface-contracts.md)). The body is proved against it, and callers in the module use it, so here `five` proves from what `count_to` inherited, even though `count_to`'s loop hides its result from the verifier:
+When a definition's contract is the same as its interface's, leave it off the definition. A function, lemma or spec function an interface lists, defined with no `requires`, `ensures`, `costs` or `reads`, takes the interface's contract, with the parameters renamed to the definition's ([ADR 0077](adr/0077-definitions-inherit-interface-contracts.md)). The body is proved against it, and callers in the module use it, so here `five` proves from what `count_to` inherited, even though `count_to`'s loop hides its result from the verifier:
 
 ```ocaml
 module Counting : Counter
@@ -157,7 +157,7 @@ let five (k : u32) : u32
 = count_to 5
 ```
 
-It is all or nothing: a definition that states any of those clauses states its whole contract, which may be stronger than the interface's, as `clamp`'s is above. A `decreases` measure alone does not count. A goal an inherited clause raises points at the interface's line, where the clause is written. The `repeated_contract` lint flags a definition that states exactly its interface's contract, with a fix that deletes it, and `pia-lsp` shows an inherited contract when you hover over the function. Similarly, a transparent type definition shown in a claimed interface (`let t = type ...`) is brought into the module automatically and need not be repeated in the module body; an abstract type (`let t : type`) still requires a concrete definition in the module.
+It is all or nothing: a definition that states any of those clauses states its whole contract, which may be stronger than the interface's, as `clamp`'s is above. A `decreases` measure alone does not count. A goal an inherited clause raises points at the interface's line, where the clause is written. A spec function is exported with its definition, so its interface artifact states the clauses it took, and an importer that sees it `@opaque` still gets them; a spec function that states its own contract is proved to meet the interface's, as an ordinary function is (`tests/verify/spec_interface.pia`). The `repeated_contract` lint flags a definition that states exactly its interface's contract, with a fix that deletes it, and `pia-lsp` shows an inherited contract when you hover over the function. Similarly, a transparent type definition shown in a claimed interface (`let t = type ...`) is brought into the module automatically and need not be repeated in the module body; an abstract type (`let t : type`) still requires a concrete definition in the module.
 
 ## Use another module
 
@@ -196,7 +196,7 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --verify f.pia` | prove every goal and print a report |
 | `piac --emit=obj -o f.o f.pia` | prove, then compile to an object file |
 | `piac --emit=asm f.pia` | prove, then print assembly (also `llvm`, `core`) |
-| `piac --emit=obj --optimise-from=trusted -o f.o f.pia` | also optimise from facts whose proofs rest on a trusted item, such as an `extern`'s contract; by default (`proved`) only facts that rest on proofs alone reach LLVM ([codegen](codegen.md#arithmetic)) |
+| `piac --emit=obj --optimise-from=trusted -o f.o f.pia` | also optimise from facts whose proofs rest on a trusted item, such as an `extern`'s contract; by default (`proved`) only facts that rest on proofs alone reach LLVM ([codegen](codegen.md#arithmetic)); the certificate records the policy and each trusted fact used ([abi](abi.md#the-certificate-format)) |
 | `piac --emit=obj --report=f.goals -o f.o f.pia` | the same, also writing the goal report `--verify` prints to `f.goals`; `pia_library` keeps it as `<name>.goals`, so a test can check what the build proved without proving it again |
 | `piac --emit=obj --bitcode=f.bc -o f.o f.pia` | the same, also writing the module's unoptimised LLVM bitcode, for `--link` |
 | `piac --link -o prog.o a.bc b.bc` | link a program's modules' bitcode and optimise it as one unit, so calls inline across modules ([codegen](codegen.md#stages)) |
@@ -213,7 +213,7 @@ The call is checked against the interface's contract, never against the body of 
 | `piac --check f.pia` | parse only |
 | `piac --check --fragment=contracts f.pia` | parse a file of contract clauses alone |
 
-`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the machine piac runs on, its CPU included), and `-O0` to `-O3` the optimisation level (default `-O3`, LLVM's full pipeline with its vectorisers). `-g` writes DWARF line tables and variables, so gdb and lldb stop at lines of the Pia file and show its parameters and locals ([codegen.md](codegen.md#debug-info)). `--meta-cycles=N` caps metaprogram expansion (default 32), `--meta-stats` prints each metaprogram's runs, steps and time to stderr ([meta.md](meta.md#what-metaprograms-cost)), and `--meta-memory=MiB` sizes the `arena` a compile-time call gets (default 256, [meta.md](meta.md#compile-time-calls)). `--stats=<file>` writes what the whole run cost as JSON: each phase's wall time, the MLIR ops IRGen made and lowering left, the goals and Z3's cost, the LLVM instructions, the object's size and peak memory ([performance.md](performance.md#the-compilers-own-cost)).
+`--target=<triple>` and `--cpu=<name>` choose the machine (`arm64-apple-macosx14.0.0` with `apple-m1`, or `x86_64-unknown-linux-gnu` with `x86-64-v3`; the default is the machine piac runs on, its CPU included; a `--target` alone gets that target's default CPU, and a `--cpu` the target does not know is an error), and `-O0` to `-O3` the optimisation level (default `-O3`, LLVM's full pipeline with its vectorisers). `-g` writes DWARF debug info, so gdb and lldb stop at lines of the Pia file, step, watch and show its parameters and locals with their Pia types ([debugging.md](debugging.md) walks through both). `--meta-cycles=N` caps metaprogram expansion (default 32), `--meta-stats` prints each metaprogram's runs, steps and time to stderr ([meta.md](meta.md#what-metaprograms-cost)), and `--meta-memory=MiB` sizes the `arena` a compile-time call gets (default 256, [meta.md](meta.md#compile-time-calls)). `--stats=<file>` writes what the whole run cost as JSON: each phase's wall time, the MLIR ops IRGen made and lowering left, the goals and Z3's cost, the LLVM instructions, the object's size and peak memory ([performance.md](performance.md#the-compilers-own-cost)).
 
 The exit status is 0 on success, 1 when the program has an error or a goal fails, and 2 for a usage error.
 

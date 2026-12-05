@@ -93,4 +93,10 @@ interface Posix = sig
   let emfile : i32
   let enospc : i32
   let epipe : i32
+  let prot_read : i32
+  let prot_write : i32
+  let map_private : i32
+  let map_anon : i32
+  let map_noreserve : i32
+  let madv_dontneed : i32
 end

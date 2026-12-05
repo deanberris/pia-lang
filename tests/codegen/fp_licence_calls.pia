@@ -1,0 +1,100 @@
+(* An `@fp` licence stays inside the function that has it (#627). The
+   verifier bounds a licensed operation from its operands as values, so a
+   call's result or a parameter is a float already rounded. LLVM must not
+   inline a licensed call and then fuse or reassociate the callee's
+   operations with the caller's: each float crossing the call goes
+   through `llvm.arithmetic.fence`, which LLVM never optimises across.
+// RUN: piac --verify %s | FileCheck %s --check-prefix=PROVE
+// RUN: piac --emit=llvm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=LL
+// RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=LL
+// RUN: piac --emit=asm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
+// RUN: piac --emit=asm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
+
+   PROVE: 0 failed, 0 skipped
+
+   `fused` proves that `r` is within one rounding of `q + c`. That holds
+   only if `q + c` is not fused with the product inside `prod`, so the
+   inlined product is fenced before the add.
+   LL-LABEL: define { float, float } @"__pia$FpCalls$fused"(
+   LL: [[Q:%[0-9]+]] = fmul contract float
+   LL-NEXT: [[F:%[0-9]+]] = {{.*}}call float @llvm.arithmetic.fence.f32(float [[Q]])
+   LL: fadd contract float {{.*}}[[F]]{{$}}
+   LL: ret
+
+   `chain`, with no licence of its own, calls two licensed functions; the
+   product from one reaches the other's add through a fence.
+   LL-LABEL: define { float, float } @"__pia$FpCalls$chain"(
+   LL: [[Q:%[0-9]+]] = fmul contract float
+   LL-NEXT: [[F:%[0-9]+]] = {{.*}}call float @llvm.arithmetic.fence.f32(float [[Q]])
+   LL: fadd contract float {{.*}}[[F]]{{$}}
+   LL: ret
+
+   A program with no licence has no fence.
+   LL-LABEL: define { float, float } @"__pia$FpCalls$strict"(
+   LL-NOT: arithmetic.fence
+   LL: ret
+
+   And no FMA is made from a product and an add in different functions.
+   AVX-LABEL: {{^}}__pia$FpCalls$fused:
+   AVX-NOT: vfmadd
+   AVX: ret
+   NEON-LABEL: {{^}}___pia$FpCalls$fused:
+   NEON-NOT: fmadd
+   NEON: ret
+*)
+module FpCalls : Fps
+
+interface Fps = sig
+  let spec rabs : (x : real) -> real
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let pair = type { q : f32; r : f32 }
+  let fused : (a : f32) -> (b : f32) -> (c : f32) -> pair
+    requires finite a && finite b && finite c
+    requires near (to_real a) 0.0 10.0 && near (to_real b) 0.0 10.0 && near (to_real c) 0.0 10.0
+    ensures near (to_real result.r) (to_real result.q + to_real c) (eps f32 * rabs (to_real result.q + to_real c) + tiny f32)
+  let chain : (a : f32) -> (b : f32) -> (c : f32) -> pair
+    requires finite a && finite b && finite c
+    requires near (to_real a) 0.0 10.0 && near (to_real b) 0.0 10.0 && near (to_real c) 0.0 10.0
+    ensures near (to_real result.r) (to_real result.q + to_real c) (eps f32 * rabs (to_real result.q + to_real c) + tiny f32)
+  let strict : (a : f32) -> (b : f32) -> (c : f32) -> pair
+end
+
+let spec rabs (x : real) : real = if x >= 0.0 then x else 0.0 - x
+let spec near (x : real) (c : real) (b : real) : bool = x - c <= b && c - x <= b
+
+(* Licensed to contract a * b + c into one fma. Its own contract says
+   nothing about how its result relates to anything outside it. *)
+let prod (a : f32) (b : f32) : f32 @fp(contract)
+  requires finite a && finite b
+  requires near (to_real a) 0.0 10.0 && near (to_real b) 0.0 10.0
+  ensures finite result && near (to_real result) 0.0 200.0
+= a * b
+
+(* One licensed add, which rounds once from its operands. *)
+let sum (q : f32) (c : f32) : f32 @fp(contract)
+  requires finite q && finite c
+  requires near (to_real q) 0.0 200.0 && near (to_real c) 0.0 10.0
+  ensures near (to_real result) (to_real q + to_real c) (eps f32 * rabs (to_real q + to_real c) + tiny f32)
+= q + c
+
+let pair = type { q : f32; r : f32 }
+
+(* The repro of #627: inside one function, piac refuses this claim
+   (fp_reassoc_bounds.pia, case 2), since r may be fused to fma(a, b, c)
+   while q is rounded on its own. Through a call to prod, the claim
+   proves, so the call must stay a boundary in the code. *)
+let fused (a : f32) (b : f32) (c : f32) : pair @fp(contract)
+= let q = prod a b in
+  let r = q + c in
+  { q = q; r = r }
+
+let chain (a : f32) (b : f32) (c : f32) : pair
+= let q = prod a b in
+  let r = sum q c in
+  { q = q; r = r }
+
+let times (a : f32) (b : f32) : f32 = a * b
+
+let strict (a : f32) (b : f32) (c : f32) : pair
+= let q = times a b in
+  { q = q; r = q + c }

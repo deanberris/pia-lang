@@ -13,9 +13,11 @@ namespace pia::gpu {
 
 // A kernel's SPIR-V binary as MSL for macOS, MSL 3.0, its buffers bound in
 // order: descriptor set 0, binding i is [[buffer(i)]], the order in which
-// the Metal shim binds them. False with `error` set if SPIRV-Cross fails.
+// the Metal shim binds them. With `lines`, each statement is preceded by a
+// `#line` for the source line the SPIR-V gives it. False with `error` set
+// if SPIRV-Cross fails.
 bool spirvToMsl(const std::vector<uint32_t> &spirv, std::string &msl,
-                std::string &error);
+                std::string &error, bool lines = false);
 
 } // namespace pia::gpu
 

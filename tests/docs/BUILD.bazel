@@ -13,6 +13,7 @@ DOCS = [
     "//docs:verification.md",
     "//docs:repl.md",
     "//docs:repl-debugging.md",
+    "//docs:debugging.md",
     "//docs:status.md",
     "//docs:streams.pia.md",
     "//docs:sediment.pia.md",
@@ -32,6 +33,8 @@ py_test(
     data = DOCS + [
         "//examples/edges:edges.pia",
         "//examples/edges:edges_buggy.pia",
+        "//tests/debug:shapes.pia",
+        "//tests/debug:smooth.pia",
         "//src/irgen:Target.pia",
         "//tools/pia",
         "//tools/piac",
@@ -112,7 +115,7 @@ py_test(
 # interfaces from as `lib/...` (ADR 0092).
 py_test(
     name = "library_docs_test",
-    size = "large",
+    size = "enormous",
     srcs = ["doc_examples_test.py"],
     args = ["$(rootpath //tools/piac)", "$(rootpath //docs:library.md)"],
     data = [
@@ -132,8 +135,14 @@ py_test(
         "//lib/Pia/Mem:BtreeSplit.pia",
         "//lib/Pia/Mem:BtreeWalk.pia",
         "//lib/Pia/Mem:BtreeRange.pia",
+        "//lib/Pia/Mem:Blocks.pia",
         "//lib/Pia/Mem:HashMap.pia",
+        "//lib/Pia/Mem:Heap.pia",
         "//lib/Pia/Mem:Map.pia",
+        "//lib/Pia/Mem:Pool.pia",
+        "//lib/Pia/Mem:Slab.pia",
+        "//lib/Pia/Sys:Pages.pia",
+        "//lib/Pia/Sys/Gen:arm64_macos.pia",
         "//tools/piac",
     ],
     main = "doc_examples_test.py",

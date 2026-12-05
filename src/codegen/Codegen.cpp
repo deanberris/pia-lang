@@ -61,6 +61,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "transforms/ScalarizeRecords.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/BitVector.h"
@@ -70,11 +71,15 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -2016,7 +2021,57 @@ struct ViewLowering : mlir::OpConversionPattern<ViewOp> {
     Value addr = adaptor.getAddress();
     if (!type || addr.getType() != rw.getI64Type())
       return mlir::failure();
-    rw.replaceOp(op, sliceAt(rw, op.getLoc(), type, addr, adaptor.getLength()));
+    Value len = adaptor.getLength();
+    // A foreign function's `@length(n)` result: a null or all-ones pointer
+    // is its failure, and the slice is empty.
+    if (op->hasAttr("pia.may_fail")) {
+      Location loc = op.getLoc();
+      Value zero =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(0));
+      Value ones =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(-1));
+      Value isNull = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, addr, zero);
+      Value isOnes = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, addr, ones);
+      Value failed = make<mlir::arith::OrIOp>(rw, loc, isNull, isOnes);
+      Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      len = make<mlir::arith::SelectOp>(rw, loc, failed, none, len);
+    }
+    // `cast b`: bytes not aligned for the elements give an empty view.
+    if (auto align = op->getAttrOfType<mlir::IntegerAttr>("pia.align")) {
+      Location loc = op.getLoc();
+      Value mask = make<mlir::arith::ConstantOp>(
+          rw, loc, rw.getI64IntegerAttr(align.getInt() - 1));
+      Value zero =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(0));
+      Value low = make<mlir::arith::AndIOp>(rw, loc, addr, mask);
+      Value aligned = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, low, zero);
+      Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      len = make<mlir::arith::SelectOp>(rw, loc, aligned, len, none);
+    }
+    Value view = sliceAt(rw, op.getLoc(), type, addr, len);
+    // `cast b` to bools or ranged integers: the bytes may hold any bit
+    // pattern, so each element is set to the type's default first.
+    if (auto fill = op->getAttrOfType<mlir::IntegerAttr>("pia.fill")) {
+      Location loc = op.getLoc();
+      auto et = mlir::dyn_cast<mlir::IntegerType>(type.getElementType());
+      if (!et)
+        return mlir::failure();
+      Value value = make<mlir::arith::ConstantOp>(
+          rw, loc, rw.getIntegerAttr(et, fill.getInt()));
+      Value zero = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      Value one = make<mlir::arith::ConstantIndexOp>(rw, loc, 1);
+      make<mlir::scf::ForOp>(
+          rw, loc, zero, len, one, mlir::ValueRange{},
+          [&](mlir::OpBuilder &b, Location at, Value i, mlir::ValueRange) {
+            mlir::memref::StoreOp::create(b, at, value, view,
+                                          mlir::ValueRange{i});
+            mlir::scf::YieldOp::create(b, at);
+          });
+    }
+    rw.replaceOp(op, view);
     return mlir::success();
   }
 };
@@ -2275,6 +2330,46 @@ mlir::LLVM::AtomicOrdering readHalf(MemoryOrder o) {
   }
 }
 
+// Inside a `@target(x86_64_linux)` item, code may rely on TSO (ADR 0052,
+// section 6): a relaxed load is emitted as acquire and a relaxed store as
+// release, which x86_64 compiles to the same `mov`, and a relaxed
+// read-modify-write as acq_rel, which a `lock` prefix already is. So LLVM
+// may no longer reorder them, which is what the proof of such an item may
+// assume. Each access is tagged `pia.tso` with its source location, and
+// translate() checks after LLVM's optimiser that every tagged access is
+// still that strong and still there.
+bool reliesOnTso(mlir::Operation *op) {
+  auto fn = op->getParentOfType<mlir::func::FuncOp>();
+  auto t = fn ? fn->getAttrOfType<mlir::StringAttr>("pia.target") : nullptr;
+  return t && t.getValue() == "x86_64_linux";
+}
+
+// `o`, or `strong` in its place when `o` is relaxed and the op relies on
+// TSO.
+MemoryOrder tsoOrder(bool tso, MemoryOrder o, MemoryOrder strong) {
+  return tso && o == MemoryOrder::relaxed ? strong : o;
+}
+
+constexpr llvm::StringLiteral kTsoAttr = "pia.tso";
+
+// The source location an access is tagged with: file:line:col.
+std::string sourceOf(Location loc) {
+  if (auto f = mlir::dyn_cast<mlir::FileLineColLoc>(loc))
+    return f.getFilename().str() + ":" + std::to_string(f.getLine()) + ":" +
+           std::to_string(f.getColumn());
+  if (auto n = mlir::dyn_cast<mlir::NameLoc>(loc))
+    return sourceOf(n.getChildLoc());
+  return "?";
+}
+
+void tagTso(bool tso, mlir::Operation *access, Location loc) {
+  if (tso)
+    access->setAttr(kTsoAttr,
+                    mlir::StringAttr::get(access->getContext(), sourceOf(loc)));
+}
+// The placeholder for `@ordered`'s fake dependency (AtomicLoadLowering).
+constexpr llvm::StringLiteral kOrderedAsm = "pia.ordered";
+
 // A cell's address and how its values are held there. A bool is a byte,
 // since LLVM's atomics take whole bytes.
 struct CellAccess {
@@ -2353,13 +2448,34 @@ struct AtomicLoadLowering : mlir::OpConversionPattern<AtomicLoadOp> {
     Location loc = op.getLoc();
     CellAccess c =
         cellAccess(rw, loc, op.getCell().getType(), adaptor.getCell());
-    Value v = make<mlir::LLVM::LoadOp>(
+    bool tso = reliesOnTso(op);
+    auto load = make<mlir::LLVM::LoadOp>(
         rw, loc, c.storage, c.ptr, c.align, /*isVolatile=*/false,
         /*isNonTemporal=*/false, /*isInvariant=*/false,
         /*isInvariantGroup=*/false, /*isNoundef=*/false,
-        llvmOrder(op.getOrder()));
-    rw.replaceOp(op, c.fromStorage(rw, loc, v));
+        llvmOrder(tsoOrder(tso, op.getOrder(), MemoryOrder::acquire)));
+    tagTso(tso, load, loc);
+    if (op.getOrdered())
+      orderAfter(rw, loc, load);
+    rw.replaceOp(op, c.fromStorage(rw, loc, load));
     return mlir::success();
+  }
+
+  // `@ordered`: a fake control dependency on the value just loaded, which
+  // orders the load before every later store of its thread on arm64, as
+  // the RC11 paper's ARM mapping does. LLVM would delete a branch to the
+  // next instruction, so it is inline assembly, with a placeholder that
+  // translate() replaces by the target's instructions; its memory clobber
+  // also keeps LLVM from moving later accesses above it.
+  static void orderAfter(OpBuilder &b, Location loc, Value v) {
+    Value wide = v;
+    if (v.getType().getIntOrFloatBitWidth() < 64)
+      wide = make<mlir::arith::ExtUIOp>(b, loc, b.getI64Type(), v);
+    make<mlir::LLVM::InlineAsmOp>(
+        b, loc, mlir::TypeRange{}, mlir::ValueRange{wide}, kOrderedAsm,
+        "r,~{memory}", /*has_side_effects=*/true, /*is_align_stack=*/false,
+        mlir::LLVM::tailcallkind::TailCallKind::None, /*convergent=*/false,
+        mlir::LLVM::AsmDialectAttr(), mlir::ArrayAttr());
   }
 };
 
@@ -2371,10 +2487,13 @@ struct AtomicStoreLowering : mlir::OpConversionPattern<AtomicStoreOp> {
     Location loc = op.getLoc();
     CellAccess c =
         cellAccess(rw, loc, op.getCell().getType(), adaptor.getCell());
-    make<mlir::LLVM::StoreOp>(
+    bool tso = reliesOnTso(op);
+    auto store = make<mlir::LLVM::StoreOp>(
         rw, loc, c.toStorage(rw, loc, adaptor.getValue()), c.ptr, c.align,
         /*isVolatile=*/false, /*isNonTemporal=*/false,
-        /*isInvariantGroup=*/false, llvmOrder(op.getOrder()));
+        /*isInvariantGroup=*/false,
+        llvmOrder(tsoOrder(tso, op.getOrder(), MemoryOrder::release)));
+    tagTso(tso, store, loc);
     rw.eraseOp(op);
     return mlir::success();
   }
@@ -2388,10 +2507,14 @@ struct AtomicCasLowering : mlir::OpConversionPattern<AtomicCasOp> {
     Location loc = op.getLoc();
     CellAccess c =
         cellAccess(rw, loc, op.getCell().getType(), adaptor.getCell());
+    bool tso = reliesOnTso(op);
     auto pair = make<mlir::LLVM::AtomicCmpXchgOp>(
         rw, loc, c.ptr, c.toStorage(rw, loc, adaptor.getExpected()),
-        c.toStorage(rw, loc, adaptor.getDesired()), llvmOrder(op.getSuccess()),
-        llvmOrder(op.getFailure()), llvm::StringRef(), c.align);
+        c.toStorage(rw, loc, adaptor.getDesired()),
+        llvmOrder(tsoOrder(tso, op.getSuccess(), MemoryOrder::acq_rel)),
+        llvmOrder(tsoOrder(tso, op.getFailure(), MemoryOrder::acquire)),
+        llvm::StringRef(), c.align);
+    tagTso(tso, pair, loc);
     Value old = make<mlir::LLVM::ExtractValueOp>(rw, loc, pair,
                                                  llvm::ArrayRef<int64_t>{0});
     rw.replaceOp(op, c.fromStorage(rw, loc, old));
@@ -2447,9 +2570,13 @@ struct AtomicRmwLowering : mlir::OpConversionPattern<AtomicRmwOp> {
       bin = c.isSigned ? B::max : B::umax;
       break;
     }
-    Value old = make<mlir::LLVM::AtomicRMWOp>(rw, loc, bin, c.ptr, v,
-                                              llvmOrder(op.getOrder()),
-                                              llvm::StringRef(), c.align);
+    bool tso = reliesOnTso(op);
+    auto rmw = make<mlir::LLVM::AtomicRMWOp>(
+        rw, loc, bin, c.ptr, v,
+        llvmOrder(tsoOrder(tso, op.getOrder(), MemoryOrder::acq_rel)),
+        llvm::StringRef(), c.align);
+    tagTso(tso, rmw, loc);
+    Value old = rmw;
     if (arith && op.getOverflow() == OverflowMode::trap)
       finish(rw, loc, exact(rw, loc, c, old, v, add),
              Repr{2 * c.storage.getWidth(), true},
@@ -2476,19 +2603,24 @@ struct AtomicRmwLowering : mlir::OpConversionPattern<AtomicRmwOp> {
                               bool add) {
     Location loc = op.getLoc();
     auto t = mlir::cast<IntType>(op.getType());
-    Value first = make<mlir::LLVM::LoadOp>(
+    bool tso = reliesOnTso(op);
+    MemoryOrder order = tsoOrder(tso, op.getOrder(), MemoryOrder::acq_rel);
+    auto first = make<mlir::LLVM::LoadOp>(
         rw, loc, c.storage, c.ptr, c.align, false, false, false, false, false,
-        mlir::LLVM::AtomicOrdering::monotonic);
+        llvmOrder(tsoOrder(tso, MemoryOrder::relaxed, MemoryOrder::acquire)));
+    tagTso(tso, first, loc);
     auto loop = make<mlir::scf::WhileOp>(
-        rw, loc, mlir::TypeRange{c.storage}, mlir::ValueRange{first},
+        rw, loc, mlir::TypeRange{c.storage},
+        mlir::ValueRange{first.getResult()},
         [&](OpBuilder &b, Location l, mlir::ValueRange args) {
           Value old = args[0];
           Value next = finish(b, l, exact(b, l, c, old, v, add),
                               Repr{2 * c.storage.getWidth(), true}, t,
                               OverflowMode::saturate);
           auto pair = make<mlir::LLVM::AtomicCmpXchgOp>(
-              b, l, c.ptr, old, next, llvmOrder(op.getOrder()),
-              readHalf(op.getOrder()), llvm::StringRef(), c.align);
+              b, l, c.ptr, old, next, llvmOrder(order), readHalf(order),
+              llvm::StringRef(), c.align);
+          tagTso(tso, pair, l);
           Value seen = make<mlir::LLVM::ExtractValueOp>(
               b, l, pair, llvm::ArrayRef<int64_t>{0});
           Value done = make<mlir::LLVM::ExtractValueOp>(
@@ -2572,6 +2704,38 @@ std::string linkSymbol(llvm::StringRef path, llvm::StringRef name) {
   std::string p = path.str();
   std::replace(p.begin(), p.end(), '.', '$');
   return "__pia$" + p + "$" + cName(name);
+}
+
+// An imported overload's name as its own module spells it (#447). The
+// importer names the module's own types by their path, `get(Repro.A.box)`,
+// where the module says `get(box)`, and an overload's link symbol carries
+// its parameter types, so the path comes off each type the module itself
+// defines. A type of a module nested in it, `Repro.A.Sub.t`, keeps its path,
+// as the module spells it too.
+std::string definerSpelling(llvm::StringRef path, llvm::StringRef name) {
+  size_t open = name.find('(');
+  if (open == llvm::StringRef::npos)
+    return name.str();
+  std::string prefix = (path + ".").str();
+  auto isIdent = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '\'';
+  };
+  std::string out = name.take_front(open).str();
+  for (size_t i = open; i < name.size();) {
+    bool starts = !isIdent(name[i - 1]) && name[i - 1] != '.';
+    if (starts && name.substr(i).starts_with(prefix)) {
+      size_t j = i + prefix.size();
+      while (j < name.size() && isIdent(name[j]))
+        ++j;
+      if (j > i + prefix.size() && (j == name.size() || name[j] != '.')) {
+        out += name.slice(i + prefix.size(), j);
+        i = j;
+        continue;
+      }
+    }
+    out += name[i++];
+  }
+  return out;
 }
 }  // namespace
 
@@ -2826,6 +2990,48 @@ void eraseSpecState(mlir::ModuleOp module) {
   }
 }
 
+// Keeps an `@fp(contract)` product from being fused anywhere the
+// verifier did not see it fused (#887). The verifier lets a licensed add
+// or subtract fuse with a licensed product it reads directly, and bounds
+// that case (ADR 0038). Every other way a product reaches an add takes it
+// as a float already rounded: stored to a buffer and read back, chosen by
+// an `if`, carried round a loop, negated, or put in a record. MLIR and
+// LLVM see through each of those, folding the `if` or forwarding a store
+// to its load, and LLVM would then fuse the product into an add the proof
+// took as separate, as in `s.[0] <- a * b; s.[0] + c` becoming
+// `fma(a, b, c)` while `s.[0]` holds the rounded product. So each use of a
+// licensed product other than a float operation or comparison reading it
+// reads it through `llvm.arithmetic.fence`, which neither optimises
+// across. A product only read by arithmetic, as in a dot product, keeps
+// no fence. A kernel placed on the GPU takes the fences out again and
+// keeps its adds from fusing instead (`forbidContraction`).
+static void fenceEscapingProducts(mlir::ModuleOp module) {
+  auto escapes = [](mlir::OpOperand &use) {
+    return !mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp,
+                      mlir::arith::MulFOp, mlir::arith::DivFOp,
+                      mlir::arith::RemFOp, mlir::arith::CmpFOp>(use.getOwner());
+  };
+  llvm::SmallVector<mlir::arith::MulFOp> products;
+  module.walk([&](mlir::arith::MulFOp mul) {
+    if (mlir::arith::bitEnumContainsAll(mul.getFastmath(),
+                                        mlir::arith::FastMathFlags::contract) &&
+        llvm::any_of(mul->getUses(), escapes))
+      products.push_back(mul);
+  });
+  if (products.empty())
+    return;
+  module.getContext()->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  for (mlir::arith::MulFOp mul : products) {
+    OpBuilder b(mul->getContext());
+    b.setInsertionPointAfter(mul);
+    Value fence = make<mlir::LLVM::ArithmeticFenceOp>(
+        b, mul.getLoc(), mul.getType(), mul.getResult());
+    mul.getResult().replaceUsesWithIf(fence, [&](mlir::OpOperand &use) {
+      return use.getOwner() != fence.getDefiningOp() && escapes(use);
+    });
+  }
+}
+
 void eraseContracts(mlir::ModuleOp module) {
   // A generic's proof over sorts (ADR 0043) is for the verifier only.
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>()))
@@ -2888,8 +3094,9 @@ void eraseContracts(mlir::ModuleOp module) {
     llvm::StringRef local = f.getSymName();
     local.consume_front(from.getValue());
     local.consume_front(".");
-    auto link = mlir::StringAttr::get(module.getContext(),
-                                      linkSymbol(from.getValue(), local));
+    auto link = mlir::StringAttr::get(
+        module.getContext(),
+        linkSymbol(from.getValue(), definerSpelling(from.getValue(), local)));
     (void)mlir::SymbolTable::replaceAllSymbolUses(f, link, module);
     f.setSymName(link);
     f.getBody().getBlocks().clear();
@@ -3133,6 +3340,8 @@ void eraseContracts(mlir::ModuleOp module) {
         f->hasAttr(PiaDialect::getSpecAttrName()) ||
         f->hasAttr(PiaDialect::getAxiomAttrName()))
       f.erase();
+  // What is left is the code the proofs were about.
+  fenceEscapingProducts(module);
 }
 
 // The heap's lease, `pia$l$heap` (BoxGiveLowering), defined before the
@@ -3413,6 +3622,8 @@ static LogicalResult lowerSpreads(mlir::ModuleOp module) {
         mlir::ValueRange{f.getUpperBound()}, mlir::ValueRange{f.getStep()});
     mlir::Block *src = f.getBody();
     mlir::Block *dst = par.getBody();
+    // The index keeps its name for the debugger (nameSpreads).
+    par.getInductionVars()[0].setLoc(src->getArgument(0).getLoc());
     src->getArgument(0).replaceAllUsesWith(par.getInductionVars()[0]);
     dst->getOperations().splice(mlir::Block::iterator(dst->getTerminator()),
                                 src->getOperations(), src->begin(),
@@ -4238,7 +4449,8 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
   auto record = [&](llvm::StringRef kind, Class c,
                     llvm::ArrayRef<mlir::Attribute> items,
                     llvm::ArrayRef<mlir::Attribute> ids, Location loc,
-                    mlir::func::FuncOp fn, std::optional<unsigned> arg) {
+                    mlir::func::FuncOp fn, std::optional<unsigned> arg,
+                    bool whole = false) {
     llvm::SmallVector<mlir::NamedAttribute> e{
         b.getNamedAttr("kind", b.getStringAttr(kind)),
         b.getNamedAttr("class", b.getStringAttr(className(c))),
@@ -4246,6 +4458,10 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
         b.getNamedAttr("goals", b.getArrayAttr(ids)),
         b.getNamedAttr("loc", loc),
         b.getNamedAttr("function", b.getStringAttr(fn.getSymName()))};
+    // A fact about the function as a whole, rather than one op or
+    // parameter in it, goes on its subprogram in debug info (#658).
+    if (whole)
+      e.push_back(b.getNamedAttr("about", b.getStringAttr("function")));
     if (!items.empty())
       e.push_back(b.getNamedAttr("trusted", b.getArrayAttr(items)));
     if (arg) {
@@ -4347,7 +4563,7 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
       fn->setAttr(kFact, b.getDictionaryAttr(
                              {b.getNamedAttr("kind", b.getStringAttr("ends")),
                               b.getNamedAttr("goals", b.getArrayAttr(ids))}));
-    record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt);
+    record("ends", c, items, ids, fn.getLoc(), fn, std::nullopt, true);
 
     // `unreachable` (#685): a `match` arm or error handler the verifier's
     // probe showed cannot run, from the function's code, contracts and
@@ -4508,7 +4724,7 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
         load->setAttr(kRange, *range);
     });
     if (loads)
-      record("load_range", c, items, ids, fn.getLoc(), fn, std::nullopt);
+      record("load_range", c, items, ids, fn.getLoc(), fn, std::nullopt, true);
     // An `ensures` that bounds the result, such as `result <= 100`,
     // narrows it, at every return.
     std::optional<llvm::APInt> lo, hi;
@@ -4531,7 +4747,7 @@ void resolveFacts(mlir::ModuleOp module, bool trusted) {
         if (keeps(c))
           fn.setResultAttr(0, mlir::LLVM::LLVMDialect::getRangeAttrName(),
                            *range);
-        record("range", c, items, ids, fn.getLoc(), fn, std::nullopt);
+        record("range", c, items, ids, fn.getLoc(), fn, std::nullopt, true);
       }
   }
   // `ensures` (#684): what a callee's `ensures` says of its result is a
@@ -4746,6 +4962,139 @@ std::string hostCpu() {
   return name.str();
 }
 
+// What MLIR's async lowering loses of a spread when it outlines the body
+// into `parallel_compute_fn`: the function it is in, and for the debugger,
+// the names of the index and of the values the body reads from that
+// function, which become the outlined function's arguments.
+struct SpreadNames {
+  std::string in; // the enclosing function's symbol
+  llvm::SmallVector<mlir::Location> ivs, captures;
+};
+
+constexpr llvm::StringLiteral kSpreadTag = "pia.spread";
+
+// The position `tagSpreads` gave the spread a function was made from.
+static std::optional<size_t> spreadTag(mlir::Location loc) {
+  std::optional<size_t> found;
+  loc->walk([&](mlir::Location l) {
+    auto f = mlir::dyn_cast<mlir::FusedLoc>(l);
+    auto d = f ? mlir::dyn_cast_or_null<mlir::DictionaryAttr>(f.getMetadata())
+               : mlir::DictionaryAttr();
+    if (auto n =
+            d ? d.getAs<mlir::IntegerAttr>(kSpreadTag) : mlir::IntegerAttr()) {
+      found = size_t(n.getInt());
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return found;
+}
+
+// Marks each spread's location with its position in `out`, which every
+// function the async lowering makes from it inherits, and records its
+// names.
+static void tagSpreads(mlir::ModuleOp module, std::vector<SpreadNames> &out) {
+  mlir::MLIRContext *ctx = module.getContext();
+  module.walk([&](mlir::scf::ParallelOp par) {
+    SpreadNames n;
+    if (auto f = par->getParentOfType<mlir::func::FuncOp>())
+      n.in = f.getSymName().str();
+    for (mlir::Value iv : par.getInductionVars())
+      n.ivs.push_back(iv.getLoc());
+    llvm::SetVector<mlir::Value> captures;
+    mlir::getUsedValuesDefinedAbove(par.getRegion(), par.getRegion(), captures);
+    // The lowering clones the constants the body uses into it first, so
+    // they are not arguments.
+    for (mlir::Value c : captures)
+      if (!mlir::matchPattern(c, mlir::m_Constant()))
+        n.captures.push_back(c.getDefiningOp() ? c.getDefiningOp()->getLoc()
+                                               : c.getLoc());
+    auto tag = mlir::DictionaryAttr::get(
+        ctx, {mlir::NamedAttribute(
+                 mlir::StringAttr::get(ctx, kSpreadTag),
+                 mlir::IntegerAttr::get(mlir::IntegerType::get(ctx, 64),
+                                        int64_t(out.size())))});
+    par->setLoc(mlir::FusedLoc::get(ctx, {par.getLoc()}, tag));
+    out.push_back(std::move(n));
+  });
+}
+
+// The op of an outlined spread's work loop that computes the spread's
+// index, `lb + iv * step` folded as far as the constants allow, or null
+// when the index is the loop's own (a range from 0 in steps of 1).
+static mlir::Operation *indexOf(mlir::scf::ForOp loop) {
+  mlir::Value iv = loop.getInductionVar();
+  for (auto add : loop.getBody()->getOps<mlir::arith::AddIOp>())
+    for (mlir::Value x : {add.getLhs(), add.getRhs()}) {
+      auto mul = x.getDefiningOp<mlir::arith::MulIOp>();
+      if (x == iv || (mul && (mul.getLhs() == iv || mul.getRhs() == iv)))
+        return add;
+    }
+  return nullptr;
+}
+
+// Names the functions the async lowering made from each spread in `f`
+// after it, as a debugger's backtrace or a profiler shows them:
+// `f.spread` runs a block of the iterations, and `f.spread.dispatch` and
+// `f.spread.task` hand blocks to the runtime's workers. The body gets back
+// the names `tagSpreads` recorded: its captures are its arguments after
+// the block, bounds and steps, and each index is computed in its work
+// loop (indexOf).
+static LogicalResult nameSpreads(mlir::ModuleOp module,
+                                 llvm::ArrayRef<SpreadNames> spreads) {
+  mlir::SymbolTable symbols(module);
+  llvm::SmallVector<std::pair<mlir::func::FuncOp, std::string>> renames;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    llvm::StringRef sym = f.getSymName();
+    const char *role = sym.starts_with("parallel_compute_fn") ? ".spread"
+                       : sym.starts_with("async_dispatch_fn")
+                           ? ".spread.dispatch"
+                       : sym.starts_with("async_execute_fn") ? ".spread.task"
+                                                             : nullptr;
+    std::optional<size_t> at = role ? spreadTag(f.getLoc()) : std::nullopt;
+    if (!at || *at >= spreads.size() || spreads[*at].in.empty())
+      continue;
+    const SpreadNames &n = spreads[*at];
+    renames.push_back({f, n.in + role});
+    if (!sym.starts_with("parallel_compute_fn"))
+      continue;
+    size_t loops = n.ivs.size(), first = 2 + 4 * loops;
+    if (f.getNumArguments() != first + n.captures.size())
+      continue;
+    for (auto [i, loc] : llvm::enumerate(n.captures))
+      f.getArgument(first + i).setLoc(loc);
+    size_t depth = 0;
+    f.walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp loop) {
+      if (depth >= loops)
+        return mlir::WalkResult::interrupt();
+      if (mlir::Operation *at = indexOf(loop))
+        at->setLoc(n.ivs[depth]);
+      else
+        loop.getInductionVar().setLoc(n.ivs[depth]);
+      ++depth;
+      return mlir::WalkResult::advance();
+    });
+  }
+  for (auto &[f, name] : renames) {
+    std::string unique = name;
+    for (unsigned k = 1; symbols.lookup(unique); ++k)
+      unique = name + "." + std::to_string(k);
+    if (mlir::failed(symbols.rename(
+            f, mlir::StringAttr::get(module.getContext(), unique))))
+      return mlir::failure();
+  }
+  return mlir::success();
+}
+
+std::string defaultCpu(const std::string &triple) {
+  llvm::Triple t(triple);
+  if (t.isAArch64())
+    return t.isOSDarwin() ? kAppleSiliconCpu : "generic";
+  if (t.getArch() == llvm::Triple::x86_64)
+    return kLinuxX86Cpu;
+  return "generic";
+}
+
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
                           unsigned optLevel, unsigned vectorBits,
                           unsigned maskedBits, bool debugInfo) {
@@ -4793,6 +5142,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     // reachable, for importers, under its link symbol (ADR 0039).
     auto exported =
         f->getAttrOfType<mlir::StringAttr>(PiaDialect::getExportAttrName());
+    bool abiC = f->hasAttr(PiaDialect::getAbiCAttrName());
     if (exported && !exported.getValue().empty()) {
       if (exportsOnly) {
         e.internal = linkSymbol(exported.getValue(), linkName);
@@ -4882,8 +5232,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     // Where every function gets an entry, as in the REPL, one that returns
     // a buffer, such as a box's `take`, has no C type yet; Pia code still
     // calls it, by its internal name.
-    if (!exportsOnly && llvm::any_of(f.getFunctionType().getResults(),
-                                     llvm::IsaPred<mlir::MemRefType>))
+    // So does a module's export that returns one, such as Pia.Sys.Pages'
+    // `map`, unless its interface is `@abi(c)`: importers call it by its
+    // link symbol.
+    if ((!exportsOnly || (e.linked && !abiC)) &&
+        llvm::any_of(f.getFunctionType().getResults(),
+                     llvm::IsaPred<mlir::MemRefType>))
       e.noC = true;
     if (mlir::failed(mlir::SymbolTable::replaceAllSymbolUses(
             f, mlir::StringAttr::get(ctx, e.internal), module)))
@@ -4909,8 +5263,14 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     par.asyncDispatch = true;
     par.numWorkerThreads = -1;
     par.minTaskSize = 1;
-    pm.addPass(mlir::createAsyncParallelForPass(par));
-    pm.addPass(mlir::createAsyncToAsyncRuntimePass());
+    std::vector<SpreadNames> spreads;
+    tagSpreads(module, spreads);
+    mlir::PassManager outline(ctx);
+    outline.addPass(mlir::createAsyncParallelForPass(par));
+    outline.addPass(mlir::createAsyncToAsyncRuntimePass());
+    if (mlir::failed(outline.run(module)) ||
+        mlir::failed(nameSpreads(module, spreads)))
+      return mlir::failure();
     pm.addPass(mlir::createAsyncRuntimeRefCountingPass());
     pm.addPass(mlir::createAsyncRuntimeRefCountingOptPass());
     pm.addPass(mlir::createConvertAsyncToLLVMPass());
@@ -5001,6 +5361,9 @@ std::unique_ptr<llvm::TargetMachine> targetMachine(const Options &options,
     llvm::InitializeAllTargets();
     llvm::InitializeAllTargetMCs();
     llvm::InitializeAllAsmPrinters();
+    // `@ordered` is inline assembly, which the integrated assembler parses,
+    // as is `.debug_pia_facts` (DebugInfo.cpp), module assembly.
+    llvm::InitializeAllAsmParsers();
     return true;
   }();
   (void)initialised;
@@ -5018,6 +5381,19 @@ std::unique_ptr<llvm::TargetMachine> targetMachine(const Options &options,
   // a multiply and an add into an FMA only when both carry the `contract`
   // fast-math flag, which IRGen never sets, and it never flushes
   // subnormals unless a function asks for it.
+  // A CPU the backend does not know would only be a warning from LLVM,
+  // which then builds for a target with no features: on AArch64 that has
+  // no FP or SIMD, so every float operation becomes a soft-float call
+  // (#882). Asking a subtarget with no CPU named does not warn.
+  std::unique_ptr<llvm::MCSubtargetInfo> probe(
+      target->createMCSubtargetInfo(triple, "", ""));
+  if (probe && !probe->isCPUStringValid(options.cpu)) {
+    error = "'" + options.cpu + "' is not a CPU of " + options.triple +
+            " (name one with --cpu, or leave --cpu out for the target's "
+            "default, " +
+            defaultCpu(options.triple) + ")";
+    return nullptr;
+  }
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
       triple, options.cpu, "", llvm::TargetOptions(), llvm::Reloc::PIC_,
       std::nullopt, level));
@@ -5151,6 +5527,158 @@ void addEmbeds(llvm::Module &m, const Options &options) {
 
 } // namespace
 
+namespace {
+
+bool isAtomicOp(mlir::Operation *op) {
+  if (auto l = mlir::dyn_cast<mlir::LLVM::LoadOp>(op))
+    return l.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic;
+  if (auto s = mlir::dyn_cast<mlir::LLVM::StoreOp>(op))
+    return s.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic;
+  return mlir::isa<mlir::LLVM::AtomicRMWOp, mlir::LLVM::AtomicCmpXchgOp>(op);
+}
+
+bool isAtomic(const llvm::Instruction &i) {
+  if (auto *l = llvm::dyn_cast<llvm::LoadInst>(&i))
+    return l->isAtomic();
+  if (auto *s = llvm::dyn_cast<llvm::StoreInst>(&i))
+    return s->isAtomic();
+  return llvm::isa<llvm::AtomicRMWInst, llvm::AtomicCmpXchgInst>(&i);
+}
+
+// The `pia.tso` tag of each atomic access in the LLVM dialect, in the
+// order translation emits them: function by function, block by block.
+// An access that does not rely on TSO has an empty tag.
+std::vector<std::string> tsoSources(mlir::ModuleOp module) {
+  std::vector<std::string> out;
+  module.walk([&](mlir::LLVM::LLVMFuncOp f) {
+    for (mlir::Block &b : f.getBody())
+      for (mlir::Operation &op : b) {
+        if (!isAtomicOp(&op))
+          continue;
+        auto tag = op.getAttrOfType<mlir::StringAttr>(kTsoAttr);
+        out.push_back(tag ? tag.getValue().str() : "");
+      }
+  });
+  return out;
+}
+
+// Carries the tags over to the LLVM instructions as `!pia.tso` metadata,
+// which inlining and unrolling copy with them. `tagged` gets every source
+// location tagged.
+bool tagTsoAccesses(llvm::Module &m, const std::vector<std::string> &tso,
+                    std::set<std::string> &tagged, std::string &error) {
+  if (llvm::none_of(tso, [](const std::string &t) { return !t.empty(); }))
+    return true;
+  size_t next = 0;
+  for (llvm::Function &f : m)
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      if (!isAtomic(i))
+        continue;
+      if (next == tso.size()) {
+        error = "internal error: more atomic instructions than atomic ops";
+        return false;
+      }
+      const std::string &tag = tso[next++];
+      if (tag.empty())
+        continue;
+      i.setMetadata("pia.tso", llvm::MDNode::get(
+                                   m.getContext(),
+                                   llvm::MDString::get(m.getContext(), tag)));
+      tagged.insert(tag);
+    }
+  if (next != tso.size()) {
+    error = "internal error: fewer atomic instructions than atomic ops";
+    return false;
+  }
+  return true;
+}
+
+// After optimisation, every access an item relying on TSO made must still
+// be at least acquire or release, and every source location tagged before
+// must still have one, so an access the optimiser weakened, merged or
+// deleted is noticed. A copy made by inlining is checked like the
+// original. The check may be stricter than the proof needs, never weaker.
+bool checkTso(llvm::Module &m, const std::set<std::string> &tagged,
+              std::string &error) {
+  if (tagged.empty())
+    return true;
+  std::set<std::string> seen;
+  for (llvm::Function &f : m)
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      llvm::MDNode *md = i.getMetadata("pia.tso");
+      if (!md || md->getNumOperands() != 1)
+        continue;
+      auto *s = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
+      if (!s)
+        continue;
+      std::string where = s->getString().str();
+      llvm::AtomicOrdering o = llvm::AtomicOrdering::NotAtomic;
+      if (auto *l = llvm::dyn_cast<llvm::LoadInst>(&i))
+        o = l->getOrdering();
+      else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i))
+        o = st->getOrdering();
+      else if (auto *r = llvm::dyn_cast<llvm::AtomicRMWInst>(&i))
+        o = r->getOrdering();
+      else if (auto *c = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&i))
+        o = c->getSuccessOrdering();
+      bool strong = o == llvm::AtomicOrdering::Acquire ||
+                    o == llvm::AtomicOrdering::Release ||
+                    o == llvm::AtomicOrdering::AcquireRelease ||
+                    o == llvm::AtomicOrdering::SequentiallyConsistent;
+      if (!strong) {
+        error = where + ": error: the optimiser weakened an atomic access "
+                        "that this @target(x86_64_linux) item's proof relies "
+                        "on (ADR 0052, section 6)";
+        return false;
+      }
+      seen.insert(where);
+    }
+  for (const std::string &where : tagged)
+    if (!seen.count(where)) {
+      error = where + ": error: the optimiser removed or merged away an "
+                      "atomic access that this @target(x86_64_linux) "
+                      "item's proof relies on (ADR 0052, section 6)";
+      return false;
+    }
+  return true;
+}
+
+// The source locations whose accesses carry `!pia.tso` in `m`, as a module
+// read back from bitcode has them.
+std::set<std::string> tsoTags(const llvm::Module &m) {
+  std::set<std::string> tags;
+  for (const llvm::Function &f : m)
+    for (const llvm::Instruction &i : llvm::instructions(f))
+      if (llvm::MDNode *md = i.getMetadata("pia.tso"))
+        if (md->getNumOperands() == 1)
+          if (auto *s = llvm::dyn_cast<llvm::MDString>(md->getOperand(0)))
+            tags.insert(s->getString().str());
+  return tags;
+}
+
+// `@ordered`'s placeholder as the target's instructions: on arm64 a
+// branch on the loaded value to the next instruction, a control
+// dependency that orders the load before later stores; on x86_64 nothing,
+// since TSO keeps a load before every later access, and the memory clobber
+// stops the compiler from reordering.
+void lowerOrdered(llvm::Module &m) {
+  llvm::Triple triple(m.getTargetTriple());
+  bool arm = triple.isAArch64();
+  for (llvm::Function &f : m)
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&i);
+      auto *asmv =
+          call ? llvm::dyn_cast<llvm::InlineAsm>(call->getCalledOperand())
+               : nullptr;
+      if (!asmv || asmv->getAsmString() != kOrderedAsm)
+        continue;
+      call->setCalledOperand(llvm::InlineAsm::get(
+          asmv->getFunctionType(), arm ? "cbz $0, 1f\n1:" : "",
+          asmv->getConstraintString(), /*hasSideEffects=*/true));
+    }
+}
+
+} // namespace
 // What LLVM may assume about every function of a Pia module, before it
 // optimises:
 //
@@ -5214,6 +5742,86 @@ static void markEffects(llvm::Module &m) {
     f->setWillReturn();
 }
 
+// Whether `i` carries an `@fp` licence (ADR 0012): `reassoc` or
+// `contract`, from `@fp(...)` or a licensed type such as `fast f32`.
+static bool licensedFloatOp(const llvm::Instruction &i) {
+  auto *fp = llvm::dyn_cast<llvm::FPMathOperator>(&i);
+  return fp && (fp->hasAllowReassoc() || fp->hasAllowContract());
+}
+
+// Puts each float in `v` through `llvm.arithmetic.fence` right after
+// `at`, for every use of it but the fence's own. An aggregate, such as a
+// record returned by value, has each float that is read out of it fenced.
+static void fenceFloats(llvm::Value *v, llvm::Instruction *at,
+                        llvm::DebugLoc loc) {
+  if (v->use_empty())
+    return;
+  llvm::Type *t = v->getType();
+  if (t->isAggregateType()) {
+    llvm::SmallVector<llvm::ExtractValueInst *> reads;
+    for (llvm::User *u : v->users())
+      if (auto *x = llvm::dyn_cast<llvm::ExtractValueInst>(u))
+        reads.push_back(x);
+    for (llvm::ExtractValueInst *x : reads)
+      fenceFloats(x, x, x->getDebugLoc());
+    return;
+  }
+  if (!t->isFPOrFPVectorTy())
+    return;
+  llvm::IRBuilder<> b(at->getNextNode());
+  b.SetCurrentDebugLocation(loc);
+  llvm::Value *fence =
+      b.CreateUnaryIntrinsic(llvm::Intrinsic::arithmetic_fence, v);
+  v->replaceUsesWithIf(fence,
+                       [&](llvm::Use &u) { return u.getUser() != fence; });
+}
+
+// Keeps an `@fp` licence inside the function that has it (#627). The
+// verifier bounds a licensed operation's error from its operands as
+// values: a call's result or a parameter is a leaf, a float already
+// rounded. Once LLVM inlines a call, that leaf may be the callee's own
+// licensed operation, which LLVM would then fuse or reassociate with the
+// caller's, as in `q = prod a b; r = q + c` becoming `fma(a, b, c)` while
+// `q` is rounded apart. The proofs hold only for the code they saw, so
+// every float crossing a call into or out of a licensed function goes
+// through an arithmetic fence, which LLVM never optimises across:
+// - in a licensed function, each parameter and each call's result;
+// - so in any function, nothing from a licensed callee meets a licensed
+//   operation of its caller, and nothing from the caller meets the
+//   callee's, however deep the inlining.
+// A strict operation never fuses or reassociates, so a function with no
+// licensed operation needs no fence, and an unlicensed program has none.
+static void fenceLicensedCalls(llvm::Module &m) {
+  for (llvm::Function &f : m) {
+    if (f.isDeclaration() ||
+        llvm::none_of(llvm::instructions(f), licensedFloatOp))
+      continue;
+    llvm::SmallVector<llvm::CallInst *> calls;
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&i))
+        if (!call->getCalledFunction() ||
+            !call->getCalledFunction()->isIntrinsic())
+          calls.push_back(call);
+    for (llvm::CallInst *call : calls)
+      fenceFloats(call, call, call->getDebugLoc());
+    llvm::Instruction *entry = &*f.getEntryBlock().getFirstInsertionPt();
+    for (llvm::Argument &arg : f.args()) {
+      if (arg.getType()->isAggregateType()) {
+        fenceFloats(&arg, entry, entry->getDebugLoc());
+        continue;
+      }
+      if (!arg.getType()->isFPOrFPVectorTy() || arg.use_empty())
+        continue;
+      llvm::IRBuilder<> b(entry);
+      b.SetCurrentDebugLocation(entry->getDebugLoc());
+      llvm::Value *fence =
+          b.CreateUnaryIntrinsic(llvm::Intrinsic::arithmetic_fence, &arg);
+      arg.replaceUsesWithIf(fence,
+                            [&](llvm::Use &u) { return u.getUser() != fence; });
+    }
+  }
+}
+
 // LLVM's per-module pipeline at `optLevel`, with every loop and SLP
 // transform on. `inlineThreshold`, when positive, replaces the level's
 // inlining threshold.
@@ -5256,14 +5864,22 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
                                         std::string &error, bool optimise) {
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm) return nullptr;
-  // The facts' list was for debug info (ADR 0098, section 6); LLVM IR has
-  // no meaning for it.
+  // The facts' list is for debug info (ADR 0098, section 6), which
+  // finishDebugInfo completes; LLVM IR has no meaning for it. Reading it
+  // copies every fact, so only a build with -g does.
+  std::vector<Fact> facts;
+  if (options.debugInfo)
+    facts = readFacts(module);
   module->removeAttr("pia.resolved_facts");
+  std::vector<std::string> tso = tsoSources(module);
   std::unique_ptr<llvm::Module> m = mlir::translateModuleToLLVMIR(module, llvmCtx);
   if (!m) {
     error = "translation to LLVM IR failed";
     return nullptr;
   }
+  std::set<std::string> tagged;
+  if (!tagTsoAccesses(*m, tso, tagged, error))
+    return nullptr;
   // Kernels placed on the GPU are built in the background from the
   // moment the program loads (ADR 0068, section 9). The constructor is
   // internal, so each object keeps its own.
@@ -5273,10 +5889,15 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   }
   m->setTargetTriple(tm->getTargetTriple());
   m->setDataLayout(tm->createDataLayout());
+  lowerOrdered(*m);
   markEffects(*m);
-  finishDebugInfo(*m, tm->getTargetTriple());
-  if (optimise)
+  finishDebugInfo(*m, tm->getTargetTriple(), facts);
+  fenceLicensedCalls(*m);
+  if (optimise) {
     runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
+    if (!checkTso(*m, tagged, error))
+      return nullptr;
+  }
   addWitnesses(*m, options);
   addEmbeds(*m, options);
   return m;
@@ -5296,6 +5917,16 @@ bool writeBitcode(const llvm::Module &module, const std::string &path,
 
 bool writeThinLTOBitcode(llvm::Module &module, const Options &options,
                          llvm::raw_ostream &out, std::string &error) {
+  // The linker's ThinLTO optimises this module again where piac cannot
+  // check the accesses a TSO proof relies on (ADR 0052, section 6), so
+  // such a module goes through `piac --link`, which checks them.
+  if (std::set<std::string> tags = tsoTags(module); !tags.empty()) {
+    error = *tags.begin() +
+            ": error: this @target(x86_64_linux) item's proof relies on TSO, "
+            "which piac cannot check after a ThinLTO link; link it with "
+            "`piac --link` (ADR 0052, section 6)";
+    return false;
+  }
   std::unique_ptr<llvm::TargetMachine> tm = targetMachine(options, error);
   if (!tm)
     return false;
@@ -5416,7 +6047,12 @@ std::unique_ptr<llvm::Module> linkBitcode(const std::vector<std::string> &paths,
       g.setLinkage(llvm::GlobalValue::InternalLinkage);
   markEffects(*unit);
   keepBoundingAssumes(*unit);
+  // Each module's TSO accesses are checked again after the unit's
+  // optimiser, which inlines them across modules (ADR 0052, section 6).
+  std::set<std::string> tagged = tsoTags(*unit);
   runPipeline(*unit, tm.get(), options.optLevel, kUnitInlineThreshold);
+  if (!checkTso(*unit, tagged, error))
+    return nullptr;
   return unit;
 }
 

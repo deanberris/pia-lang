@@ -40,7 +40,8 @@ mlir::LogicalResult lowerToSpirv(mlir::ModuleOp module) {
 }
 
 mlir::LogicalResult serializeSpirv(mlir::ModuleOp module,
-                                   llvm::SmallVectorImpl<uint32_t> &binary) {
+                                   llvm::SmallVectorImpl<uint32_t> &binary,
+                                   bool lines) {
   mlir::spirv::ModuleOp found;
   int count = 0;
   module.walk([&](mlir::spirv::ModuleOp m) {
@@ -49,7 +50,19 @@ mlir::LogicalResult serializeSpirv(mlir::ModuleOp module,
   });
   if (count != 1)
     return module.emitError("expected one spirv.module, found ") << count;
-  return mlir::spirv::serialize(found, binary);
+  // MLIR writes the lines' file names as non-semantic debug info, which
+  // the module must declare; SPIRV-Cross reads OpLine and skips the rest.
+  if (lines)
+    if (std::optional<mlir::spirv::VerCapExtAttr> vce = found.getVceTriple()) {
+      llvm::SmallVector<mlir::spirv::Extension> exts(vce->getExtensions());
+      exts.push_back(mlir::spirv::Extension::SPV_KHR_non_semantic_info);
+      llvm::SmallVector<mlir::spirv::Capability> caps(vce->getCapabilities());
+      found.setVceTripleAttr(mlir::spirv::VerCapExtAttr::get(
+          vce->getVersion(), caps, exts, found.getContext()));
+    }
+  mlir::spirv::SerializationOptions options;
+  options.emitDebugInfo = lines;
+  return mlir::spirv::serialize(found, binary, options);
 }
 
 } // namespace pia::gpu

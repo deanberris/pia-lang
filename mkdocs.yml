@@ -93,6 +93,7 @@ nav:
   - JSON: json.md
   - How verification works: verification.md
   - "Theories: teaching the verifier a domain": theories.md
+  - Debugging Pia in gdb and lldb: debugging.md
   - Debugging C++ with the REPL: repl-debugging.md
   - Case studies:
       - Famous bugs, proved away: cases/index.md
@@ -246,3 +247,4 @@ nav:
       - adr/0110-fine-tuning-an-open-coding-model-to-port-to-pia.md
       - adr/0111-signed-provenance-for-modules.md
       - adr/0112-core-tuples-and-multiple-results.md
+      - adr/0113-count-the-clauses-z3-makes.md

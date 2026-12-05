@@ -36,6 +36,8 @@ def pia_object(
     as measured by `piac --solver-cost` (docs/verifier.md, "Timeouts").
 
     `opt_level`, when set, is piac's `-O<n>`; piac's own default is `-O3`.
+    Under `bazel build -c dbg` it also gets `-g`, and `-O0` unless
+    `opt_level` is set, as pia_library and pia_link do.
 
     `solver_timeout_ms` is only a last-resort safety net against a query
     that runs for a long time without spending its rlimit; it should never
@@ -49,6 +51,11 @@ def pia_object(
                       "--solver-timeout=%d" % solver_timeout_ms,
                       "--jobs=%d" % PIAC_JOBS] +
                      (["-O%d" % opt_level] if opt_level != None else []))
+
+    # Under `-c dbg`, `-g`, and `-O0` unless `opt_level` asks for another.
+    flags += ' $$([ "$(COMPILATION_MODE)" = dbg ] && echo "-g%s")' % (
+        " -O0" if opt_level == None else ""
+    )
     if embeds:
         embed_locs = " ".join(["$(locations %s)" % e for e in embeds])
         cmd = (
@@ -77,6 +84,15 @@ def _target_args(ctx):
     if ctx.target_platform_has_constraint(linux) and ctx.target_platform_has_constraint(x86_64):
         return ["--target=x86_64-unknown-linux-gnu", "--cpu=x86-64-v3"]
     return ["--target=arm64-apple-macosx14.0.0", "--cpu=apple-m1"]
+
+def _debug_args(ctx):
+    """`-g -O0` under `bazel build -c dbg`, as Bazel gives C and C++ (#658):
+    the objects carry DWARF for gdb and lldb, and the code is as written, so
+    a debugger steps line by line. Only the target configuration's mode
+    counts, so piac itself, a tool, stays optimised."""
+    if ctx.var.get("COMPILATION_MODE") == "dbg":
+        return ["-g", "-O0"]
+    return []
 
 PiaInfo = provider(
     doc = "A Pia module built by pia_library (ADR 0039).",
@@ -134,6 +150,7 @@ def _pia_library_impl(ctx):
     # module a second time.
     goals = ctx.actions.declare_file(ctx.label.name + ".goals")
     args = ["--emit=obj", "-o", obj.path, "--bitcode=" + bc.path, "--report=" + goals.path] + _target_args(ctx)
+    args += _debug_args(ctx)
     args += ["--iface-path=" + d.path for d in imported]
     args += embed_args
     args += ["--allow-unproved=" + spec for spec in ctx.attr.allow_unproved]
@@ -199,6 +216,10 @@ proof the build did, exactly as `piac --verify` prints it (`--report`). A
 test of the module's goals checks that file rather than proving the
 module again.
 
+Under `bazel build -c dbg` the module is compiled with `-g -O0`, so its
+object and bitcode carry DWARF for gdb and lldb (docs/codegen.md, "Debug
+info").
+
 `embeds` declares binary files available to `@embed(file = "...")` (ADR 0070).
 `allow_unproved`, `solver_rlimit` and `solver_timeout_ms` are as for
 pia_object. `lean_receipts` are pia_lean_proof targets, whose receipts
@@ -234,6 +255,7 @@ def _pia_link_impl(ctx):
     args.add("--link")
     args.add("-o", obj)
     args.add_all(_target_args(ctx))
+    args.add_all(_debug_args(ctx))
     args.add_all(bitcode)
     ctx.actions.run(
         executable = ctx.executable._piac,
@@ -253,7 +275,8 @@ pia_link = rule(
 It links the unoptimised bitcode of every module in the closure of `deps`
 (pia_library targets) and runs LLVM's -O3 pipeline over the whole, so a
 call into another module inlines, and a loop around it vectorises, as
-within one module. Each module was proved when pia_library compiled it,
+within one module; under `bazel build -c dbg` it keeps their debug info
+and optimises nothing (`-g -O0`). Each module was proved when pia_library compiled it,
 and its certificate and witness symbols come along unchanged. Put it in a
 cc_library's or cc_binary's `srcs` in place of the pia_library targets,
 never beside them, since it defines the same symbols.
@@ -270,12 +293,14 @@ never beside them, since it defines the same symbols.
     },
 )
 
-def pia_binary(name, src, deps = [], embeds = [], **kwargs):
+def pia_binary(name, src, deps = [], embeds = [], cc_deps = [], **kwargs):
     """A program whose `main` is in the Pia file `src`, which may import `deps`.
 
     It is the module `<name>_main`, built by pia_library, with its whole
-    closure optimised as one unit by pia_link, linked as a cc_binary.
-    Other keyword arguments go to the cc_binary.
+    closure optimised as one unit by pia_link, linked as a cc_binary with
+    `cc_deps`, such as the runtime a `spread` runs on,
+    `@llvm-project//mlir:mlir_async_runtime`. Other keyword arguments go to
+    the cc_binary.
     """
     pia_library(
         name = name + "_main",
@@ -294,6 +319,7 @@ def pia_binary(name, src, deps = [], embeds = [], **kwargs):
     cc_binary(
         name = name,
         srcs = [":" + name + "_linked"],
+        deps = cc_deps,
         **kwargs
     )
 
