@@ -18,15 +18,15 @@
       },
       "instructions": {
         "emit": 25224588,
-        "expand": 84077218,
+        "expand": 28864383,
         "irgen": 67799586,
         "llvm": 428191826,
-        "lower": 118231882,
-        "parse": 130904617,
-        "total": 2027206283,
-        "verify": 938968651
+        "lower": 105316954,
+        "parse": 42599491,
+        "total": 1695309570,
+        "verify": 678110037
       },
-      "peak_rss_kib": 404320
+      "peak_rss_kib": 361908
     },
     "long_body": {
       "counts": {
@@ -44,12 +44,12 @@
       },
       "instructions": {
         "emit": 171716774,
-        "expand": 115490052,
+        "expand": 63659092,
         "irgen": 237453920,
         "llvm": 163555764,
-        "lower": 406670573,
-        "parse": 130874315,
-        "total": 2539425778,
+        "lower": 390458126,
+        "parse": 77979100,
+        "total": 2512032722,
         "verify": 1142801029
       },
       "peak_rss_kib": 178244
@@ -70,13 +70,13 @@
       },
       "instructions": {
         "emit": 3610745951,
-        "expand": 82428374,
+        "expand": 27007434,
         "irgen": 32110845,
         "llvm": 3825129922,
-        "lower": 95157631,
-        "parse": 130900697,
-        "total": 8687551733,
-        "verify": 798051756
+        "lower": 78783672,
+        "parse": 42598778,
+        "total": 8298849473,
+        "verify": 494894565
       },
       "peak_rss_kib": 184004
     },
@@ -96,11 +96,11 @@
       },
       "instructions": {
         "emit": 3077836716,
-        "expand": 90440728,
+        "expand": 36461908,
         "irgen": 92385604,
         "llvm": 1468978465,
-        "lower": 180474828,
-        "parse": 130903502,
+        "lower": 164208157,
+        "parse": 52652222,
         "total": 6210220243,
         "verify": 890081105
       },
@@ -122,12 +122,12 @@
       },
       "instructions": {
         "emit": 417244979,
-        "expand": 83992839,
-        "irgen": 99219797,
+        "expand": 28415183,
+        "irgen": 75832120,
         "llvm": 1664949998,
-        "lower": 436665704,
-        "parse": 130893620,
-        "total": 2916490769,
+        "lower": 416627512,
+        "parse": 42590382,
+        "total": 2798515020,
         "verify": 87090395
       },
       "peak_rss_kib": 180400
