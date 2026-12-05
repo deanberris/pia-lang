@@ -946,6 +946,21 @@ class Gen {
           inner[n.text] = mk->first->text;
         continue;
       }
+      // `let e, inserted = insert m k v ? in`: e is element 0's binder.
+      if (n.kind == NodeKind::Match && n.flags == "let" && n.kids.size() > 1 &&
+          !n.kids[1]->kids.empty())
+        if (auto mk = entryCall(*n.kids[0]);
+            mk && mk->first->kind == NodeKind::Name) {
+          const Node &pat = *n.kids[1]->kids[0];
+          if (pat.kind == NodeKind::PRecord && pat.flags == "tuple" &&
+              !pat.kids.empty() && !pat.kids[0]->kids.empty()) {
+            const Node &e = *pat.kids[0]->kids[0];
+            const Node &core =
+                e.kind == NodeKind::PTyped && !e.kids.empty() ? *e.kids[0] : e;
+            if (core.kind == NodeKind::PVar)
+              inner[core.text] = mk->first->text;
+          }
+        }
       if (n.kind != NodeKind::Assign || n.kids.empty())
         continue;
       const Node &place = *n.kids[0];
@@ -5337,6 +5352,8 @@ class Gen {
       h->lenders = lendersOf(*n.kids[0]);
       h->writable = writable(*n.kids[0]);
     }
+    if (auto mk = entryCall(*n.kids[0]))
+      tupleSpots_[hidden] = *mk;
     R r = genExpr(body, expected);
     popScope();
     passLenders(n, body);
@@ -13289,6 +13306,8 @@ class Gen {
   // name: "entry" or "insert", or with `whole`, "entry m k" or
   // "insert m k v".
   std::string spotMaker(const Node &n, bool whole) {
+    if (n.kind == NodeKind::Field) // element 0 of an insert's tuple
+      return whole ? "insert m k v" : "insert";
     const Node *t = &n;
     if (n.kind == NodeKind::Apply && n.kids.size() == 3 &&
         n.kids[0]->text == "#payload")
@@ -19437,7 +19456,16 @@ class Gen {
       b->refMap = valueNode.kids[0].get();
       b->refKey = valueNode.kids[1].get();
     }
-    if (auto mk = entryCall(valueNode); mk && isSpotType(v->type)) {
+    std::optional<std::pair<const Node *, const Node *>> mk =
+        entryCall(valueNode);
+    // Element 0 of `let e, inserted = insert m k v ? in`, as genRecordMatch
+    // binds it.
+    if (!mk && valueNode.kind == NodeKind::Field && valueNode.text == "_0" &&
+        valueNode.kids.size() == 1 && valueNode.kids[0]->kind == NodeKind::Name)
+      if (auto it = tupleSpots_.find(valueNode.kids[0]->text);
+          it != tupleSpots_.end())
+        mk = it->second;
+    if (mk && isSpotType(v->type)) {
       auto [mapNode, keyNode] = *mk;
       if (mapNode->kind != NodeKind::Name || !mapNode->flags.empty())
         return fail(*mapNode, "'" + spotMaker(valueNode, false) +
@@ -19445,13 +19473,16 @@ class Gen {
                                   "that '" +
                                   n.text + "' can write through it later");
       if (!stableKey(*keyNode))
-        return fail(*keyNode, "the key of 'let " + n.text + " = " +
-                                  spotMaker(valueNode, true) +
-                                  " ?' is passed to 'put_at' "
-                                  "again when '" +
-                                  n.text +
-                                  "' is written; bind it first, as in "
-                                  "'let k = ... in'");
+        return fail(
+            *keyNode,
+            "the key of 'let " + n.text +
+                (valueNode.kind == NodeKind::Field ? ", inserted" : "") +
+                " = " + spotMaker(valueNode, true) +
+                " ?' is passed to 'put_at' "
+                "again when '" +
+                n.text +
+                "' is written; bind it first, as in "
+                "'let k = ... in'");
       b->refMap = mapNode;
       b->refKey = keyNode;
     }
@@ -19665,6 +19696,10 @@ class Gen {
   unsigned walkCount_ = 0;
   // The `?` each hidden `#tryN` result came from, for `let e = entry m k ?`.
   std::map<std::string, const Node *> tryNodes_;
+  // The hidden name of a tuple that `let e, inserted = insert m k v ? in`
+  // takes apart, and the map and key of its insert: `e`, its element 0,
+  // is k's spot, which `e <- y` writes through (ADR 0112, section 8).
+  std::map<std::string, std::pair<const Node *, const Node *>> tupleSpots_;
   unsigned refCount_ = 0;               // the hidden refs `m.[k] <- v` binds
   std::vector<Value> threadedResults_;  // the last call's threaded values
   // The callee's cost bound being generated at a call (boundAt). Only an
