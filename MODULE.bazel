@@ -49,40 +49,34 @@ use_repo(llvm_rbe, "llvm_rbe")
 
 # --------------------------------------------------------------- Z3
 
-bazel_dep(name = "z3", version = "5.4.1")
+bazel_dep(name = "z3", version = "5.5.0")
 
-# Z3 5.4.1 fixes the bv2int_translator / theory_intblast use-after-free and
-# soundness bugs that crashed 4.15.2 under ADR 0066 (Z3 PRs #10109, #10485,
-# #10707, #11066, #11098, #11166, #11417). BCR does not yet publish 5.4.1 (and
-# BCR's 5.3.1 had a broken strip_prefix), so we fetch the upstream release
-# tarball with archive_override; switch back to single_version_override once
-# 5.4.1+ lands on BCR.
+# BCR does not yet publish Z3 5.5.0, so we fetch the upstream release tarball
+# with archive_override; switch back to single_version_override once it lands
+# on BCR. 5.5.0 fixes the two int-blasting bugs we patched in 5.4.1: the
+# theory_intblast use-after-free on queries mixing bit-vectors and reals
+# (#371, Z3Prover/z3#11959) and the mod-of-a-product rewrite that left
+# mod (mod x n) n to grow on every round of bv2int axioms (Z3Prover/z3#11961).
+# tests/verify/int_blast_reals.pia, model_scaled_index.pia and
+# solver_failure.pia keep them fixed.
 #
 # Z3's QF_BV tactic simplifies and runs its AIG pass after bit-blasting only
-# while the whole process holds less than 300 MB (MEMLIMIT in
-# qfbv_tactic.cpp). A proof run with many threads holds more, so the same
-# query was searched differently, at a different rlimit cost, than with one
-# thread, which proof_bench's determinism check caught on
+# while the whole process has allocated fewer than qfbv.aig.max_memory
+# megabytes (300 by default). A proof run with many threads holds more, so
+# the same query was searched differently, at a different rlimit cost, than
+# with one thread, which proof_bench's determinism check caught on
 # lib/Pia/Core/Charconv.pia. The patch always takes the branch a small
-# process takes, so every cost is what a single thread already measured.
-#
-# 5.4.1 still has one theory_intblast use-after-free (#371): its final check
-# internalizes the terms bv2int(e) and x mod 2^n with nothing holding a
-# reference to them, so int-blasting a query that mixes bit-vectors and reals
-# freed a term while the arithmetic solver still used it: an ASSERTION
-# VIOLATION in ast.cpp, then a segfault. intblast_term_refs.patch holds them;
-# drop it once upstream fixes https://github.com/Z3Prover/z3/issues/11959.
+# process takes, so every cost is what a single thread already measured,
+# whichever Z3 context or entry point (piac, pia, pia-lsp) builds the solver.
 archive_override(
     module_name = "z3",
-    integrity = "sha256-WQAsyGrrhFeYpssgD48J5SBbIM1/qwMWvvsuNV45bIM=",
+    integrity = "sha256-rmAYINqzQKgx30L30vdP8TpSOiYW3OyYACsPtm2yyD0=",
     patch_strip = 1,
     patches = [
         "//third_party/z3:qfbv_memory_independent.patch",
-        "//third_party/z3:mod_mul_rewrite.patch",
-        "//third_party/z3:intblast_term_refs.patch",
     ],
-    strip_prefix = "z3-z3-5.4.1",
-    urls = ["https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-source.tar.gz"],
+    strip_prefix = "z3-z3-5.5.0",
+    urls = ["https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-source.tar.gz"],
 )
 
 # Z3's module builds with rules_foreign_cc's CMake rule. On macOS,

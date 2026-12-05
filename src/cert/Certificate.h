@@ -31,7 +31,7 @@
 //
 //   abi 1 arm64-apple-macos
 //   prover piac 0.0.0+512.9f3c2e1a7b04
-//   solver z3 5.4.1
+//   solver z3 5.5.0
 //   engines intervals,z3
 //
 // `abi` is the Pia ABI version and the target triple, which the link check
@@ -114,7 +114,7 @@ struct Trusted {
 // A solver that may have decided one of the module's goals.
 struct Solver {
   std::string name;    // `z3`
-  std::string version; // `5.4.1`
+  std::string version; // `5.5.0`
 };
 
 // A lemma proved in Lean (ADR 0061, section 4).
