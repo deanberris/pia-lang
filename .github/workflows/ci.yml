@@ -194,17 +194,20 @@ jobs:
       # locally, so the suite takes about twice as long: 30 minutes cut it
       # off at 457 of 494 tests on 2026-11-27. One longer job keeps the
       # free plan's 5 macOS runners for other PRs, where shards would take
-      # several of them.
+      # several of them. A change of build configuration or of LLVM leaves
+      # the remote cache empty for this runner, and Test then proves the
+      # whole library again before the tests: 60 minutes cut it off at 318
+      # of 818 tests in #899, so the step has 150.
       - name: Test
         id: test
-        timeout-minutes: 60
+        timeout-minutes: 150
         run: bazel test --config=ci --keep_going //...
 
       # `piac -g` (#658): lldb stops at a line of a Pia file and steps.
       - name: Step through Pia in lldb
         if: steps.test.outcome == 'success'
         timeout-minutes: 5
-        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac bazel-bin/tests/debug/libmlir_async_runtime.so
 
       # Build time is a benchmark (ADR 0032). Linux gates every change (the
       # bench job below); once a night the bench-macos job proves the corpus
@@ -235,44 +238,6 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-      # Prebuilt binaries from main (and manual runs) let cloud sessions and
-      # users run `pia repl` and `piac --verify` without building LLVM, MLIR
-      # and Z3 from source. Packaged as a tarball so execute bits survive
-      # GitHub's artifact zip; re-signed after stripping because Apple silicon
-      # rejects unsigned Mach-O binaries.
-      # The published piac knows its version (src/version, ADR 0073). Only
-      # piac is built again: everything it links is cached.
-      - name: Stamp piac
-        if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        run: bazel build --config=ci --config=release //tools/piac
-
-      - name: Package binaries
-        if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        run: |
-          stage="${{ runner.temp }}/pia-macos-arm64"
-          rm -rf "$stage"
-          mkdir -p "$stage"
-          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac bazel-bin/tools/pia-lsp/pia-lsp "$stage/"
-          chmod 755 "$stage/pia" "$stage/piac" "$stage/pia-lsp"
-          strip -x "$stage/pia" "$stage/piac" "$stage/pia-lsp"
-          codesign --force --sign - "$stage/pia" "$stage/piac" "$stage/pia-lsp"
-          printf 'let f (x : i32) : i32\n  ensures result = x\n= x\n' > "${{ runner.temp }}/smoke.pia"
-          "$stage/piac" --version
-          "$stage/piac" --version | grep -q '^piac [0-9]'
-          "$stage/piac" --verify "${{ runner.temp }}/smoke.pia"
-          printf 'let sum (a : u8) (b : u8) : u16 = a + b\nsum 1 2\n' | "$stage/pia" repl
-          COPYFILE_DISABLE=1 tar -czf "${{ runner.temp }}/pia-macos-arm64.tar.gz" -C "$stage" pia piac pia-lsp
-          ls -lh "$stage/pia" "$stage/piac" "$stage/pia-lsp" "${{ runner.temp }}/pia-macos-arm64.tar.gz"
-
-      - name: Upload binaries
-        if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@v4
-        with:
-          name: pia-macos-arm64
-          path: ${{ runner.temp }}/pia-macos-arm64.tar.gz
-          retention-days: 14
-          compression-level: 0
-
       - name: Save the Bazel disk cache
         if: steps.test.outcome == 'success' && steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -300,6 +265,117 @@ jobs:
           name: test-logs
           path: testlogs/
           if-no-files-found: ignore
+
+  # The published macOS binaries (ADR 0080): pia, piac and pia-lsp built
+  # with config optimised and linker ThinLTO (config macos_lto), on main and
+  # manual runs only, after the tests pass. Apple ld cannot run Bazel's
+  # distributed ThinLTO, so each link does the LTO itself, on this runner's
+  # 3 cores; the tests and pull requests build without it (#893). The job
+  # keeps a disk cache of its own, since its objects are LLVM bitcode.
+  # Each tool is linked in a build of its own so that its LTO objects, which
+  # ld keeps in a directory of the tool's for dsymutil, are its own; the
+  # links always run, since a cached link would leave no objects behind.
+  # Packaged as tarballs so execute bits survive GitHub's artifact zip, and
+  # re-signed after stripping, since Apple silicon rejects unsigned Mach-O
+  # binaries. The published piac knows its version (src/version, ADR 0073).
+  package-macos:
+    name: package (macOS arm64)
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.changes.outputs.idle != 'true' && needs.test.result == 'success'
+    needs: [changes, test]
+    runs-on: macos-15
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        # The whole history: piac's version counts the commits (ADR 0073).
+        with:
+          fetch-depth: 0
+
+      - name: Name the cache
+        id: key
+        run: echo "key=bazel-disk-lto-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Bazel disk cache
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pia-bazel-disk
+          key: ${{ steps.key.outputs.key }}
+          restore-keys: |
+            ${{ steps.key.outputs.key }}-partial-
+            bazel-disk-lto-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Use the BuildBuddy remote cache
+        env:
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+        run: |
+          if [ -n "$BUILDBUDDY_API_KEY" ]; then
+            {
+              echo "common --config=buildbuddy"
+              echo "common --remote_header=x-buildbuddy-api-key=$BUILDBUDDY_API_KEY"
+              echo "common --build_metadata=ROLE=CI"
+              echo "common --build_metadata=REPO_URL=${{ github.server_url }}/${{ github.repository }}"
+            } > user.bazelrc
+          fi
+
+      - name: Build with ThinLTO
+        id: build
+        timeout-minutes: 300
+        run: |
+          debug="${{ runner.temp }}/pia-macos-arm64-debug"
+          rm -rf "$debug"
+          mkdir -p "$debug"
+          for tool in piac pia pia-lsp; do
+            objects="${{ runner.temp }}/lto-$tool"
+            rm -rf "$objects"
+            mkdir -p "$objects"
+            bazel build --config=ci --config=release --config=macos_lto \
+              "--linkopt=-Wl,-object_path_lto,$objects" "//tools/$tool"
+            dsymutil "bazel-bin/tools/$tool/$tool" -o "$debug/$tool.dSYM"
+          done
+
+      - name: Package binaries
+        run: |
+          stage="${{ runner.temp }}/pia-macos-arm64"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac bazel-bin/tools/pia-lsp/pia-lsp "$stage/"
+          chmod 755 "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          strip -x "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          codesign --force --sign - "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          printf 'let f (x : i32) : i32\n  ensures result = x\n= x\n' > "${{ runner.temp }}/smoke.pia"
+          "$stage/piac" --version
+          "$stage/piac" --version | grep -q '^piac [0-9]'
+          "$stage/piac" --verify "${{ runner.temp }}/smoke.pia"
+          printf 'let sum (a : u8) (b : u8) : u16 = a + b\nsum 1 2\n' | "$stage/pia" repl
+          COPYFILE_DISABLE=1 tar -czf "${{ runner.temp }}/pia-macos-arm64.tar.gz" -C "$stage" pia piac pia-lsp
+          COPYFILE_DISABLE=1 tar -czf "${{ runner.temp }}/pia-macos-arm64-debug.tar.gz" -C "${{ runner.temp }}/pia-macos-arm64-debug" .
+          ls -lh "$stage" "${{ runner.temp }}"/pia-macos-arm64*.tar.gz
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: pia-macos-arm64
+          path: |
+            ${{ runner.temp }}/pia-macos-arm64.tar.gz
+            ${{ runner.temp }}/pia-macos-arm64-debug.tar.gz
+          retention-days: 14
+          compression-level: 0
+
+      - name: Save the Bazel disk cache
+        if: steps.build.outcome == 'success' && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pia-bazel-disk
+          key: ${{ steps.key.outputs.key }}
+
+      - name: Save a partial Bazel disk cache
+        if: always() && steps.build.outcome != 'success' && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pia-bazel-disk
+          key: ${{ steps.key.outputs.key }}-partial-${{ github.run_id }}
 
   # The same build and tests on Linux x86_64, where piac compiles to ELF for
   # x86-64-v3. Proofs are target-independent, so this job also proves every
@@ -447,7 +523,7 @@ jobs:
             sudo timeout 120 apt-get install -y -qq -o DPkg::Lock::Timeout=60 gdb > /dev/null
           fi
           echo "running tests/debug/debugger_test.sh"
-          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac bazel-bin/tests/debug/libmlir_async_runtime.so
 
       # The library and examples stay migrated (ADR 0073, section 5): a
       # migration rule's pending rewrite fails here, and its suggestions
@@ -459,10 +535,13 @@ jobs:
 
       # Prebuilt binaries from main (and manual runs) let cloud sessions and
       # users run `pia repl` and `piac --verify` without building LLVM, MLIR
-      # and Z3 from source. Linux builds with --fission=dbg,fastbuild, so debug
-      # info already lives in .dwo files that are not shipped; stripping drops
-      # the remaining symbol tables. Packaged as a tarball so execute bits
-      # survive GitHub's artifact zip.
+      # and Z3 from source. CI builds them optimised with debug info and split
+      # DWARF (.bazelrc, config optimised). The main tarball's binaries keep
+      # their symbol tables, so a backtrace names functions; the debug
+      # tarball has each one's line tables (`<tool>.debug`, which the binary
+      # names in its .gnu_debuglink) and its split DWARF (`<tool>.dwp`), which
+      # gdb and lldb load from beside the binary. Packaged as tarballs so
+      # execute bits survive GitHub's artifact zip.
       # The published piac knows its version (src/version, ADR 0073), and
       # on pull requests the stamp is checked, so the step that publishes
       # it on main cannot be the first to find it broken.
@@ -472,7 +551,8 @@ jobs:
           # Stamp.inc is named as a target too: under BuildBuddy's
           # --remote_download_toplevel only top-level outputs reach bazel-bin.
           if [ "${{ github.event_name }}" = push ] || [ "${{ github.event_name }}" = workflow_dispatch ]; then
-            env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel build --config=ci --config=release //tools/piac //src/version:stamp_inc
+            env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel build --config=ci --config=release //tools/piac //src/version:stamp_inc \
+              //tools/piac:piac.dwp //tools/pia:pia.dwp //tools/pia-lsp:pia-lsp.dwp
           else
             env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME bazel build --config=ci --config=release //src/version:stamp_inc
           fi
@@ -495,23 +575,34 @@ jobs:
           stage="${{ runner.temp }}/pia-linux-x86_64"
           rm -rf "$stage"
           mkdir -p "$stage"
-          cp -L bazel-bin/tools/pia/pia bazel-bin/tools/piac/piac bazel-bin/tools/pia-lsp/pia-lsp "$stage/"
-          chmod 755 "$stage/pia" "$stage/piac" "$stage/pia-lsp"
-          strip "$stage/pia" "$stage/piac" "$stage/pia-lsp"
+          debug="${{ runner.temp }}/pia-linux-x86_64-debug"
+          rm -rf "$debug"
+          mkdir -p "$debug"
+          for tool in pia piac pia-lsp; do
+            cp -L "bazel-bin/tools/$tool/$tool" "$stage/"
+            chmod 755 "$stage/$tool"
+            cp -L "bazel-bin/tools/$tool/$tool.dwp" "$debug/"
+            objcopy --only-keep-debug "$stage/$tool" "$debug/$tool.debug"
+            strip --strip-debug "$stage/$tool"
+            (cd "$debug" && objcopy --add-gnu-debuglink="$tool.debug" "$stage/$tool")
+          done
           printf 'let f (x : i32) : i32\n  ensures result = x\n= x\n' > "${{ runner.temp }}/smoke.pia"
           "$stage/piac" --version
           "$stage/piac" --version | grep -q '^piac [0-9]'
           "$stage/piac" --verify "${{ runner.temp }}/smoke.pia"
           printf 'let sum (a : u8) (b : u8) : u16 = a + b\nsum 1 2\n' | "$stage/pia" repl
           tar -czf "${{ runner.temp }}/pia-linux-x86_64.tar.gz" -C "$stage" pia piac pia-lsp
-          ls -lh "$stage/pia" "$stage/piac" "$stage/pia-lsp" "${{ runner.temp }}/pia-linux-x86_64.tar.gz"
+          tar -czf "${{ runner.temp }}/pia-linux-x86_64-debug.tar.gz" -C "$debug" .
+          ls -lh "$stage" "$debug" "${{ runner.temp }}"/pia-linux-x86_64*.tar.gz
 
       - name: Upload binaries
         if: steps.test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@v4
         with:
           name: pia-linux-x86_64
-          path: ${{ runner.temp }}/pia-linux-x86_64.tar.gz
+          path: |
+            ${{ runner.temp }}/pia-linux-x86_64.tar.gz
+            ${{ runner.temp }}/pia-linux-x86_64-debug.tar.gz
           retention-days: 14
           compression-level: 0
 
@@ -551,7 +642,8 @@ jobs:
           mkdir -p "${{ runner.temp }}/debug-piac"
           cp -L bazel-bin/tools/piac/piac "${{ runner.temp }}/debug-piac/piac"
           chmod 755 "${{ runner.temp }}/debug-piac/piac"
-          strip "${{ runner.temp }}/debug-piac/piac"
+          # Keep the symbol table, so a backtrace names functions.
+          strip --strip-debug "${{ runner.temp }}/debug-piac/piac"
           tar -czf "${{ runner.temp }}/debug-piac.tar.gz" -C "${{ runner.temp }}/debug-piac" piac
 
       - name: Upload piac for debugging
@@ -893,6 +985,17 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           if git diff --quiet; then echo "ratchet: nothing to lock in"; exit 0; fi
+          # A run can finish after a later one on a newer main has already
+          # ratcheted (a delayed nightly beside a run by hand). Its older
+          # main would then overwrite the newer ratchet, and its older
+          # tools with it (#910), so it leaves the branch alone.
+          if git fetch -q origin bench/ratchet 2>/dev/null; then
+            there=$(git rev-parse FETCH_HEAD^)
+            if [ "$there" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$there"; then
+              echo "ratchet: bench/ratchet already ratchets a newer main (${there::8}); leaving it"
+              exit 0
+            fi
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B bench/ratchet
@@ -999,9 +1102,9 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
       needs.changes.outputs.idle != 'true' &&
-      needs.test.result == 'success' &&
+      needs.package-macos.result == 'success' &&
       needs.linux.result == 'success'
-    needs: [changes, test, linux]
+    needs: [changes, package-macos, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1021,7 +1124,7 @@ jobs:
 
       - name: Generate checksums
         run: |
-          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-linux-x86_64-debug.tar.gz pia-macos-arm64.tar.gz pia-macos-arm64-debug.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Update latest prerelease
@@ -1038,7 +1141,7 @@ jobs:
           Prebuilt \`pia\`, \`piac\` and \`pia-lsp\` binaries from \`main\` commit ${GITHUB_SHA}.
 
           - Workflow run: ${run_url}
-          - Assets: \`pia-linux-x86_64.tar.gz\`, \`pia-macos-arm64.tar.gz\`, \`SHA256SUMS.txt\`
+          - Assets: \`pia-linux-x86_64.tar.gz\`, \`pia-macos-arm64.tar.gz\`, \`SHA256SUMS.txt\`, and the debug info, \`pia-linux-x86_64-debug.tar.gz\` (\`.debug\` and \`.dwp\` files) and \`pia-macos-arm64-debug.tar.gz\` (\`.dSYM\` bundles): unpack it beside the binaries for gdb or lldb
 
           Download with GitHub CLI:
           \`\`\`sh
@@ -1079,7 +1182,9 @@ jobs:
 
           gh release upload latest \
             dist/pia-linux-x86_64.tar.gz \
+            dist/pia-linux-x86_64-debug.tar.gz \
             dist/pia-macos-arm64.tar.gz \
+            dist/pia-macos-arm64-debug.tar.gz \
             dist/SHA256SUMS.txt \
             --clobber
 
@@ -1094,10 +1199,10 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       inputs.release != '' &&
       github.ref == 'refs/heads/main' &&
-      needs.test.result == 'success' &&
+      needs.package-macos.result == 'success' &&
       needs.linux.result == 'success' &&
       needs.bench-gate.result == 'success'
-    needs: [test, linux, bench-gate]
+    needs: [package-macos, linux, bench-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1136,11 +1241,13 @@ jobs:
           RELEASE: ${{ inputs.release }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-macos-arm64.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum pia-linux-x86_64.tar.gz pia-linux-x86_64-debug.tar.gz pia-macos-arm64.tar.gz pia-macos-arm64-debug.tar.gz > SHA256SUMS.txt)
           gh release create "v$RELEASE" \
             --target "${GITHUB_SHA}" \
             --title "Pia $RELEASE" \
             --notes-file "docs/releases/$RELEASE.md" \
             dist/pia-linux-x86_64.tar.gz \
+            dist/pia-linux-x86_64-debug.tar.gz \
             dist/pia-macos-arm64.tar.gz \
+            dist/pia-macos-arm64-debug.tar.gz \
             dist/SHA256SUMS.txt

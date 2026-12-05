@@ -11,14 +11,13 @@
 // RUN: FileCheck --check-prefix=IFACE %s < %t/search/Pia.Core.Algo.Search.Search.piai
 *)
 
-(* Every goal is a generic one. minmax_element returns a record, so it is
-   proved at each instance, from min_element's and last_max_element's
-   contracts.
+(* Every goal is a generic one, minmax_element's too, which returns a
+   record (#770).
 // CHECK-NOT: failed
 // CHECK-DAG: proved: the postcondition holds [generic]
-// CHECK-DAG: not proved generically: 'minmax_element' is proved at each instance, since it returns a value of extremes [generic]
 // CHECK-DAG: proved: the loop invariant holds after each iteration [generic]
-// CHECK: 363 proved, 0 failed, 0 skipped
+// CHECK-NOT: not proved generically
+// CHECK: 377 proved, 0 failed, 0 skipped
 *)
 
 (*

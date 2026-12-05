@@ -4,9 +4,9 @@ load("@rules_cc//cc:defs.bzl", "cc_binary")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@rules_zig//zig:defs.bzl", "zig_binary", "zig_configure_binary")
-load("//tools/piac:pia.bzl", "pia_object")
+load("//tools/piac:pia.bzl", "pia_library", "pia_link", "pia_object")
 load("//tools/piac:targets.bzl", "PIA_TARGETS")
-load(":flags.bzl", "C_OPTS", "PIA_OPT_LEVEL", "RUST_OPTS", "ZIG_OPTS")
+load(":flags.bzl", "C_OPTS", "FEATURES", "PIA_OPT_LEVEL", "RUST_OPTS", "ZIG_OPTS")
 
 def codegen_benchmark(
         name,
@@ -19,7 +19,8 @@ def codegen_benchmark(
         cpp = None,
         rust = None,
         zig = None,
-        zig_libc = False):
+        zig_libc = False,
+        pia_deps = []):
     """Builds every program of one problem and tests that they agree.
 
     Makes `<name>_pia` (the Pia port, linked with its C `driver`),
@@ -30,29 +31,46 @@ def codegen_benchmark(
     `expected`, in which `\\n` stands for a line break.
     tools/bench/codegen_bench.py runs the same binaries on the benchmark
     input. `zig_libc` links the Zig program with libc, for one that uses
-    `std.heap.c_allocator` as C would use malloc.
+    `std.heap.c_allocator` as C would use malloc. A port that imports
+    library modules names them in `pia_deps` (pia_library targets); it is
+    then built as a module and linked with them as one unit (pia_link), as
+    pia_binary links a program.
     """
-    pia_object(
-        name = name + "_pia_obj",
-        src = pia,
-        opt_level = PIA_OPT_LEVEL,
-        target_compatible_with = PIA_TARGETS,
-    )
+    if pia_deps:
+        pia_library(
+            name = name + "_pia_lib",
+            src = pia,
+            deps = pia_deps,
+            target_compatible_with = PIA_TARGETS,
+        )
+        pia_link(
+            name = name + "_pia_obj",
+            deps = [":" + name + "_pia_lib"],
+            target_compatible_with = PIA_TARGETS,
+        )
+    else:
+        pia_object(
+            name = name + "_pia_obj",
+            src = pia,
+            opt_level = PIA_OPT_LEVEL,
+            target_compatible_with = PIA_TARGETS,
+        )
     cc_binary(
         name = name + "_pia",
         srcs = [driver, ":" + name + "_pia_obj"],
         copts = C_OPTS,
+        features = FEATURES,
         target_compatible_with = PIA_TARGETS,
     )
     programs = [":" + name + "_pia"]
     if control:
-        cc_binary(name = name + "_control", srcs = [control], copts = C_OPTS)
+        cc_binary(name = name + "_control", srcs = [control], copts = C_OPTS, features = FEATURES)
         programs.append(":" + name + "_control")
     if c:
-        cc_binary(name = name + "_c", srcs = [c], copts = C_OPTS)
+        cc_binary(name = name + "_c", srcs = [c], copts = C_OPTS, features = FEATURES)
         programs.append(":" + name + "_c")
     if cpp:
-        cc_binary(name = name + "_cpp", srcs = [cpp], copts = C_OPTS + ["-std=c++20"])
+        cc_binary(name = name + "_cpp", srcs = [cpp], copts = C_OPTS + ["-std=c++20"], features = FEATURES)
         programs.append(":" + name + "_cpp")
     if rust:
         rust_binary(

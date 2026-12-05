@@ -69,9 +69,9 @@ let generic_three_way (xs : [i16]) (ys : [i16]) : unit
   ()
 
 (* Every goal is proved, from the interface alone. compare and the
-   three-way comparison return an ordering, so they are proved at the
-   instances this file uses (ADR 0043).
+   three-way comparison, which return an ordering, are proved once in
+   their module too, so their instances here are not proved again (#770).
 // CHECK-NOT: failed
-// CHECK-DAG: not proved generically: 'Pia.Core.Order.compare' is proved at each instance
-// CHECK: 153 proved, 0 failed, 0 skipped
+// CHECK-NOT: not proved generically
+// CHECK: 147 proved, 0 failed, 0 skipped
 *)

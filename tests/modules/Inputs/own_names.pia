@@ -1,0 +1,27 @@
+(* A module whose generic body calls its own lemma and binds a local by
+   short names, which an importer reuses for functions of its own
+   (tests/modules/own_names.pia). *)
+module Cap.Own : Api
+
+interface Api = sig
+  let cell = let (t : type) => type { v : u32; w : t }
+  let lemma kept : (t : type) -> (p : cell t) -> (q : cell t) -> unit
+    requires p.v = q.v
+    ensures p.v >= q.v
+  let poke : (t : type) -> (p : inout mutable cell t) -> bool
+    ensures p.v = old p.v
+    ensures result <==> p.v <> 0
+end
+
+let cell = let (t : type) => type { v : u32; w : t }
+
+let lemma kept (t : type) (p : cell t) (q : cell t) : unit
+  requires p.v = q.v
+  ensures p.v >= q.v
+= ()
+
+let poke (t : type) (p : inout mutable cell t) : bool
+  ensures p.v = old p.v
+  ensures result <==> p.v <> 0
+= let f = p.v in
+  if f = 0 then (kept p (old p); false) else true

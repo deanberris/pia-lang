@@ -1,0 +1,91 @@
+(* An `@fp(contract)` product fuses only where the verifier saw it fused
+   (#887). The verifier lets a licensed add fuse with a licensed product it
+   reads directly, and bounds that. A product that reaches an add any other
+   way, stored to a buffer and read back or chosen by an `if`, is a float
+   already rounded to the proof, so codegen reads it there through
+   `llvm.arithmetic.fence`, and LLVM cannot forward the store or fold the
+   `if` and then fuse.
+// RUN: piac --verify %s | FileCheck %s --check-prefix=PROVE
+// RUN: piac --emit=llvm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=LL
+// RUN: piac --emit=llvm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=LL
+// RUN: piac --emit=asm --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=AVX
+// RUN: piac --emit=asm --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 %s | FileCheck %s --check-prefix=NEON
+
+   PROVE: 0 failed, 0 skipped
+
+   `stored` proves that its result is within one rounding of `s.[0] + c`,
+   which holds only if the add does not fuse with the product stored in
+   `s.[0]`: the product is fenced before it is stored, and the load that
+   LLVM forwards is the fenced value.
+   LL-LABEL: define float @"__pia$FpEscapes$stored"(
+   LL: [[P:%[0-9]+]] = fmul contract float
+   LL-NEXT: [[F:%[0-9]+]] = {{.*}}call float @llvm.arithmetic.fence.f32(float [[P]])
+   LL: store float [[F]]
+   LL: fadd contract float {{.*}}[[F]]{{$}}
+   LL: ret
+
+   `chosen` reads the product through an `if` whose arms are the same.
+   LL-LABEL: define { float, float } @"__pia$FpEscapes$chosen"(
+   LL: [[P:%[0-9]+]] = fmul contract float
+   LL-NEXT: [[F:%[0-9]+]] = {{.*}}call float @llvm.arithmetic.fence.f32(float [[P]])
+   LL: fadd contract float {{.*}}[[F]]{{$}}
+   LL: ret
+
+   A product only read by arithmetic is not fenced, so `muladd` still
+   fuses (its parameters are fenced, #627).
+   LL-LABEL: define float @"__pia$FpEscapes$muladd"(
+   LL: [[P:%[0-9]+]] = fmul contract float
+   LL-NEXT: fadd contract float [[P]],
+   LL: ret
+
+   AVX-LABEL: {{^}}__pia$FpEscapes$stored:
+   AVX-NOT: vfmadd
+   AVX: ret
+   AVX-LABEL: {{^}}__pia$FpEscapes$muladd:
+   AVX: vfmadd
+   NEON-LABEL: {{^}}___pia$FpEscapes$stored:
+   NEON-NOT: fmadd
+   NEON: ret
+   NEON-LABEL: {{^}}___pia$FpEscapes$muladd:
+   NEON: fmadd
+*)
+module FpEscapes : Fps
+
+interface Fps = sig
+  let spec rabs : (x : real) -> real
+  let spec near : (x : real) -> (c : real) -> (b : real) -> bool
+  let pair = type { q : f32; r : f32 }
+  let stored : (s : inout mutable [f32]) -> (a : f32) -> (b : f32) -> (c : f32) -> f32
+    requires len s = 1
+    requires finite a && finite b && finite c
+    requires near (to_real a) 0.0 10.0 && near (to_real b) 0.0 10.0 && near (to_real c) 0.0 10.0
+    ensures near (to_real result) (to_real s.[0] + to_real c) (eps f32 * rabs (to_real s.[0] + to_real c) + tiny f32)
+  let chosen : (a : f32) -> (b : f32) -> (c : f32) -> (k : bool) -> pair
+    requires finite a && finite b && finite c
+    requires near (to_real a) 0.0 10.0 && near (to_real b) 0.0 10.0 && near (to_real c) 0.0 10.0
+    ensures near (to_real result.r) (to_real result.q + to_real c) (eps f32 * rabs (to_real result.q + to_real c) + tiny f32)
+  let muladd : (a : f32) -> (b : f32) -> (c : f32) -> f32
+end
+
+let spec rabs (x : real) : real = if x >= 0.0 then x else 0.0 - x
+let spec near (x : real) (c : real) (b : real) : bool = x - c <= b && c - x <= b
+
+let pair = type { q : f32; r : f32 }
+
+(* The repro of #887. With `let q = a * b in s.[0] <- q; q + c` piac
+   refuses the claim (fp_reassoc_bounds.pia, case 2), since the add may
+   fuse with q while q is stored rounded. Read back from the buffer, the
+   product is a rounded float to the proof, so the code must keep it one. *)
+let stored (s : inout mutable [f32]) (a : f32) (b : f32) (c : f32) : f32 @fp(contract)
+= s.[0] <- a * b;
+  s.[0] + c
+
+(* The same through an `if`, which LLVM folds to q. *)
+let chosen (a : f32) (b : f32) (c : f32) (k : bool) : pair @fp(contract)
+= let q = a * b in
+  let p = if k then q else q in
+  let r = p + c in
+  { q = q; r = r }
+
+let muladd (a : f32) (b : f32) (c : f32) : f32 @fp(contract)
+= a * b + c

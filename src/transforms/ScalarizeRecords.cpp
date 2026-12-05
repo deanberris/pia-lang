@@ -22,12 +22,25 @@ using mlir::Value;
 
 namespace {
 
+// While a generic's proofs over sorts are converted, a record with no
+// fields is a stand-in for a type parameter (ADR 0043), which the verifier
+// encodes as an uninterpreted sort: a leaf, not a record with no leaves.
+thread_local bool keepStandIns = false;
+
+// `t` as a record to replace with its fields, or null.
+RecordType asRecord(Type t) {
+  auto r = mlir::dyn_cast<RecordType>(t);
+  if (r && keepStandIns && r.getFieldTypes().empty())
+    return {};
+  return r;
+}
+
 // The record a buffer holds, if it holds records.
 RecordType elementRecord(Type t) {
   if (auto a = mlir::dyn_cast<ArrayType>(t))
-    return mlir::dyn_cast<RecordType>(a.getElementType());
+    return asRecord(a.getElementType());
   if (auto s = mlir::dyn_cast<SliceType>(t))
-    return mlir::dyn_cast<RecordType>(s.getElementType());
+    return asRecord(s.getElementType());
   return {};
 }
 
@@ -58,7 +71,7 @@ ArrayType lineRow(RecordType r) {
 // or `t` itself. A buffer of records becomes one buffer per field, struct
 // of arrays: `[pixel; 8]` is `[u8; 8]` four times.
 void leaves(Type t, llvm::SmallVectorImpl<Type> &out) {
-  if (auto r = mlir::dyn_cast<RecordType>(t)) {
+  if (auto r = asRecord(t)) {
     for (Type f : r.getFieldTypes()) leaves(f, out);
     return;
   }
@@ -84,7 +97,7 @@ void leaves(Type t, llvm::SmallVectorImpl<Type> &out) {
 }
 
 bool hasRecordLeaves(Type t) {
-  return mlir::isa<RecordType>(t) || static_cast<bool>(elementRecord(t));
+  return static_cast<bool>(asRecord(t)) || static_cast<bool>(elementRecord(t));
 }
 
 unsigned leafCount(Type t) {
@@ -98,7 +111,7 @@ unsigned leafCount(Type t) {
 // records share the first field's length, whether the buffer is `t`
 // itself or a field of a record `t` holds (#667).
 void leafLengthOf(Type t, unsigned base, llvm::SmallVectorImpl<int> &out) {
-  if (auto r = mlir::dyn_cast<RecordType>(t)) {
+  if (auto r = asRecord(t)) {
     for (Type f : r.getFieldTypes())
       leafLengthOf(f, base, out);
     return;
@@ -118,7 +131,7 @@ void leafLengthOf(Type t, unsigned base, llvm::SmallVectorImpl<int> &out) {
 // Which of `t`'s leaves, in leaves' order, are spec state: the leaves of
 // a spec field, at any depth (ADR 0058).
 void leafSpec(Type t, bool spec, llvm::SmallVectorImpl<bool> &out) {
-  auto r = mlir::dyn_cast<RecordType>(t);
+  auto r = asRecord(t);
   if (!r) {
     r = elementRecord(t);
     if (r && lineWord(r)) {
@@ -137,7 +150,7 @@ void leafSpec(Type t, bool spec, llvm::SmallVectorImpl<bool> &out) {
 // The names of `t`'s leaves under `prefix`: `p.r`, `p.g`, ...
 void leafNames(Type t, const std::string &prefix,
                std::vector<std::string> &out) {
-  auto r = mlir::dyn_cast<RecordType>(t);
+  auto r = asRecord(t);
   if (!r) {
     r = elementRecord(t);
     if (r && lineWord(r))
@@ -212,6 +225,12 @@ struct RecordLowering : mlir::OpConversionPattern<RecordOp> {
   mlir::LogicalResult matchAndRewrite(
       RecordOp op, OneToNOpAdaptor adaptor,
       mlir::ConversionPatternRewriter &rw) const override {
+    // A stand-in's value, such as the payload of a generic `None`, is an
+    // unknown value of its sort.
+    if (!asRecord(op.getType())) {
+      rw.replaceOp(op, make<ArbitraryOp>(rw, op.getLoc(), op.getType()));
+      return mlir::success();
+    }
     llvm::SmallVector<llvm::SmallVector<Value>> results;
     results.push_back(flatten(adaptor.getFields()));
     rw.replaceOpWithMultiple(op, std::move(results));
@@ -580,20 +599,38 @@ template <typename Op> struct FlattenLowering : mlir::OpConversionPattern<Op> {
   }
 };
 
-bool hasRecords(mlir::ModuleOp module) {
-  bool found = false;
-  module.walk([&](mlir::Operation *op) {
-    auto isRecord = [](Type t) { return hasRecordLeaves(t); };
-    if (llvm::any_of(op->getOperandTypes(), isRecord) ||
-        llvm::any_of(op->getResultTypes(), isRecord))
-      found = true;
-    if (auto f = mlir::dyn_cast<mlir::func::FuncOp>(op))
+// Whether `f` is part of a generic's proof over sorts (ADR 0043).
+bool isProof(mlir::func::FuncOp f) {
+  return f && f->hasAttr("pia.generic_proof");
+}
+
+// Whether a function of this pass, a proof's when `proofs`, or an op
+// outside every function, has records. Each function is skipped or walked
+// whole, so no op looks up its function.
+bool hasRecords(mlir::ModuleOp module, bool proofs) {
+  auto isRecord = [](Type t) { return hasRecordLeaves(t); };
+  auto opHas = [&](mlir::Operation *op) {
+    return llvm::any_of(op->getOperandTypes(), isRecord) ||
+           llvm::any_of(op->getResultTypes(), isRecord);
+  };
+  for (mlir::Operation &top : *module.getBody()) {
+    if (auto f = mlir::dyn_cast<mlir::func::FuncOp>(top)) {
+      if (isProof(f) != proofs)
+        continue;
       if (llvm::any_of(f.getFunctionType().getInputs(), isRecord) ||
           llvm::any_of(f.getFunctionType().getResults(), isRecord))
-        found = true;
-    return found ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
-  });
-  return found;
+        return true;
+    }
+    bool found = false;
+    top.walk([&](mlir::Operation *op) {
+      found = opHas(op);
+      return found ? mlir::WalkResult::interrupt()
+                   : mlir::WalkResult::advance();
+    });
+    if (found)
+      return true;
+  }
+  return false;
 }
 
 // The tag IRGen's `pia.one_address` marks give leaf `leaf` of a value, as
@@ -662,33 +699,55 @@ static void pruneFieldCopies(mlir::ModuleOp module) {
   }
 }
 
-mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module);
+mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module, bool proofs);
 
-// A generic's proof over sorts keeps its stand-in types, which the
-// verifier encodes as uninterpreted sorts (ADR 0043), so it is set aside
-// while the rest of the module is converted.
-mlir::LogicalResult scalarizeRecords(mlir::ModuleOp module) {
-  std::vector<mlir::func::FuncOp> proofs;
+// The functions of a generic's proof over sorts keep their stand-in types,
+// which the verifier encodes as uninterpreted sorts (ADR 0043), so they
+// are converted on their own, after the rest of the module, with a record
+// with no fields kept as a leaf. Records over the stand-ins, such as a
+// container's `vec<t, a>`, then become their fields like any other (#770).
+// The other pass's functions are set aside while one pass converts its
+// own, so that no pattern, such as SCF's structural ones, sees them.
+mlir::LogicalResult scalarizePass(mlir::ModuleOp module, bool proofs) {
+  if (!hasRecords(module, proofs))
+    return mlir::success();
+  // The module's order, which the report follows, is put back after.
+  std::vector<mlir::Operation *> order;
+  for (mlir::Operation &op : *module.getBody())
+    order.push_back(&op);
+  std::vector<mlir::func::FuncOp> others;
   for (auto f : module.getOps<mlir::func::FuncOp>())
-    if (f->hasAttr("pia.generic_proof")) proofs.push_back(f);
-  if (proofs.empty()) return scalarizeRecordsIn(module);
-  mlir::OpBuilder b(module.getContext());
+    if (isProof(f) != proofs)
+      others.push_back(f);
   auto aside = mlir::ModuleOp::create(module.getLoc());
-  for (auto f : proofs) {
+  for (auto f : others) {
     f->remove();
     aside.getBody()->push_back(f);
   }
-  mlir::LogicalResult r = scalarizeRecordsIn(module);
-  for (auto f : proofs) {
+  mlir::LogicalResult r = scalarizeRecordsIn(module, proofs);
+  for (auto f : others) {
     f->remove();
     module.getBody()->push_back(f);
   }
   aside.erase();
+  for (mlir::Operation *op : order)
+    op->moveBefore(module.getBody(), module.getBody()->end());
   return r;
 }
 
-mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
-  if (!hasRecords(module)) return mlir::success();
+mlir::LogicalResult scalarizeRecords(mlir::ModuleOp module) {
+  if (mlir::failed(scalarizePass(module, false)))
+    return mlir::failure();
+  struct Keep {
+    Keep() { keepStandIns = true; }
+    ~Keep() { keepStandIns = false; }
+  } keep;
+  return scalarizePass(module, true);
+}
+
+// Converts the functions of one pass, which scalarizePass has found to
+// have records, with the other pass's set aside.
+mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module, bool proofs) {
   mlir::MLIRContext *ctx = module.getContext();
 
   // Remember each parameter's name and type, to name its fields after the
@@ -712,7 +771,7 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
   // A declaration's arguments, likewise.
   std::vector<std::pair<mlir::func::FuncOp, llvm::SmallVector<Type>>> declArgs;
   for (auto f : module.getOps<mlir::func::FuncOp>()) {
-    if (f->hasAttr("pia.generic_proof"))
+    if (isProof(f) != proofs)
       continue;
     llvm::SmallVector<bool> rs;
     for (Type t : f.getResultTypes())
@@ -736,8 +795,9 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
       declArgs.emplace_back(f, llvm::SmallVector<Type>(f.getArgumentTypes()));
   }
   for (auto f : module.getOps<mlir::func::FuncOp>()) {
-    // A generic's proof keeps its parameters (ADR 0043).
-    if (f.isExternal() || f->hasAttr("pia.generic_proof")) continue;
+    // Each pass converts its own functions.
+    if (f.isExternal() || isProof(f) != proofs)
+      continue;
     std::vector<Named> ps;
     for (mlir::BlockArgument a : f.getArguments()) {
       mlir::Location inner = a.getLoc();
@@ -760,6 +820,8 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
   // facts the goal about one field never needs; the verifier slices its
   // goals.
   for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    if (isProof(f) != proofs)
+      continue;
     bool buffers = llvm::any_of(f.getArgumentTypes(), elementRecord) ||
                    llvm::any_of(f.getResultTypes(), elementRecord);
     if (!buffers && !f.isExternal())
@@ -778,23 +840,21 @@ mlir::LogicalResult scalarizeRecordsIn(mlir::ModuleOp module) {
 
   RecordTypes types;
   mlir::ConversionTarget target(*ctx);
-  target.addIllegalOp<RecordOp, FieldOp>();
-  target.addDynamicallyLegalOp<LoadOp, StoreOp, SliceOp, LenOp>(
-      [&](mlir::Operation *op) {
-        auto f = op->getParentOfType<mlir::func::FuncOp>();
-        return (f && f->hasAttr("pia.generic_proof")) || types.isLegal(op);
-      });
-  auto inGenericProof = [](mlir::Operation *op) {
-    auto f = op->getParentOfType<mlir::func::FuncOp>();
-    return f && f->hasAttr("pia.generic_proof");
+  // The other pass's functions are left as they are.
+  auto otherPass = [&](mlir::Operation *op) {
+    auto f = mlir::dyn_cast<mlir::func::FuncOp>(op);
+    if (!f)
+      f = op->getParentOfType<mlir::func::FuncOp>();
+    return f && isProof(f) != proofs;
   };
-  target.markUnknownOpDynamicallyLegal([&](mlir::Operation *op) {
-    return inGenericProof(op) || types.isLegal(op);
-  });
+  target.addDynamicallyLegalOp<RecordOp, FieldOp>(otherPass);
+  target.addDynamicallyLegalOp<LoadOp, StoreOp, SliceOp, LenOp>(
+      [&](mlir::Operation *op) { return otherPass(op) || types.isLegal(op); });
+  target.markUnknownOpDynamicallyLegal(
+      [&](mlir::Operation *op) { return otherPass(op) || types.isLegal(op); });
   target.addDynamicallyLegalOp<mlir::func::FuncOp>([&](mlir::func::FuncOp f) {
-    // A generic's proof over sorts keeps its stand-in types, which the
-    // verifier encodes as uninterpreted sorts (ADR 0043).
-    if (f->hasAttr("pia.generic_proof")) return true;
+    if (otherPass(f))
+      return true;
     return types.isSignatureLegal(f.getFunctionType()) &&
            types.isLegal(&f.getBody());
   });

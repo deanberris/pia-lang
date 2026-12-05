@@ -1,0 +1,36 @@
+(* A foreign function whose result is a slice (ADR 0100, amended): with
+   `@length(n)`, the pointer C returns is n elements, or a failure when
+   it is null or all ones, as mmap and malloc return. The call gives the
+   slice, of length n or 0, and the verifier sees a new buffer that
+   overlaps no other, so `len b = n` is the check for success. The
+   foreign function's contract is trusted as every extern's is, and no
+   `unsafe` appears.
+// RUN: piac --verify %s | FileCheck %s
+*)
+
+(* The address space pages are mapped into: what they are borrowed from. *)
+let space = let (r : region) => type { maps : usize }
+
+let mmap (r : region) (s : borrowed inout mutable space r) (addr : usize) (len_ : usize) (prot : i32) (flags : i32) (fd : i32) (off : i64) : borrowed(r) out mutable [u8] @length(len_)
+  ensures len result = len_ || len result = 0
+= extern "mmap"
+
+(* n fresh bytes, or none. *)
+let pages (r : region) (s : borrowed inout mutable space r) (n : usize) : borrowed(r) out mutable [u8]
+  ensures len result = n || len result = 0
+= mmap s 0 n 3 34 (-1) 0
+
+(* Written, then read back: the mapping is a buffer like any other. *)
+let fill (r : region) (s : borrowed inout mutable space r) (n : int{0..65536}) (v : u8) : u64
+= let b = pages s n in
+  if len b = n then
+    (for i in 0 .. n do b.[i] <- v done;
+     let total : mutable u64 = 0 in
+     for i in 0 .. n invariant total <= i * 255 do total <- total + b.[i] done;
+     total)
+  else 0
+
+(*
+// CHECK-NOT: failed
+// CHECK: proved, 0 failed, 0 skipped
+*)

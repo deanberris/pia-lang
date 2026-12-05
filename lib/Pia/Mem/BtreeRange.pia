@@ -27,7 +27,7 @@ import Pia.Mem.BtreeWalk.Walks
 interface Ranges = sig
   (** C++: std::map::lower_bound. The slot of the least key of the tree st names not less than x, or len keys when there is none. *)
   let pool_ceil : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (vals : [v]) -> (st : [usize]) -> (x : k) -> usize
-    requires len st = 4
+    requires len st = 5
     requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
     ensures result <= len keys
     ensures result < len keys ==> llive.[result / 8] && result % 8 < cnt.[result / 8] && less keys.[result] x = false
@@ -119,7 +119,7 @@ interface Ranges = sig
     ensures got keys cnt llive lo dst (n + 1) s2
   (** C++: std::copy of [lower_bound lo, lower_bound hi). Writes the keys of the tree st names in [lo, hi), in increasing order, to dst[0 .. result], stopping when dst is full; when result < len dst, every key the tree has in [lo, hi) is among them. *)
   let pool_range : (k : type where Pia.Core.Order.Ord k) -> (v : type) -> (seps : [k]) -> (kids : [u32]) -> (deg : [usize]) -> (ht : [usize]) -> (ipar : [u32]) -> (ilo : [k]) -> (ilop : [bool]) -> (ihi : [k]) -> (ihop : [bool]) -> (ilive : [bool]) -> (keys : [k]) -> (cnt : [usize]) -> (lpar : [u32]) -> (llo : [k]) -> (llop : [bool]) -> (lhi : [k]) -> (lhop : [bool]) -> (llive : [bool]) -> (vals : [v]) -> (st : [usize]) -> (lo : k) -> (hi : k) -> (dst : borrowed inout mutable [k]) -> usize
-    requires len st = 4
+    requires len st = 5
     requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
     ensures len keys = 8 * len cnt && len llive = len cnt
     ensures result <= len dst && len dst = old (len dst)
@@ -131,7 +131,7 @@ end
 
 (* C++: std::map::lower_bound. The slot of the least key of the tree st names not less than x, or len keys when there is none. *)
 let pool_ceil (k : type where Pia.Core.Order.Ord k) (v : type) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (vals : [v]) (st : [usize]) (x : k) : usize
-  requires len st = 4
+  requires len st = 5
   requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
   ensures result <= len keys
   ensures result < len keys ==> llive.[result / 8] && result % 8 < cnt.[result / 8] && less keys.[result] x = false
@@ -280,7 +280,7 @@ let emit (k : type where Pia.Core.Order.Ord k) (keys : [k]) (cnt : [usize]) (lli
 
 (* C++: std::copy of [lower_bound lo, lower_bound hi). Writes the keys of the tree st names in [lo, hi), in increasing order, to dst[0 .. result], stopping when dst is full; when result < len dst, every key the tree has in [lo, hi) is among them. *)
 let pool_range (k : type where Pia.Core.Order.Ord k) (v : type) (seps : [k]) (kids : [u32]) (deg : [usize]) (ht : [usize]) (ipar : [u32]) (ilo : [k]) (ilop : [bool]) (ihi : [k]) (ihop : [bool]) (ilive : [bool]) (keys : [k]) (cnt : [usize]) (lpar : [u32]) (llo : [k]) (llop : [bool]) (lhi : [k]) (lhop : [bool]) (llive : [bool]) (vals : [v]) (st : [usize]) (lo : k) (hi : k) (dst : borrowed inout mutable [k]) : usize
-  requires len st = 4
+  requires len st = 5
   requires Pia.Mem.BtreeInsert.pool_ok seps kids deg ht ipar ilo ilop ihi ihop ilive keys cnt lpar llo llop lhi lhop llive st
   ensures len keys = 8 * len cnt && len llive = len cnt
   ensures result <= len dst && len dst = old (len dst)

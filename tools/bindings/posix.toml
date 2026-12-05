@@ -35,9 +35,9 @@ functions = [
   "getsockname", "getpeername",
   # Waiting and time.
   "poll", "nanosleep", "clock_gettime",
-  # Memory. mmap returns a pointer, so it is listed as skipped until
-  # foreign pointers exist.
-  "mmap", "munmap",
+  # Memory. mmap returns a pointer, so it is listed as skipped: Pia.Sys.Pages
+  # declares it with `@length`, which these rows do not take yet.
+  "mmap", "munmap", "madvise",
 ]
 constants = [
   "O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC",
@@ -59,7 +59,7 @@ constants = [
   "POLLIN", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL",
   "CLOCK_REALTIME", "CLOCK_MONOTONIC",
   "PROT_NONE", "PROT_READ", "PROT_WRITE", "MAP_SHARED", "MAP_PRIVATE",
-  "MAP_ANON",
+  "MAP_ANON", "MAP_NORESERVE", "MADV_DONTNEED",
 ]
 structs = [
   "sockaddr", "sockaddr_in", "sockaddr_in6", "sockaddr_un",

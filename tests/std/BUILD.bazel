@@ -75,12 +75,14 @@ filegroup(
         "//lib/Pia/Mem:btree_walk",
         "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:hash_map",
+        "//lib/Pia/Mem:heap",
         "//lib/Pia/Mem:map",
         "//lib/Pia/Mem:pool",
         "//lib/Pia/Mem:slab",
         "//lib/Pia/Mem:sparse_hash",
         "//lib/Pia/Mem:vec",
         "//lib/Pia/Sys:fs",
+        "//lib/Pia/Sys:pages",
         "//lib/Pia/Text/Json:dom",
         "//lib/Pia/Text/Json:lex",
         "//lib/Pia/Text/Json:read",
@@ -195,12 +197,14 @@ lit_tests(
         "//lib/Pia/Mem:BtreeWalk.pia",
         "//lib/Pia/Mem:BtreeRange.pia",
         "//lib/Pia/Mem:HashMap.pia",
+        "//lib/Pia/Mem:Heap.pia",
         "//lib/Pia/Mem:Map.pia",
         "//lib/Pia/Mem:Pool.pia",
         "//lib/Pia/Mem:Slab.pia",
         "//lib/Pia/Mem:SparseHash.pia",
         "//lib/Pia/Mem:Vec.pia",
         "//lib/Pia/Sys:Fs.pia",
+        "//lib/Pia/Sys:Pages.pia",
         "//lib/Pia/Sys/Gen:arm64_macos.pia",
         "//lib/Pia/Text/Json:Derive.pia",
         "//lib/Pia/Text/Json:Dom.pia",
@@ -220,7 +224,7 @@ lit_tests(
     sizes = {
         # It proves Pia.Mem.BtreeMap's records again at its own instance
         # (ADR 0043) and went past medium's 300 s on the macOS runner.
-        "btree_map_edges.pia": "large",
+        "btree_map_edges.pia": "enormous",
         "json_derive_array.pia": "large",
         "json_derive_variant.pia": "large",
         "json_shape_derive.pia": "large",
@@ -1016,6 +1020,7 @@ pia_binary(
         "//lib/Pia/Core:option",
         "//lib/Pia/Core:order",
         "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
         "//lib/Pia/Mem:btree",
         "//lib/Pia/Mem:btree_erase",
         "//lib/Pia/Mem:btree_grow",
@@ -1025,6 +1030,11 @@ pia_binary(
         "//lib/Pia/Mem:btree_rebalance",
         "//lib/Pia/Mem:btree_split",
         "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:heap",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Sys:pages",
+        "//lib/Pia/Sys:posix",
         "//lib/Pia/Mem:btree_range",
         "//lib/Pia/Mem:map",
     ],
@@ -1142,6 +1152,48 @@ sh_test(
     srcs = ["fs_run_test.sh"],
     args = ["$(rootpath :fs_run)"],
     data = [":fs_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "pages_run",
+    src = "Inputs/pages_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Sys:pages",
+        "//lib/Pia/Sys:posix",
+    ],
+)
+
+sh_test(
+    name = "pages_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :pages_run)"],
+    data = [":pages_run"],
+    target_compatible_with = PIA_TARGETS,
+)
+
+pia_binary(
+    name = "mem_heap_run",
+    src = "Inputs/mem_heap_run.pia",
+    target_compatible_with = PIA_TARGETS,
+    deps = [
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:heap",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Sys:pages",
+        "//lib/Pia/Sys:posix",
+    ],
+)
+
+sh_test(
+    name = "mem_heap_run_test",
+    srcs = ["map_run_test.sh"],
+    args = ["$(rootpath :mem_heap_run)"],
+    data = [":mem_heap_run"],
     target_compatible_with = PIA_TARGETS,
 )
 

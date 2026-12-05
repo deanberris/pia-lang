@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -1636,7 +1637,8 @@ class Encoder {
     // hold at all, so it asserts them without the negated goal.
     goalAssert_ = create<mlir::smt::AssertOp>(
         vacuity_ ? andOf(pathCondition(), boolConst(true))
-                 : andOf(pathCondition(), notOf(term)));
+                 : andOf(pathCondition(),
+                         notOf(afterIteration_ ? term : goalTerm(term))));
     done_ = true;
   }
 
@@ -1716,7 +1718,7 @@ class Encoder {
     if (auto c = mlir::dyn_cast<FloatToIntOp>(op))
       out.push_back({ObligationKind::nooverflow, floatFitsClaim(c)});
     if (auto t = mlir::dyn_cast<ToIndexOp>(op))
-      if (t.getInput().getType().isSigned())
+      if (t.getInput().getType().isSigned() && !t.getLoopBound())
         out.push_back({ObligationKind::nooverflow, "the index is not negative"});
     if (auto f = mlir::dyn_cast<FromIndexOp>(op))
       if (!f.getType().contains(APInt::getMaxValue(64).zext(kBoundWidth)))
@@ -2278,7 +2280,7 @@ class Encoder {
                floatFits(x, fi.getInput().getType(), fi.getType()), false, {});
       }
       if (auto ti = mlir::dyn_cast<ToIndexOp>(op)) {
-        if (ti.getInput().getType().isSigned())
+        if (ti.getInput().getType().isSigned() && !ti.getLoopBound())
           if (Value x = term(ti.getInput()))
             goal(ObligationKind::nooverflow, op, "the index is not negative",
                  cmp(P::sge, x, bv(0)), false, {{"index", x}});
@@ -3768,6 +3770,10 @@ class Encoder {
           it && clampLoads_ && quantifierDepth_ == clampDepth_ &&
           &arrays != &arrays_)
         loadRanges_.push_back(inRange(x, it));
+      if (auto it = mlir::dyn_cast<IntType>(ld.getType());
+          it && bodyLoadBlock_ && b_.getInsertionBlock() == bodyLoadBlock_)
+        if (Value r = elementRange(ld, x, it))
+          bodyLoadRanges_.push_back(r);
       out.push_back(x);
       return true;
     }
@@ -3787,6 +3793,13 @@ class Encoder {
       if (!sort || !in[1]) return false;
       arrays[v.getResult()] = declare(sort, "", false);
       lengths[v.getResult()] = in[1];
+      // A foreign `@length(n)` result: `n` elements, or none when C failed.
+      // So is `cast b` (pia.align): bytes not aligned for its elements.
+      if (v->hasAttr("pia.may_fail") || v->hasAttr("pia.align")) {
+        Value got = declare(bvType(), "", false);
+        assertTerm(orOf(eq(got, in[1]), eq(got, bv(0))));
+        lengths[v.getResult()] = got;
+      }
       out.push_back(bv(0));  // a placeholder: buffers are not terms
       return true;
     }
@@ -4176,6 +4189,116 @@ class Encoder {
   bool clampLoads_ = false;
   int clampDepth_ = 0;
   llvm::SmallVector<Value> loadRanges_;
+
+  // A load in a quantifier's body names a bound variable, so it gets no
+  // range fact where it is read, as a load in code does: `forall (k in
+  // 0..n). 0 <= pos.[k]` failed for a [usize] (#330). Every element a
+  // buffer holds is in its type's range, so a `forall` that is the goal
+  // assumes it of each element its body reads. Only as the goal: an
+  // assumed `forall` with those hypotheses would say nothing of an element
+  // whose range the query never states, and a fact for every element of
+  // every array read made some proofs four times as costly. So each
+  // `forall` has a second encoding, its goal version (goalVersion_), which
+  // goal() negates in place of the plain one. bodyLoadBlock_ is the body
+  // of the quantifier collecting the loads read in it; a nested one
+  // collects its own.
+  mlir::Block *bodyLoadBlock_ = nullptr;
+  // How much of its range an element needs: none where it is only tested
+  // for equality, whose answer its range cannot change; only its lower
+  // bound, 0, where it is unsigned and only compared, since its upper
+  // bound matters where arithmetic on it could pass the bit-vector's
+  // width, as `pos.[k] + 1` can. With both bounds on every element, a B+
+  // tree precondition (BtreeInsert.pia's routes_by) timed out, and with
+  // them on equalities Linalg's matmul cost 5x as much.
+  Value elementRange(LoadOp ld, Value x, IntType it) {
+    auto compared = [&](bool equality) {
+      return llvm::all_of(ld->getUsers(), [&](Operation *u) {
+        auto c = mlir::dyn_cast<CmpOp>(u);
+        return c && (!equality || c.getPredicate() == CmpPredicate::eq ||
+                     c.getPredicate() == CmpPredicate::ne);
+      });
+    };
+    if (compared(true))
+      return Value();
+    if (it.getLo().isZero() && compared(false))
+      return cmp(mlir::smt::BVCmpPredicate::sle, bv(0), x);
+    return inRange(x, it);
+  }
+  llvm::SmallVector<Value> bodyLoadRanges_;
+  llvm::DenseMap<Value, Value> goalVersion_;
+  llvm::DenseMap<Value, Value> plainVersion_; // goalVersion_ reversed
+
+  // Erases an op of the query, and forgets the goal versions in it or of
+  // it, so that no later op at the same address finds a stale one.
+  void eraseTerm(Operation *op) {
+    op->walk([&](Operation *in) {
+      for (Value r : in->getResults()) {
+        if (Value g = goalVersion_.lookup(r)) {
+          plainVersion_.erase(g);
+          goalVersion_.erase(r);
+        }
+        if (Value q = plainVersion_.lookup(r)) {
+          goalVersion_.erase(q);
+          plainVersion_.erase(r);
+        }
+      }
+    });
+    op->erase();
+  }
+  // An invariant after an iteration keeps its plain encoding, as it keeps
+  // its loads unclamped (demandInvariant): the invariant assumed before the
+  // iteration already says what it needs of the elements it reads, and the
+  // extra hypotheses made those goals cost ten times as much
+  // (sediment_order.pia's offsets).
+  bool afterIteration_ = false;
+
+  // `t` as a goal: each `forall` in it where it is not negated is its goal
+  // version.
+  Value goalTerm(Value t) {
+    if (Value g = goalVersion_.lookup(t))
+      return g;
+    Operation *def = t.getDefiningOp();
+    if (auto i = mlir::dyn_cast_or_null<mlir::smt::ImpliesOp>(def)) {
+      Value c = goalTerm(i.getRhs());
+      return c == i.getRhs() ? t : implies(i.getLhs(), c);
+    }
+    if (mlir::isa_and_nonnull<mlir::smt::AndOp, mlir::smt::OrOp>(def)) {
+      llvm::SmallVector<Value> parts;
+      bool changed = false;
+      for (Value o : def->getOperands()) {
+        parts.push_back(goalTerm(o));
+        changed = changed || parts.back() != o;
+      }
+      if (!changed)
+        return t;
+      if (mlir::isa<mlir::smt::AndOp>(def))
+        return create<mlir::smt::AndOp>(boolType(), parts);
+      return create<mlir::smt::OrOp>(boolType(), parts);
+    }
+    return t;
+  }
+
+  // Erases `root`, which nothing uses, and each op of the same block that
+  // nothing uses once it is gone: the goal version's terms in the plain
+  // encoding, and the plain ones in the goal version.
+  void dropFrom(Value root) {
+    Operation *top = root.getDefiningOp();
+    mlir::Block *block = top->getBlock();
+    llvm::SmallVector<Operation *> work{top};
+    while (!work.empty()) {
+      Operation *o = work.pop_back_val();
+      if (!o->use_empty())
+        continue;
+      llvm::SmallVector<Operation *> operands;
+      for (Value v : o->getOperands())
+        if (Operation *def = v.getDefiningOp();
+            def && def->getBlock() == block && !llvm::is_contained(work, def) &&
+            !llvm::is_contained(operands, def))
+          operands.push_back(def);
+      eraseTerm(o);
+      work.append(operands);
+    }
+  }
   Value demandInvariant(Value p, Demand &d, Value &plain) {
     bool saved = clampLoads_;
     int savedDepth = clampDepth_;
@@ -4229,6 +4352,14 @@ class Encoder {
                create<mlir::smt::ArraySelectOp>(at.getRangeType(), old, c)));
       }));
     }
+  }
+
+  // Whether a loop bound can be negative: only a signed `for` bound can.
+  static bool mayBeNegative(Value bound) {
+    auto t = bound.getDefiningOp<ToIndexOp>();
+    if (!t)
+      return false;
+    return valueRange(t.getInput()).first.isNegative();
   }
 
   bool stepFor(mlir::scf::ForOp forOp) {
@@ -4405,9 +4536,11 @@ class Encoder {
       Value next = bvBin("add", i, st);
       for (auto inv : invariants) {
         Demand d = at(next, yields, body.getTerminator()->getOperands());
+        afterIteration_ = true;
         goal(ObligationKind::invariant, inv,
              "the loop invariant holds after each iteration",
              demandPredicate(inv.getPredicate(), d), false);
+        afterIteration_ = false;
         if (done_) break;
       }
       for (auto m : measures) {
@@ -4439,10 +4572,16 @@ class Encoder {
     Value exit = declare(bvType(), "", false);
     Value ran = cmp(P::slt, lb, ub);
     assume(implies(notOf(ran), eq(exit, lb)));
-    assume(implies(ran, andOf(andOf(cmp(P::sge, exit, ub),
-                                    cmp(P::slt, bvBin("sub", exit, ub), st)),
-                              eq(bvBin("srem", bvBin("sub", exit, lb), st),
-                                 bv(0)))));
+    // `exit - ub < st` wraps when `ub` is negative and `exit` large, which
+    // leaves `exit` unbounded (#888), so a loop whose upper bound can be
+    // negative says `exit < ub + st`, which cannot wrap since the bounds
+    // fit in 64 bits. Other loops keep the query they had.
+    Value past = mayBeNegative(forOp.getUpperBound())
+                     ? cmp(P::slt, exit, bvBin("add", ub, st))
+                     : cmp(P::slt, bvBin("sub", exit, ub), st);
+    assume(implies(
+        ran, andOf(andOf(cmp(P::sge, exit, ub), past),
+                   eq(bvBin("srem", bvBin("sub", exit, lb), st), bv(0)))));
     // With a step of one that is `exit = ub`, said outright in a function
     // with a cost bound (ADR 0062): its bounds multiply loop variables, as
     // in `spent iterations <= i * m`, and Z3 bit-blasts two products it
@@ -4535,9 +4674,11 @@ class Encoder {
       if (ok) {
         for (auto inv : invariants) {
           Demand d = at(yields);
+          afterIteration_ = true;
           goal(ObligationKind::invariant, inv,
                "the loop invariant holds after each iteration",
                demandPredicate(inv.getPredicate(), d), false);
+          afterIteration_ = false;
           if (done_) break;
         }
         for (auto [m, now] : llvm::zip(measures, nows)) {
@@ -5829,6 +5970,7 @@ class Encoder {
       sorts.push_back(s);
     }
     bool failed = false, hadDefs = false;
+    Value goalBody, plain;
     auto build = [&](OpBuilder &ob, Location, mlir::ValueRange vars) -> Value {
       OpBuilder::InsertionGuard guard(b_);
       b_.setInsertionPoint(ob.getInsertionBlock(), ob.getInsertionPoint());
@@ -5846,11 +5988,18 @@ class Encoder {
       }
       auto yield = mlir::cast<contract::YieldOp>(body.getTerminator());
       size_t mark = pendingDefs_.size();
+      mlir::Block *savedLoadBlock = bodyLoadBlock_;
+      size_t loadMark = bodyLoadRanges_.size();
+      bodyLoadBlock_ = ob.getInsertionBlock();
       Value p = demand(yield.getPredicate(), d);
+      bodyLoadBlock_ = savedLoadBlock;
       if (!p) {
         failed = true;
         p = boolConst(true);
       }
+      llvm::SmallVector<Value> loads(bodyLoadRanges_.begin() + loadMark,
+                                     bodyLoadRanges_.end());
+      bodyLoadRanges_.resize(loadMark);
       // Spec definitions instantiated at the bound variables hold for every
       // value of them, so they join the range as hypotheses. A nested
       // quantifier's definitions, which are themselves a `forall`, do not:
@@ -5864,11 +6013,26 @@ class Encoder {
           range = andOf(range, def);
           continue;
         }
-        def.getDefiningOp()->erase();
+        eraseTerm(def.getDefiningOp());
       }
       pendingDefs_.resize(mark);
       --quantifierDepth_;
-      return isForall ? implies(range, p) : andOf(range, p);
+      if (!isForall)
+        return andOf(range, p);
+      plain = implies(range, p);
+      // The goal version: its elements in range, and any `forall` in its
+      // body the goal version too. Built beside the plain body, and kept
+      // only in the goal version's copy of it.
+      if (!failed) {
+        Value g = goalTerm(p);
+        if (!loads.empty() || g != p) {
+          Value inRanges = boolConst(true);
+          for (Value l : loads)
+            inRanges = andOf(inRanges, l);
+          goalBody = implies(range, implies(inRanges, g));
+        }
+      }
+      return plain;
     };
     Operation *q =
         isForall
@@ -5878,8 +6042,20 @@ class Encoder {
                   .getOperation();
     if (failed) {
       // The caller treats the quantifier as an unknown bool.
-      q->erase();
+      eraseTerm(q);
       return Value();
+    }
+    if (goalBody) {
+      mlir::IRMapping copied;
+      OpBuilder::InsertionGuard guard(b_);
+      b_.setInsertionPointAfter(q);
+      Operation *g = b_.clone(*q, copied);
+      g->getRegion(0).front().getTerminator()->setOperand(
+          0, copied.lookup(goalBody));
+      dropFrom(copied.lookup(plain));
+      dropFrom(goalBody);
+      goalVersion_[q->getResult(0)] = g->getResult(0);
+      plainVersion_[g->getResult(0)] = q->getResult(0);
     }
     // The definitions are facts for every value of the bound variables,
     // whatever the quantifier's polarity, so they are also asserted on
@@ -5919,7 +6095,7 @@ class Encoder {
       };
       auto facts = create<mlir::smt::ForallOp>(mlir::TypeRange(sorts), defsOnly);
       if (again) {
-        facts->erase();
+        eraseTerm(facts);
       } else {
         if (quantifierDepth_ > 0)
           nestedDefs_.insert(facts.getResult());
@@ -6037,7 +6213,7 @@ class Encoder {
                                            llvm::ArrayRef<llvm::StringRef>(nameRefs),
                                            patterns);
       if (failed || unknowns_ != before) {
-        q->erase();
+        eraseTerm(q);
         continue;
       }
       named(q.getResult(), static_cast<unsigned>(k));
@@ -7054,8 +7230,8 @@ std::string abstractArithmetic(const std::string &script, unsigned width) {
 // Decides one goal in a Z3 context of its own, so jobs can run on any
 // thread. The rlimit makes the result independent of which thread, and of
 // how busy the machine is.
-void solve(const Job &job, const Options &options, Outcome &out,
-           JobStats &js) {
+void solveInContext(const Job &job, const Options &options, Outcome &out,
+                    JobStats &js) {
   const Query &q = job.query;
   if (q.smtlib.empty() || !q.reached) {
     out.status = Status::Failed;
@@ -7376,6 +7552,19 @@ void solve(const Job &job, const Options &options, Outcome &out,
   }
   out.status = Status::Failed;
   out.method = "counterexample";
+  // Reading the model back is the one call into Z3 a goal makes outside a
+  // handler of its own. PIA_SOLVER_FAULT=model makes Z3 raise an error
+  // here, so tests/verify/solver_failure.pia can show that piac reports it
+  // as a failed goal rather than ending.
+  static const bool injectFault = [] {
+    const char *fault = std::getenv("PIA_SOLVER_FAULT");
+    return fault && llvm::StringRef(fault) == "model";
+  }();
+  if (injectFault) {
+    // A Boolean is not a numeral: Z3 rejects it with an error of its own.
+    Z3_get_numeral_decimal_string(ctx, ctx.bool_val(true), 0);
+    ctx.check_error();
+  }
   z3::model m = last->get_model();
   using Sort = Encoder::Sort;
   auto value = [&](const Encoder::Decl &d) -> std::string {
@@ -7421,6 +7610,20 @@ void solve(const Job &job, const Options &options, Outcome &out,
     out.counterexample.push_back({d.display, value(d)});
   for (const Encoder::Decl &d : answer->witnesses)
     out.counterexample.push_back({d.display, value(d)});
+}
+
+// Z3 reports an internal error, such as an assertion of its own that
+// fails (#371), as an exception, and so do the calls that read a
+// counterexample back from its model. One that escaped a solver thread
+// would end piac with no report, so the goal fails with Z3's message.
+void solve(const Job &job, const Options &options, Outcome &out, JobStats &js) {
+  try {
+    solveInContext(job, options, out, js);
+  } catch (const z3::exception &e) {
+    out.status = Status::Failed;
+    out.method = std::string("the solver failed: ") + e.msg();
+    out.counterexample.clear();
+  }
 }
 
 // What a goal FPL proved may rest on: any `assume` its query asserts. FPL
@@ -7575,6 +7778,10 @@ void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
 
 // Solves every job on a pool of threads. Each job writes only its own
 // outcome, so the outcomes keep the walk order whatever the schedule.
+// How many goals are encoded before they are solved and their queries
+// freed (verifyModule).
+constexpr size_t kGoalBatch = 256;
+
 unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
                   const Options &options, Stats &st) {
   if (jobs.empty()) return 0;
@@ -8203,6 +8410,65 @@ void checkVacuity(mlir::ModuleOp module, const std::vector<Proof> &proofs,
   opOf = std::move(ops);
 }
 
+// A model's carrier (ADR 0102, section 1): the lemma `m.carrier.s (x : t)`
+// with `pia.carrier` holds when some x meets t's refinements and
+// invariant, which is its goal's hypotheses without the negated goal (as
+// --check-vacuity asks them) being satisfiable. SMT sorts are never empty,
+// so without this a model over a type with no values meets any axioms
+// (#741). `unsat` and `unknown` both fail the model.
+void checkCarrier(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
+                  size_t goal, const Options &options, Stats &st,
+                  Outcome &out) {
+  std::vector<Goal> unused;
+  Query q = buildQuery(module, fn, width, static_cast<int>(goal), unused,
+                       /*allAxioms=*/false, /*vacuity=*/true);
+  out.status = Status::Failed;
+  if (q.smtlib.empty() || !q.reached) {
+    out.method = "piac could not encode the type's facts";
+    out.hint = "name a value of the type with '@witness(e)' after it";
+    return;
+  }
+  z3::context ctx;
+  z3::params p(ctx);
+  p.set("timeout", options.timeoutMs);
+  if (options.rlimit)
+    p.set("rlimit", options.rlimit);
+  z3::solver solver(ctx);
+  solver.set(p);
+  z3::check_result r = z3::unknown;
+  std::string reason;
+  try {
+    solver.from_string(scriptOf(q.smtlib).c_str());
+    unsigned long long before = rlimitCount(solver);
+    auto started = std::chrono::steady_clock::now();
+    r = solver.check();
+    out.ms = msSince(started);
+    out.cost = rlimitCount(solver) - before;
+    if (r == z3::unknown)
+      reason = solver.reason_unknown();
+  } catch (const z3::exception &e) {
+    reason = e.msg();
+  }
+  ++st.solved;
+  st.cost += out.cost;
+  if (r == z3::sat) {
+    out.status = Status::Proved;
+    out.method = "smt";
+    return;
+  }
+  if (r == z3::unsat) {
+    out.method = "no value meets the type's refinements and invariant";
+    out.hint = "a model whose sort has no values meets any axioms, "
+               "contradictory ones too, so everything that uses the theory "
+               "would be proved: give the sort a type that has values";
+    return;
+  }
+  out.method = "the solver found no value of the type" +
+               (reason.empty() ? std::string() : " (" + reason + ")");
+  out.hint = "name a value of the type with '@witness(e)' after it, as in "
+             "'let sort s = t @witness(e)'";
+}
+
 // Whether `f` always returns: no `while` without a measure, and no call
 // to itself without one, and the same of what it calls, to a small depth.
 // What a generic proof assumes of a concept's function holds of a concrete
@@ -8241,6 +8507,28 @@ static bool returns(mlir::ModuleOp module, mlir::func::FuncOp f, int depth = 4) 
 // and every other call to the same function. A call the instance resolves
 // differently, such as to a more specific overload at its types, makes it
 // a body of its own, proved at its types (ADR 0043, step 2).
+// An instance's name as a report shows it: a function parameter's
+// stand-in, `type#standin#f#p#type`, is written as the parameter, `p`.
+static std::string shownInstance(llvm::StringRef name) {
+  std::string out;
+  while (!name.empty()) {
+    size_t at = name.find("type#standin#");
+    if (at == llvm::StringRef::npos)
+      break;
+    out += name.take_front(at).str();
+    name = name.drop_front(at + strlen("type#standin#"));
+    size_t end = name.find("#type");
+    if (end == llvm::StringRef::npos) {
+      out += name.str();
+      return out;
+    }
+    llvm::StringRef param = name.take_front(end);
+    out += param.contains('#') ? param.rsplit('#').second.str() : param.str();
+    name = name.drop_front(end + strlen("#type"));
+  }
+  return out + name.str();
+}
+
 static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
                                 const std::string &generic,
                                 const std::set<std::string> &provedOnce) {
@@ -8268,6 +8556,12 @@ static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
       if (!returns(module, a)) return false;
       continue;
     }
+    // A requirement that writes or returns a record, which the proof calls
+    // on its contract (#770): the instance calls the function that meets
+    // it, whose contract the use check proved implies the requirement's,
+    // and which, like any callee, its own proof showed returns.
+    if (b->hasAttr("pia.generic_proof") && b->hasAttr("pia.requirement"))
+      continue;
     if (b->hasAttr("pia.generic_proof")) {
       std::string base = b.getSymName().split('<').first.str();
       auto of = a->getAttrOfType<mlir::StringAttr>("pia.instance_of");
@@ -8747,8 +9041,9 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         out.kind = contract::ObligationKind::ensures;
         out.where = formatLoc(fn.getLoc());
         out.function = fn.getSymName().str();
-        out.claim = "'" + fn.getSymName().str() + "' is an instance of " +
-                    "the generic proof of '" + inst.getValue().str() + "'";
+        out.claim = "'" + shownInstance(fn.getSymName()) +
+                    "' is an instance of " + "the generic proof of '" +
+                    inst.getValue().str() + "'";
         out.generic = true;
         out.status = Status::Proved;
         out.method = "generic";
@@ -8798,7 +9093,10 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         continue;
       }
       ++st.goals;
-      if (g.skipped) {
+      if (fn->hasAttr("pia.carrier") && g.kind == ObligationKind::ensures &&
+          !g.skipped) {
+        checkCarrier(module, fn, width, i, options, st, out);
+      } else if (g.skipped) {
         ++st.skipped;
         out.status = Status::Skipped;
         out.method = g.reason;
@@ -8837,6 +9135,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       }
       opOf.push_back(g.op);
       outcomes.push_back(std::move(out));
+      // Encoded queries are large, a whole function's context each, so a
+      // module with thousands of goals is encoded and solved in batches
+      // and each batch's queries freed, rather than all held at once.
+      if (pending.size() >= kGoalBatch) {
+        encodePending();
+        threads = std::max(threads, solveAll(jobs, outcomes, options, st));
+        jobs.clear();
+      }
     }
   }
   if (firstPass == fnOrder.size()) settleGenerics();

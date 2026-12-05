@@ -43,18 +43,18 @@ let upsert (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Allo
   e <- 1;
   Ok ()
 
-(* CHECK: hash_map_index_errors.pia:[[@LINE+4]]:36: error: the key of 'let f = insert m k v ?' is passed to 'put_at' again when 'f' is written; bind it first, as in 'let k = ... in'
+(* CHECK: hash_map_index_errors.pia:[[@LINE+4]]:39: error: the key of 'let f, inserted = insert m k v ?' is passed to 'put_at' again when 'f' is written; bind it first, as in 'let k = ... in'
 *)
 let reinsert (m : inout mutable Pia.Mem.HashMap.flat_hash_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u8)) : result unit Pia.Mem.Alloc.oom
 = let j : mutable u16 = 7 in
-  let f = Pia.Mem.HashMap.insert m j 0 ? in
+  let f, _ = Pia.Mem.HashMap.insert m j 0 ? in
   f <- 1;
   Ok ()
 
 (* CHECK: hash_map_index_errors.pia:[[@LINE+4]]:6: error: 'g' is a spot, and its container has no 'read' to read its value through it; 'g.found' says whether the key was there
 *)
 let counted (m : inout mutable Pia.Mem.Map.flat_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8)) : result bool Pia.Mem.Alloc.oom
-= let g = Pia.Mem.Map.insert m 7 0 ? in
+= let g, _ = Pia.Mem.Map.insert m 7 0 ? in
   Ok g
 
 (* CHECK: hash_map_index_errors.pia:[[@LINE+3]]:3: error: 'e' is a spot not bound here from 'entry m k ?' or 'insert m k v ?', so it cannot be written; bind it with 'let e = entry m k ? in'

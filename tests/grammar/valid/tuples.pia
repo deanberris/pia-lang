@@ -28,3 +28,8 @@ let modes (p : inout mutable (u32, u32)) (s : spot) : u32 =
   let inout d = p in
   match p with
   | (moved x, _) -> x
+
+let span ((x0, y0) : (u32, u32)) ({ at; _ } : spot) : u32
+  requires x0 <= y0
+= for k, v in pairs do () done;
+  (let ((a, b) : (u32, u32)) => a) (x0, y0)

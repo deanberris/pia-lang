@@ -109,11 +109,24 @@
       "driver": "bench/codegen/base64/main.c",
       "control": "bench/codegen/base64/control.c",
       "c": "third_party/benchmarks/kostya/base64_test-nolib.c"
+    },
+    "btree": {
+      "pia": "bench/codegen/btree/btree.pia",
+      "driver": "bench/codegen/btree/main.c",
+      "cpp": "bench/codegen/btree/btree.cpp",
+      "rust": "bench/codegen/btree/btree.rs"
+    }
+  },
+  "target_modules": {
+    "Pia.Sys.Posix": {
+      "linux": "lib/Pia/Sys/Gen/x86_64_linux.pia",
+      "macos": "lib/Pia/Sys/Gen/arm64_macos.pia"
     }
   },
   "lean_receipts": {
     "lib/Pia/Float/Exp.pia": "exp_proof",
     "lib/Pia/Float/Trig.pia": "trig_proof",
+    "lib/Pia/Mem/Blocks.pia": "blocks_proof",
     "lib/Pia/Wrap.pia": "wrap_proof"
   }
 }

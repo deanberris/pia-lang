@@ -169,7 +169,8 @@ order.pia:44:3: failed: the postcondition holds
   counterexample: data_w = Order.event!val!0, flag_w = Order.event!val!1, flag_r = Order.event!val!2, data_r = Order.event!val!3
 ...
 order.pia:16:35: proved: the model 'timeline' meets the axiom 'Order.hb_irrefl' [presburger]
-5 proved, 1 failed, 0 skipped
+order.pia:23:3: proved: the model 'timeline' gives the sort 'Order.event' a type with a value [smt]
+6 proved, 1 failed, 0 skipped
 ```
 
 The message-passing idiom, `publish`, proves: the data store is before the flag's release store in its thread, the flag's acquire load reads it, and the data load comes after in the reader's thread, so the data store happens before the data load. With the flag stored `relaxed`, there is no `releases flag_w`, and the same goal, `publish_relaxed`, fails. `hb_trans` has two terms in its trigger, since no single term mentions all three events.
@@ -281,9 +282,9 @@ ideal.pia:42:1: trusting the theory 'Ideal'
 ideal.pia:37:3: trusted: the axiom 'Ideal.independent', since the theory 'Ideal' has no model
   used by: ideal.pia:46:3
 1 trusted item
-1 of 26 proved goals rest on a trusted axiom; the other 25 are fully proved
+1 of 27 proved goals rest on a trusted axiom; the other 26 are fully proved
 ...
-26 proved, 0 failed, 0 skipped
+27 proved, 0 failed, 0 skipped
 ```
 
 `Ideal` is consistent with `Prob`'s axioms, but not with its `bounds` model, in which two events of probability 0.01 have a joint probability of 0. That is fine, because clients reason with `Prob`'s axioms and never with the model, and it is a reminder that `bounds` is a worst-case summary, not a probability space. When `Ideal` is compiled, `piac` asks Z3 whether its axioms and the `Prob` axioms they use are consistent, and finds a witness. The trust report lists `Ideal.independent`, and with `--why` the goal `two_replicas` that used it. The other goals, including `Prob`'s model check, rest on nothing trusted.
@@ -351,7 +352,8 @@ tank.pia:45:3: failed: the postcondition holds
   counterexample in the model 'levels': p.level = 150, want.tag = 0, sensor_ok = false
 ...
 tank.pia:12:5: proved: the model 'levels' meets the axiom 'Tank.allowed_safe' [smt]
-10 proved, 1 failed, 0 skipped
+tank.pia:19:3: proved: the model 'levels' gives the sort 'Tank.plant' a type with a value [smt]
+11 proved, 1 failed, 0 skipped
 ```
 
 The controller, `decide`, passes the operator's command through when the sensor is healthy and the command is allowed, and holds otherwise, so `fail_closed` proves. A controller that keeps doing what it was told when the sensor fails, `decide_open`, which is failing open for a tank, does not.
@@ -448,7 +450,8 @@ conn.pia:16:3: failed: the postcondition holds
   counterexample in the model 'conn_states': c.tag = 0
 ...
 conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #dedff1b9>.close_from_Draining' [presburger]
-10 proved, 1 failed, 0 skipped
+conn.pia:3:1: proved: the model 'conn_states' gives the sort 'machine<"conn", conn_state, Closed, #dedff1b9>.conn' a type with a value [smt]
+11 proved, 1 failed, 0 skipped
 ```
 
 `machine` is an ordinary metaprogram, written in Pia with `map` and `fold`, so it is total, as a metaprogram that builds a theory must be ([ADR 0035](adr/0035-substitution-failure-and-total-constraints.md)): what it returns becomes hypotheses of proofs. It builds an abstract sort `conn`, the state `at c` of each `c`, and a `start` in the initial state. For each event it builds an abstract function, a predicate saying where the event is allowed, and one axiom per edge saying where it leads. It also builds a model, `conn_states`, in which a `conn` is just its state, and the model proves every axiom, so nothing is trusted. The counterexample comes from that model: from `Closed` (tag 0), `connect` then `shutdown` leads to `Draining`, where `send` is not allowed. For `shutdown`, what it builds amounts to this:
@@ -606,7 +609,8 @@ dim.pia:51:3: failed: the postcondition holds
   false in the model 'exponents'
 ...
 dim.pia:25:5: proved: the model 'exponents' meets the axiom 'Dim.same' [presburger]
-8 proved, 1 failed, 0 skipped
+dim.pia:31:3: proved: the model 'exponents' gives the sort 'Dim.dim' a type with a value [smt]
+9 proved, 1 failed, 0 skipped
 ```
 
 A quantity library tags each value with a ghost `dim`, and `add` requires equal dimensions. Speed times time is a length (`distance`), and a force is a mass times a length per time squared (`newton`). Treating a speed as a length, `speed_is_length`, fails.

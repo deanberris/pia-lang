@@ -1,0 +1,57 @@
+// Runs foreign_slices.pia: a C pointer returned through `@length(n)` becomes
+// a slice of n bytes, and a null pointer becomes an empty slice.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+uint64_t run(uint32_t n, uint8_t v);
+uint64_t words(uint32_t n);
+uint64_t skewed(uint32_t n);
+
+static void *last;
+
+// malloc, refusing more than 1 MiB so the Pia side sees a null pointer.
+void *test_take(uint64_t n) {
+  if (n > (1u << 20))
+    return NULL;
+  last = malloc(n ? n : 1);
+  return last;
+}
+
+static int check(uint32_t n, uint8_t v, uint64_t want) {
+  uint64_t got = run(n, v);
+  free(last);
+  last = NULL;
+  if (got == want)
+    return 0;
+  fprintf(stderr, "run(%llu, %u) = %llu, want %llu\n", (unsigned long long)n,
+          (unsigned)v, (unsigned long long)got, (unsigned long long)want);
+  return 1;
+}
+
+int main(void) {
+  int bad = 0;
+  bad |= check(0, 7, 0);
+  bad |= check(1, 7, 7);
+  bad |= check(4096, 255, 4096ull * 255);
+  bad |= check(1u << 20, 3, (1ull << 20) * 3);
+  bad |= check(2u << 20, 3, 999999999);
+  for (uint32_t n = 0; n <= 4096; n += 1024) {
+    uint64_t got = words(n), want = (uint64_t)n * (n ? n - 1 : 0) / 2;
+    free(last);
+    last = NULL;
+    if (got != want) {
+      fprintf(stderr, "words(%u) = %llu, want %llu\n", n,
+              (unsigned long long)got, (unsigned long long)want);
+      bad = 1;
+    }
+  }
+  uint64_t got = skewed(64);
+  free(last);
+  last = NULL;
+  if (got != 0) {
+    fprintf(stderr, "skewed(64) = %llu, want 0\n", (unsigned long long)got);
+    bad = 1;
+  }
+  return bad;
+}

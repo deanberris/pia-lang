@@ -42,7 +42,9 @@
      and no others.
    - A tile's load and its store are functions of their own (`_tile_load`,
      `_tile_store`), so a pass's goals see two contracts and not the
-     steps behind them.
+     steps behind them. The integer kernel's first pass starts and steps
+     its tile in `_tile_zero` for the same reason: with the row facts in
+     scope, its postcondition made 31 million clauses.
    - The float proof is the integer one with `good v ...`, an opaque
      predicate, where that has `v = dot ...`. A step gives `V.fma`'s
      contract for a lane (`stepped`), and `cell_step` turns it into the
@@ -259,9 +261,9 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
   let row_done = f "_row_done" in
   let rows_region = f "_rows_region" in
   let row_zero = f "_row_zero" in
-  let tile_zero = f "_tile_zero" in
   let row_load = f "_row_load" in
   let tile_pass0 = f "_tile_pass0" in
+  let tile_zero = f "_tile_zero" in
   let tile_load = f "_tile_load" in
   let tile_store = f "_tile_store" in
   let tile_pass = f "_tile_pass" in
@@ -566,19 +568,19 @@ let meta tiled_imatmul_simd (name : string) (tm : int) (tn : int) (w : int) (tk 
        = $put_tile $!m $!n $!r0 $!j0 $!acc $!c;
          $(each_row (let (i) => `( $row_done $!acc $(i * tn) $!c $!m $!n $!k $!p ($!r0 + $i) $!j0 $!a $!b )));
          $rows_region $!c $!m $!n $!k $!p $!r0 $!j0 $!a $!b );
-    `( let lemma $tile_zero ($!m : usize) ($!n : usize) ($!k : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!acc : [i32; $cells]) : unit
-         requires $sh && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n
+    `( let $tile_zero ($!m : usize) ($!n : usize) ($!k : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!acc : inout mutable [i32; $cells]) : unit
+         requires $sh && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k1 <= $!k
          requires forall ($!q in 0 .. $cells). $!acc.[$!q] = 0
-         ensures $(rows `( 0 ))
-       = $(each_row (let (i) => `( $row_zero $!acc $(i * tn) $!m $!n $!k ($!r0 + $i) $!j0 $!a $!b ))) );
+         ensures $(rows `( $!k1 ))
+       = $(each_row (let (i) => `( $row_zero $!acc $(i * tn) $!m $!n $!k ($!r0 + $i) $!j0 $!a $!b )));
+         $tile $!m $!n $!k 0 $!k1 $!r0 $!j0 $!a $!b $!acc );
     `( let $tile_pass0 ($!m : usize) ($!n : usize) ($!k : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit
          requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k1 <= $!k
          ensures len $!c = old (len $!c)
          ensures $(region `( $!r0 ) `( $!r0 + $tm ) `( $!j0 ) `( $!j0 + $tn ) `( $!k1 ))
          ensures forall ($!i in 0 .. $!m) ($!j in 0 .. $!n). $outside ==> $!c.[at $!i $!j $!m $!n] = old ($!c.[at $!i $!j $!m $!n])
        = let $!acc : mutable [i32; $cells] = $!zeros in
-         $tile_zero $!m $!n $!k $!r0 $!j0 $!a $!b $!acc;
-         $tile $!m $!n $!k 0 $!k1 $!r0 $!j0 $!a $!b $!acc;
+         $tile_zero $!m $!n $!k $!k1 $!r0 $!j0 $!a $!b $!acc;
          $tile_store $!m $!n $!k $!k1 $!r0 $!j0 $!a $!b $!acc $!c );
     `( let $tile_pass ($!m : usize) ($!n : usize) ($!k : usize) ($!k0 : usize) ($!k1 : usize) ($!r0 : usize) ($!j0 : usize) ($!a : [i32]) ($!b : [i32]) ($!c : borrowed inout mutable [i32]) : unit
          requires $shc && $!r0 + $tm <= $!m && $!j0 + $tn <= $!n && $!k0 <= $!k1 && $!k1 <= $!k

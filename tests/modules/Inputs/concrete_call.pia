@@ -1,0 +1,19 @@
+(* A generic that calls another generic both at its own type parameter
+   and at a concrete type, for generic_concrete_call.pia (#815). *)
+module Repro.A : As
+
+interface As = sig
+  let first : (t : type) -> (xs : [t]) -> t
+    requires len xs > 0
+  let both : (k : type) -> (xs : [k]) -> (ys : [u32]) -> u32
+    requires len xs > 0 && len ys > 0
+end
+
+let first (t : type) (xs : [t]) : t
+  requires len xs > 0
+= xs.[0]
+
+let both (k : type) (xs : [k]) (ys : [u32]) : u32
+  requires len xs > 0 && len ys > 0
+= let a = first xs in
+  first ys

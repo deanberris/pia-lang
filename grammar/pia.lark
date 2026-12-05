@@ -59,6 +59,9 @@ param: IDENT                              -> param_bare
      | LPAREN SPLICE_IDENT COLON annot contract* RPAREN -> param_typed
      | LPAREN RPAREN                      -> param_unit
      | LPAREN HOLE RPAREN                 -> param_hole
+     // A parameter taken apart by a pattern (ADR 0112, section 2).
+     | LPAREN LPAREN tpat (COMMA tpat)+ RPAREN COLON annot RPAREN -> param_tuple
+     | LPAREN LBRACE pfields RBRACE COLON annot RPAREN -> param_record
 
 ret_annot: COLON annot attribute*
          | attribute+
@@ -228,8 +231,8 @@ assign: postfix LARROW stmt
 
 if_e: IF seq THEN stmt (ELSE stmt)?
 
-for_e: FOR pattern IN or_e (STEP add_e)? loop_annot* DO handled DONE
-spread_e: SPREAD pattern IN or_e attribute* loop_annot* DO handled DONE
+for_e: FOR top_pattern IN or_e (STEP add_e)? loop_annot* DO handled DONE
+spread_e: SPREAD top_pattern IN or_e attribute* loop_annot* DO handled DONE
 while_e: WHILE seq loop_annot* DO handled DONE
 loop_annot: INVARIANT stmt   -> invariant
           | DECREASES stmt   -> decreases
