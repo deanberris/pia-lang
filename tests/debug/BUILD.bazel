@@ -1,3 +1,5 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tests/lit:lit.bzl", "lit_tests")
 
 # `piac -g` (#658). The lit tests check the debug info in the LLVM IR on any
@@ -6,15 +8,58 @@ load("//tests/lit:lit.bzl", "lit_tests")
 lit_tests(
     name = "debug_tests",
     srcs = [
+        "box.pia",
+        "facts.pia",
+        "kernel.pia",
         "lines.pia",
+        "simd.pia",
+        "spreads.pia",
         "types.pia",
     ],
-    tools = ["//tools/piac"],
+    data = ["//lib/Pia:Simd.pia"],
+    tools = [
+        "//tools/pia-cert",
+        "//tools/piac",
+    ],
+)
+
+# -g changes no code (step 4): every codegen test file that compiles on its
+# own has the same -O3 instructions with and without it.
+sh_test(
+    name = "text_test",
+    size = "large",
+    srcs = ["text_test.sh"],
+    args = ["$(rootpath //tools/piac)"] + ["$(rootpaths //tests/codegen:sources)"],
+    data = [
+        "//tests/codegen:sources",
+        "//tools/piac",
+    ],
 )
 
 exports_files([
+    "box.pia",
+    "box_main.c",
+    "simd.pia",
+    "simd_main.c",
     "debugger_test.sh",
     "lines_main.c",
+    "shapes.pia",
+    "smooth.pia",
     "types.pia",
     "types_main.c",
 ])
+
+# The runtime a `spread` runs on, as one shared library with all it needs,
+# for debugger_test.sh to link smooth.pia with outside Bazel: CI passes
+# bazel-bin/tests/debug/libmlir_async_runtime.so. LLVM's own target of
+# that name links its dependencies dynamically, so this one links them
+# in, and keep_async_runtime.c makes the linker take the runtime's object.
+cc_binary(
+    name = "libmlir_async_runtime.so",
+    srcs = ["keep_async_runtime.c"],
+    # Without LLVM's debug info, which names .dwo files only Bazel has.
+    linkopts = ["-Wl,-S"],
+    linkshared = True,
+    linkstatic = True,
+    deps = ["@llvm-project//mlir:mlir_async_runtime"],
+)

@@ -2,7 +2,7 @@
 
 Date: 2026-12-03
 
-Status: Proposed
+Status: Accepted (Dean, 2026-12-04)
 
 Release: 0.5.x (Dean, 2026-12-03), as a series demo beside the solver, not a gate of the 0.5.0 tag ([ADR 0084](0084-release-0-5-0-gates.md), amendment of 2026-12-03).
 
@@ -63,7 +63,7 @@ Fine-tuning uses PyTorch (BSD-3) and Hugging Face Transformers and PEFT (Apache 
 
 The model ports through the same tools a frontier model uses (section 8 says how the REPL is used): it is served locally by any OpenAI-compatible server (for example llama.cpp, MIT, or vLLM, Apache 2.0) and drives `pia mcp`, proving one function at a time in the REPL, with a short form of `pia-porting` as its instructions. Because it was trained on Pia, those instructions can be much shorter than the full skill pack.
 
-A small driver, `pia port`, runs the loop for a whole file or module: split the original into functions in call order, ask the model for each port, prove it in the REPL, repair from the failed goals, then build the differential harness and run it. Like `pia-relax` (ADR 0108), it is written in Pia, sits outside piac, and treats the model as an untrusted backend behind the same `Suggest` concept, so the same backends (`command`, `http`, `agent`) apply. Running the porting model inside Pia, through `Pia.Llm`, is possible only if the chosen base is in an architecture `Pia.Llm` runs at a size it allows; that is a library change with its own proofs and its own PR, not a requirement here.
+A small driver, `pia port`, runs the loop for a whole file or module: split the original into functions in call order, ask the model for each port, prove it in the REPL, repair from the failed goals, then, outside the session, build the differential harness and run it (section 8). Like `pia-relax` (ADR 0108), it is written in Pia, sits outside piac, and treats the model as an untrusted backend behind the same `Suggest` concept, so the same backends (`command`, `http`, `agent`) apply. Running the porting model inside Pia, through `Pia.Llm`, is possible only if the chosen base is in an architecture `Pia.Llm` runs at a size it allows; that is a library change with its own proofs and its own PR, not a requirement here.
 
 ### 6. When it ships
 
@@ -79,13 +79,13 @@ The benchmark, the baseline and the numbers are published with the weights, besi
 
 The model is untrusted, as every backend is. A port it writes is trusted exactly as far as piac proves it and the differential test checks it: a wrong port fails a goal or a test, or, where it passes both, differs from the original only on inputs the tests did not reach, which the report states. The model needs no proof of its own behaviour.
 
-### 8. The REPL is the workspace, the test bench and the training environment (Dean, 2026-12-03)
+### 8. The REPL is where the model tests incrementally; the runner compares with the original (Dean, 2026-12-03)
 
-Dean asked (2026-12-03) how the REPL is used in all of this. It is the one place porting, relaxation, training and evaluation all happen, because it already gives what each needs: a proof verdict per cell, counterexamples as data (JSON lines), cheap incremental proving, redefinition that re-proves every caller, and sessions that replay as tests.
+Dean asked (2026-12-03) how the REPL is used, and then settled its role: the REPL is there so the model can be trained to test incrementally, one cell at a time, without driving the whole external toolchain. It already gives what that needs: a proof verdict per cell, counterexamples as data (JSON lines), cheap incremental proving, redefinition that re-proves every caller, and sessions that replay as tests. Nothing is added to the REPL for porting.
 
 - **The porting workspace.** `pia port` drives one session per module. It ports in call order, so each function is defined before its callers, and each cell proves only its own goals against what is already in the environment. When a callee needs a stronger contract to make a caller prove, `:redef` changes it and re-proves every caller that relied on the old one, refusing the change if one breaks, which is exactly the question a port keeps asking. Counterexamples arrive as `proof` events with input values, which the model reads without parsing prose.
-- **The differential bench, in the session.** Two REPL commands make agreement with the original checkable cell by cell, before any harness is built: `:link <object or library>` makes the original's symbols callable from the session through `extern` declarations, and `:agree f g` runs a ported `f` and the original `g` on inputs generated from `f`'s contract (ADR 0056) and on the original's test inputs, and reports the first input where they differ as an event. The compiled harness of section 1 stays the acceptance test, since it runs the optimised build; the REPL check is the fast loop that finds a disagreement while the function is still in front of the model. Both commands are new; whether the session's JIT can resolve an object's symbols today is the first thing step 2 measures.
-- **The training environment.** A training episode is a REPL session: the model's actions are cells, its observations are the session's JSON events, and the verdicts (proved, failed with a counterexample, agreed, disagreed) are its reward. The same holds for ADR 0109's relaxation model, whose episodes are `:relax` sessions in `pia mcp` (ADR 0108, section 7). Until the embeddable REPL of 0.2.0, each episode is a `pia repl` process; with it, one trainer process hosts many isolated sessions, which is what makes many rollouts per step affordable.
+- **The comparison with the original stays outside the REPL** (Dean, 2026-12-03). The A/B test of section 1, the original beside the port on the same inputs, is run by `pia port` from outside the session: it compiles the proved port with piac, links it with the original into the generated harness, and feeds the results back to the model as data. The REPL gains no commands for this, and in particular never loads the original's objects or libraries into a session: code loaded on the fly from `extern`s would sit in a proved environment with nothing proved about it, which is a trust and safety cost the REPL should not take on for one use. A disagreement found by the runner comes back to the model as a failing input, which it can turn into a cell (a `requires`, or a test value it evaluates) in the session.
+- **The training environment.** A training episode is a REPL session: the model's actions are cells, its observations are the session's JSON events, and its reward comes from the verdicts: the session's (proved, failed with a counterexample) for each cell, and the runner's (agreed, disagreed with the original) for each function it hands over. The same holds for ADR 0109's relaxation model, whose episodes are `:relax` sessions in `pia mcp` (ADR 0108, section 7). Until the embeddable REPL of 0.2.0, each episode is a `pia repl` process; with it, one trainer process hosts many isolated sessions, which is what makes many rollouts per step affordable.
 - **The dataset is sessions.** An accepted port is stored as the session that produced it, failed cells and repairs included, as a `pia repl` file. Replaying it checks it: when piac changes, the whole dataset is replayed, examples that no longer prove are migrated with `piac migrate` or dropped, and so the model is never trained on Pia that the current compiler rejects. The held-out benchmark of section 6 is replayed the same way, so its numbers can be reproduced by anyone with the toolchain.
 - **A person can take over.** Because the port is a live session, a person can attach through `pia mcp`, look at the environment with `:env` and `:type`, fix a cell the model is stuck on, and hand back. That fix is a high-value training example, recorded like any other.
 
@@ -102,12 +102,11 @@ Dean asked (2026-12-03) how the REPL is used in all of this. It is the one place
 Sized by complexity (S a contained change, M a new piece of design or a broad change in one area, L unknown until measured):
 
 1. **The porting benchmark** (M): held-out, permissively licensed C, C++ and Rust code with tests, the differential harness generator, and the frontier baseline with the skill pack.
-2. **The REPL bench** (M): `:link` and `:agree` in `pia repl` and `pia mcp`, in `docs/repl.md` and the `pia-repl` and `pia-mcp` skills.
-3. **`pia port`** (M): the driver in Pia, one REPL session per module, with the `Suggest` backends from ADR 0108, saving each session for the dataset.
-4. **The Pia corpus and the base model's choice** (M): the corpus with provenance, and the eligible bases measured on the benchmark before any fine-tuning.
-5. **The first fine-tune** (L): stages 1 and 2 of section 3, and its numbers on the benchmark.
-6. **Verifier rounds** (L): stage 3, until section 6's bar is met or the rounds stop improving.
-7. **Publishing** (S): weights or adapters, the benchmark and its numbers, and `docs/porting.md` and the `pia-porting` skill naming the model as the default.
+2. **`pia port`** (M): the driver in Pia, one REPL session per module for proving, and the differential harness run outside it, with the `Suggest` backends from ADR 0108, saving each session and the harness's verdicts for the dataset. No change to the REPL.
+3. **The Pia corpus and the base model's choice** (M): the corpus with provenance, and the eligible bases measured on the benchmark before any fine-tuning.
+4. **The first fine-tune** (L): stages 1 and 2 of section 3, and its numbers on the benchmark.
+5. **Verifier rounds** (L): stage 3, until section 6's bar is met or the rounds stop improving.
+6. **Publishing** (S): weights or adapters, the benchmark and its numbers, and `docs/porting.md` and the `pia-porting` skill naming the model as the default.
 
 ## Open questions
 

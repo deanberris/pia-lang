@@ -1,0 +1,69 @@
+(* A generic over records and over a requirement that writes is proved
+   once, over its type parameters' sorts (#770). A record over a type
+   parameter, here `lease t`, is its fields in the proof, `x` over t's
+   sort; a requirement that writes a parameter or returns a record, here
+   `take`, is called on its contract, which the use check proves of the
+   function that meets it. Each instance is then discharged by the proof.
+// RUN: not piac --verify %s | FileCheck %s
+*)
+
+let lease = let (t : type) => type { x : t; n : u32 }
+
+let meta Takes (a : type) (t : type) : concept = sig
+  let count : (m : a) -> u32
+  let take : (m : inout mutable a) -> (n : u32) -> lease t
+    requires count m < 100
+    ensures count m = old (count m) + 1 && result.n = n
+end
+
+let twice (a : type) (t : type where Takes a t) (m : inout mutable a) : u32
+  requires count m < 50
+  ensures count m = old (count m) + 2 && result = 7
+= let l1 = take m 3 in
+  let l2 = take m 4 in
+  l1.n + l2.n
+
+(* The proof sees only the requirement's contract, so a claim it does not
+   give fails over sorts, whatever the instance's function does. *)
+let first (a : type) (t : type where Takes a t) (m : inout mutable a) : u32
+  requires count m < 50
+  ensures result = 0
+= let l = take m 3 in
+  l.n
+
+let pick (t : type) (a : lease t) (b : lease t) : lease t
+  ensures result.n = a.n || result.n = b.n
+= if a.n < b.n then b else a
+
+let box = type { c : u32; v : u16 }
+let count (m : box) : u32 = m.c
+let take (m : inout mutable box) (n : u32) : lease u16
+  requires m.c < 100
+  ensures m.c = old m.c + 1 && result.n = n
+= m <- { c = m.c + 1; v = m.v };
+  { x = m.v; n = n }
+
+let use () : u32 =
+  let m : mutable box = { c = 0; v = 9 } in
+  twice<t = u16> m
+
+let use_pick (a : lease u8) (b : lease u8) : u32 = (pick a b).n
+
+(* Expected report, in order.
+// CHECK: generic_records.pia:22:12: proved: the precondition of 'Takes<a, t>.take' holds [generic]
+// CHECK: generic_records.pia:23:12: proved: the precondition of 'Takes<a, t>.take' holds [generic]
+// CHECK: generic_records.pia:24:8: proved: '+' does not overflow u32 [generic]
+// CHECK: generic_records.pia:21:3: proved: the postcondition holds [generic]
+// CHECK: generic_records.pia:31:11: proved: the precondition of 'Takes<a, t>.take' holds [generic]
+// CHECK: generic_records.pia:30:3: failed: the postcondition holds [generic]
+// CHECK-NEXT: counterexample: m = generic.a!val!0
+// CHECK: generic_records.pia:35:3: proved: the postcondition holds [generic]
+// CHECK: generic_records.pia:43:18: proved: '+' does not overflow u32 [presburger]
+// CHECK: generic_records.pia:42:3: proved: the postcondition holds [presburger]
+// CHECK: generic_records.pia:48:3: proved: the precondition of 'twice<box, u16>' holds [presburger]
+// CHECK: generic_records.pia:14:3: proved: the precondition of 'take' holds [presburger]
+// CHECK: generic_records.pia:16:5: proved: the postcondition holds [presburger]
+// CHECK: generic_records.pia:19:1: proved: 'twice<box, u16>' is an instance of the generic proof of 'twice' [generic]
+// CHECK: generic_records.pia:34:1: proved: 'pick<u8>' is an instance of the generic proof of 'pick' [generic]
+// CHECK: 13 proved, 1 failed, 0 skipped
+*)

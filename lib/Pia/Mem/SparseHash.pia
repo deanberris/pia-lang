@@ -219,6 +219,10 @@ interface SparseHashes = sig
   (** The model: some full slot holds a key the same as x. *)
   let spec keyed : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (bs : [u64]) -> (ids : [u32]) -> (x : k) -> bool
     requires len bs <= 1099511627776
+  (** A key the same as a keyed key is keyed too. *)
+  let lemma keyed_same : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (bs : [u64]) -> (ids : [u32]) -> unit
+    requires len bs <= 1099511627776
+    ensures forall (y : k) (z : k). keyed ks bs ids y && same y z ==> keyed ks bs ids z
   (** With value y. *)
   let spec pairs : (k : type where Pia.Core.Hash.Hash k) -> (t : type) -> (ks : [k]) -> (vs : [t]) -> (bs : [u64]) -> (ids : [u32]) -> (x : k) -> (y : t) -> bool
     requires len bs <= 1099511627776 && len vs = len ks
@@ -1116,7 +1120,6 @@ let lemma rank_all (b : u64) : unit
 (* Logical slot j is full: its group's bit is set, and its packed place
    is inside ks. *)
 let spec pos (bs : [u64]) (ids : [u32]) (j : usize) : usize
-  requires len bs <= 1099511627776 && j < 64 * len bs && len ids = len bs
 = let b = Pia.Mem.Slab.base ids.[j >> 6] in if b < 9223372036854775808 then b + rank bs.[j >> 6] (j & 63) else b
 
 let spec on (n : usize) (bs : [u64]) (ids : [u32]) (j : usize) : bool =
@@ -1371,8 +1374,6 @@ let put (k : type) (t : type) (ks : borrowed inout mutable [k]) (vs : borrowed i
 
 (* x's bucket among m. *)
 let spec bucket (h : u64) (m : usize) : usize
-  requires m > 0
-  ensures result < m
 = let w : u64 = h % m in let r : usize = w in r
 
 (* Slot j is empty, or holds a key at or after its bucket with no empty
@@ -1393,6 +1394,15 @@ let spec sound (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (bs : [u64]) (id
 let spec keyed (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (bs : [u64]) (ids : [u32]) (x : k) : bool @opaque
   requires len bs <= 1099511627776
 = exists (j in 0 .. 64 * len bs). on (len ks) bs ids j && same (kat ks bs ids j) x
+
+(* A key the same as a kept one is kept too, since `same` is an
+   equivalence (Eq's laws), which a proof over a type parameter needs to
+   move between keys (#770). *)
+let lemma keyed_same (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (bs : [u64]) (ids : [u32]) : unit
+  requires len bs <= 1099511627776
+  ensures forall (y : k) (z : k). keyed ks bs ids y && same y z ==> keyed ks bs ids z
+  with keyed
+= ()
 
 (* With value y. *)
 let spec pairs (k : type where Pia.Core.Hash.Hash k) (t : type) (ks : [k]) (vs : [t]) (bs : [u64]) (ids : [u32]) (x : k) (y : t) : bool @opaque
@@ -1524,8 +1534,6 @@ let lemma grew_keyed (k : type where Pia.Core.Hash.Hash k) (t : type) (ks0 : [k]
 
 (* How many entries the first g groups hold. *)
 let spec tally (bs : [u64]) (g : usize) : usize
-  requires g <= len bs && len bs <= 1099511627776
-  ensures result <= 64 * g
   decreases g
 = if g = 0 then 0 else tally bs (g - 1) + p64 bs.[g - 1]
 
@@ -2300,7 +2308,7 @@ let lodge (k : type where Pia.Core.Hash.Hash k) (t : type) (r : region) (ks : bo
     (ids_apart (len ks) bs ids;
      let nb = Pia.Mem.Slab.take sp (c + 1)? in
      match nb with
-     | { slot; i } ->
+     | { slot; i; _ } ->
        let nid = i in
        let hp0 : Pia.Mem.Blocks.Blocks.heap = old sp.heap in
        took_owned bs ids hp0 nid;
@@ -2897,10 +2905,12 @@ let update (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ba : t
            | Err _ -> forall (z : k). keyed m.keys m.bits m.ids z = keyed (old m.keys) (old m.bits) (old m.ids) z)
   ensures forall (z : k). keyed (old m.keys) (old m.bits) (old m.ids) z && same x z = false ==> keyed m.keys m.bits m.ids z
   ensures forall (z : k). keyed m.keys m.bits m.ids z ==> keyed (old m.keys) (old m.bits) (old m.ids) z || same e.key z
-= if same e.key x then (update m x { val = e.val }; Ok ())
+= if same e.key x then (update m x { val = e.val }; keyed_same m.keys m.bits m.ids; Ok ())
   else
-    (let added = insert m sp e.key e.val? in
+    (assert (same x e.key = false);
+     let added = insert m sp e.key e.val? in
      let y = take m sp x in
+     assert (keyed m.keys m.bits m.ids e.key);
      Ok ())
 
 (* The full slot at holds a key the same as x. *)

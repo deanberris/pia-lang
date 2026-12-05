@@ -165,7 +165,7 @@ The body may use `+`, `-`, `*`, negation, literals, parameters and `let ... in` 
 
 ### Licensed reassociation and FMA
 
-Strict IEEE keeps a float reduction in order, one addition after another, so it cannot use SIMD lanes, and never fuses `a * b + c` into one instruction. A function that wants either says so with `@fp` ([ADR 0012](adr/0012-floating-point-reassociation.md)): `@fp(reassoc)` lets codegen reorder its sums and products, which lets LLVM vectorise a reduction into several partial sums, and `@fp(contract)` lets it fuse a multiply and an add into one FMA, which rounds once. `@fp(reassoc, contract)` gives both. Nothing else of C's `-ffast-math` comes with it: NaNs, infinities, signed zeros and subnormals keep their IEEE meaning.
+Strict IEEE keeps a float reduction in order, one addition after another, so it cannot use SIMD lanes, and never fuses `a * b + c` into one instruction. A function that wants either says so with `@fp` ([ADR 0012](adr/0012-floating-point-reassociation.md)): `@fp(reassoc)` lets codegen reorder its sums and products, which lets LLVM vectorise a reduction into several partial sums, and `@fp(contract)` lets it fuse a multiply and an add into one FMA, which rounds once. `@fp(reassoc, contract)` gives both. Nothing else of C's `-ffast-math` comes with it: NaNs, infinities, signed zeros and subnormals keep their IEEE meaning. A licence covers the operations written in its function and stops at its calls: a call's result is rounded as the callee's contract says, even when the callee is inlined into a licensed caller.
 
 Where auto-vectorisation is not enough, `Pia.Simd` fixes the shape: `simd t k` is `k` lanes of `t`, a record of an array whose `@lower` makes it a machine vector ([ADR 0087](adr/0087-simd-vectors-as-a-library-type.md)). Which widths exist depends on the target. `supports t k` asks the target's model, so `simd f32 8` is a type on x86-64-v3 and a type error on arm64, and `natural f32` is the lanes of one native vector. Each op has a contract over the lanes, a Pia body that is its specification, and a trusted lowering to MLIR `vector`, so a lane of `plus` rounds as the scalar `+` does and the prover sees it as one. Lanes are compared with `identical`, which is bit equality on floats:
 
@@ -483,7 +483,29 @@ let tens (a : u32) : result u32 oom
   Ok q
 ```
 
-A tuple is the anonymous record whose elements are its fields, so it proves as a record does, and two tuples with the same element types have the same type wherever they are written. Taking an element by reference (`borrowed x`, `inout x`) or moving one out (`moved x`), and patterns in parameters and `for`, are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
+A tuple is the anonymous record whose elements are its fields, so it proves as a record does, and two tuples with the same element types have the same type wherever they are written.
+
+Patterns take records apart the same way, by field name: `{ at; found = f }` binds `at` and `f`. A record pattern names every field, or ends with `; _` to leave the rest, so a field added later finds every pattern that meant to see them all. A binder may carry a mode, as a parameter does. A plain name copies its element, or takes it out of the value when it cannot be copied, and `moved x` always takes it out; the value's other elements can still be read, but not the value whole. `borrowed x` refers to the element in place, a loan of the value until `x`'s last use. `inout x` refers to it writably, and its writes go back into the value after its last use, on every path out, a `?` too:
+
+```ocaml
+let tok = type { id : u32 } @linear
+let spend (t : moved tok) : u32 = match t with | { id } -> id
+
+let person = type { name : u32; age : u8; height : u16 }
+
+let first (p : moved (tok, u32)) : u32
+= let moved t, _ = p in
+  let id = spend t in
+  if id > p.1 then id else p.1
+
+let birthday (p : inout mutable person) : unit
+  requires p.age < 200
+  ensures p.age = old (p.age) + 1 && p.name = old (p.name)
+= let { inout age; _ } = p in
+  age <- age + 1
+```
+
+A ref needs a named value to refer to, so `borrowed` on a call's result is an error that says to bind it first. Patterns in parameters and `for` are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
 
 ## Variants and match
 
@@ -664,7 +686,7 @@ let max (t : type where Ord t) (a : t) (b : t) : t =
 let biggest (a : u8) (b : u8) : u8 = max a b
 ```
 
-A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. In scope are this module's functions, the concept's module's, and those of the module that defines each record the concept is checked at, so an importer's `flat_hash_map` meets `Pia.Mem.Map`'s `Map` through `Pia.Mem.HashMap`'s functions, there and in every instance of a generic over it (`tests/std/hash_map_edges.pia`). Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet.
+A type meets a concept when a function with each requirement's name and exact type is in scope, so `u8` meets `Ord` through the two functions above. In scope are this module's functions, the concept's module's, and those of the module that defines each record the concept is checked at, so an importer's `flat_hash_map` meets `Pia.Mem.Map`'s `Map` through `Pia.Mem.HashMap`'s functions, there and in every instance of a generic over it (`tests/std/hash_map_edges.pia`). Each law is then proved for `u8`, from those functions' contracts. A call with a type that does not meet a constraint is an error that says what is missing: `bool does not meet Ord: no function 'same : bool -> bool -> bool' (from 'include Same')`. A generic body may use only what its constraints promise, and that is checked where the generic is written: with `(t : type where Same t)`, a call `less a b` is an error that suggests constraining `t` by `Ord t`, even if no caller has used the generic yet. Every other name in a generic's body means what it meant in the generic's own module: an importer's instance of `Pia.Mem.Slab`'s `take` calls the module's lemma `kept`, even when the importer defines a `kept` of its own, and the body's locals may share names with the importer's functions (`tests/modules/own_names.pia`).
 
 An adapter supplies a concept's requirements for a type that does not meet it, or meets it in a way a caller does not want. Its functions are reached only through it, never by their own names:
 
@@ -813,13 +835,13 @@ There is no vtable and no hidden allocation. In compiled code a `box Shape` is o
 
 ## Control flow
 
-`if ... then ... else` is an expression. `&&`, `||` and `==>` short-circuit, so a guard protects what follows it:
+`if ... then ... else` is an expression. `&&`, `||` and `==>` short-circuit, so a guard protects what follows it, and a variable the right operand writes, through an `inout` argument or an assignment, keeps its old value where the right operand was skipped (`tests/verify/short_circuit_writes.pia`):
 
 ```ocaml
 let starts_with_zero (xs : [u8]) : bool = len xs > 0 && xs.[0] = 0
 ```
 
-`for i in lo..hi do ... done` loops over a half-open range, optionally with `step`. `while c do ... done` loops while `c` holds, and can carry an `invariant` and a `decreases` measure:
+`for i in lo..hi do ... done` loops over a half-open range, optionally with `step`. The loop variable's type is the smallest range holding both bounds' types, and a literal bound widens it rather than having to fit the other bound's type, so with `n : int{1..31}`, `for i in 0 .. n` gives `i : int{0..31}`. The bounds may be negative: `for i in -3..n` runs `i` from -3 up to `n - 1`. `while c do ... done` loops while `c` holds, and can carry an `invariant` and a `decreases` measure:
 
 ```ocaml
 let add_rows (a : [u8]) (b : [u8]) (dst : out mutable [u8]) : unit

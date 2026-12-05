@@ -1,15 +1,17 @@
 (* A concept's requirement may write its parameter, as Pia.Mem.Map's
-   Assignable does with `assign (d : inout mutable c) (x : moved v)`. A
-   requirement is an uninterpreted function in a proof over sorts, which
-   cannot write, so a generic that calls one is proved at each instance
-   instead. And a call of a requirement whose name also names a function
-   taking a function, here the second `put`, counts the requirement's
-   parameters from its signature.
+   Assignable does with `assign (d : inout mutable c) (x : moved v)`. Such
+   a requirement is no uninterpreted function: a generic's proof over sorts
+   calls it on its contract, as it would an imported function, and the use
+   check proves that contract of the function that meets it (#770). So
+   `give` is proved once, and its instance is discharged by that proof.
+   And a call of a requirement whose name also names a function taking a
+   function, here the second `put`, counts the requirement's parameters
+   from its signature.
 // RUN: piac --verify %s 2>&1 | FileCheck %s
 *)
 
 (*
-// CHECK: 'give' is proved at each instance, since the requirement 'Sink<c>.put' writes its parameter 'd'
+// CHECK: proved: 'give<usize>' is an instance of the generic proof of 'give' [generic]
 // CHECK: 0 failed, 0 skipped
 *)
 let meta Sink (c : type) : concept = sig

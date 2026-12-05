@@ -169,7 +169,8 @@ order.pia:44:3: failed: the postcondition holds
   counterexample: data_w = Order.event!val!0, flag_w = Order.event!val!1, flag_r = Order.event!val!2, data_r = Order.event!val!3
 ...
 order.pia:16:35: proved: the model 'timeline' meets the axiom 'Order.hb_irrefl' [presburger]
-5 proved, 1 failed, 0 skipped
+order.pia:23:3: proved: the model 'timeline' gives the sort 'Order.event' a type with a value [smt]
+6 proved, 1 failed, 0 skipped
 ```
 
 The message-passing idiom, `publish`, proves: the data store is before the flag's release store in its thread, the flag's acquire load reads it, and the data load comes after in the reader's thread, so the data store happens before the data load. With the flag stored `relaxed`, there is no `releases flag_w`, and the same goal, `publish_relaxed`, fails. `hb_trans` has two terms in its trigger, since no single term mentions all three events.
@@ -281,9 +282,9 @@ ideal.pia:42:1: trusting the theory 'Ideal'
 ideal.pia:37:3: trusted: the axiom 'Ideal.independent', since the theory 'Ideal' has no model
   used by: ideal.pia:46:3
 1 trusted item
-1 of 26 proved goals rest on a trusted axiom; the other 25 are fully proved
+1 of 27 proved goals rest on a trusted axiom; the other 26 are fully proved
 ...
-26 proved, 0 failed, 0 skipped
+27 proved, 0 failed, 0 skipped
 ```
 
 `Ideal` is consistent with `Prob`'s axioms, but not with its `bounds` model, in which two events of probability 0.01 have a joint probability of 0. That is fine, because clients reason with `Prob`'s axioms and never with the model, and it is a reminder that `bounds` is a worst-case summary, not a probability space. When `Ideal` is compiled, `piac` asks Z3 whether its axioms and the `Prob` axioms they use are consistent, and finds a witness. The trust report lists `Ideal.independent`, and with `--why` the goal `two_replicas` that used it. The other goals, including `Prob`'s model check, rest on nothing trusted.
@@ -351,7 +352,8 @@ tank.pia:45:3: failed: the postcondition holds
   counterexample in the model 'levels': p.level = 150, want.tag = 0, sensor_ok = false
 ...
 tank.pia:12:5: proved: the model 'levels' meets the axiom 'Tank.allowed_safe' [smt]
-10 proved, 1 failed, 0 skipped
+tank.pia:19:3: proved: the model 'levels' gives the sort 'Tank.plant' a type with a value [smt]
+11 proved, 1 failed, 0 skipped
 ```
 
 The controller, `decide`, passes the operator's command through when the sensor is healthy and the command is allowed, and holds otherwise, so `fail_closed` proves. A controller that keeps doing what it was told when the sensor fails, `decide_open`, which is failing open for a tank, does not.
@@ -375,7 +377,7 @@ let lemma publish (dw : Memory.event) (fw : Memory.event) (fr : Memory.event)
 
 The model `timeline` gives every event a time and makes every relation follow it, which is a sequentially consistent execution, so the axioms are consistent. [tests/memory/theory.pia](https://github.com/pia-language/pia-lang/blob/main/tests/memory/theory.pia) proves it once, when the compiler is tested.
 
-**Litmus tests.** A litmus test is a small concurrent program, a few threads over a few locations, with an outcome that RC11 allows or forbids. The prelude's `litmus` turns one into a lemma. Threads are lists of events: `write loc v` and `read loc r` are plain accesses, `store o loc v`, `load o loc r`, `swap o loc v r` and `fetch_add o loc v r` are atomic, and `barrier o` is a fence, each with its order as a string. The outcome is a list of `is r v` (register `r` read `v`) and `final loc v` (the last write to `loc` in `mo` stored `v`):
+**Litmus tests.** A litmus test is a small concurrent program, a few threads over a few locations, with an outcome that RC11 allows or forbids. The prelude's `litmus` turns one into a lemma. Threads are lists of events: `write loc v` and `read loc r` are plain accesses, `store o loc v`, `load o loc r`, `swap o loc v r` and `fetch_add o loc v r` are atomic, `load_ordered o loc r` is an `@ordered` load, `store_from o loc r` stores what register `r` read, which is a data dependency, and `barrier o` is a fence, each with its order as a string. The outcome is a list of `is r v` (register `r` read `v`) and `final loc v` (the last write to `loc` in `mo` stored `v`):
 
 <!-- example: litmus.pia -->
 <!-- expect: fail -->
@@ -393,17 +395,26 @@ litmus "mp_rlx"
 
 ```console
 $ piac --verify litmus.pia
-litmus.pia:1:1: proved: the postcondition holds [smt]
-litmus.pia:6:1: failed: the postcondition holds
+litmus.pia:1:1: proved: no RC11 execution of 'mp_rel_acq' ends with the outcome [smt]
+litmus.pia:1:1: proved: no x86-TSO execution of 'mp_rel_acq' ends with the outcome [smt]
+litmus.pia:1:1: proved: no Armv8 execution of 'mp_rel_acq' ends with the outcome [smt]
+litmus.pia:6:1: failed: no RC11 execution of 'mp_rlx' ends with the outcome
   counterexample: r1 = 1, r2 = 0
-1 proved, 1 failed, 0 skipped
+litmus.pia:6:1: proved: no x86-TSO execution of 'mp_rlx' ends with the outcome [smt]
+litmus.pia:6:1: failed: no Armv8 execution of 'mp_rlx' ends with the outcome
+  counterexample: r1 = 1, r2 = 0
+4 proved, 2 failed, 0 skipped
 ```
 
-Both lemmas claim that no consistent execution ends with the outcome. A forbidden outcome is proved. An allowed one fails, and its counterexample is a witness: an execution that RC11 allows and that ends that way, with each register's value and each `<loc>_final`. A third verdict, `"race"`, claims that no execution has a data race: two accesses to one location, one of them a write and one of them plain, with neither happening before the other. It fails with a racy execution when there is one.
+Each lemma claims that no consistent execution ends with the outcome, as its report says. A forbidden outcome is proved. An allowed one fails, and its counterexample is a witness: an execution that RC11 allows and that ends that way, with each register's value and each `<loc>_final`. A third verdict, `"race"`, claims that no execution has a data race: two accesses to one location, one of them a write and one of them plain, with neither happening before the other. It fails with a racy execution when there is one.
 
 A test has a handful of events, so the lemma is finite. `litmus` numbers the events, starting with an initial write of 0 to each location, and each relation becomes an array of booleans indexed by pairs of events: `rf` with each read reading exactly one write to its location, a rank per write for `mo`, and lower bounds for the derived relations, exactly as in the theory. Each acyclicity is a rank per event. The query is a few thousand clauses over booleans and integers, which Z3 decides in well under a second. Expanding the test takes longer than solving it: the expansion is the interpreter building those clauses.
 
-[tests/memory/](https://github.com/pia-language/pia-lang/tree/main/tests/memory) is the battery, one file per family: message passing with every pairing of orders and fences, store buffering, load buffering, the four coherence shapes, read-modify-write atomicity and release sequences, WRC, ISA2, IRIW, S, R and 2+2W, and races. Each expected result is RC11's. When tasks land, each test also becomes a program of spawned tasks with the same outcomes, for the model checker, and the hardware models of each target are checked against the same battery (ADR 0052, section 5).
+**The hardware.** Each test is also compiled by each target's table ([ADR 0052](adr/0052-atomics.md), section 5) and checked against that target's hardware model, `Tso` for x86_64 (Owens, Sarkar and Sewell) and `Armv8` for arm64 (the multi-copy-atomic model Arm publishes), which `Memory.pia` defines in the same shape as `Memory`. On x86_64 a load is `mov`, a seq_cst store `xchg`, a read-modify-write lock-prefixed, and only a seq_cst fence an instruction. On arm64 an acquire load is `ldapr`, a seq_cst load `ldar`, a release or seq_cst store `stlr`, and fences `dmb ishld` or `dmb ish`. So each test makes three lemmas, as above: on x86_64 even relaxed message passing is ordered, while Armv8 shows the same weak outcome as RC11. The rule is that every outcome a target allows for the compiled instructions is one the model allows for the source: wherever the RC11 lemma is proved, both hardware lemmas must be, and across the battery they are.
+
+**Where Pia differs from RC11.** Two of RC11's rules are stronger than what plain Armv8 instructions give, so `Memory` asks the program to say where it needs them (ADR 0052, notes from step 3). Release sequences are C++20's: a release store and the read-modify-writes that read it, not later stores of the same thread. And no value comes out of thin air only along orders the program asked for: `ord ∪ rf` is acyclic, where `ord` is program order from a load that acquires or that is written `@ordered (atomic_load relaxed c)` (`load_ordered` in a litmus test). So relaxed load buffering is allowed, as on Armv8, and is forbidden once the loads are `@ordered`, which costs a branch on arm64 and nothing on x86_64.
+
+[tests/memory/](https://github.com/pia-language/pia-lang/tree/main/tests/memory) is the battery, one file per family: message passing with every pairing of orders and fences, store buffering, load buffering, the four coherence shapes, read-modify-write atomicity and release sequences, WRC, ISA2, IRIW, S, R and 2+2W, and races. Each expected result is RC11's. When tasks land, each test also becomes a program of spawned tasks with the same outcomes, for the model checker.
 
 ## State machines
 
@@ -439,7 +450,8 @@ conn.pia:16:3: failed: the postcondition holds
   counterexample in the model 'conn_states': c.tag = 0
 ...
 conn.pia:3:1: proved: the model 'conn_states' meets the axiom 'machine<"conn", conn_state, Closed, #dedff1b9>.close_from_Draining' [presburger]
-10 proved, 1 failed, 0 skipped
+conn.pia:3:1: proved: the model 'conn_states' gives the sort 'machine<"conn", conn_state, Closed, #dedff1b9>.conn' a type with a value [smt]
+11 proved, 1 failed, 0 skipped
 ```
 
 `machine` is an ordinary metaprogram, written in Pia with `map` and `fold`, so it is total, as a metaprogram that builds a theory must be ([ADR 0035](adr/0035-substitution-failure-and-total-constraints.md)): what it returns becomes hypotheses of proofs. It builds an abstract sort `conn`, the state `at c` of each `c`, and a `start` in the initial state. For each event it builds an abstract function, a predicate saying where the event is allowed, and one axiom per edge saying where it leads. It also builds a model, `conn_states`, in which a `conn` is just its state, and the model proves every axiom, so nothing is trusted. The counterexample comes from that model: from `Closed` (tag 0), `connect` then `shutdown` leads to `Draining`, where `send` is not allowed. For `shutdown`, what it builds amounts to this:
@@ -597,7 +609,8 @@ dim.pia:51:3: failed: the postcondition holds
   false in the model 'exponents'
 ...
 dim.pia:25:5: proved: the model 'exponents' meets the axiom 'Dim.same' [presburger]
-8 proved, 1 failed, 0 skipped
+dim.pia:31:3: proved: the model 'exponents' gives the sort 'Dim.dim' a type with a value [smt]
+9 proved, 1 failed, 0 skipped
 ```
 
 A quantity library tags each value with a ghost `dim`, and `add` requires equal dimensions. Speed times time is a length (`distance`), and a force is a mass times a length per time squared (`newton`). Treating a speed as a length, `speed_is_length`, fails.
@@ -723,6 +736,8 @@ let theory Target = sig
   let spec cache_line : usize   \ the destructive interference size
   let spec vector_bits : usize  \ the widest vector the CPU runs natively
   let spec rmw_flags : bool     \ an atomic add sets overflow and carry flags
+  let spec store_releases : bool  \ every atomic store releases (TSO)
+  let spec load_acquires : bool   \ every atomic load acquires (TSO)
   let spec masked_bits : usize  \ the narrowest lane a vector load or store can mask, 0 if none
 
   let spec is_pow2 (n : usize) : bool = popcount n = 1
@@ -735,8 +750,12 @@ let theory Target = sig
   let axiom vector_min ensures vector_bits >= 128
   (* rmw_flags has no axiom: the targets differ, and no proof may depend
      on it. Codegen reads it to lower an atomic add's overflow check
-     (ADR 0052, section 2). Nor has masked_bits: codegen reads it to give
-     a vectorised loop a masked tail rather than a scalar one (#674). *)
+     (ADR 0052, section 2). store_releases and load_acquires differ too:
+     only a `@target(x86_64_linux)` item sees that they hold there, and
+     codegen emits its relaxed accesses as release and acquire to match,
+     then checks after optimisation that they still are (section 6). Nor
+     has masked_bits: codegen reads it to give a vectorised loop a masked
+     tail rather than a scalar one (#674). *)
 end
 
 (* Apple silicon: 16 KiB pages, 128-byte cache lines, 128-bit NEON, with
@@ -750,6 +769,8 @@ let model arm64_macos : Target = struct
   let spec cache_line : usize = 128
   let spec vector_bits : usize = 128
   let spec rmw_flags : bool = false
+  let spec store_releases : bool = false
+  let spec load_acquires : bool = false
   let spec masked_bits : usize = 0
 end
 
@@ -763,6 +784,8 @@ let model x86_64_linux : Target = struct
   let spec cache_line : usize = 64
   let spec vector_bits : usize = 256
   let spec rmw_flags : bool = true
+  let spec store_releases : bool = true
+  let spec load_acquires : bool = true
   let spec masked_bits : usize = 32
 end
 ```

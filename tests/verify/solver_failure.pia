@@ -1,0 +1,33 @@
+(* An error inside Z3 fails the goal it was solving, with Z3's message,
+   and piac goes on to report every other goal (#371). Z3 raises its
+   internal errors, such as an assertion of its own that fails, as
+   exceptions; one that escaped a solver thread used to end piac with
+   no report. PIA_SOLVER_FAULT=model makes Z3 raise one while piac reads
+   a counterexample back from its model, the one call into Z3 outside a
+   handler of its own.
+// RUN: PIA_SOLVER_FAULT=model not piac --verify --jobs=2 %s | FileCheck %s
+// RUN: not piac --verify %s | FileCheck %s --check-prefix=PLAIN
+*)
+
+(* The goal with a counterexample fails with Z3's error instead.
+// CHECK: solver_failure.pia:[[@LINE+6]]:3: failed: the postcondition holds [the solver failed: invalid argument]
+// CHECK-NOT: counterexample
+// PLAIN: solver_failure.pia:[[@LINE+4]]:3: failed: the postcondition holds
+// PLAIN-NEXT: counterexample: x = {{[0-9]+}}
+*)
+let lemma wrong (x : u8) : unit
+  ensures x * x < 200
+= ()
+
+(* Goals that prove never read a model, and still prove.
+// CHECK: solver_failure.pia:[[@LINE+4]]:3: proved: the postcondition holds
+// PLAIN: solver_failure.pia:[[@LINE+3]]:3: proved: the postcondition holds
+*)
+let lemma right (x : u8) : unit
+  ensures x <= 255
+= ()
+
+(* Expected report.
+// CHECK: 1 proved, 1 failed, 0 skipped
+// PLAIN: 1 proved, 1 failed, 0 skipped
+*)

@@ -170,7 +170,7 @@ let give (t : type) (r : region) (p : inout mutable pool t r) (b : moved lease t
   ensures ok p && p.cap = old p.cap && p.size = old p.size && p.id = old p.id
   ensures p.heap = Pia.Mem.Blocks.Blocks.give (old p.heap) b.i
 = match b with
-  | { slot; i } ->
+  | { slot; i; _ } ->
     agreeing p i;
     (with taken in assert (i < p.cap && p.pos.[i] >= p.top));
     let t0 = p.top in

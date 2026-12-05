@@ -412,6 +412,10 @@ class Parser {
         sort->text = std::string(take().text);
         expect(K::Eq, "'=' and the type the sort is, as in 'let sort s = u8'");
         sort->add(type());
+        // `let sort s = t @witness(e)`: a value of t that shows the sort
+        // is inhabited (ADR 0102, section 1).
+        if (at(K::Attr) || at(K::AttrOpen))
+          sort->add(attrs());
         n->add(std::move(sort));
       } else {
         n->add(let(true, false));
@@ -1529,6 +1533,8 @@ class Parser {
   // parentheses that hold a comma or are followed by one. `let (x) => e`
   // and `let (x : u8) : u8 => e` stay function literals.
   bool atLetPattern() const {
+    if (kind(1) == K::Moved || kind(1) == K::Borrowed || kind(1) == K::Inout)
+      return true;
     if (kind(1) == K::Ident)
       return kind(2) == K::Comma;
     if (kind(1) == K::LBrace || kind(1) == K::LBraceAdj)
@@ -2083,6 +2089,17 @@ class Parser {
       n->add(unary());
       return n;
     }
+    // `@ordered e`: a relaxed load the program asks to be ordered before
+    // the rest of its thread (ADR 0052). It is the builtin `#ordered e`.
+    if (at(K::Attr) && tok().text == "@ordered") {
+      auto n = makeNode(N::Apply, loc());
+      auto fn = makeNode(N::Name, loc(), "#ordered");
+      fn->flags = "prelude";
+      n->add(std::move(fn));
+      take();
+      n->add(unary());
+      return n;
+    }
     return application();
   }
 
@@ -2346,10 +2363,39 @@ class Parser {
     switch (k) {
       case K::Ident: case K::Int: case K::String: case K::True: case K::False:
       case K::SpliceIdent: case K::LParen: case K::LBrace: case K::LBracket:
+      case K::Moved:
+      case K::Borrowed:
+      case K::Inout:
         return true;
       default:
         return false;
     }
+  }
+
+  // A binder's mode (ADR 0112, section 2): `moved`, `borrowed`, or
+  // `inout`, which `borrowed inout` also spells. Empty for none.
+  std::string binderMode() {
+    if (accept(K::Moved))
+      return "moved";
+    if (accept(K::Inout))
+      return "inout";
+    if (!accept(K::Borrowed))
+      return "";
+    return accept(K::Inout) ? "inout" : "borrowed";
+  }
+
+  // `moved x`, `borrowed x`, `inout x`: a name bound with a mode.
+  NodePtr modeBinder() {
+    SourceLoc start = loc();
+    std::string mode = binderMode();
+    if (!at(K::Ident) || text() == "_")
+      fail("expected a name after '" +
+           (mode == "inout" ? std::string("inout") : mode) +
+           "', as in 'borrowed x'");
+    auto n = makeNode(N::PVar, start, text());
+    n->flags = mode;
+    take();
+    return n;
   }
 
   // `p as x` matches `p` and binds `x` to the whole value. The node sits
@@ -2417,6 +2463,10 @@ class Parser {
     SourceLoc start = loc();
     switch (kind()) {
       case K::Ident: { auto n = makeNode(N::PVar, start, text()); take(); return n; }
+      case K::Moved:
+      case K::Borrowed:
+      case K::Inout:
+        return modeBinder();
       case K::Int: case K::String: case K::True: case K::False: {
         auto n = makeNode(N::PLit, start, text());
         take();
@@ -2462,6 +2512,22 @@ class Parser {
         Bracket b(*this);
         auto r = makeNode(N::PRecord, start);
         while (!at(K::RBrace)) {
+          // `; _` ends a pattern that leaves the other fields unnamed.
+          if (at(K::Ident) && text() == "_" && kind(1) != K::Eq) {
+            take();
+            r->flags = "rest";
+            break;
+          }
+          // `{ borrowed at }`: the field bound to its own name, with a mode.
+          if (at(K::Moved) || at(K::Borrowed) || at(K::Inout)) {
+            NodePtr v = modeBinder();
+            auto f = makeNode(N::PField, v->loc, v->text);
+            f->add(std::move(v));
+            r->add(std::move(f));
+            if (!accept(K::Semi))
+              break;
+            continue;
+          }
           auto f = makeNode(N::PField, loc(), std::string(expect(K::Ident, "a field name").text));
           if (accept(K::Eq))
             f->add(pattern());

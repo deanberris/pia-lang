@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 GATES = os.path.join(ROOT, "tools", "bench", "gates.toml")
 
 UNITS = {"peak_rss_kib": "KiB", "bytes": "bytes", "object_bytes": "bytes",
-         "startup_instructions": "instructions", "cost": "rlimit", "goals": "count", "solved": "count",
+         "startup_instructions": "instructions", "cost": "rlimit", "clauses": "clauses", "goals": "count", "solved": "count",
          "wall_ms_1": "ms", "wall_ms_n": "ms", "solve_ms_n": "ms",
          "encode_ms_n": "ms", "instructions": "instructions", "wall_s": "s"}
 
@@ -73,7 +73,7 @@ def head_commit():
     return p.stdout.strip() or None
 
 
-PROOF_METRICS = ["cost", "goals", "solved", "wall_ms_1", "wall_ms_n",
+PROOF_METRICS = ["cost", "clauses", "goals", "solved", "wall_ms_1", "wall_ms_n",
                  "solve_ms_n", "encode_ms_n"]
 
 

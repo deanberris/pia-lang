@@ -107,6 +107,82 @@ TEST(Certificate, LeanLinesNeedFormat3) {
       decode(raw(3, "module M\nproved lean l " + kHash + " T\n"), error));
 }
 
+TEST(Certificate, OptimiserPolicyRoundTrips) {
+  // ADR 0098, section 5: the --optimise-from policy, and each trusted fact
+  // the optimiser used. A generic instance's name has spaces in it.
+  Certificate c = make("Trust");
+  c.optimiseFrom = "trusted";
+  c.trustedFacts.push_back({"nowrap",
+                            "next",
+                            26,
+                            36,
+                            "",
+                            {"next/0"},
+                            {"the contract of the extern 'small'"}});
+  c.trustedFacts.push_back(
+      {"apart",
+       "sum<i32, 8>",
+       3,
+       1,
+       "dst",
+       {"sum<i32, 8>/2", "main/0"},
+       {"the contract of the extern 'memcpy'", "the lowering of 'mm'"}});
+  c.trustedFacts.push_back({"ends", "f", 1, 1, "", {}, {}});
+  std::string error;
+  std::optional<Certificate> d = decode(encode(c), error);
+  ASSERT_TRUE(d) << error;
+  EXPECT_EQ(d->optimiseFrom, "trusted");
+  ASSERT_EQ(d->trustedFacts.size(), 3u);
+  EXPECT_EQ(d->trustedFacts[0].kind, "nowrap");
+  EXPECT_EQ(d->trustedFacts[0].function, "next");
+  EXPECT_EQ(d->trustedFacts[0].line, 26u);
+  EXPECT_EQ(d->trustedFacts[0].column, 36u);
+  EXPECT_TRUE(d->trustedFacts[0].subject.empty());
+  EXPECT_EQ(d->trustedFacts[1].function, "sum<i32, 8>");
+  EXPECT_EQ(d->trustedFacts[1].subject, "dst");
+  EXPECT_EQ(d->trustedFacts[1].goals,
+            (std::vector<std::string>{"sum<i32, 8>/2", "main/0"}));
+  EXPECT_EQ(d->trustedFacts[0].goals, (std::vector<std::string>{"next/0"}));
+  EXPECT_EQ(d->trustedFacts[1].items,
+            (std::vector<std::string>{"the contract of the extern 'memcpy'",
+                                      "the lowering of 'mm'"}));
+  EXPECT_TRUE(d->trustedFacts[2].goals.empty());
+  EXPECT_TRUE(d->trustedFacts[2].items.empty());
+  EXPECT_EQ(encode(*d), encode(c));
+}
+
+TEST(Certificate, OptimiserLinesNeedFormat4) {
+  std::string error;
+  std::string fact =
+      "trusted fact nowrap 3:4 - in f by f/0 rests on the contract "
+      "of the extern 'g'\n";
+  EXPECT_FALSE(decode(raw(3, "module M\noptimise-from proved\n"), error));
+  EXPECT_FALSE(decode(raw(3, "module M\n" + fact), error));
+  EXPECT_TRUE(decode(raw(4, "module M\noptimise-from proved\n" + fact), error))
+      << error;
+  // Only the two policies, once each.
+  EXPECT_FALSE(decode(raw(4, "module M\noptimise-from all\n"), error));
+  EXPECT_FALSE(
+      decode(raw(4, "module M\noptimise-from proved\noptimise-from trusted\n"),
+             error));
+  // A fact needs a line and column, `in`, a function, its goals and what it
+  // rests on.
+  EXPECT_FALSE(
+      decode(raw(4, "module M\ntrusted fact nowrap 3 - in f by - rests on x\n"),
+             error));
+  EXPECT_FALSE(decode(
+      raw(4, "module M\ntrusted fact nowrap 3:4 - of f by - rests on x\n"),
+      error));
+  EXPECT_FALSE(
+      decode(raw(4, "module M\ntrusted fact nowrap 3:4 - in f\n"), error));
+  EXPECT_FALSE(decode(
+      raw(4, "module M\ntrusted fact nowrap 3:4 - in f rests on x\n"), error));
+  // Older formats read with no policy.
+  std::optional<Certificate> old = decode(raw(3, "module M\n"), error);
+  ASSERT_TRUE(old) << error;
+  EXPECT_TRUE(old->optimiseFrom.empty());
+}
+
 TEST(Certificate, LinkNeedsOneAbiAndTarget) {
   EXPECT_TRUE(checkLink({{"a.o", make("A")}, {"b.o", make("B")}}).empty());
 

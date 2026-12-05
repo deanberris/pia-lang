@@ -1,0 +1,26 @@
+(* The check after optimisation (ADR 0052, section 6): every atomic access
+   a @target(x86_64_linux) item makes must still be there, at least acquire
+   or release. Here the store can never run, so the optimiser deletes it,
+   and piac refuses to compile what the proof might have relied on. The
+   check is stricter than needed, never weaker. `piac --link` checks the
+   unit again after its own optimiser, and ThinLTO bitcode is refused,
+   since a C or C++ linker optimises it where piac cannot check it.
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: not piac --emit=obj -o %t/out.o --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s 2>&1 | FileCheck %s
+// RUN: not piac --emit=bc -o %t/out.bc --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s 2>&1 | FileCheck %s --check-prefix=THIN
+// RUN: piac --emit=obj -O0 -o %t/o0.o --bitcode=%t/unit.bc --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s
+// RUN: not piac --link -o %t/linked.o --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %t/unit.bc 2>&1 | FileCheck %s
+*)
+module TsoCheck : Ops
+
+interface Ops @abi(c) = sig
+  let never : (c : borrowed atomic u32) -> (x : u8) -> unit
+end
+
+let never (c : borrowed atomic u32) (x : u8) : unit @target(x86_64_linux)
+= if x > 254 && x < 255 then atomic_store relaxed c 1 else ()
+
+(*
+// CHECK: tso_check.pia:21:30: error: the optimiser removed or merged away an atomic access that this @target(x86_64_linux) item's proof relies on (ADR 0052, section 6)
+// THIN: tso_check.pia:21:30: error: this @target(x86_64_linux) item's proof relies on TSO, which piac cannot check after a ThinLTO link; link it with `piac --link` (ADR 0052, section 6)
+*)

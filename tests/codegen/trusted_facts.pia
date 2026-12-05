@@ -10,6 +10,17 @@
 // RUN: piac -O0 --emit=llvm --no-lint --optimise-from=trusted %s | FileCheck %s --check-prefix=TRUSTED
 // RUN: piac --verify --no-lint --trust-report %s | FileCheck %s --check-prefix=REPORT
 // RUN: piac --verify --no-lint --trust-report --optimise-from=trusted %s | FileCheck %s --check-prefix=USED
+
+   The certificate records the policy, and with the opt-in each trusted
+   fact the optimiser used (ADR 0098, section 5). `pia-cert check` lists
+   them as trusted, and --require-proved-facts refuses them.
+// RUN: piac --emit=obj --no-lint -o %t.o %s
+// RUN: piac --emit=obj --no-lint --optimise-from=trusted -o %t-trusted.o %s
+// RUN: pia-cert dump %t.o | FileCheck %s --check-prefix=PROVED
+// RUN: pia-cert dump %t-trusted.o | FileCheck %s --check-prefix=CERT
+// RUN: pia-cert check %t-trusted.o | FileCheck %s --check-prefix=LINK
+// RUN: not pia-cert check --require-proved-facts %t-trusted.o 2>&1 | FileCheck %s --check-prefix=REFUSED
+// RUN: pia-cert check --require-proved-facts %t.o | FileCheck %s --check-prefix=STRICT
 *)
 
 module Trust : Kernels
@@ -39,10 +50,26 @@ let plain (x : int{0..100}) : i32 = x + 1
 
    REPORT: trusted: the contract of the foreign function 'small'
    REPORT: 1 trusted item
-   REPORT: trusted_facts.pia:26:36: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
-   REPORT-NEXT: trusted_facts.pia:26:1: trusted fact: 'ends' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
-   REPORT-NEXT: trusted_facts.pia:26:28: trusted fact: 'ensures' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT: trusted_facts.pia:37:36: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT-NEXT: trusted_facts.pia:37:1: trusted fact: 'ends' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
+   REPORT-NEXT: trusted_facts.pia:37:28: trusted fact: 'ensures' in 'next' rests on the contract of the extern 'small'; not used without --optimise-from=trusted
    REPORT-NEXT: 3 facts rest on a trusted item
 
    USED: trusted fact: 'nowrap' in 'next' rests on the contract of the extern 'small'; used, by --optimise-from=trusted
+
+   PROVED: optimise-from proved
+   PROVED-NOT: trusted fact
+
+   CERT: optimise-from trusted
+   CERT-NEXT: trusted fact nowrap at 37:36 in 'next'{{( \(goals? [^)]*\))?}} rests on the contract of the extern 'small'
+   CERT-NEXT: trusted fact ends at 37:1 in 'next'{{( \(goals? [^)]*\))?}} rests on the contract of the extern 'small'
+   CERT-NEXT: trusted fact ensures at 37:28 in 'next'{{( \(goals? [^)]*\))?}} rests on the contract of the extern 'small'
+   CERT-NOT: trusted fact
+
+   LINK: pia-cert: trusted facts Trust (3, by --optimise-from=trusted)
+   LINK-NEXT: pia-cert: 1 object links
+
+   REFUSED: pia-cert: '{{.*}}-trusted.o' was optimised from 3 facts that rest on a trusted item (--optimise-from=trusted), and --require-proved-facts refuses those
+
+   STRICT: pia-cert: 1 object links
 *)

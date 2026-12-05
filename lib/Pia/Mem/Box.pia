@@ -100,7 +100,7 @@ let remove (t : type) (r : region) (b : inout mutable box t r) : unit
 
 let free (t : type) (r : region) (b : moved box t r) : unit
   requires ok b && full b = false
-= match b with | { slot } -> ()
+= match b with | { slot; _ } -> ()
 
 let drop (t : type) (r : region) (b : moved mutable box t r) : unit
   requires ok b && full b
