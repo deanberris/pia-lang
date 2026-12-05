@@ -3,8 +3,8 @@
    goes to Z3's int-blasting solver, whose bv2int axioms rewrote
    `mod (2 * x) 2^n` to `2 * mod x 2^(n-1)` and left the new inner `mod`
    unsimplified: each round wrapped one more `mod` around the index, made a
-   fresh term, and never stopped, until piac crashed. Z3 is patched
-   (third_party/z3/mod_mul_rewrite.patch) to simplify that inner `mod`.
+   fresh term, and never stopped, until piac crashed. Z3 5.5.0 simplifies
+   that inner `mod` (Z3Prover/z3#11961).
 // RUN: piac --verify --no-lint %s | FileCheck %s
 *)
 

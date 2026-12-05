@@ -1,5 +1,3 @@
 exports_files([
-    "intblast_term_refs.patch",
-    "mod_mul_rewrite.patch",
     "qfbv_memory_independent.patch",
 ])

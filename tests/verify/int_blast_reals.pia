@@ -3,7 +3,7 @@
    it had just made while its arithmetic solver still used it, so this
    function's loop invariant, a float's bits beside its real value, made
    Z3 print an ASSERTION VIOLATION in ast.cpp and piac crash.
-   third_party/z3/intblast_term_refs.patch holds the term; the goals are
+   Z3 5.5.0 holds the term (Z3Prover/z3#11959); the goals are
    decided as they are without the strategy (tests/verify/fast_types.pia).
 // RUN: not piac --verify --solver-timeout=2000 %s | FileCheck %s
 // CHECK-NOT: ASSERTION

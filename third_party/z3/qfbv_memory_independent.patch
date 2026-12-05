@@ -1,22 +1,28 @@
 --- a/src/tactic/smtlogics/qfbv_tactic.cpp
 +++ b/src/tactic/smtlogics/qfbv_tactic.cpp
-@@ -109,11 +109,14 @@
+@@ -147,16 +147,15 @@
                                                  using_params(smt, solver_p)),
                                         cond(mk_is_qfbv_probe(),
                                              and_then(mk_bit_blaster_tactic(m),
--                                                     when(mk_lt(mk_memory_probe(), mk_const_probe(MEMLIMIT)),
--                                                          and_then(using_params(and_then(mk_simplify_tactic(m),
--                                                                                         mk_solve_eqs_tactic(m)),
+-                                                     // aig.max_memory: megabytes allocated by the process
+-                                                     when(mk_lt(mk_memory_probe(),
+-                                                                mk_param_probe("aig.max_memory", qfbv_tactic_defaults::aig_max_memory)),
+-                                                          // the scopes only have enabled rows: inside the
+-                                                          // using_params, which passes the same parameters
+-                                                          // to both steps as before
+-                                                          and_then(using_params(and_then(scope_tactic("qfbv.postblast.simp", mk_simplify_tactic(m)),
+-                                                                                         scope_tactic("qfbv.postblast.solve_eqs", mk_solve_eqs_tactic(m))),
 -                                                                                local_ctx_p),
--                                                                   if_no_proofs(mk_aig_tactic()))),
-+                                                     // pia-lang: always, not only while the process uses
-+                                                     // less than MEMLIMIT, so a query's search and its
-+                                                     // rlimit cost do not depend on what else the process
-+                                                     // holds, such as other threads' queries.
-+                                                     and_then(using_params(and_then(mk_simplify_tactic(m),
-+                                                                                    mk_solve_eqs_tactic(m)),
+-                                                                   scope_tactic("qfbv.postblast.aig", if_no_proofs(mk_aig_tactic())))),
++                                                     // pia-lang: always, not only while the process has
++                                                     // allocated less than aig.max_memory megabytes, so a
++                                                     // query's search and its rlimit cost do not depend on
++                                                     // what else the process holds, such as other threads'
++                                                     // queries.
++                                                     and_then(using_params(and_then(scope_tactic("qfbv.postblast.simp", mk_simplify_tactic(m)),
++                                                                                    scope_tactic("qfbv.postblast.solve_eqs", mk_solve_eqs_tactic(m))),
 +                                                                           local_ctx_p),
-+                                                              if_no_proofs(mk_aig_tactic())),
++                                                              scope_tactic("qfbv.postblast.aig", if_no_proofs(mk_aig_tactic()))),
                                                       sat),
-                                             smt))));
+                                             smt)))));
  
