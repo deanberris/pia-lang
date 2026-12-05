@@ -893,6 +893,17 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           if git diff --quiet; then echo "ratchet: nothing to lock in"; exit 0; fi
+          # A run can finish after a later one on a newer main has already
+          # ratcheted (a delayed nightly beside a run by hand). Its older
+          # main would then overwrite the newer ratchet, and its older
+          # tools with it (#910), so it leaves the branch alone.
+          if git fetch -q origin bench/ratchet 2>/dev/null; then
+            there=$(git rev-parse FETCH_HEAD^)
+            if [ "$there" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$there"; then
+              echo "ratchet: bench/ratchet already ratchets a newer main (${there::8}); leaving it"
+              exit 0
+            fi
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B bench/ratchet
