@@ -194,10 +194,13 @@ jobs:
       # locally, so the suite takes about twice as long: 30 minutes cut it
       # off at 457 of 494 tests on 2026-11-27. One longer job keeps the
       # free plan's 5 macOS runners for other PRs, where shards would take
-      # several of them.
+      # several of them. A change of build configuration or of LLVM leaves
+      # the remote cache empty for this runner, and Test then proves the
+      # whole library again before the tests: 60 minutes cut it off at 318
+      # of 818 tests in #899, so the step has 150.
       - name: Test
         id: test
-        timeout-minutes: 60
+        timeout-minutes: 150
         run: bazel test --config=ci --keep_going //...
 
       # `piac -g` (#658): lldb stops at a line of a Pia file and steps.
