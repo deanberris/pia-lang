@@ -293,12 +293,14 @@ never beside them, since it defines the same symbols.
     },
 )
 
-def pia_binary(name, src, deps = [], embeds = [], **kwargs):
+def pia_binary(name, src, deps = [], embeds = [], cc_deps = [], **kwargs):
     """A program whose `main` is in the Pia file `src`, which may import `deps`.
 
     It is the module `<name>_main`, built by pia_library, with its whole
-    closure optimised as one unit by pia_link, linked as a cc_binary.
-    Other keyword arguments go to the cc_binary.
+    closure optimised as one unit by pia_link, linked as a cc_binary with
+    `cc_deps`, such as the runtime a `spread` runs on,
+    `@llvm-project//mlir:mlir_async_runtime`. Other keyword arguments go to
+    the cc_binary.
     """
     pia_library(
         name = name + "_main",
@@ -317,6 +319,7 @@ def pia_binary(name, src, deps = [], embeds = [], **kwargs):
     cc_binary(
         name = name,
         srcs = [":" + name + "_linked"],
+        deps = cc_deps,
         **kwargs
     )
 

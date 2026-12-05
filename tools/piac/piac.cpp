@@ -1942,6 +1942,7 @@ int main(int argc, char **argv) {
   else if (namedTarget && !namedCpu)
     cg.cpu = pia::codegen::defaultCpu(cg.triple);
   pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
+  pia::gpu::setKernelDebugInfo(cg.debugInfo);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
                  mode == "--emit=asm" || mode == "--emit=obj" ||
                  mode == "--emit=bc" || mode == "--emit=msl";

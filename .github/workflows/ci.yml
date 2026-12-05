@@ -204,7 +204,7 @@ jobs:
       - name: Step through Pia in lldb
         if: steps.test.outcome == 'success'
         timeout-minutes: 5
-        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac bazel-bin/tests/debug/libmlir_async_runtime.so
 
       # Build time is a benchmark (ADR 0032). Linux gates every change (the
       # bench job below); once a night the bench-macos job proves the corpus
@@ -447,7 +447,7 @@ jobs:
             sudo timeout 120 apt-get install -y -qq -o DPkg::Lock::Timeout=60 gdb > /dev/null
           fi
           echo "running tests/debug/debugger_test.sh"
-          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac bazel-bin/tests/debug/libmlir_async_runtime.so
 
       # The library and examples stay migrated (ADR 0073, section 5): a
       # migration rule's pending rewrite fails here, and its suggestions

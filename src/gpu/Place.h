@@ -51,6 +51,12 @@ void collectMsl(std::string *sink);
 // has no GPU backend yet (ADR 0068, section 5).
 void setTargetHasMetal(bool has);
 
+// Whether kernels carry their Pia lines (`piac -g`): the SPIR-V keeps each
+// op's line, the MSL has a `#line` for it, and Metal compiles the kernel
+// with a line table and its source, so Xcode's shader debugger and GPU
+// profiler show the `.pia` line each instruction came from.
+void setKernelDebugInfo(bool on);
+
 // The loops of `module` placed on the GPU whose bodies, or the functions
 // they call, compute with floats. Their proofs rest on the device's float
 // model (ADR 0068, section 7), which is measured and not proved, so the
@@ -60,7 +66,7 @@ std::vector<mlir::Location> placedFloatLoops(mlir::ModuleOp module);
 // Compiles MSL to a .metallib with xcrun. False with `error` set if the
 // toolchain is missing or the compiler fails.
 bool compileMetal(const std::string &msl, std::vector<uint8_t> &metallib,
-                  std::string &error);
+                  std::string &error, bool debugInfo = false);
 
 } // namespace pia::gpu
 

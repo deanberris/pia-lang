@@ -61,6 +61,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "transforms/ScalarizeRecords.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/BitVector.h"
@@ -3571,6 +3572,8 @@ static LogicalResult lowerSpreads(mlir::ModuleOp module) {
         mlir::ValueRange{f.getUpperBound()}, mlir::ValueRange{f.getStep()});
     mlir::Block *src = f.getBody();
     mlir::Block *dst = par.getBody();
+    // The index keeps its name for the debugger (nameSpreads).
+    par.getInductionVars()[0].setLoc(src->getArgument(0).getLoc());
     src->getArgument(0).replaceAllUsesWith(par.getInductionVars()[0]);
     dst->getOperations().splice(mlir::Block::iterator(dst->getTerminator()),
                                 src->getOperations(), src->begin(),
@@ -4909,6 +4912,130 @@ std::string hostCpu() {
   return name.str();
 }
 
+// What MLIR's async lowering loses of a spread when it outlines the body
+// into `parallel_compute_fn`: the function it is in, and for the debugger,
+// the names of the index and of the values the body reads from that
+// function, which become the outlined function's arguments.
+struct SpreadNames {
+  std::string in; // the enclosing function's symbol
+  llvm::SmallVector<mlir::Location> ivs, captures;
+};
+
+constexpr llvm::StringLiteral kSpreadTag = "pia.spread";
+
+// The position `tagSpreads` gave the spread a function was made from.
+static std::optional<size_t> spreadTag(mlir::Location loc) {
+  std::optional<size_t> found;
+  loc->walk([&](mlir::Location l) {
+    auto f = mlir::dyn_cast<mlir::FusedLoc>(l);
+    auto d = f ? mlir::dyn_cast_or_null<mlir::DictionaryAttr>(f.getMetadata())
+               : mlir::DictionaryAttr();
+    if (auto n =
+            d ? d.getAs<mlir::IntegerAttr>(kSpreadTag) : mlir::IntegerAttr()) {
+      found = size_t(n.getInt());
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return found;
+}
+
+// Marks each spread's location with its position in `out`, which every
+// function the async lowering makes from it inherits, and records its
+// names.
+static void tagSpreads(mlir::ModuleOp module, std::vector<SpreadNames> &out) {
+  mlir::MLIRContext *ctx = module.getContext();
+  module.walk([&](mlir::scf::ParallelOp par) {
+    SpreadNames n;
+    if (auto f = par->getParentOfType<mlir::func::FuncOp>())
+      n.in = f.getSymName().str();
+    for (mlir::Value iv : par.getInductionVars())
+      n.ivs.push_back(iv.getLoc());
+    llvm::SetVector<mlir::Value> captures;
+    mlir::getUsedValuesDefinedAbove(par.getRegion(), par.getRegion(), captures);
+    // The lowering clones the constants the body uses into it first, so
+    // they are not arguments.
+    for (mlir::Value c : captures)
+      if (!mlir::matchPattern(c, mlir::m_Constant()))
+        n.captures.push_back(c.getDefiningOp() ? c.getDefiningOp()->getLoc()
+                                               : c.getLoc());
+    auto tag = mlir::DictionaryAttr::get(
+        ctx, {mlir::NamedAttribute(
+                 mlir::StringAttr::get(ctx, kSpreadTag),
+                 mlir::IntegerAttr::get(mlir::IntegerType::get(ctx, 64),
+                                        int64_t(out.size())))});
+    par->setLoc(mlir::FusedLoc::get(ctx, {par.getLoc()}, tag));
+    out.push_back(std::move(n));
+  });
+}
+
+// The op of an outlined spread's work loop that computes the spread's
+// index, `lb + iv * step` folded as far as the constants allow, or null
+// when the index is the loop's own (a range from 0 in steps of 1).
+static mlir::Operation *indexOf(mlir::scf::ForOp loop) {
+  mlir::Value iv = loop.getInductionVar();
+  for (auto add : loop.getBody()->getOps<mlir::arith::AddIOp>())
+    for (mlir::Value x : {add.getLhs(), add.getRhs()}) {
+      auto mul = x.getDefiningOp<mlir::arith::MulIOp>();
+      if (x == iv || (mul && (mul.getLhs() == iv || mul.getRhs() == iv)))
+        return add;
+    }
+  return nullptr;
+}
+
+// Names the functions the async lowering made from each spread in `f`
+// after it, as a debugger's backtrace or a profiler shows them:
+// `f.spread` runs a block of the iterations, and `f.spread.dispatch` and
+// `f.spread.task` hand blocks to the runtime's workers. The body gets back
+// the names `tagSpreads` recorded: its captures are its arguments after
+// the block, bounds and steps, and each index is computed in its work
+// loop (indexOf).
+static LogicalResult nameSpreads(mlir::ModuleOp module,
+                                 llvm::ArrayRef<SpreadNames> spreads) {
+  mlir::SymbolTable symbols(module);
+  llvm::SmallVector<std::pair<mlir::func::FuncOp, std::string>> renames;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    llvm::StringRef sym = f.getSymName();
+    const char *role = sym.starts_with("parallel_compute_fn") ? ".spread"
+                       : sym.starts_with("async_dispatch_fn")
+                           ? ".spread.dispatch"
+                       : sym.starts_with("async_execute_fn") ? ".spread.task"
+                                                             : nullptr;
+    std::optional<size_t> at = role ? spreadTag(f.getLoc()) : std::nullopt;
+    if (!at || *at >= spreads.size() || spreads[*at].in.empty())
+      continue;
+    const SpreadNames &n = spreads[*at];
+    renames.push_back({f, n.in + role});
+    if (!sym.starts_with("parallel_compute_fn"))
+      continue;
+    size_t loops = n.ivs.size(), first = 2 + 4 * loops;
+    if (f.getNumArguments() != first + n.captures.size())
+      continue;
+    for (auto [i, loc] : llvm::enumerate(n.captures))
+      f.getArgument(first + i).setLoc(loc);
+    size_t depth = 0;
+    f.walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp loop) {
+      if (depth >= loops)
+        return mlir::WalkResult::interrupt();
+      if (mlir::Operation *at = indexOf(loop))
+        at->setLoc(n.ivs[depth]);
+      else
+        loop.getInductionVar().setLoc(n.ivs[depth]);
+      ++depth;
+      return mlir::WalkResult::advance();
+    });
+  }
+  for (auto &[f, name] : renames) {
+    std::string unique = name;
+    for (unsigned k = 1; symbols.lookup(unique); ++k)
+      unique = name + "." + std::to_string(k);
+    if (mlir::failed(symbols.rename(
+            f, mlir::StringAttr::get(module.getContext(), unique))))
+      return mlir::failure();
+  }
+  return mlir::success();
+}
+
 std::string defaultCpu(const std::string &triple) {
   llvm::Triple t(triple);
   if (t.isAArch64())
@@ -5081,8 +5208,14 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     par.asyncDispatch = true;
     par.numWorkerThreads = -1;
     par.minTaskSize = 1;
-    pm.addPass(mlir::createAsyncParallelForPass(par));
-    pm.addPass(mlir::createAsyncToAsyncRuntimePass());
+    std::vector<SpreadNames> spreads;
+    tagSpreads(module, spreads);
+    mlir::PassManager outline(ctx);
+    outline.addPass(mlir::createAsyncParallelForPass(par));
+    outline.addPass(mlir::createAsyncToAsyncRuntimePass());
+    if (mlir::failed(outline.run(module)) ||
+        mlir::failed(nameSpreads(module, spreads)))
+      return mlir::failure();
     pm.addPass(mlir::createAsyncRuntimeRefCountingPass());
     pm.addPass(mlir::createAsyncRuntimeRefCountingOptPass());
     pm.addPass(mlir::createConvertAsyncToLLVMPass());

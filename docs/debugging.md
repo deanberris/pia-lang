@@ -1,8 +1,8 @@
 # Debugging Pia in gdb and lldb
 
-A Pia program is proved before it is compiled, so it does not overflow, read out of bounds or break a contract. It can still compute the wrong thing within its contracts, and then you step through it the way you would a C program. `piac -g` writes DWARF debug info, and gdb and lldb use it to stop at lines of the `.pia` file, list its source, step, watch a local change, walk the stack, and print parameters and locals with their Pia types. That includes records, variants, slices, arrays, `simd` vectors, boxes and buffers of records. The debug info also lists the proved facts the optimiser was given.
+A Pia program is proved before it is compiled, so it does not overflow, read out of bounds or break a contract. It can still compute the wrong thing within its contracts, and then you step through it the way you would a C program. `piac -g` writes DWARF debug info, and gdb and lldb use it to stop at lines of the `.pia` file, list its source, step, watch a local change, walk the stack, and print parameters and locals with their Pia types. That includes records, variants, slices, arrays, `simd` vectors, boxes and buffers of records, and the iterations of a `spread` on their worker threads. A kernel placed on the GPU keeps its Pia lines for Xcode's shader debugger. The debug info also lists the proved facts the optimiser was given.
 
-This page debugs one small program in gdb and then in lldb. The sessions are real output, recorded on x86_64 Linux with GNU gdb 15.1 and lldb 18.1.3; on macOS lldb shows the same values at other addresses. The program is `tests/debug/shapes.pia`, and CI runs the same commands on it in gdb on Linux and in lldb on macOS (`tests/debug/debugger_test.sh`), so these sessions stay true. For how the debug info is made, see [codegen.md](codegen.md#debug-info).
+Most of this page debugs one small program in gdb and then in lldb; [threads](#threads-a-spread), [GPU kernels](#gpu-kernels) and [coroutines](#coroutines) come after. The sessions are real output, recorded on x86_64 Linux with GNU gdb 15.1 and lldb 18.1.3; on macOS lldb shows the same values at other addresses. The program is `tests/debug/shapes.pia`, and CI runs the same commands on it in gdb on Linux and in lldb on macOS (`tests/debug/debugger_test.sh`), so these sessions stay true. For how the debug info is made, see [codegen.md](codegen.md#debug-info).
 
 ## The program
 
@@ -351,6 +351,217 @@ Spec values and contracts are erased before code is made, so they are not variab
 ## Optimised code
 
 At `-O1` and above, debugging works as it does for optimised C. Lines move with the code, and a value LLVM removed shows as `<optimized out>`. Locals have no stack slot. Each value is described where it is computed, so a record's fields can live in different registers. Use `-O0` to step line by line.
+
+## Threads: a spread
+
+A `spread` runs its iterations on every core ([ADR 0060](adr/0060-spread-v0-ownership-and-runtime.md)). MLIR's async runtime splits the range into blocks and hands them to a pool of worker threads, so the body runs in a function of its own on each worker. With `-g` that function is named after the one the spread is in, `smooth.spread` here, and it shows the spread's index and the buffers the body reads as its own variables. The functions that hand blocks to the workers are `smooth.spread.dispatch` and `smooth.spread.task`.
+
+`tests/debug/smooth.pia` smooths a slice: each iteration averages a cell with its neighbours.
+
+<!-- example: smooth.pia -->
+<!-- source: tests/debug/smooth.pia -->
+```ocaml
+let smooth (xs : [u32]) (ys : out mutable [u32]) : unit
+  requires len ys = len xs && len xs >= 2
+= spread i in 1 .. len xs - 1 do
+    let s : u64 = xs.[i - 1] in
+    let t : u64 = s + xs.[i] + xs.[i + 1] in
+    ys.[i] <- (if t / 3 < 4294967295 then t / 3 else 4294967295)
+  done
+
+let main () : i32 =
+  let xs : [u32; 8] = [3; 6; 9; 12; 15; 18; 21; 24] in
+  let ys : mutable [u32; 8] = [0; 0; 0; 0; 0; 0; 0; 0] in
+  smooth xs.[0 .. 8] ys.[0 .. 8];
+  if ys.[3] = 12 then 0 else 1
+```
+
+A spread calls the runtime, so the program links with it, `libmlir_async_runtime`. In Bazel, a `pia_binary` takes it as a C dependency:
+
+```python
+pia_binary(
+    name = "smooth",
+    src = "smooth.pia",
+    cc_deps = ["@llvm-project//mlir:mlir_async_runtime"],
+)
+```
+
+Outside Bazel, link the library from a build of LLVM's MLIR, `cc -o smooth smooth.o -L<dir> -lmlir_async_runtime -Wl,-rpath,<dir>`. Releases do not ship it yet ([#895](https://github.com/pia-language/pia-lang/issues/895)).
+
+### In gdb
+
+Every iteration stops at a breakpoint in the body, on whichever thread runs it (the program's own thread runs blocks too), so give the breakpoint a condition to stop the one you want. `info threads` shows the workers, each in its own iteration, and the program's own thread waiting for them:
+
+```text
+(gdb) break smooth.pia:5 if i == 4
+Breakpoint 1 at 0x18a9: file smooth.pia, line 5.
+(gdb) run
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+[New Thread 0x7ffff71ff6c0 (LWP 15566)]
+[New Thread 0x7ffff69fe6c0 (LWP 15567)]
+[New Thread 0x7ffff61fd6c0 (LWP 15568)]
+[New Thread 0x7ffff59fc6c0 (LWP 15569)]
+[Switching to Thread 0x7ffff71ff6c0 (LWP 15566)]
+
+Thread 2 "llvm-worker-0" hit Breakpoint 1, smooth.spread (xs=..., ys=...) at smooth.pia:5
+5	    let t : u64 = s + xs.[i] + xs.[i + 1] in
+(gdb) info threads
+  Id   Target Id                                         Frame 
+  1    Thread 0x7ffff79fd780 (LWP 15563) "smooth"        0x00007ffff7698e31 in __futex_abstimed_wait_common64 (private=0, cancel=true, abstime=0x0, op=393, expected=0, futex_word=0x55555556b6e8) at ./nptl/futex-internal.c:57
+* 2    Thread 0x7ffff71ff6c0 (LWP 15566) "llvm-worker-0" smooth.spread (xs=..., ys=...) at smooth.pia:5
+  3    Thread 0x7ffff69fe6c0 (LWP 15567) "llvm-worker-1" smooth.spread (xs=..., ys=...) at smooth.pia:5
+  4    Thread 0x7ffff61fd6c0 (LWP 15568) "llvm-worker-2" smooth.spread (xs=..., ys=...) at smooth.pia:5
+  5    Thread 0x7ffff59fc6c0 (LWP 15569) "llvm-worker-3" smooth.spread (xs=..., ys=...) at smooth.pia:5
+```
+
+The index and the slices are the body's own variables, read in the thread that stopped:
+
+```text
+(gdb) info args
+xs = {ptr = 0x555555556050, len = 8}
+ys = {ptr = 0x7fffffffb390, len = 8}
+(gdb) info locals
+t = 140737339449680
+s = 12
+i = 4
+(gdb) p xs.ptr[i]
+$1 = 15
+(gdb) bt 3
+#0  smooth.spread (xs=..., ys=...) at smooth.pia:5
+#1  0x0000555555555ca7 in smooth.spread.dispatch () at smooth.pia:3
+#2  0x0000555555555f6d in smooth.spread.task.resume () at smooth.pia:3
+```
+
+The worker's stack starts in the runtime, so `bt 3` shows just its top. The program's thread is where `smooth` waits for the workers to finish the spread, at its line 3, and `bt -3` shows the outermost frames:
+
+```text
+(gdb) thread 1
+[Switching to thread 1 (Thread 0x7ffff79fd780 (LWP 15563))]
+#0  0x00007ffff7698e31 in __futex_abstimed_wait_common64 (private=0, cancel=true, abstime=0x0, op=393, expected=0, futex_word=0x55555556b6e8) at ./nptl/futex-internal.c:57
+warning: 57	./nptl/futex-internal.c: No such file or directory
+(gdb) bt -3
+#7  0x0000555555555606 in smooth (xs=..., ys=...) at smooth.pia:3
+#8  0x000055555555574f in __pia_main () at smooth.pia:12
+#9  0x000055555555576e in main () at smooth.pia:9
+```
+
+`thread <n>` switches to another worker, and `thread apply all bt 3` shows each one's iteration. `set scheduler-locking step` keeps the other threads stopped while you step one.
+
+### In lldb
+
+The condition goes in `-c`. lldb names each worker too:
+
+```text
+(lldb) breakpoint set -f smooth.pia -l 5 -c "i == 4"
+Breakpoint 1: where = smooth`smooth.spread + 313 at smooth.pia:5:23, address = 0x00000000000018a9
+(lldb) run
+Process 15608 launched: '/home/me/smooth/smooth' (x86_64)
+Process 15608 stopped
+* thread #2, name = 'llvm-worker-0', stop reason = breakpoint 1.1
+    frame #0: 0x00005555555558a9 smooth`smooth.spread(xs=[u32] @ 0x00007ffff71fe0f0, ys=[u32] @ 0x00007ffff71fe100) at smooth.pia:5:23
+   2   	  requires len ys = len xs && len xs >= 2
+   3   	= spread i in 1 .. len xs - 1 do
+   4   	    let s : u64 = xs.[i - 1] in
+-> 5   	    let t : u64 = s + xs.[i] + xs.[i + 1] in
+    	                      ^
+   6   	    ys.[i] <- (if t / 3 < 4294967295 then t / 3 else 4294967295)
+   7   	  done
+   8
+(lldb) thread list
+Process 15608 stopped
+  thread #1: tid = 15608, 0x00007ffff7698e31 libc.so.6`__GI___futex_abstimed_wait_cancelable64 [inlined] __futex_abstimed_wait_common64(private=<unavailable>, cancel=true, abstime=0x0000000000000000, op=393, expected=0, futex_word=0x000055555556b6e8) at futex-internal.c:57:12, name = 'smooth'
+* thread #2: tid = 15615, 0x00005555555558a9 smooth`smooth.spread(xs=[u32] @ 0x00007ffff71fe0f0, ys=[u32] @ 0x00007ffff71fe100) at smooth.pia:5:23, name = 'llvm-worker-0', stop reason = breakpoint 1.1
+  thread #3: tid = 15616, 0x00007ffff769d211 libc.so.6`pthread_create@GLIBC_2.2.5 at pthread_create.c:780:12, name = 'llvm-worker-1'
+  thread #4: tid = 15617, 0x00007ffff7c8d950 libmlir_async_runtime.so`llvm::Twine::isNull() const + 32, name = 'llvm-worker-0'
+```
+
+```text
+(lldb) frame variable
+([u32]) xs = {
+  ptr = 0x0000555555556050
+  len = 8
+}
+([u32]) ys = {
+  ptr = 0x00007fffffffb3c0
+  len = 8
+}
+(unsigned long) t = 140737339449680
+(unsigned long) s = 12
+(unsigned long) i = 4
+(lldb) p xs.ptr[i]
+(unsigned int) 15
+(lldb) thread backtrace -c 3
+* thread #2, name = 'llvm-worker-0', stop reason = breakpoint 1.1
+  * frame #0: 0x00005555555558a9 smooth`smooth.spread(xs=[u32] @ 0x00007ffff71fe0f0, ys=[u32] @ 0x00007ffff71fe100) at smooth.pia:5:23
+    frame #1: 0x0000555555555ca7 smooth`smooth.spread.dispatch at smooth.pia:3:3
+    frame #2: 0x0000555555555f6d smooth`smooth.spread.task.resume at smooth.pia:3:3
+```
+
+`thread select 1` goes to the program's thread, waiting in `smooth` at line 3 (libc's frames cut):
+
+```text
+(lldb) thread select 1
+(lldb) thread backtrace
+* thread #1, name = 'smooth'
+    frame #5: 0x00007ffff7c7f6b7 libmlir_async_runtime.so`void std::condition_variable::wait<mlirAsyncRuntimeAwaitAllInGroup::$_0>(std::unique_lock<std::mutex>&, mlirAsyncRuntimeAwaitAllInGroup::$_0) + 71
+    frame #6: 0x00007ffff7c7f608 libmlir_async_runtime.so`mlirAsyncRuntimeAwaitAllInGroup + 88
+    frame #7: 0x0000555555555606 smooth`smooth(xs=[u32] @ 0x00007fffffffb328, ys=[u32] @ 0x00007fffffffb338) at smooth.pia:3:3
+    frame #8: 0x000055555555574f smooth`__pia_main at smooth.pia:12:3
+    frame #9: 0x000055555555576e smooth`main at smooth.pia:9:1
+```
+
+## GPU kernels
+
+A spread placed on the GPU with `@place(gpu)` ([ADR 0068](adr/0068-gpu-compute-through-spirv-and-metal.md)) runs as a Metal kernel. gdb and lldb debug the CPU side only: a breakpoint on the spread's line stops where the program hands the kernel to the GPU, and after it you can print what the kernel wrote. Inside the kernel, Xcode's shader debugger steps instead, and with `-g` it steps by `.pia` line.
+
+<!-- example: glow.pia -->
+```ocaml
+let glow (xs : [u32]) (ys : out mutable [u32]) : i32
+  requires len ys = len xs
+=
+  match (spread i in 0 .. len xs @place(gpu) do
+    let x = xs.[i] in
+    let half = x / 2 in
+    ys.[i] <- half + (if x > 100 then 50 else 0)
+  done) with
+  | Ok -> 0
+  | Err e -> 1
+
+let main () : i32 =
+  let xs : [u32; 4] = [40; 80; 120; 160] in
+  let ys : mutable [u32; 4] = [0; 0; 0; 0] in
+  glow xs.[0 .. 4] ys.[0 .. 4]
+```
+
+With `-g`, each statement of the kernel keeps the line of the Pia it came from, as a `#line` in its Metal source, which `--emit=msl` shows on any host:
+
+```console
+$ piac --emit=msl -g -o - glow.pia
+...
+#line 7 "glow.pia"
+        pia_kernel_0_arg_1._m0[_32] = (pia_kernel_0_arg_0._m0[_32] / 2u) + _47;
+#line 4 "glow.pia"
+    }
+#line 4 "glow.pia"
+}
+...
+```
+
+The body's three lines become one statement, since the Metal compiler is given the whole expression; lines 5 and 6 are in it. When piac compiles the kernel for Metal, it passes `-gline-tables-only -frecord-sources`, so the library in the binary carries the line table and the source, with the `.pia` path made absolute for Xcode to find.
+
+To step through the kernel, record a GPU trace and open it in Xcode. `PIA_GPU_CAPTURE` names the file, and the program's first GPU run, a placed spread or sequence, is recorded:
+
+```sh
+PIA_GPU_CAPTURE=glow.gputrace ./glow
+open glow.gputrace
+```
+
+In Xcode, select the dispatch and use **Debug** on the shader to pick a thread, by its position in the grid, which is the spread's index, and step through `glow.pia` line by line, with its values. Metal records a trace only when `MTL_CAPTURE_ENABLED=1` is set before it starts, which the program sets for you when `PIA_GPU_CAPTURE` is set.
+
+## Coroutines
+
+Coroutines (`wait`, `yield` and tasks, [ADR 0027](adr/0027-coroutines-and-race-freedom.md)) are designed but not built yet ([#77](https://github.com/pia-language/pia-lang/issues/77), release 0.2.0). Debugging them is part of that issue: a suspended task's frame, its locals and the place it waits will show in gdb and lldb, and each task's chain of awaits stands in for a stack.
 
 ## The proved facts in the binary
 
