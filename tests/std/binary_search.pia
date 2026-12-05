@@ -1,7 +1,7 @@
 (* Pia.Core.Algo.BinarySearch (ADR 0040, phase 1.7): lower_bound,
    upper_bound, equal_range and binary_search by a comparator and by Ord,
-   proved once (ADR 0043, ADR 0044); equal_range returns a span, so it is
-   proved at its instances (tests/std/binary_search_edges.pia).
+   proved once (ADR 0043, ADR 0044); equal_range, which returns a span,
+   too, the span over its fields (#770).
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Fn.pia
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: FileCheck %s < %S/../../lib/Pia/Core/Algo/binary_search.goals
@@ -9,11 +9,10 @@
 // RUN: FileCheck --check-prefix=IFACE %s < %t/b/Pia.Core.Algo.BinarySearch.BinarySearch.piai
 *)
 
-(* No function of the module is left unproved but equal_range, which
-   returns a record and is proved at its instances.
+(* Every function of the module is proved over its type parameter.
 // CHECK-NOT: failed
-// CHECK-DAG: not proved generically: 'equal_range' is proved at each instance, since it returns a value of span [generic]
-// CHECK: 130 proved, 0 failed, 0 skipped
+// CHECK-NOT: not proved generically
+// CHECK: 144 proved, 0 failed, 0 skipped
 *)
 
 (*

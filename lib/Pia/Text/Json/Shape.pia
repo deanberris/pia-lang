@@ -564,8 +564,6 @@ let lemma written_str (s : [u8]) (sp : Pia.Text.Json.Dom.span) (name : [u8]) : u
    write past them keeps. *)
 
 let spec nrun (s : [u8]) (i : usize) (j : usize) : int{0..9}
-  requires i <= j && j <= len s
-  reads s.[i .. j]
   decreases j - i
 = if i < j then Pia.Text.Json.Spec.num_step (nrun s i (j - 1)) s.[j - 1] else 0
 
@@ -576,8 +574,6 @@ let lemma nrun_is (s : [u8]) (i : usize) (j : usize) : unit
 = if i < j then nrun_is s i (j - 1)
 
 let spec dval (acc : u64) (s : [u8]) (i : usize) (j : usize) : u64
-  requires i <= j && j <= len s
-  reads s.[i .. j]
   decreases j - i
 = if i < j then dval (Pia.Text.Json.Spec.digit_step acc s.[i]) s (i + 1) j else acc
 
@@ -592,8 +588,6 @@ let lemma dval_is (acc : u64) (s : [u8]) (i : usize) (j : usize) : unit
    cheaply, where a quantified fact must be carried through each of
    them. *)
 let spec kbytes (s : [u8]) (at : usize) (name : [u8]) (k : usize) : bool
-  requires k <= len name && at <= len s && len name <= len s - at
-  reads s.[at + k .. at + len name]
   decreases len name - k
 = if k < len name then s.[at + k] = name.[k] && kbytes s at name (k + 1) else true
 
@@ -612,8 +606,6 @@ let lemma kbytes_all (s : [u8]) (at : usize) (name : [u8]) (k : usize) : unit
 = if k < len name then kbytes_all s at name (k + 1)
 
 let spec alldig (s : [u8]) (i : usize) (j : usize) : bool
-  requires i <= j && j <= len s
-  reads s.[i .. j]
   decreases j - i
 = if i < j then Pia.Text.Json.Spec.is_digit s.[i] && alldig s (i + 1) j else true
 

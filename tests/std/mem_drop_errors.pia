@@ -38,5 +38,5 @@ let early (mem : borrowed mutable [u8]) : result unit Pia.Mem.Alloc.oom =
   Ok ()
 
 (*
-// CHECK: 21 proved, 3 failed, 0 skipped
+// CHECK: 14 proved, 3 failed, 0 skipped
 *)

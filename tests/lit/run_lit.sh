@@ -10,7 +10,8 @@
 #
 # piac compiles for Apple silicon here, whatever the host, so a test's
 # expected IR and assembly are the same on every machine. A RUN line that
-# passes its own --target (and --cpu) overrides it, since the last wins.
+# passes its own --target gets neither pin: piac then uses that target's
+# default CPU unless the line names one with --cpu (#882).
 #
 # Usage: run_lit.sh <test file> <tool>...
 #
@@ -24,7 +25,12 @@ for tool in "$@"; do
   name="$(basename "$tool")"
   path="$(cd "$(dirname "$tool")" && pwd)/$name"
   if [ "$name" = piac ]; then
-    eval "$name() { \"$path\" --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 \"\$@\"; }"
+    eval "$name() {
+      case \" \$* \" in
+        *' --target='*) \"$path\" \"\$@\" ;;
+        *) \"$path\" --target=arm64-apple-macosx14.0.0 --cpu=apple-m1 \"\$@\" ;;
+      esac
+    }"
   else
     eval "$name() { \"$path\" \"\$@\"; }"
   fi

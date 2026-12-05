@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -1716,7 +1717,7 @@ class Encoder {
     if (auto c = mlir::dyn_cast<FloatToIntOp>(op))
       out.push_back({ObligationKind::nooverflow, floatFitsClaim(c)});
     if (auto t = mlir::dyn_cast<ToIndexOp>(op))
-      if (t.getInput().getType().isSigned())
+      if (t.getInput().getType().isSigned() && !t.getLoopBound())
         out.push_back({ObligationKind::nooverflow, "the index is not negative"});
     if (auto f = mlir::dyn_cast<FromIndexOp>(op))
       if (!f.getType().contains(APInt::getMaxValue(64).zext(kBoundWidth)))
@@ -2278,7 +2279,7 @@ class Encoder {
                floatFits(x, fi.getInput().getType(), fi.getType()), false, {});
       }
       if (auto ti = mlir::dyn_cast<ToIndexOp>(op)) {
-        if (ti.getInput().getType().isSigned())
+        if (ti.getInput().getType().isSigned() && !ti.getLoopBound())
           if (Value x = term(ti.getInput()))
             goal(ObligationKind::nooverflow, op, "the index is not negative",
                  cmp(P::sge, x, bv(0)), false, {{"index", x}});
@@ -4232,6 +4233,14 @@ class Encoder {
     }
   }
 
+  // Whether a loop bound can be negative: only a signed `for` bound can.
+  static bool mayBeNegative(Value bound) {
+    auto t = bound.getDefiningOp<ToIndexOp>();
+    if (!t)
+      return false;
+    return valueRange(t.getInput()).first.isNegative();
+  }
+
   bool stepFor(mlir::scf::ForOp forOp) {
     using P = mlir::smt::BVCmpPredicate;
     Value lb = term(forOp.getLowerBound()), ub = term(forOp.getUpperBound());
@@ -4440,10 +4449,16 @@ class Encoder {
     Value exit = declare(bvType(), "", false);
     Value ran = cmp(P::slt, lb, ub);
     assume(implies(notOf(ran), eq(exit, lb)));
-    assume(implies(ran, andOf(andOf(cmp(P::sge, exit, ub),
-                                    cmp(P::slt, bvBin("sub", exit, ub), st)),
-                              eq(bvBin("srem", bvBin("sub", exit, lb), st),
-                                 bv(0)))));
+    // `exit - ub < st` wraps when `ub` is negative and `exit` large, which
+    // leaves `exit` unbounded (#888), so a loop whose upper bound can be
+    // negative says `exit < ub + st`, which cannot wrap since the bounds
+    // fit in 64 bits. Other loops keep the query they had.
+    Value past = mayBeNegative(forOp.getUpperBound())
+                     ? cmp(P::slt, exit, bvBin("add", ub, st))
+                     : cmp(P::slt, bvBin("sub", exit, ub), st);
+    assume(implies(
+        ran, andOf(andOf(cmp(P::sge, exit, ub), past),
+                   eq(bvBin("srem", bvBin("sub", exit, lb), st), bv(0)))));
     // With a step of one that is `exit = ub`, said outright in a function
     // with a cost bound (ADR 0062): its bounds multiply loop variables, as
     // in `spent iterations <= i * m`, and Z3 bit-blasts two products it
@@ -7042,8 +7057,8 @@ std::string abstractArithmetic(const std::string &script, unsigned width) {
 // Decides one goal in a Z3 context of its own, so jobs can run on any
 // thread. The rlimit makes the result independent of which thread, and of
 // how busy the machine is.
-void solve(const Job &job, const Options &options, Outcome &out,
-           JobStats &js) {
+void solveInContext(const Job &job, const Options &options, Outcome &out,
+                    JobStats &js) {
   const Query &q = job.query;
   if (q.smtlib.empty() || !q.reached) {
     out.status = Status::Failed;
@@ -7364,6 +7379,19 @@ void solve(const Job &job, const Options &options, Outcome &out,
   }
   out.status = Status::Failed;
   out.method = "counterexample";
+  // Reading the model back is the one call into Z3 a goal makes outside a
+  // handler of its own. PIA_SOLVER_FAULT=model makes Z3 raise an error
+  // here, so tests/verify/solver_failure.pia can show that piac reports it
+  // as a failed goal rather than ending.
+  static const bool injectFault = [] {
+    const char *fault = std::getenv("PIA_SOLVER_FAULT");
+    return fault && llvm::StringRef(fault) == "model";
+  }();
+  if (injectFault) {
+    // A Boolean is not a numeral: Z3 rejects it with an error of its own.
+    Z3_get_numeral_decimal_string(ctx, ctx.bool_val(true), 0);
+    ctx.check_error();
+  }
   z3::model m = last->get_model();
   using Sort = Encoder::Sort;
   auto value = [&](const Encoder::Decl &d) -> std::string {
@@ -7409,6 +7437,20 @@ void solve(const Job &job, const Options &options, Outcome &out,
     out.counterexample.push_back({d.display, value(d)});
   for (const Encoder::Decl &d : answer->witnesses)
     out.counterexample.push_back({d.display, value(d)});
+}
+
+// Z3 reports an internal error, such as an assertion of its own that
+// fails (#371), as an exception, and so do the calls that read a
+// counterexample back from its model. One that escaped a solver thread
+// would end piac with no report, so the goal fails with Z3's message.
+void solve(const Job &job, const Options &options, Outcome &out, JobStats &js) {
+  try {
+    solveInContext(job, options, out, js);
+  } catch (const z3::exception &e) {
+    out.status = Status::Failed;
+    out.method = std::string("the solver failed: ") + e.msg();
+    out.counterexample.clear();
+  }
 }
 
 // What a goal FPL proved may rest on: any `assume` its query asserts. FPL
@@ -8191,6 +8233,65 @@ void checkVacuity(mlir::ModuleOp module, const std::vector<Proof> &proofs,
   opOf = std::move(ops);
 }
 
+// A model's carrier (ADR 0102, section 1): the lemma `m.carrier.s (x : t)`
+// with `pia.carrier` holds when some x meets t's refinements and
+// invariant, which is its goal's hypotheses without the negated goal (as
+// --check-vacuity asks them) being satisfiable. SMT sorts are never empty,
+// so without this a model over a type with no values meets any axioms
+// (#741). `unsat` and `unknown` both fail the model.
+void checkCarrier(mlir::ModuleOp module, mlir::func::FuncOp fn, unsigned width,
+                  size_t goal, const Options &options, Stats &st,
+                  Outcome &out) {
+  std::vector<Goal> unused;
+  Query q = buildQuery(module, fn, width, static_cast<int>(goal), unused,
+                       /*allAxioms=*/false, /*vacuity=*/true);
+  out.status = Status::Failed;
+  if (q.smtlib.empty() || !q.reached) {
+    out.method = "piac could not encode the type's facts";
+    out.hint = "name a value of the type with '@witness(e)' after it";
+    return;
+  }
+  z3::context ctx;
+  z3::params p(ctx);
+  p.set("timeout", options.timeoutMs);
+  if (options.rlimit)
+    p.set("rlimit", options.rlimit);
+  z3::solver solver(ctx);
+  solver.set(p);
+  z3::check_result r = z3::unknown;
+  std::string reason;
+  try {
+    solver.from_string(scriptOf(q.smtlib).c_str());
+    unsigned long long before = rlimitCount(solver);
+    auto started = std::chrono::steady_clock::now();
+    r = solver.check();
+    out.ms = msSince(started);
+    out.cost = rlimitCount(solver) - before;
+    if (r == z3::unknown)
+      reason = solver.reason_unknown();
+  } catch (const z3::exception &e) {
+    reason = e.msg();
+  }
+  ++st.solved;
+  st.cost += out.cost;
+  if (r == z3::sat) {
+    out.status = Status::Proved;
+    out.method = "smt";
+    return;
+  }
+  if (r == z3::unsat) {
+    out.method = "no value meets the type's refinements and invariant";
+    out.hint = "a model whose sort has no values meets any axioms, "
+               "contradictory ones too, so everything that uses the theory "
+               "would be proved: give the sort a type that has values";
+    return;
+  }
+  out.method = "the solver found no value of the type" +
+               (reason.empty() ? std::string() : " (" + reason + ")");
+  out.hint = "name a value of the type with '@witness(e)' after it, as in "
+             "'let sort s = t @witness(e)'";
+}
+
 // Whether `f` always returns: no `while` without a measure, and no call
 // to itself without one, and the same of what it calls, to a small depth.
 // What a generic proof assumes of a concept's function holds of a concrete
@@ -8229,6 +8330,28 @@ static bool returns(mlir::ModuleOp module, mlir::func::FuncOp f, int depth = 4) 
 // and every other call to the same function. A call the instance resolves
 // differently, such as to a more specific overload at its types, makes it
 // a body of its own, proved at its types (ADR 0043, step 2).
+// An instance's name as a report shows it: a function parameter's
+// stand-in, `type#standin#f#p#type`, is written as the parameter, `p`.
+static std::string shownInstance(llvm::StringRef name) {
+  std::string out;
+  while (!name.empty()) {
+    size_t at = name.find("type#standin#");
+    if (at == llvm::StringRef::npos)
+      break;
+    out += name.take_front(at).str();
+    name = name.drop_front(at + strlen("type#standin#"));
+    size_t end = name.find("#type");
+    if (end == llvm::StringRef::npos) {
+      out += name.str();
+      return out;
+    }
+    llvm::StringRef param = name.take_front(end);
+    out += param.contains('#') ? param.rsplit('#').second.str() : param.str();
+    name = name.drop_front(end + strlen("#type"));
+  }
+  return out + name.str();
+}
+
 static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
                                 const std::string &generic,
                                 const std::set<std::string> &provedOnce) {
@@ -8256,6 +8379,12 @@ static bool dischargedByGeneric(mlir::ModuleOp module, mlir::func::FuncOp inst,
       if (!returns(module, a)) return false;
       continue;
     }
+    // A requirement that writes or returns a record, which the proof calls
+    // on its contract (#770): the instance calls the function that meets
+    // it, whose contract the use check proved implies the requirement's,
+    // and which, like any callee, its own proof showed returns.
+    if (b->hasAttr("pia.generic_proof") && b->hasAttr("pia.requirement"))
+      continue;
     if (b->hasAttr("pia.generic_proof")) {
       std::string base = b.getSymName().split('<').first.str();
       auto of = a->getAttrOfType<mlir::StringAttr>("pia.instance_of");
@@ -8732,8 +8861,9 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         out.kind = contract::ObligationKind::ensures;
         out.where = formatLoc(fn.getLoc());
         out.function = fn.getSymName().str();
-        out.claim = "'" + fn.getSymName().str() + "' is an instance of " +
-                    "the generic proof of '" + inst.getValue().str() + "'";
+        out.claim = "'" + shownInstance(fn.getSymName()) +
+                    "' is an instance of " + "the generic proof of '" +
+                    inst.getValue().str() + "'";
         out.generic = true;
         out.status = Status::Proved;
         out.method = "generic";
@@ -8783,7 +8913,10 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
         continue;
       }
       ++st.goals;
-      if (g.skipped) {
+      if (fn->hasAttr("pia.carrier") && g.kind == ObligationKind::ensures &&
+          !g.skipped) {
+        checkCarrier(module, fn, width, i, options, st, out);
+      } else if (g.skipped) {
         ++st.skipped;
         out.status = Status::Skipped;
         out.method = g.reason;

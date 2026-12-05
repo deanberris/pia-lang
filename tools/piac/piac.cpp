@@ -1573,6 +1573,7 @@ int linkMain(int argc, char **argv) {
   std::string output;
   std::vector<std::string> inputs;
   bool assembly = false;
+  bool namedTarget = false, namedCpu = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     // Each module's bitcode carries its own debug info from `piac -g`.
@@ -1582,12 +1583,14 @@ int linkMain(int argc, char **argv) {
       output = argv[++i];
     else if (arg == "--emit=asm")
       assembly = true;
-    else if (arg.rfind("--target=", 0) == 0)
+    else if (arg.rfind("--target=", 0) == 0) {
       options.triple = arg.substr(9);
-    else if (arg.rfind("--cpu=", 0) == 0)
+      namedTarget = true;
+    } else if (arg.rfind("--cpu=", 0) == 0) {
       options.cpu = arg.substr(6);
-    else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
-             arg[2] <= '3')
+      namedCpu = true;
+    } else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
+               arg[2] <= '3')
       options.optLevel = arg[2] - '0';
     else if (!arg.empty() && arg[0] == '-')
       return usage();
@@ -1596,6 +1599,10 @@ int linkMain(int argc, char **argv) {
   }
   if (output.empty() || inputs.empty())
     return usage();
+  // A named target without a CPU gets that target's default CPU, never
+  // the host's (#882).
+  if (namedTarget && !namedCpu)
+    options.cpu = pia::codegen::defaultCpu(options.triple);
   llvm::LLVMContext llvmCtx;
   std::string error;
   std::unique_ptr<llvm::Module> unit =
@@ -1686,7 +1693,7 @@ int main(int argc, char **argv) {
   long long costlyClauses = -1; // -1: kCostlyClauses (ADR 0113)
 #ifndef PIA_NO_MLIR
   pia::codegen::Options cg;
-  bool namedMachine = false; // --target or --cpu
+  bool namedTarget = false, namedCpu = false;
 #endif
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -1724,10 +1731,10 @@ int main(int argc, char **argv) {
 #ifndef PIA_NO_MLIR
     else if (arg.rfind("--target=", 0) == 0) {
       cg.triple = arg.substr(9);
-      namedMachine = true;
+      namedTarget = true;
     } else if (arg.rfind("--cpu=", 0) == 0) {
       cg.cpu = arg.substr(6);
-      namedMachine = true;
+      namedCpu = true;
     } else if (arg.size() == 3 && arg.rfind("-O", 0) == 0 && arg[2] >= '0' &&
                arg[2] <= '3')
       cg.optLevel = arg[2] - '0';
@@ -1927,9 +1934,15 @@ int main(int argc, char **argv) {
   // With no --target or --cpu, piac builds for the machine it runs on, as
   // people expect; naming a target or a CPU is how to cross-compile or
   // build for an older machine (Dean, 2026-11-30).
-  if (!namedMachine)
+  // A named target without a CPU gets that target's oldest supported CPU,
+  // never the host's, which another architecture's backend would not know
+  // (#882).
+  if (!namedTarget && !namedCpu)
     cg.cpu = pia::codegen::hostCpu();
+  else if (namedTarget && !namedCpu)
+    cg.cpu = pia::codegen::defaultCpu(cg.triple);
   pia::gpu::setTargetHasMetal(cg.triple.find("apple") != std::string::npos);
+  pia::gpu::setKernelDebugInfo(cg.debugInfo);
   bool codegen = mode == "--emit=core" || mode == "--emit=llvm" ||
                  mode == "--emit=asm" || mode == "--emit=obj" ||
                  mode == "--emit=bc" || mode == "--emit=msl";

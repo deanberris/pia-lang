@@ -1,0 +1,9 @@
+module Num.Taken : Taken
+
+interface Taken = sig
+  let spec pred : (m : u8) -> u8
+    requires m >= 1
+    ensures result < m
+end
+
+let spec pred (m : u8) : u8 @opaque = m - 1

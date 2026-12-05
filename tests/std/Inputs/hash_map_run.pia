@@ -10,12 +10,12 @@ import Pia.Mem.Alloc.Allocators
 import Pia.Mem.Map.Maps
 import Pia.Mem.HashMap.HashMaps
 
-(* 1 when the key was added: it was not there before. *)
+(* 1 when the key was added. *)
 let added_one (m : inout mutable Pia.Mem.HashMap.flat_hash_map u32 u64 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u8)) (k : u32) (v : u64) : int{0..1}
   requires Pia.Mem.HashMap.valid m
   ensures Pia.Mem.HashMap.valid m
 = match Pia.Mem.HashMap.insert m k v with
-  | Ok e -> if e.found then 0 else 1
+  | Ok (_, added) -> if added then 1 else 0
   | Err _ -> 0
 
 let maps (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (gmem : borrowed mutable [u8]) : i32 =

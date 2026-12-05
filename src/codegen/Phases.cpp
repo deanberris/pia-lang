@@ -242,6 +242,7 @@ private:
     mlir::OpBuilder pb(par.getBody()->getTerminator());
     mlir::IRMapping m = outer;
     Value iv = par.getInductionVars()[0];
+    iv.setLoc(spread_.getInductionVar().getLoc());
     m.map(spread_.getInductionVar(), iv);
     for (Operation *o : ops)
       if (mlir::failed(cloneInto(o, m, pb)))

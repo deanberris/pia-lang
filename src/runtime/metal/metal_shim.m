@@ -4,6 +4,8 @@
 
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -43,8 +45,47 @@ static void release_handle(uint64_t handle) {
   if (handle) CFBridgingRelease((void *)(uintptr_t)handle);
 }
 
+// PIA_GPU_CAPTURE=<file>.gputrace records the program's first GPU run (a
+// placed loop, a placed sequence or a dispatch) as a GPU trace, which
+// Xcode opens to step through the kernel; a kernel built with `piac -g`
+// shows the `.pia` line of each statement. Metal records only where
+// MTL_CAPTURE_ENABLED is set before it starts, which the shim does.
+static _Atomic int capture_taken;
+
+static void capture_enable(void) {
+  if (getenv("PIA_GPU_CAPTURE"))
+    setenv("MTL_CAPTURE_ENABLED", "1", 0);
+}
+
+// Starts the capture if one is asked for and none has been taken; true
+// when the caller must end it with capture_end.
+static bool capture_begin(id<MTLDevice> device) {
+  const char *path = getenv("PIA_GPU_CAPTURE");
+  if (!path || atomic_exchange(&capture_taken, 1))
+    return false;
+  MTLCaptureDescriptor *desc = [MTLCaptureDescriptor new];
+  desc.captureObject = device;
+  desc.destination = MTLCaptureDestinationGPUTraceDocument;
+  desc.outputURL = [NSURL fileURLWithPath:@(path)];
+  NSError *error = nil;
+  if (![[MTLCaptureManager sharedCaptureManager]
+          startCaptureWithDescriptor:desc
+                               error:&error]) {
+    fprintf(stderr, "pia: PIA_GPU_CAPTURE: %s\n",
+            error.localizedDescription.UTF8String);
+    return false;
+  }
+  return true;
+}
+
+static void capture_end(bool began) {
+  if (began)
+    [[MTLCaptureManager sharedCaptureManager] stopCapture];
+}
+
 uint64_t pia_gpu_device_open(void) {
   @autoreleasepool {
+    capture_enable();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return 0;
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -153,6 +194,7 @@ static int32_t dispatch_at(uint64_t device, uint64_t kernel,
     if (group > pipeline.maxTotalThreadsPerThreadgroup)
       group = pipeline.maxTotalThreadsPerThreadgroup;
     uint64_t t0 = now_ns();
+    bool capturing = capture_begin(d.device);
     id<MTLCommandBuffer> cb = [d.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pipeline];
@@ -160,6 +202,7 @@ static int32_t dispatch_at(uint64_t device, uint64_t kernel,
       id<MTLBuffer> b = borrow(buffers[i]);
       if (!b) {
         [enc endEncoding];
+        capture_end(capturing);
         return PIA_GPU_FAULT;
       }
       [enc setBuffer:b offset:(offsets ? offsets[i] : 0)atIndex:i];
@@ -177,8 +220,12 @@ static int32_t dispatch_at(uint64_t device, uint64_t kernel,
     dispatch_time_t limit =
         timeout_ms ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC)
                    : DISPATCH_TIME_FOREVER;
-    if (dispatch_semaphore_wait(done, limit) != 0) return PIA_GPU_TIMEOUT;
+    if (dispatch_semaphore_wait(done, limit) != 0) {
+      capture_end(capturing);
+      return PIA_GPU_TIMEOUT;
+    }
     time_wait += now_ns() - t1;
+    capture_end(capturing);
     return cb.status == MTLCommandBufferStatusCompleted ? PIA_GPU_OK : PIA_GPU_FAULT;
   }
 }
@@ -358,6 +405,8 @@ int32_t pia_gpu_run(uint64_t lib, uint64_t lib_len, uint64_t name,
 @property(nonatomic, strong) NSMutableArray<NSString *> *copies;
 @property(nonatomic, strong) NSMutableSet<NSString *> *written;
 @property(nonatomic) int32_t status;
+// Whether this sequence is the one PIA_GPU_CAPTURE records.
+@property(nonatomic) bool capturing;
 @end
 @implementation PiaGpuSequence
 @end
@@ -374,10 +423,13 @@ uint64_t pia_gpu_seq_begin(void) {
       return 0;
     PiaGpuDevice *d = borrow(run_device);
     PiaGpuSequence *q = [PiaGpuSequence new];
+    q.capturing = capture_begin(d.device);
     q.commands = [d.queue commandBuffer];
     q.encoder = [q.commands computeCommandEncoder];
-    if (!q.commands || !q.encoder)
+    if (!q.commands || !q.encoder) {
+      capture_end(q.capturing);
       return 0;
+    }
     q.bound = [NSMutableDictionary new];
     q.offsets = [NSMutableDictionary new];
     q.copies = [NSMutableArray new];
@@ -485,10 +537,13 @@ int32_t pia_gpu_seq_end(uint64_t seq) {
   @autoreleasepool {
     PiaGpuSequence *q = CFBridgingRelease((void *)(uintptr_t)seq);
     [q.encoder endEncoding];
-    if (q.status != PIA_GPU_OK)
+    if (q.status != PIA_GPU_OK) {
+      capture_end(q.capturing);
       return q.status;
+    }
     [q.commands commit];
     [q.commands waitUntilCompleted];
+    capture_end(q.capturing);
     if (q.commands.status != MTLCommandBufferStatusCompleted)
       return PIA_GPU_FAULT;
     // Copy back each copied buffer a kernel writes.

@@ -1167,7 +1167,6 @@ let lemma bnd2_at (k : type where Pia.Core.Order.Ord k) (iloa : [k]) (ihia : [k]
 
 (* A node keeps its parent unless it was p's or q's. Opaque. *)
 let spec par2 (pa : [u32]) (pb : [u32]) (p : usize) (q : usize) : bool @opaque
-  requires len pb = len pa
 = forall (n in 0 .. len pa). pa.[n] = p || pa.[n] = q || pb.[n] = pa.[n]
 
 (* What par2 says, from its parts. *)

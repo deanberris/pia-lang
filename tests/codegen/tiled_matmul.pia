@@ -14,7 +14,7 @@
    equals the naive product bit for bit. Vector registers, `simd t k`,
    come with #616.
 // RUN: piac --verify %s | FileCheck %s
-// CHECK: 324 proved, 0 failed, 0 skipped
+// CHECK: 325 proved, 0 failed, 0 skipped
 *)
 module TiledMatmul : Kernels
 

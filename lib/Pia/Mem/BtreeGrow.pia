@@ -1057,7 +1057,6 @@ let lemma slots_by (k : type where Pia.Core.Order.Ord k) (sa : [k]) (kida : [u32
 
 (* Every node's degree but p's, c's and d's is the same. Opaque. *)
 let spec degs (da : [usize]) (db : [usize]) (p : usize) (c : usize) (d : usize) : bool @opaque
-  requires len db = len da
 = forall (n in 0 .. len da). n = p || n = c || n = d || db.[n] = da.[n]
 
 let lemma deg_at (da : [usize]) (db : [usize]) (p : usize) (c : usize) (d : usize) (q : usize) : unit
@@ -1092,7 +1091,6 @@ let lemma scal_by (k : type where Pia.Core.Order.Ord k) (hta : [usize]) (iloa : 
 
 (* x is one of c's last four children. *)
 let spec mv (kida : [u32]) (c : usize) (x : usize) : bool
-  requires c * 8 + 8 <= len kida
 = let a : usize = kida.[c * 8 + 4] in
   let b : usize = kida.[c * 8 + 5] in
   let e : usize = kida.[c * 8 + 6] in
@@ -1102,7 +1100,6 @@ let spec mv (kida : [u32]) (c : usize) (x : usize) : bool
 (* Only d's parent and the parents of c's last four children changed,
    which were c and are d. Opaque. *)
 let spec pars (kida : [u32]) (ipa : [u32]) (ipb : [u32]) (c : usize) (d : usize) : bool @opaque
-  requires len ipb = len ipa && c * 8 + 8 <= len kida
 = forall (n in 0 .. len ipa). n = d || ipb.[n] = ipa.[n] || (mv kida c n && ipa.[n] = c && ipb.[n] = d)
 
 let lemma par_at (kida : [u32]) (ipa : [u32]) (ipb : [u32]) (c : usize) (d : usize) (x : usize) : unit
@@ -1115,7 +1112,6 @@ let lemma pars_by (kida : [u32]) (ipa : [u32]) (ipb : [u32]) (c : usize) (d : us
 
 (* Leaves: only the parents of c's last four children changed. Opaque. *)
 let spec lpars (kida : [u32]) (lpa : [u32]) (lpb : [u32]) (c : usize) (d : usize) : bool @opaque
-  requires len lpb = len lpa && c * 8 + 8 <= len kida
 = forall (n in 0 .. len lpa). lpb.[n] = lpa.[n] || (mv kida c n && lpa.[n] = c && lpb.[n] = d)
 
 let lemma lpar_at (kida : [u32]) (lpa : [u32]) (lpb : [u32]) (c : usize) (d : usize) (x : usize) : unit
@@ -1147,7 +1143,6 @@ let lemma upper4_by (k : type where Pia.Core.Order.Ord k) (sa : [k]) (kida : [u3
 
 (* c's last four children name d as their parent in b. Opaque. *)
 let spec moved4 (kida : [u32]) (hta : [usize]) (ipb : [u32]) (lpb : [u32]) (c : usize) (d : usize) : bool @opaque
-  requires c * 8 + 8 <= len kida && c < len hta
 = forall (t in 0 .. 4). (let x : usize = kida.[c * 8 + 4 + t] in
     if hta.[c] = 1 then x < len lpb && lpb.[x] = d else x < len ipb && ipb.[x] = d)
 
@@ -1168,7 +1163,6 @@ let lemma span_lt (k : type where Pia.Core.Order.Ord k) (ao : bool) (a : k) (bo 
 
 (* kids.[o .. o + m] are different nodes. Opaque. *)
 let spec uniq (kids : [u32]) (o : usize) (m : usize) : bool @opaque
-  requires o + m <= len kids
 = forall (x in 0 .. m). forall (y in 0 .. m). x = y || kids.[o + x] <> kids.[o + y]
 
 let lemma uniq_by (kids : [u32]) (o : usize) (m : usize) : unit
@@ -2327,7 +2321,6 @@ let inner_split (k : type where Pia.Core.Order.Ord k) (seps : borrowed inout mut
 
 (* No live internal node is taller than c. Opaque. *)
 let spec tall (hta : [usize]) (ilva : [bool]) (c : usize) : bool @opaque
-  requires len ilva = len hta && c < len hta
 = forall (q in 0 .. len hta). ilva.[q] = false || hta.[q] <= hta.[c]
 
 let lemma tall_at (hta : [usize]) (ilva : [bool]) (c : usize) (q : usize) : unit
@@ -2362,7 +2355,6 @@ let lemma rframe_by (k : type where Pia.Core.Order.Ord k) (da : [usize]) (db : [
 
 (* Every parent but c's is the same. Opaque. *)
 let spec pframe (ipa : [u32]) (ipb : [u32]) (c : usize) : bool @opaque
-  requires len ipb = len ipa
 = forall (n in 0 .. len ipa). n = c || ipb.[n] = ipa.[n]
 
 let lemma pframe_at (ipa : [u32]) (ipb : [u32]) (c : usize) (n : usize) : unit

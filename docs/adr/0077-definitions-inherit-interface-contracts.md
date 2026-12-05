@@ -79,7 +79,8 @@ A `decreases` measure is not part of the contract. It is about the body, not abo
 ### 3. What inherits
 
 - **Ordinary functions and lemmas** listed with `:` in an interface the module claims, in the same file (a module claims only interfaces declared in its own file, ADR 0039).
-- **Not spec functions, generics or metaprograms.** These are exported with their definitions, and the definition's contract is the one importers get (`sameSignature`), so the interface entry is a copy of the definition's and there is nothing to inherit.
+- **Spec functions** (amended, #591, Dean 2026-12-04). A spec function is exported with its definition, and this ADR first left it out on the reasoning that the definition's contract is the one importers get. But nothing checked the interface entry's contract against it, so an interface could promise anything of a spec function and no goal was made. Now a spec function inherits like any other function, and the artifact's copy of its definition states the clauses it took (section 5); one that states its own contract is checked against the interface's by the lemma `<M>.<I>.<f>.contract` that an ordinary function's is (ADR 0039).
+- **Not generics or metaprograms.** These are exported with their definitions, and the definition's contract is the one importers get (`sameSignature`); a generic's interface contract is checked against its definition once, over its type parameters (#725).
 - **Overloads.** An interface entry is matched to the definition of the same name and arity, and, when the name is defined more than once, to the overload whose parameter types are written the same.
 - **Several interfaces.** When two interfaces the module claims list the function with the same contract, it takes that contract. When their contracts differ, there is no one contract to take, and the compiler asks for the definition to state one that meets both, which the existing check then proves.
 
@@ -91,13 +92,14 @@ The inherited clauses keep their source locations, so a goal they raise points a
 
 `inheritInterfaceContracts` in `src/syntax/Interfaces.cpp` copies the clauses into the definitions, after metaprograms expand and before anything reads a contract. `irgen::generate` runs it, so `piac`, `pia repl`, `pia mcp` and `pia-lsp` all see the same program, and `piac` runs it before the Lean statements are made (ADR 0061), so an inherited lemma's statement is the interface's. Running it twice changes nothing, since a definition that has inherited a contract states one.
 
-The interface artifact (`.piai`) is the interface as written, so it and the interface hash are unchanged.
+The interface artifact (`.piai`) is the interface as written, so it and the interface hash are unchanged. The one exception is a spec function's definition, which the artifact carries (ADR 0039): its copy states the clauses it took, before the body's `=`, so an importer that sees it opaquely (ADR 0063) has its precondition as a goal and its postcondition as a fact, as when the definition states them (#591).
 
 ### 6. Steps
 
 1. The rule, `tests/verify/inherited_contracts.pia`, and the docs and skills that teach modules. Done (PR #500).
 2. A lint, `repeated_contract`, for a definition whose contract is exactly its interface's, parameter names aside, with the fix of deleting it (`tests/lint/repeated_contract.pia`). Foreign functions keep theirs, since the bindings generator writes the contract on every row. The repository moved to the short form in the same change (Dean, 2026-11-27): 527 clauses on about 210 definitions in 67 files, the standard library, `tests/codegen`, `tests/modules`, the demos and the literate pages. Done.
 3. `pia-lsp` hover shows an inherited contract on the definition, renamed to its parameters and marked with the interface it came from (`tests/lsp`). Done.
+4. Spec functions inherit, and a spec function's own contract is proved to meet the interface's (#591, `tests/verify/spec_interface.pia`, `tests/modules/spec_taken.pia`). The standard library's spec functions that repeated their interface's contract dropped it. Done.
 
 ## Consequences
 
