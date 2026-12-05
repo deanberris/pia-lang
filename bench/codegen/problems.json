@@ -100,5 +100,21 @@
     "programs": [
       "pia"
     ]
+  },
+  "btree": {
+    "source": "#666",
+    "args": [
+      "1000000"
+    ],
+    "count_args": [
+      "10000"
+    ],
+    "count_expected": "size 5000\nhits 49995000\nmisses 0\nseen 10000\nsum 21471265816440\nerased 5000",
+    "reference": "cpp",
+    "programs": [
+      "pia",
+      "cpp",
+      "rust"
+    ]
   }
 }

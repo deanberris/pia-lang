@@ -281,6 +281,21 @@ The POSIX declarations are not written by hand. `tools/bindings/gen.py` reads th
 
 Foreign memory comes back as an address, a `usize`, and `unsafe view addr n` makes it a slice (`pia.view`, marked `pia.unsafe`). Codegen builds the memref descriptor an LLVM lowering of a memref expects, with `addr` as its pointer, offset 0, `n` elements and stride 1, so loads, stores and slices of it lower as usual. tests/codegen/pages.pia fills and sums pages from mmap.
 
+A C function that returns memory can say so in its declaration instead, with no `unsafe`: `@length(n)` after the result type names the integer parameter that counts the elements, and the result is a slice borrowed from a parameter of a record type, the lender, which C never sees.
+
+```
+let space = let (r : region) => type { maps : usize }
+
+let mmap (r : region) (s : borrowed inout mutable space r) (addr : usize) (n : usize)
+    (prot : i32) (flags : i32) (fd : i32) (off : i64) : borrowed(r) out mutable [u8] @length(n)
+  ensures len result = n || len result = 0
+= extern "mmap"
+```
+
+The call's slice has length `n`, or 0 when C returns `NULL` or `MAP_FAILED` (all ones): codegen selects the length on the pointer, and the verifier knows only that it is one of the two, so a caller tests `len b = n` before it writes. The `ensures` is the C function's contract like any extern's, trusted and listed by `--trust-report`; the slice's bounds are not, since every index into it is proved against its length. tests/verify/foreign_slices.pia proves a caller, and tests/codegen/foreign_slices.pia runs one against C's malloc.
+
+A slice of a plain type, such as bytes, becomes another with `cast b`, whose type comes from the context, as in `let w : [u32] = cast b` or, back again, `let b : [u8] = cast w` ([ADR 0100](adr/0100-freeing-allocators.md), amended, section 8). The element type is an integer, a float or a bool. A whole integer type such as `u32` or `i64`, or a float, is one every bit pattern of which is a value, so the view reads the bytes as they are. A bool or a ranged integer such as `int{1..9}` has bit patterns that are not values, and the bytes may hold anything, such as another type's elements in a block given back to a heap, so the cast fills the view with the type's default when it runs (`pia.fill`, a loop that LLVM turns into a memset), and nothing read through it is outside its type. `size_of t` in code is the bytes an element of `t` takes in a buffer, a constant; of a type parameter it is known at each instance, so a generic that uses it is proved at each instance. The view is the same memory (`pia.view` at `pia.address` of the bytes, with `len b / 4` elements). Cast from a local that holds memory from a region, such as an allocator's bytes, the view takes the local, which cannot be used again, and is lent from the region, so a function can return it. Cast from anything else, the view is a loan of it, so writing either one forgets what was known of the other's elements. The slice must be a whole number of the new elements, a goal. Their alignment is checked when the cast runs, a mask and a compare, since the verifier does not yet follow addresses: bytes that are not aligned for the elements give an empty view, so a caller tests `len w = len b / 4`, as it tests a foreign `@length` result. tests/verify/cast.pia proves casts and the goals that fail, and tests/codegen/foreign_slices.pia runs them on malloc's bytes.
+
 ## Lowerings written in Pia
 
 `@lower("mlir")` after a function's return type gives it an MLIR form ([ADR 0065](adr/0065-lowerings-written-in-pia.md)). The Pia body stays: the verifier proves it against the contract as usual, callers prove from the contract, and the body is what the REPL's JIT runs and what `piac --lower=off` compiles everywhere, for differential tests. Codegen puts the MLIR in place of the body:

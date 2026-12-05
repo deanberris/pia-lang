@@ -3,7 +3,8 @@
    3), so after the write, each of the lender's buffers of the written
    element type has unknown elements, though their lengths stand. Buffers
    of other element types keep what was known of them. `stale` claims the
-   lender's old element and fails. `others` keeps the other buffer and its
+   lender's old element and fails, and `stale_loan` claims the loan's after
+   the lender's element is written. `others` keeps the other buffer and its
    length, and proves.
 // RUN: not piac --verify %s 2>&1 | FileCheck %s
 *)
@@ -23,8 +24,16 @@ let stale (p : inout mutable pool) : unit
   w.[0] <- 1;
   assert p.mem.[1] = 4
 
+(* CHECK: borrow_write_through.pia:[[@LINE+6]]:3: failed: the assertion holds
+*)
+let stale_loan (p : inout mutable pool) : unit
+  requires len p.mem > 1
+= let w = lend p in
+  w.[0] <- 1; p.mem.[0] <- 2;
+  assert w.[0] = 1
+
 (* CHECK-NOT: borrow_write_through.pia:{{[0-9]+}}:{{[0-9]+}}: failed
-   CHECK: 1 failed
+   CHECK: 2 failed
 *)
 let others (p : inout mutable pool) : unit
   requires len p.mem > 1 && len p.ids > 0 && p.ids.[0] = 9

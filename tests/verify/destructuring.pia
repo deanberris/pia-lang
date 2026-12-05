@@ -67,6 +67,24 @@ let name_of (p : borrowed person) : u32
 = let { borrowed name; age = _; height = _ } = p in
   name
 
+(* An `inout` parameter may be taken apart, as long as it is put back
+   whole before it returns. *)
+let renew (p : inout mutable (tok, u32)) : u32
+= let a, n = p in
+  let id = spend a in
+  p <- ({ id = 0 }, n);
+  id
+
+(* A value moved before a loop is not moved in it. *)
+let before_loop (t : moved tok) (n : u32) : u32
+= let id = spend t in
+  let s : mutable u32 = 0 in
+  for i in 0 .. 3
+    invariant s = 0
+  do s <- s + 0
+  done;
+  id + s * n
+
 (*
 // CHECK: 0 failed, 0 skipped
 *)

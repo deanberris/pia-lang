@@ -1,0 +1,37 @@
+load("//bench/codegen:defs.bzl", "codegen_benchmark")
+
+# Ordered maps (#666, ADR 0092 step 7): Pia.Mem.BtreeMap against std::map
+# and Rust's BTreeMap on one workload, n inserts, hits, misses, a walk in
+# key order and n / 2 erases. The benchmark input is n = 1,000,000; the test
+# runs n = 2.
+codegen_benchmark(
+    name = "btree",
+    check_args = ["2"],
+    cpp = "btree.cpp",
+    driver = "main.c",
+    expected = "size 1\\nhits 1\\nmisses 0\\nseen 2\\nsum 2654435761\\nerased 1",
+    pia = "btree.pia",
+    pia_deps = [
+        "//lib/Pia/Core:option",
+        "//lib/Pia/Core:order",
+        "//lib/Pia/Mem:alloc",
+        "//lib/Pia/Mem:blocks",
+        "//lib/Pia/Mem:btree",
+        "//lib/Pia/Mem:btree_erase",
+        "//lib/Pia/Mem:btree_grow",
+        "//lib/Pia/Mem:btree_inner",
+        "//lib/Pia/Mem:btree_insert",
+        "//lib/Pia/Mem:btree_map",
+        "//lib/Pia/Mem:btree_range",
+        "//lib/Pia/Mem:btree_rebalance",
+        "//lib/Pia/Mem:btree_split",
+        "//lib/Pia/Mem:btree_walk",
+        "//lib/Pia/Mem:heap",
+        "//lib/Pia/Mem:map",
+        "//lib/Pia/Mem:pool",
+        "//lib/Pia/Mem:slab",
+        "//lib/Pia/Sys:pages",
+        "//lib/Pia/Sys:posix",
+    ],
+    rust = "btree.rs",
+)

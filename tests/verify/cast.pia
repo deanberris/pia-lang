@@ -1,0 +1,97 @@
+(* `cast b` sees a slice of a plain type, such as bytes, as another
+   (ADR 0100, amended, section 8), the type coming from the context:
+   `let w : [u32] = cast b`. Plain types are whole integer types and
+   floats, every bit pattern of which is a value, so the view needs only
+   two things of the slice. That they are a whole number of elements is
+   a goal. That they are aligned for the elements is checked when the
+   cast runs, since the verifier does not follow addresses, and bytes
+   that are not give an empty view, so the caller tests its length.
+   The view is a loan of the bytes: writing either one forgets what was
+   known of the other. `stale` and `stale_bytes` claim old values and
+   fail; `ragged` casts 6 bytes to u32 and fails its goal.
+// RUN: not piac --verify %s 2>&1 | FileCheck %s
+*)
+
+(* A function that casts lends the view from its bytes. *)
+let words (b : borrowed inout mutable [u8]) : borrowed(b) out mutable [u32]
+  requires len b % 4 = 0
+  ensures len result = len b / 4 || len result = 0
+= cast b
+
+(* The bytes of 3 words, written as one word each, summed. *)
+let sum3 (b : inout mutable [u8]) : u64
+  requires len b = 12
+= let w = words b in
+  if len w = 3 then
+    (for i in 0 .. 3 do w.[i] <- 7 done;
+     let t : mutable u64 = 0 in
+     for i in 0 .. 3 invariant t <= i * 4294967295 do t <- t + w.[i] done;
+     t)
+  else 0
+
+(* Memory from a region outlives the local that held it: the cast moves
+   the local into the view, which is lent from the region. *)
+let space = let (r : region) => type { maps : usize }
+
+let take (r : region) (s : borrowed inout mutable space r) (n : usize) : borrowed(r) out mutable [u8] @length(n)
+  ensures len result = n || len result = 0
+= extern "take"
+
+let take_words (r : region) (s : borrowed inout mutable space r) (n : usize) : borrowed(r) out mutable [u64]
+  requires n <= 1048576
+= let b = take s (n * 8) in
+  cast b
+
+(* Words back to bytes: one u32 is 4 of them. *)
+let bytes_of (w : inout mutable [u32]) : usize
+  requires len w = 4
+= let b : [u8] = cast w in len b
+
+(* Floats too. *)
+let halves (b : inout mutable [u8]) : f64
+  requires len b = 16
+= let d : [f64] = cast b in
+  if len d = 2 then (d.[0] <- 0.5; d.[0]) else 0.0
+
+(* CHECK: cast.pia:[[@LINE+6]]:51: failed: the assertion holds
+*)
+let stale (b : inout mutable [u8]) : u8
+  requires len b = 8
+= let y = b.[0] in
+  let w : [u32] = cast b in
+  if len w = 2 then (w.[0] <- 7; let x = b.[0] in assert (x = y); x) else 0
+
+(* CHECK: cast.pia:[[@LINE+5]]:63: failed: the assertion holds
+*)
+let stale_bytes (b : inout mutable [u8]) : u32
+  requires len b = 8
+= let w : [u32] = cast b in
+  if len w = 2 then (w.[0] <- 7; b.[0] <- 1; let x = w.[0] in assert (x = 7); x) else 0
+
+(* CHECK: cast.pia:[[@LINE+4]]:19: failed: the slice is a whole number of 'u32' (4 bytes each)
+*)
+let ragged (b : inout mutable [u8]) : usize
+  requires len b = 6
+= let w : [u32] = cast b in
+  len w
+
+(* CHECK-NOT: cast.pia:{{[0-9]+}}:{{[0-9]+}}: failed
+   CHECK: 3 failed
+*)
+
+(* A cast to bools or a ranged integer fills the view with the type's
+   default, so every element read is a value of its type; size_of in code
+   is an element's bytes. *)
+let flags (b : inout mutable [u8]) : usize
+  requires len b = 8
+= let f : [bool] = cast b in
+  len f
+
+let digits (b : inout mutable [u8]) : usize
+  requires len b = 8
+= let d : [int{1..9}] = cast b in
+  len d
+
+let sizes (x : u8) : bool
+  ensures result
+= size_of u32 = 4 && size_of bool = 1 && size_of u8 = 1
