@@ -505,7 +505,22 @@ let birthday (p : inout mutable person) : unit
   age <- age + 1
 ```
 
-A parameter the function only borrows cannot have parts taken out of it. An `inout` parameter can, as long as the function assigns it whole again before every exit, as a container swaps in new buffers: take it apart, give the old parts back, and write `p <- { ... }` with the new ones. A ref needs a named value to refer to, so `borrowed` on a call's result is an error that says to bind it first. Patterns in parameters and `for` are designed in [ADR 0112](adr/0112-core-tuples-and-multiple-results.md) and come next.
+A parameter the function only borrows cannot have parts taken out of it. An `inout` parameter can, as long as the function assigns it whole again before every exit, as a container swaps in new buffers: take it apart, give the old parts back, and write `p <- { ... }` with the new ones. A ref needs a named value to refer to, so `borrowed` on a call's result is an error that says to bind it first.
+
+A parameter can be a pattern too, written `(pattern : type)`, and so can a function literal's. Its contracts name the pieces, as if each were a parameter of its own:
+
+```ocaml
+let span ((x0, y0) : (u32, u32)) ((x1, y1) : (u32, u32)) : u32
+  requires x0 <= x1 && y0 <= y1 && x1 - x0 <= 1000 && y1 - y0 <= 1000
+  ensures result = (x1 - x0) * (y1 - y0)
+= (x1 - x0) * (y1 - y0)
+
+let area (corner : (u32, u32)) : u32
+  requires corner.0 <= 1000 && corner.1 <= 1000
+= span (0, 0) corner
+```
+
+The parameter itself has no name of its own, so a caller passes a whole tuple or record, and an interface writes the parameter as usual. `for k, v in m` takes each item apart the same way, with the same binder modes.
 
 ## Variants and match
 
