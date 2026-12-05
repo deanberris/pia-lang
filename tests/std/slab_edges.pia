@@ -30,7 +30,7 @@ let copy (dst : inout mutable [u64]) (src : borrowed [u64]) (n : usize) : unit
 
 let grows (m : borrowed mutable [u64]) (bits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (pos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) : result u64 Pia.Mem.Alloc.oom
   requires len m = 128 && len bits = 2 && len cls = 2 && len pos = 2 && len lst = 16 && len tops = 7 && len cnt = 7
-= let p : mutable Pia.Mem.Slab.slab u64 = { mem = m; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = 2; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 3 } in
+= let p : mutable Pia.Mem.Slab.slab u64 = { mem = m; bits = bits; cls = cls; pos = pos; lst = lst; tops = tops; cnt = cnt; n = 2; used = 0; idle = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 3 } in
   Pia.Mem.Slab.reset p;
   let g : mutable Pia.Mem.Pool.lease u64 = Pia.Mem.Slab.take p 3? in
   assert len g.slot >= 3;

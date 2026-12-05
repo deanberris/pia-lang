@@ -102,6 +102,10 @@ struct Binding {
   bool writable = false;
   // A `with_arena`'s arena, which lends its own memory (#70).
   bool arena = false;
+  // The hidden scrutinee of a record `match` that took apart a value
+  // owning its slices, such as a lease: the arm owns the fields, so a
+  // slice read from it is lent from what the value was lent from.
+  bool taken = false;
   // A lambda's closure, which borrows what it captures (ADR 0044).
   bool closure = false;
   // A mutable function reference's arrow, which every function bound to
@@ -1711,6 +1715,7 @@ class Gen {
     collective_ = nullptr;
     case_ = nullptr;
     deref_ = nullptr;
+    length_ = nullptr;
     solver_.clear();
     ghost_ = false;
     triggers_.clear();
@@ -2151,6 +2156,11 @@ class Gen {
                     "'= extern \"symbol\"'");
       return;
     }
+    if (length_ && !isExtern) {
+      fail(*length_, "@length is only for a foreign declaration, "
+                     "'= extern \"symbol\"'");
+      return;
+    }
     // A function with `@owns(buf, owner, b)` checks every access to `buf`
     // as a spread iteration `b` would (ADR 0060).
     if (!owns_.empty() && !footprintScope(item))
@@ -2173,6 +2183,11 @@ class Gen {
         if (!b)
           continue;
         for (const BindingPtr &l : b->lenders) {
+          // A field written back into its own record, such as an
+          // allocator's heap after an inout call on `m.bytes`, is lent
+          // from that record, which it cannot outlive.
+          if (l == b)
+            continue;
           if (l->region && !l->regionOf.empty() &&
               l->regionOf != sig.params[i].name) {
             fail(bodyNode, "'" + name + "' stores in '" + b->name +
@@ -2262,6 +2277,17 @@ class Gen {
                        "cannot be consumed here; take it as 'moved'");
           owned = false;
         }
+        if (sema::hasModifier(p.modifiers, "inout"))
+          for (auto it = parts_.lower_bound({b.get(), ""});
+               it != parts_.end() && it->first.first == b.get(); ++it)
+            if (auto m = moved_.find(it->second); m != moved_.end()) {
+              diags_.error(m->second.at,
+                           "'" + it->second->name + "' is taken out of '" +
+                               p.name + "', which is 'inout', so '" + p.name +
+                               "' must be assigned whole before every exit");
+              owned = false;
+              break;
+            }
       }
       // An owning element read as a value out of a buffer this function
       // cannot write would leave the box in both places.
@@ -3502,6 +3528,14 @@ class Gen {
       // pointer never reaches Pia. errno is the case (ADR 0057, section 5).
       if (a->text == "deref" && a->kids.empty()) {
         deref_ = a.get();
+        continue;
+      }
+      // `@length(n)` on a foreign declaration: the C function returns a
+      // pointer to `n` elements, such as the pages `mmap` maps, and the
+      // call gives a slice of them; checked with the signature.
+      if (a->text == "length" && a->kids.size() == 1 &&
+          a->kids[0]->kind == NodeKind::Name) {
+        length_ = a.get();
         continue;
       }
       // `@allow(range_requires)` silences a lint (ADR 0037); lints run on
@@ -4842,8 +4876,8 @@ class Gen {
         .getResult();
   }
 
-  // Some value of `t`: its lowest integer, false, an empty slice, or a
-  // record of those.
+  // Some value of `t`: its lowest integer, false, an empty slice, an
+  // arbitrary spec-only value, or a record of those.
   Value defaultValue(Location l, Type t) {
     if (auto it = mlir::dyn_cast<IntType>(t)) {
       llvm::APInt v = it.contains(llvm::APInt(kWidth, 0))
@@ -4861,6 +4895,11 @@ class Gen {
           l, z, b_.getIntegerAttr(b_.getIntegerType(kWidth), zero));
       return create<ExactConvertOp>(l, t, c);
     }
+    // A theory's sort or a real, such as an allocator's spec-only heap: a
+    // value the verifier knows nothing of, since nothing reads it, and
+    // codegen erases it.
+    if (mlir::isa<SortType, RealType>(t))
+      return create<ArbitraryOp>(l, t).getResult();
     if (auto st = mlir::dyn_cast<SliceType>(t))
       return create<EmptyOp>(l, st).getResult();
     if (auto ft = mlir::dyn_cast<mlir::FunctionType>(t))
@@ -5233,8 +5272,11 @@ class Gen {
         moves = true;
         if (full(b).empty())
           whole = true;
+        // An `inout` parameter may be taken apart if it is put back whole
+        // before every exit, which the function's end checks.
         if (root && root->isParam &&
-            !sema::hasModifier(root->modifiers, "moved"))
+            !sema::hasModifier(root->modifiers, "moved") &&
+            !sema::hasModifier(root->modifiers, "inout"))
           return failAt(b.at, "'" + root->name +
                                   "' is borrowed by this "
                                   "function, so '" +
@@ -5270,8 +5312,9 @@ class Gen {
       if (!whole && shapes.size() == 1 && !release)
         for (const RecordBind &b : shapes[0].binds)
           if (consumes(b))
-            moved_[part(root, full(b))] =
-                Move{b.at, "moved out by a pattern", false, n.kids[0].get()};
+            moved_[part(root, full(b))] = Move{b.at,  "moved out by a pattern",
+                                               false, n.kids[0].get(),
+                                               false, loopDepth_};
     }
     auto fieldPath = [&](const std::vector<std::string> &path,
                          syntax::SourceLoc l) {
@@ -5350,7 +5393,10 @@ class Gen {
     {
       BindingPtr h = bind(hidden, s.value, s.type, false);
       h->lenders = lendersOf(*n.kids[0]);
-      h->writable = writable(*n.kids[0]);
+      h->taken = ownsSlices(s.type);
+      // Taken apart, a lease's slices are the arm's alone, and its type
+      // lends them `mutable`, so they may be written.
+      h->writable = writable(*n.kids[0]) || h->taken;
     }
     if (auto mk = entryCall(*n.kids[0]))
       tupleSpots_[hidden] = *mk;
@@ -6540,19 +6586,27 @@ class Gen {
         fail(f, "'with' takes the names of spec functions, as in 'with f, g'");
         return std::nullopt;
       }
+      // An overloaded name, such as a map's `valid` and a set's, reveals
+      // every overload that is opaque.
       auto set = overloadSet(f.text);
-      if (set.size() != 1 || !set[0]->item || !hasFlag(*set[0]->item, "spec")) {
+      bool specs = !set.empty();
+      for (const sema::FuncSig *s : set)
+        specs &= s->item && hasFlag(*s->item, "spec");
+      if (!specs) {
         fail(f, "'with' reveals spec functions, and '" + f.text +
                     "' is not one (ADR 0063)");
         return std::nullopt;
       }
-      if (!isOpaqueItem(*set[0]->item)) {
+      size_t before = out.size();
+      for (const sema::FuncSig *s : set)
+        if (isOpaqueItem(*s->item))
+          out.push_back(s->name);
+      if (out.size() == before) {
         fail(f, "'" + f.text +
                     "' is not @opaque, so its definition is "
                     "always a fact; drop it from 'with'");
         return std::nullopt;
       }
-      out.push_back(set[0]->name);
     }
     return out;
   }
@@ -6799,6 +6853,17 @@ class Gen {
           return fail(n, "'" + fn.text + "' takes one argument");
         return genFloatBits(n, fn.text, *n.kids[1], expected);
       }
+      if (fn.text == "size_of" && overloadSet("size_of").empty()) {
+        if (argc != 1)
+          return fail(n, "'size_of' takes one argument, a type");
+        return genSizeOf(n, expected);
+      }
+      if (fn.text == "cast" && overloadSet("cast").empty()) {
+        if (argc != 1)
+          return fail(n, "'cast' takes one argument, the bytes, as in 'let "
+                         "w : [u32] = cast b'");
+        return genCast(n, expected);
+      }
       if (fn.text == "len") {
         if (argc != 1) return fail(n, "'len' takes one argument");
         R buf = genExpr(*n.kids[1], Type());
@@ -6991,6 +7056,11 @@ class Gen {
     if (auto it = held_.find(&a); it != held_.end())
       return it->second;
     std::vector<BindingPtr> out;
+    // A field of a record a match took apart holds storage of its own.
+    if (a.kind == NodeKind::Field && a.kids[0]->kind == NodeKind::Name &&
+        a.kids[0]->flags.empty())
+      if (BindingPtr b = lookup(a.kids[0]->text); b && b->taken)
+        return out;
     if (BindingPtr b = rootOf(a)) {
       addLenders(out, {b});
       addLenders(out, b->holds);
@@ -7094,6 +7164,30 @@ class Gen {
                        fieldSource(fb->getOperand(0)));
   }
 
+  // Whether two buffers are read through paths of fields from one value
+  // that part at fields owning their slices, as `m.kp.seps.slot` and
+  // `m.up.kids.slot` part at `kp` and `up`. Each owner holds its slices
+  // alone, as a lease does its block, so the two are apart.
+  bool apartOwned(Value a, Value b) {
+    auto path = [](Value v, std::vector<FieldOp> &out) {
+      while (auto f = v.getDefiningOp<FieldOp>()) {
+        out.push_back(f);
+        v = f->getOperand(0);
+      }
+      std::reverse(out.begin(), out.end());
+      return v;
+    };
+    std::vector<FieldOp> pa, pb;
+    if (path(a, pa) != path(b, pb))
+      return false;
+    for (size_t i = 0; i < pa.size() && i < pb.size(); ++i) {
+      if (pa[i].getField() == pb[i].getField())
+        continue;
+      return ownsSlices(pa[i].getType()) && ownsSlices(pb[i].getType());
+    }
+    return false;
+  }
+
   // A record's borrowed buffer fields must share no storage, so that a
   // call may pass two of them, one to be written (distinctFields): each
   // pair of `fields` (the field's name, the node of its value, and the
@@ -7184,7 +7278,7 @@ class Gen {
                            "' and '" + sig.params[j].name + "' of '" +
                            sig.name + "'";
         Value bx = bufferOf(operands[i]), by = bufferOf(operands[j]);
-        if (bx && by && distinctFields(bx, by))
+        if (bx && by && (distinctFields(bx, by) || apartOwned(bx, by)))
           continue;
         if (!bx || !by || !sameStorage(bx, by)) {
           const std::vector<BindingPtr> &a = storageAt(i), &b = storageAt(j);
@@ -9271,7 +9365,19 @@ class Gen {
         continue;
       if (!isLiteral(*args[i]) && !untypedRecord(*args[i]) &&
           valuesOf(*args[i]).empty()) {
-        early[i] = genExpr(*args[i], Type());
+        // Where every candidate takes a spec-only scalar here, such as
+        // Heap.make's `id : int`, the argument is spec, as it is once a
+        // candidate is chosen (ADR 0041).
+        Type spec;
+        bool allSpec = !set.empty();
+        for (const sema::FuncSig *cand : set) {
+          Type t = !cand->isGeneric() && i < cand->params.size()
+                       ? cand->params[i].type
+                       : Type();
+          allSpec &= t && isSpecScalar(t) && (!spec || spec == t);
+          spec = t;
+        }
+        early[i] = genExpr(*args[i], allSpec ? spec : Type());
         if (!early[i]) return std::nullopt;
       }
     }
@@ -10992,6 +11098,11 @@ class Gen {
     Node *ret = item->add(syntax::makeNode(NodeKind::RetAnnot, at));
     if (const Node *l = sema::findLender(*cur); l && l->flags == "region")
       ret->flags = "regions:" + l->text;
+    // A result whose type mentions a region, as `result (lease u8 r) oom`
+    // does, borrows from it as the function's own result does.
+    else if (found.item && found.item->kids.size() > 1 &&
+             found.item->kids[1]->kind == NodeKind::RetAnnot)
+      ret->flags = found.item->kids[1]->flags;
     Node *annot = ret->add(syntax::makeNode(NodeKind::Annot, at));
     annot->add(syntax::makeNode(NodeKind::Modifiers, at));
     annot->add(syntax::clone(*cur));
@@ -11145,9 +11256,18 @@ class Gen {
     // An exported function's symbols come from what the interfaces list,
     // never from private overloads (#204): a name exported once is linked
     // and entered by that name, and only a name exported with several
-    // overloads carries the parameter types, as `f(u8)`.
-    std::map<std::string, unsigned> listed;
+    // overloads carries the parameter types, as `f(u8)`. An interface
+    // that lists a generic overload beside it lists the name more than
+    // once, and importers see them all, so each listing counts.
+    std::map<std::string, unsigned> listed, inInterfaces;
     for (const auto &[symbol, path] : exports_) ++listed[sigs_.at(symbol).source()];
+    for (const std::string &path : claimed)
+      if (auto it = interfaces.find(path); it != interfaces.end())
+        for (const syntax::NodePtr &r : it->second->kids)
+          if (r->kind == NodeKind::SigVal && r->flags != "meta")
+            ++inInterfaces[r->text];
+    for (auto &[name, n] : listed)
+      n = std::max(n, inInterfaces[name]);
     for (const auto &[symbol, path] : exports_) {
       const std::string &name = sigs_.at(symbol).source();
       linkNames_[symbol] = listed[name] == 1 ? name : symbol;
@@ -11725,6 +11845,7 @@ class Gen {
     for (auto &[k, v] : sigs_) before.insert(k);
     checking_ = true;
     opaqueStandIn_ = false;
+    perInstance_.clear();
     // A signature that applies a type-level metaprogram to a type
     // parameter, as in `: widen t`, has a type that is only known for
     // each instance, so its body is checked in each instance instead
@@ -11742,7 +11863,9 @@ class Gen {
     // says why.
     std::set<std::string> kept;
     std::vector<std::string> concrete;
-    if (generated && diags_.count() == errors)
+    if (generated && diags_.count() == errors && !perInstance_.empty())
+      notParametric(generic, perInstance_);
+    else if (generated && diags_.count() == errors)
       keepGenericProof(generic, key, bound, pending, kept, concrete);
     else if (generated || opaqueStandIn_)
       notParametric(generic, "its signature applies a type-level "
@@ -14106,6 +14229,9 @@ class Gen {
       debugName(b->value, b->name, b->type);
       addLenders(b->lenders, lendersOf(valueNode));
       moved_.erase(b);  // a moved local holds a value again
+      for (auto it = parts_.lower_bound({b.get(), ""});
+           it != parts_.end() && it->first.first == b.get(); ++it)
+        moved_.erase(it->second);
       return unit();
     }
     if (place.kind == NodeKind::Index) {
@@ -14162,6 +14288,8 @@ class Gen {
         fillElement(create<StoreOp>(loc(n), c->value, buf->value, *idx), elem);
         if (rb && !wroteThrough(obj, rb, buf->value, elem))
           return std::nullopt;
+        if (rb)
+          forgetBorrowers(loc(n), rb, elem);
         return unit();
       }
       if (obj.kind != NodeKind::Name)
@@ -14217,6 +14345,7 @@ class Gen {
       fillElement(create<StoreOp>(loc(n), c->value, b->value, *idx), elem);
       if (!wroteThrough(obj, b, b->value, elem))
         return std::nullopt;
+      forgetBorrowers(loc(n), b, elem);
       return unit();
     }
     return fail(place, "only a name or an element can be assigned");
@@ -14244,6 +14373,9 @@ class Gen {
     // box is there, full or empty, and its drop, through its descriptor,
     // is right in either state.
     bool emptied = false;
+    // The loops open where it was moved, when that is known: a loop's
+    // check skips what was moved before the loop began.
+    unsigned depth = ~0u;
   };
 
   R failAt(syntax::SourceLoc at, const std::string &message) {
@@ -14454,7 +14586,8 @@ class Gen {
                 "loop, or move it after the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "moved to '" + sig.name + "'", false, &arg};
+    moved_[b] = Move{
+        arg.loc, "moved to '" + sig.name + "'", false, &arg, false, loopDepth_};
     return true;
   }
 
@@ -14571,7 +14704,8 @@ class Gen {
                "loop, or bind it inside the loop");
       return false;
     }
-    moved_[b] = Move{arg.loc, "emptied by '" + name + "'", false, &arg, true};
+    moved_[b] = Move{arg.loc,   "emptied by '" + name + "'", false, &arg, true,
+                     loopDepth_};
     lastEmptied_ = {b, &arg};
     return true;
   }
@@ -14604,8 +14738,18 @@ class Gen {
   // A `@linear` type, or a record, variant or instance holding one.
   // Whether a value of type `t` owns the slices it holds: it is
   // `@linear` or has a `drop`, so it is never copied (ADR 0048).
-  bool ownsSlices(Type t) {
-    return mlir::isa_and_nonnull<RecordType>(t) && (isLinear(t) || hasDrop(t));
+  // It owns only the slices it holds itself, or in a part that owns
+  // them, as a vec's lease does: a slice reached through a plain record,
+  // such as the slabs of a `@linear` heap, is its region's, since nothing
+  // gives that record's memory back.
+  bool ownsSlices(Type t, unsigned depth = 0) {
+    auto rt = mlir::dyn_cast_or_null<RecordType>(t);
+    if (!rt || depth > 8 || !(isLinear(t) || hasDrop(t)))
+      return false;
+    for (Type f : rt.getFieldTypes())
+      if (mlir::isa<SliceType>(f) || ownsSlices(f, depth + 1))
+        return true;
+    return false;
   }
 
   bool isLinear(Type t) {
@@ -15082,6 +15226,8 @@ class Gen {
           return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
         }))
       return fail(*body.kids[1], "a C symbol is letters, digits and '_'");
+    if (length_)
+      return genForeignSlice(body, symbol, sig, entry);
     for (const sema::Param &p : sig.params)
       if (!foreignType(p.type)) {
         diags_.error(p.loc, "a foreign function takes integers, floats, "
@@ -15165,6 +15311,54 @@ class Gen {
           sig.result};
     }
     return TV{op.getResult(0), sig.result};
+  }
+
+  // A foreign function with `@length(n)`: C returns a pointer to `n`
+  // elements, or a null or all-ones pointer when it fails, as `malloc` and
+  // `mmap` do. The call gives a slice of the `n` elements, or an empty
+  // slice when it failed, so the caller checks `len r = n`. The verifier
+  // sees a new buffer, of length `n` or 0, overlapping no other: the
+  // foreign function's contract, trusted as every extern's is.
+  R genForeignSlice(const Node &body, const std::string &symbol,
+                    const sema::FuncSig &sig, Block *entry) {
+    auto sl = mlir::dyn_cast_or_null<SliceType>(sig.result);
+    if (!sl || !mlir::isa<IntType>(sl.getElementType()))
+      return fail(*length_, "@length gives a slice of the elements C points "
+                            "to, so the result must be a slice of integers, "
+                            "as in '[u8]'");
+    std::string name = length_->kids[0]->text;
+    std::optional<size_t> at;
+    for (size_t i = 0; i < sig.params.size(); ++i)
+      if (sig.params[i].name == name)
+        at = i;
+    if (!at || !mlir::isa<IntType>(sig.params[*at].type))
+      return fail(*length_, "@length names the integer parameter that "
+                            "counts the elements, but '" +
+                                name + "' is not one");
+    // A record parameter is what the result is borrowed from, such as the
+    // address space pages are mapped into: it is Pia's, and C does not
+    // see it.
+    Location l = loc(body);
+    llvm::SmallVector<Value> args;
+    for (auto [p, a] : llvm::zip_equal(sig.params, entry->getArguments())) {
+      if (mlir::isa<RecordType>(p.type))
+        continue;
+      if (!foreignType(p.type)) {
+        diags_.error(p.loc, "a foreign function takes integers, floats, "
+                            "bools and buffers of integers or floats for "
+                            "now, but '" +
+                                p.name + "' has type " + typeName(p.type));
+        return std::nullopt;
+      }
+      args.push_back(a);
+    }
+    Type addrType = types_.usize();
+    auto op = create<ForeignOp>(l, mlir::TypeRange{addrType},
+                                b_.getStringAttr(symbol), args);
+    Value n = toIndex(l, entry->getArgument(*at));
+    auto view = create<ViewOp>(l, sl, op.getResult(0), n);
+    view->setAttr("pia.may_fail", b_.getUnitAttr());
+    return TV{view.getResult(), sl};
   }
 
   // The body of a box's own op (ADR 0046): one `pia.box_pack`,
@@ -15286,6 +15480,206 @@ class Gen {
     auto op = create<ViewOp>(loc(n), sl, addr->value, *len);
     op->setAttr("pia.unsafe", b_.getUnitAttr());
     writable_.insert(&n);
+    return TV{op.getResult(), sl};
+  }
+
+  // The bytes an element of a plain type takes, of which every bit
+  // pattern is a value: a whole integer type, `u32` or `i32` but not
+  // `int{0..9}`, or a float. 0 for any other type. A power of two, as
+  // codegen lays elements out.
+  static uint64_t plainBytes(Type t) {
+    unsigned bits = 0;
+    if (auto it = mlir::dyn_cast_or_null<IntType>(t)) {
+      unsigned w = it.getStorageWidth();
+      llvm::APInt lo = it.getLo().sextOrTrunc(kWidth),
+                  hi = it.getHi().sextOrTrunc(kWidth);
+      bool whole =
+          (lo.isZero() && hi == llvm::APInt::getMaxValue(w).zext(kWidth)) ||
+          (lo == llvm::APInt::getSignedMinValue(w).sext(kWidth) &&
+           hi == llvm::APInt::getSignedMaxValue(w).sext(kWidth));
+      if (whole)
+        bits = w;
+    } else if (auto ft = mlir::dyn_cast_or_null<mlir::FloatType>(t)) {
+      bits = ft.getWidth();
+    }
+    if (bits == 0)
+      return 0;
+    return llvm::PowerOf2Ceil(std::max(1u, (bits + 7) / 8));
+  }
+
+  // The bytes an element of `t` takes in a buffer, for `cast` and
+  // `size_of t` in code: a plain type's, or a bool's or a ranged
+  // integer's, whose storage holds bit patterns that are not values, so a
+  // cast to them fills the view first. 0 for any other type, such as a
+  // type parameter's stand-in or a record.
+  uint64_t elementBytes(Type t) {
+    if (uint64_t n = plainBytes(t))
+      return n;
+    if (t && t == types_.boolType())
+      return 1;
+    if (auto it = mlir::dyn_cast_or_null<IntType>(t))
+      return llvm::PowerOf2Ceil(std::max(1u, (it.getStorageWidth() + 7) / 8));
+    return 0;
+  }
+
+  // `size_of t` in code: the bytes an element of `t` takes in a buffer, a
+  // constant. Of a type parameter it is known only at each instance, so a
+  // generic that asks is proved at each instance.
+  R genSizeOf(const Node &n, Type expected) {
+    const Node &a = *n.kids[1];
+    Type t = boundOperandType(a);
+    if (!t)
+      return fail(a, "'size_of' takes a type, as in 'size_of u32'");
+    uint64_t bytes = elementBytes(t);
+    // Checked over a stand-in, the size is known only at each instance,
+    // which is where the generic is then proved.
+    if (bytes == 0 && checking_ && standIns_.contains(t)) {
+      perInstance_ = "'size_of " + a.text + "' is known only at each instance";
+      bytes = 1;
+    }
+    if (bytes == 0)
+      return fail(a, "'size_of " + a.text +
+                         "' is known only for integer, "
+                         "float and bool types, and at each instance of a type "
+                         "parameter");
+    auto lit = syntax::makeNode(NodeKind::IntLit, n.loc, std::to_string(bytes));
+    return genExpr(*keep(std::move(lit)),
+                   expected ? expected : Type(types_.usize()));
+  }
+
+  // `cast b`: the elements of `b` seen as elements of another plain type,
+  // the slice type the context gives, `let w : [u32] = cast b` (ADR 0100,
+  // amendment, section 8). Plain types are whole integer types and
+  // floats, of which every bit pattern is a value, so nothing read
+  // through the view is outside its type. `b` must hold a whole number of
+  // the new elements, a goal. Alignment is checked when the cast runs, a
+  // mask and a compare, since the verifier does not follow addresses:
+  // memory not aligned for the new elements gives an empty view, so a
+  // caller tests the view's length, as for a foreign `@length`. The view
+  // is a loan of `b`, so `b` keeps still while it is live, and what is
+  // written through it reaches `b`.
+  R genCast(const Node &n, Type expected) {
+    auto sl = mlir::dyn_cast_or_null<SliceType>(expected);
+    uint64_t size = sl ? elementBytes(sl.getElementType()) : 0;
+    if (size == 0 && checking_ && sl &&
+        standIns_.contains(sl.getElementType())) {
+      perInstance_ =
+          "a 'cast' to " + typeName(sl) + " is made at each instance";
+      size = 1;
+    }
+    if (size == 0)
+      return fail(n, "'cast' needs its slice type from the context, a slice "
+                     "of integers, floats or bools, as in 'let w : [u32] = "
+                     "cast b'");
+    // A bool or a ranged integer has bit patterns that are not values, and
+    // the bytes may hold anything, such as another type's elements from a
+    // block given back to the heap: the view is filled with the type's
+    // default when the cast runs, so every element is a value.
+    std::optional<int64_t> fill;
+    if (plainBytes(sl.getElementType()) == 0) {
+      if (auto it = mlir::dyn_cast<IntType>(sl.getElementType()))
+        fill = it.contains(llvm::APInt(kWidth, 0))
+                   ? 0
+                   : it.getLo().sextOrTrunc(kWidth).getSExtValue();
+      else
+        fill = 0;
+    }
+    const Node &arg = *n.kids[1];
+    R b = genExpr(arg, Type());
+    if (!b)
+      return b;
+    auto bs = mlir::dyn_cast<SliceType>(b->type);
+    uint64_t from = bs ? elementBytes(bs.getElementType()) : 0;
+    if (from == 0 && checking_ && bs &&
+        standIns_.contains(bs.getElementType())) {
+      perInstance_ =
+          "a 'cast' of " + typeName(b->type) + " is made at each instance";
+      from = 1;
+    }
+    if (from == 0)
+      return fail(arg, "'cast' views a slice of integers, floats or bools, "
+                       "such as '[u8]', found " +
+                           typeName(b->type));
+    if (fill && !contract_ && !ghost_ && !writable(arg))
+      return fail(arg,
+                  "a cast to " + typeName(sl) +
+                      " fills the view with "
+                      "the type's default, since not every bit pattern is "
+                      "a value, so the slice must be writable, as an 'out' "
+                      "or 'inout' parameter or an allocator's bytes are");
+    Location l = loc(n);
+    Type usize = types_.usize();
+    auto mode = OverflowModeAttr::get(&ctx_, overflow_);
+    Value have = create<FromIndexOp>(
+        l, usize, create<LenOp>(l, b_.getIndexType(), b->value));
+    std::string what = typeName(sl.getElementType());
+    // Sizes are powers of two, so one divides the other: k old elements
+    // make a new one, or one old element makes k new ones.
+    Value count;
+    if (from <= size) {
+      Value k = counterConst(l, size / from);
+      if (!contract_ && !ghost_) {
+        auto whole = create<contract::AssertOp>(
+            l, cmp(l, CmpPredicate::eq, create<RemOp>(l, usize, have, k, mode),
+                   counterConst(l, 0)));
+        whole->setAttr("pia.claim",
+                       b_.getStringAttr("the slice is a whole number of '" +
+                                        what + "' (" + std::to_string(size) +
+                                        " bytes each)"));
+      }
+      count = create<DivOp>(l, usize, have, k, mode);
+    } else {
+      // A slice's bytes fit in the address space, so its length times its
+      // element's size is a usize: a fact of memory, not of the program.
+      if (!contract_ && !ghost_) {
+        llvm::APInt top =
+            mlir::cast<IntType>(usize).getHi().zextOrTrunc(kWidth).udiv(
+                llvm::APInt(kWidth, from));
+        derivedAssume(l, cmp(l, CmpPredicate::le, have,
+                             counterConst(l, top.getZExtValue())));
+      }
+      count = create<MulOp>(l, usize, have, counterConst(l, from / size), mode);
+    }
+    Value at = create<FromIndexOp>(
+        l, usize, create<AddressOp>(l, b_.getIndexType(), b->value));
+    auto op = create<ViewOp>(l, sl, at, toIndex(l, count));
+    op->setAttr("pia.align", b_.getI64IntegerAttr(size));
+    if (fill)
+      op->setAttr("pia.fill", b_.getI64IntegerAttr(*fill));
+    if (!contract_ && !ghost_) {
+      // A local that only holds a loan from a region, such as bytes from
+      // an allocator, is moved into the view, which is then lent from the
+      // region: the local cannot be used again, so the two never alias,
+      // and the view may outlive the local (ADR 0100, amendment, section
+      // 8: `cast` takes the bytes and lends the view).
+      BindingPtr own = arg.kind == NodeKind::Name && arg.flags.empty()
+                           ? lookup(arg.text)
+                           : nullptr;
+      if (own && !own->isParam && !own->isMutable && !own->lenders.empty() &&
+          llvm::all_of(own->lenders,
+                       [](const BindingPtr &x) { return x && x->region; })) {
+        if (own->loopDepth < loopDepth_)
+          return fail(arg,
+                      "'" + arg.text +
+                          "' is moved into the view inside "
+                          "a loop, so the next iteration would use it after "
+                          "the move; bind it inside the loop");
+        moved_[own] = Move{arg.loc,   "moved into a 'cast'", false, &arg, false,
+                           loopDepth_};
+        lent_[&n] = own->lenders;
+        if (writable(arg))
+          writable_.insert(&n);
+        return TV{op.getResult(), sl};
+      }
+      Lenders lenders = storageOf(arg);
+      if (lenders.empty())
+        return fail(arg, "'cast' lends its view from the slice, so it must "
+                         "be a named value, whose scope the loan can end in; "
+                         "bind it with 'let' first");
+      lent_[&n] = std::move(lenders);
+      if (writable(arg))
+        writable_.insert(&n);
+    }
     return TV{op.getResult(), sl};
   }
 
@@ -15556,6 +15950,23 @@ class Gen {
         }
         if (!held.empty())
           held_[&n] = std::move(held);
+        // A value that owns its slices, such as a lease built from a slice
+        // a `match` took out of one, takes the local slices it is built
+        // from: they cannot be used once it is given back (ADR 0100,
+        // section 2).
+        if (ownsSlices(r.type))
+          for (const syntax::NodePtr &f : n.kids) {
+            if (f->kids.empty() || f->kids[0]->kind != NodeKind::Name ||
+                !f->kids[0]->flags.empty())
+              continue;
+            BindingPtr b = lookup(f->kids[0]->text);
+            if (!b || b->isParam || !mlir::isa<SliceType>(b->type))
+              continue;
+            Move m{f->kids[0]->loc, "moved into a lease"};
+            m.node = f->kids[0].get();
+            m.depth = loopDepth_;
+            moved_[b] = m;
+          }
       }
     // An element of a writable buffer that owns its slices, such as a box,
     // may be written through (ADR 0048): ownership keeps the elements'
@@ -15605,12 +16016,19 @@ class Gen {
       case NodeKind::Field:
         l = lendersOf(*n.kids[0]);
         w = writable(*n.kids[0]);
+        // A field of a record taken apart by a match is the arm's own, lent
+        // from no local, only from its regions: the fields are apart from
+        // each other, so an allocator and a lease it handed out pass to one
+        // call.
+        if (n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty())
+          if (BindingPtr b = lookup(n.kids[0]->text); b && b->taken)
+            llvm::erase_if(l, [](const BindingPtr &x) { return !x->region; });
         // A slice read from a local that owns its slices, such as an
         // allocator's lease, is lent from that local: it cannot be given
         // back, freeing the slice, while the slice is used (ADR 0100).
         if (n.kids[0]->kind == NodeKind::Name && n.kids[0]->flags.empty())
           if (BindingPtr b = lookup(n.kids[0]->text))
-            if (ownsSlices(b->type))
+            if (ownsSlices(b->type) && !b->taken)
               addLenders(l, {b});
         break;
       case NodeKind::Index:
@@ -15837,6 +16255,33 @@ class Gen {
     }
   }
 
+  // An element of `lender`'s storage was just written, of type `elem`, so
+  // what a live loan of it knew of that storage is stale: each borrower's
+  // buffers of that element type take unknown elements, and every buffer
+  // of a borrower of a plain slice, which may view it as another type
+  // (`cast`, ADR 0100). Before this, a read through the loan could prove
+  // the value it held before the write.
+  void forgetBorrowers(Location l, const BindingPtr &lender, Type elem) {
+    if (contract_ || ghost_ || !lender)
+      return;
+    bool bytes = mlir::isa<SliceType>(lender->type);
+    std::vector<BindingPtr> work = {lender};
+    std::set<Binding *> seen = {lender.get()};
+    while (!work.empty()) {
+      BindingPtr from = work.back();
+      work.pop_back();
+      for (const auto &scope : scopes_)
+        for (const auto &[name, x] : scope) {
+          if (!x || seen.count(x.get()) || x->closure ||
+              !llvm::is_contained(x->lenders, from))
+            continue;
+          seen.insert(x.get());
+          work.push_back(x);
+          forgetBuffers(l, x->value, x->type, bytes ? Type() : elem);
+        }
+    }
+  }
+
   // `b` is a view lent from its lenders, and `at` just wrote `buffer`
   // through it, so it wrote their storage too (#824). A lender a caller
   // lent read-only may not be written. Views are not yet modelled as
@@ -15861,7 +16306,10 @@ class Gen {
                      "written through; take '" + x->name + "' 'inout'");
         return false;
       }
-      forgetBuffers(loc(at), x->value, x->type, elem, self);
+      // A plain slice may be viewed as another type (`cast`), so all of
+      // it is forgotten, not only buffers of the written element type.
+      forgetBuffers(loc(at), x->value, x->type,
+                    mlir::isa<SliceType>(x->type) ? Type() : elem, self);
       work.insert(work.end(), x->lenders.begin(), x->lenders.end());
     }
     return true;
@@ -15957,7 +16405,8 @@ class Gen {
     // is used: only `drop r` moves it (ADR 0103).
     if (!(isLinear(b->type) || hasDrop(b->type)) || isRefType(b->type))
       return;
-    moved_[b] = Move{n.loc, "consumed by its use as a value", false, &n};
+    moved_[b] = Move{
+        n.loc, "consumed by its use as a value", false, &n, false, loopDepth_};
   }
 
   // `n` was only borrowed: a field read, `len`, or an argument of a
@@ -16011,7 +16460,8 @@ class Gen {
   // After a loop body: nothing bound outside the loop was moved in it.
   bool checkLoopMoves() {
     for (auto &[b, m] : moved_)
-      if (b->loopDepth < loopDepth_) {
+      if (b->loopDepth < loopDepth_ &&
+          (m.depth == ~0u || m.depth >= loopDepth_)) {
         diags_.error(m.at, "'" + b->name + "' is moved inside a loop, so the "
                            "next iteration would use it after the move; "
                            "bind it inside the loop, or move it after the "
@@ -19752,6 +20202,9 @@ class Gen {
   const Node *collective_ = nullptr; // its @collective (ADR 0086)
   // `@deref` on the item being generated, or null.
   const Node *deref_ = nullptr;
+  // `@length(n)` on a foreign declaration: the C function returns a
+  // pointer to `n` elements, which the call turns into a slice.
+  const Node *length_ = nullptr;
   std::string solver_;  // @solver(...) on it (ADR 0036)
   bool ghost_ = false;  // generating a spec function or a lemma
   // While a spec write's place is generated, a spec field may be named
@@ -19876,6 +20329,10 @@ class Gen {
   // Set when a type-level metaprogram is applied to a stand-in while a
   // definition is checked.
   bool opaqueStandIn_ = false;
+  // Why a generic's body is known only at each instance, such as a
+  // `size_of t` or a `cast` to `[t]`, found while checking it over stand-ins;
+  // empty when it is parametric so far.
+  std::string perInstance_;
   // Module name from ModuleHeader (ADR 0088), for resolving canonical
   // generated theory names inside the defining module.
   std::string moduleName_;

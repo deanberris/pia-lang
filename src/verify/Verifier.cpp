@@ -3789,6 +3789,13 @@ class Encoder {
       if (!sort || !in[1]) return false;
       arrays[v.getResult()] = declare(sort, "", false);
       lengths[v.getResult()] = in[1];
+      // A foreign `@length(n)` result: `n` elements, or none when C failed.
+      // So is `cast b` (pia.align): bytes not aligned for its elements.
+      if (v->hasAttr("pia.may_fail") || v->hasAttr("pia.align")) {
+        Value got = declare(bvType(), "", false);
+        assertTerm(orOf(eq(got, in[1]), eq(got, bv(0))));
+        lengths[v.getResult()] = got;
+      }
       out.push_back(bv(0));  // a placeholder: buffers are not terms
       return true;
     }
@@ -7605,6 +7612,10 @@ void encodeJobs(mlir::ModuleOp module, const std::vector<PendingJob> &pending,
 
 // Solves every job on a pool of threads. Each job writes only its own
 // outcome, so the outcomes keep the walk order whatever the schedule.
+// How many goals are encoded before they are solved and their queries
+// freed (verifyModule).
+constexpr size_t kGoalBatch = 256;
+
 unsigned solveAll(std::vector<Job> &jobs, std::vector<Outcome> &outcomes,
                   const Options &options, Stats &st) {
   if (jobs.empty()) return 0;
@@ -8955,6 +8966,14 @@ std::vector<Outcome> verifyModule(mlir::ModuleOp module,
       }
       opOf.push_back(g.op);
       outcomes.push_back(std::move(out));
+      // Encoded queries are large, a whole function's context each, so a
+      // module with thousands of goals is encoded and solved in batches
+      // and each batch's queries freed, rather than all held at once.
+      if (pending.size() >= kGoalBatch) {
+        encodePending();
+        threads = std::max(threads, solveAll(jobs, outcomes, options, st));
+        jobs.clear();
+      }
     }
   }
   if (firstPass == fnOrder.size()) settleGenerics();
