@@ -3772,7 +3772,8 @@ class Encoder {
         loadRanges_.push_back(inRange(x, it));
       if (auto it = mlir::dyn_cast<IntType>(ld.getType());
           it && bodyLoadBlock_ && b_.getInsertionBlock() == bodyLoadBlock_)
-        bodyLoadRanges_.push_back(elementRange(ld, x, it));
+        if (Value r = elementRange(ld, x, it))
+          bodyLoadRanges_.push_back(r);
       out.push_back(x);
       return true;
     }
@@ -4195,16 +4196,24 @@ class Encoder {
   // of the quantifier collecting the loads read in it; a nested one
   // collects its own.
   mlir::Block *bodyLoadBlock_ = nullptr;
-  // An unsigned element that is only compared needs only its lower
-  // bound, 0; its upper bound matters where arithmetic on it could pass
-  // the bit-vector's width, as `pos.[k] + 1` can. With both bounds on
-  // every element, a B+ tree precondition (BtreeInsert.pia's routes_by)
-  // timed out; with the lower bound alone it costs 1M, against 7.5M
-  // before.
+  // How much of its range an element needs: none where it is only tested
+  // for equality, whose answer its range cannot change; only its lower
+  // bound, 0, where it is unsigned and only compared, since its upper
+  // bound matters where arithmetic on it could pass the bit-vector's
+  // width, as `pos.[k] + 1` can. With both bounds on every element, a B+
+  // tree precondition (BtreeInsert.pia's routes_by) timed out, and with
+  // them on equalities Linalg's matmul cost 5x as much.
   Value elementRange(LoadOp ld, Value x, IntType it) {
-    bool compared = llvm::all_of(
-        ld->getUsers(), [](Operation *u) { return mlir::isa<CmpOp>(u); });
-    if (compared && it.getLo().isZero())
+    auto compared = [&](bool equality) {
+      return llvm::all_of(ld->getUsers(), [&](Operation *u) {
+        auto c = mlir::dyn_cast<CmpOp>(u);
+        return c && (!equality || c.getPredicate() == CmpPredicate::eq ||
+                     c.getPredicate() == CmpPredicate::ne);
+      });
+    };
+    if (compared(true))
+      return Value();
+    if (it.getLo().isZero() && compared(false))
       return cmp(mlir::smt::BVCmpPredicate::sle, bv(0), x);
     return inRange(x, it);
   }
