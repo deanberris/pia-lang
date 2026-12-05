@@ -248,3 +248,4 @@ nav:
       - adr/0111-signed-provenance-for-modules.md
       - adr/0112-core-tuples-and-multiple-results.md
       - adr/0113-count-the-clauses-z3-makes.md
+      - adr/0115-proofs-keyed-by-their-queries.md
