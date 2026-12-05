@@ -2021,7 +2021,57 @@ struct ViewLowering : mlir::OpConversionPattern<ViewOp> {
     Value addr = adaptor.getAddress();
     if (!type || addr.getType() != rw.getI64Type())
       return mlir::failure();
-    rw.replaceOp(op, sliceAt(rw, op.getLoc(), type, addr, adaptor.getLength()));
+    Value len = adaptor.getLength();
+    // A foreign function's `@length(n)` result: a null or all-ones pointer
+    // is its failure, and the slice is empty.
+    if (op->hasAttr("pia.may_fail")) {
+      Location loc = op.getLoc();
+      Value zero =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(0));
+      Value ones =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(-1));
+      Value isNull = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, addr, zero);
+      Value isOnes = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, addr, ones);
+      Value failed = make<mlir::arith::OrIOp>(rw, loc, isNull, isOnes);
+      Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      len = make<mlir::arith::SelectOp>(rw, loc, failed, none, len);
+    }
+    // `cast b`: bytes not aligned for the elements give an empty view.
+    if (auto align = op->getAttrOfType<mlir::IntegerAttr>("pia.align")) {
+      Location loc = op.getLoc();
+      Value mask = make<mlir::arith::ConstantOp>(
+          rw, loc, rw.getI64IntegerAttr(align.getInt() - 1));
+      Value zero =
+          make<mlir::arith::ConstantOp>(rw, loc, rw.getI64IntegerAttr(0));
+      Value low = make<mlir::arith::AndIOp>(rw, loc, addr, mask);
+      Value aligned = make<mlir::arith::CmpIOp>(
+          rw, loc, mlir::arith::CmpIPredicate::eq, low, zero);
+      Value none = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      len = make<mlir::arith::SelectOp>(rw, loc, aligned, len, none);
+    }
+    Value view = sliceAt(rw, op.getLoc(), type, addr, len);
+    // `cast b` to bools or ranged integers: the bytes may hold any bit
+    // pattern, so each element is set to the type's default first.
+    if (auto fill = op->getAttrOfType<mlir::IntegerAttr>("pia.fill")) {
+      Location loc = op.getLoc();
+      auto et = mlir::dyn_cast<mlir::IntegerType>(type.getElementType());
+      if (!et)
+        return mlir::failure();
+      Value value = make<mlir::arith::ConstantOp>(
+          rw, loc, rw.getIntegerAttr(et, fill.getInt()));
+      Value zero = make<mlir::arith::ConstantIndexOp>(rw, loc, 0);
+      Value one = make<mlir::arith::ConstantIndexOp>(rw, loc, 1);
+      make<mlir::scf::ForOp>(
+          rw, loc, zero, len, one, mlir::ValueRange{},
+          [&](mlir::OpBuilder &b, Location at, Value i, mlir::ValueRange) {
+            mlir::memref::StoreOp::create(b, at, value, view,
+                                          mlir::ValueRange{i});
+            mlir::scf::YieldOp::create(b, at);
+          });
+    }
+    rw.replaceOp(op, view);
     return mlir::success();
   }
 };
@@ -5092,6 +5142,7 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     // reachable, for importers, under its link symbol (ADR 0039).
     auto exported =
         f->getAttrOfType<mlir::StringAttr>(PiaDialect::getExportAttrName());
+    bool abiC = f->hasAttr(PiaDialect::getAbiCAttrName());
     if (exported && !exported.getValue().empty()) {
       if (exportsOnly) {
         e.internal = linkSymbol(exported.getValue(), linkName);
@@ -5181,8 +5232,12 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     // Where every function gets an entry, as in the REPL, one that returns
     // a buffer, such as a box's `take`, has no C type yet; Pia code still
     // calls it, by its internal name.
-    if (!exportsOnly && llvm::any_of(f.getFunctionType().getResults(),
-                                     llvm::IsaPred<mlir::MemRefType>))
+    // So does a module's export that returns one, such as Pia.Sys.Pages'
+    // `map`, unless its interface is `@abi(c)`: importers call it by its
+    // link symbol.
+    if ((!exportsOnly || (e.linked && !abiC)) &&
+        llvm::any_of(f.getFunctionType().getResults(),
+                     llvm::IsaPred<mlir::MemRefType>))
       e.noC = true;
     if (mlir::failed(mlir::SymbolTable::replaceAllSymbolUses(
             f, mlir::StringAttr::get(ctx, e.internal), module)))

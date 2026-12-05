@@ -1,0 +1,63 @@
+(* Pia.Sys.Pages: memory from the system, a page at a time (ADR 0100,
+   amended, section 8). mmap and madvise are contracted externs like any
+   other: `map` gives a slice of fresh bytes or an empty one, and nothing
+   here is `unsafe`.
+
+   - `map s n` reserves n bytes of address space, which the system commits
+     a page at a time as they are first touched (MAP_NORESERVE), so a
+     large reservation costs nothing until it is used. The bytes are
+     borrowed from `s`, the address space, so they cannot outlive it, and
+     the verifier sees a new buffer, apart from every other.
+   - `release b` tells the system it may drop the pages of `b`, which are
+     whole pages. They stay mapped: Linux reads them back as zeros, Darwin
+     as zeros or as they were, so `b`'s elements are unknown after, and
+     a slice into them is still memory, never a fault.
+
+   Nothing is unmapped: moving a slice does not end its caller's use of
+   it, so a slice that outlived munmap would fault. That waits for a
+   @linear mapping. The heap over these pages, Pia.Mem.Heap, keeps one
+   reservation for the life of the process. *)
+module Pia.Sys.Pages : Pages
+
+import Pia.Sys.Posix.Posix
+import Pia.Mem.Alloc.Allocators
+
+interface Pages = sig
+  (** The address space mapped bytes are borrowed from. *)
+  let space = let (r : region) => type { maps : usize }
+  (** A size that is a whole number of pages on every target: 16 KiB, a
+      page on arm64 macOS and four on x86_64 Linux. *)
+  let page : usize
+  (** n bytes of zeroed memory, committed as it is first touched, or
+      OutOfMemory when the system has no room. *)
+  let map : (r : region) -> (s : borrowed inout mutable space r) -> (n : usize) -> result (borrowed(r) out mutable [u8]) Pia.Mem.Alloc.oom
+    ensures (match result with | Ok b -> len b = n | Err _ -> true)
+  (** Lets the system drop the pages of `b`, a whole number of `page`s;
+      its elements are unknown after. *)
+  let release : (b : inout mutable [u8]) -> unit
+    requires len b % 16384 = 0
+    ensures len b = old (len b)
+end
+
+let space = let (r : region) => type { maps : usize }
+
+let page : usize = 16384
+
+let mmap (r : region) (s : borrowed inout mutable space r) (addr : usize) (n : usize) (prot : i32) (flags : i32) (fd : i32) (off : i64) : borrowed(r) out mutable [u8] @length(n)
+  ensures len result = n || len result = 0
+= extern "mmap"
+
+(* madvise(2): an advice is no promise, so its result is ignored. *)
+let madvise (b : inout mutable [u8]) (n : usize) (advice : i32) : i32
+  requires n = len b
+  ensures len b = old (len b)
+= extern "madvise"
+
+let map (r : region) (s : borrowed inout mutable space r) (n : usize) : result (borrowed(r) out mutable [u8]) Pia.Mem.Alloc.oom
+= s.maps <- s.maps +| 1;
+  let b = mmap s 0 n (Pia.Sys.Posix.prot_read | Pia.Sys.Posix.prot_write)
+    (Pia.Sys.Posix.map_private | Pia.Sys.Posix.map_anon | Pia.Sys.Posix.map_noreserve) (-1) 0 in
+  if len b = n then Ok b else Err Pia.Mem.Alloc.OutOfMemory
+
+let release (b : inout mutable [u8]) : unit
+= let _ = madvise b (len b) Pia.Sys.Posix.madv_dontneed in ()

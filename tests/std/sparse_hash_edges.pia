@@ -29,7 +29,7 @@ import Pia.Mem.SparseHash.SparseHashes
 let fills (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (spos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) (km : borrowed mutable [u16]) (vm : borrowed mutable [u8]) (bmem : borrowed mutable [u64]) (imem : borrowed mutable [u32]) (km2 : borrowed mutable [u16]) (tm : borrowed mutable [u8]) (bmem2 : borrowed mutable [u64]) (imem2 : borrowed mutable [u32]) : result unit Pia.Mem.Alloc.oom
   requires len bytes = 256 && len sbits = 4 && len cls = 4 && len spos = 4 && len lst = 32 && len tops = 7 && len cnt = 7
   requires len km = 256 && len vm = 256 && len km2 = 256 && len tm = 256
-= let p : mutable Pia.Mem.Slab.slab u8 = { mem = bytes; bits = sbits; cls = cls; pos = spos; lst = lst; tops = tops; cnt = cnt; n = 4; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
+= let p : mutable Pia.Mem.Slab.slab u8 = { mem = bytes; bits = sbits; cls = cls; pos = spos; lst = lst; tops = tops; cnt = cnt; n = 4; used = 0; idle = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
   Pia.Mem.Slab.reset p;
   let bm : Pia.Mem.Alloc.bump u64 = { mem = bmem; used = 0 } in
   let im : Pia.Mem.Alloc.bump u32 = { mem = imem; used = 0 } in

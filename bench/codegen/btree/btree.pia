@@ -1,0 +1,118 @@
+module Btree : Api
+
+import Pia.Core.Order.Ops
+import Pia.Core.Option.Optional
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Map.Maps
+import Pia.Mem.Blocks.Protocol
+import Pia.Mem.Pool.Pools
+import Pia.Mem.Slab.Slabs
+import Pia.Sys.Pages.Pages
+import Pia.Mem.Heap.Heaps
+import Pia.Mem.Btree.Btrees
+import Pia.Mem.BtreeSplit.Splits
+import Pia.Mem.BtreeGrow.Grows
+import Pia.Mem.BtreeInsert.Inserts
+import Pia.Mem.BtreeRebalance.Rebalances
+import Pia.Mem.BtreeInner.Inners
+import Pia.Mem.BtreeErase.Erases
+import Pia.Mem.BtreeWalk.Walks
+import Pia.Mem.BtreeRange.Ranges
+import Pia.Mem.BtreeMap.BtreeMaps
+
+interface Api @abi(c) = sig
+  let bt_run : (n : int{0..10000000}) -> (res : borrowed inout mutable [u64]) -> i32
+    requires len res = 6
+end
+
+(* The i-th key: i times Knuth's multiplicative constant, mod 2^32. An odd
+   multiplier is a bijection mod 2^32, so keys 0 .. n are distinct and the
+   keys n .. 2n are none of them. *)
+let key (i : int{0..20000000}) : u32
+= let w : u64 = i in
+  (w * 2654435761) % 4294967296
+
+(* The B+ tree map of main.c's workload, on the default allocator: heaps
+   over mapped pages, one per element type, that free and reuse blocks as
+   std::map and Rust's BTreeMap do with malloc. The map starts with room
+   for one entry and grows. n inserts of key i with value i, n hits (the
+   sum of the values found), n misses (the number found, 0), a walk in key
+   order from first by next (the keys seen and their sum), and n / 2
+   erases (every even i), then the size left, and the map is freed. res
+   gets the six numbers; the result is 0, or 1 when memory ran out. *)
+(* A map whose arrays come from heaps over mapped pages, one heap per
+   element type, with room for one entry. *)
+let made (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : result (Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed u64 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r)) Pia.Mem.Alloc.oom
+  ensures (match result with | Ok m -> Pia.Mem.BtreeMap.valid m | Err _ -> true)
+= match Pia.Mem.Heap.make sp 0 4096 1024 256 16 with
+  | Err e -> Err e
+  | Ok hk ->
+  match Pia.Mem.Heap.make sp 1 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Err e)
+  | Ok hv ->
+  match Pia.Mem.Heap.make sp 2 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Err e)
+  | Ok hu ->
+  match Pia.Mem.Heap.make sp 3 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Err e)
+  | Ok hz ->
+  match Pia.Mem.Heap.make sp 4 4096 1024 256 16 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Pia.Mem.Heap.close hz; Err e)
+  | Ok hb ->
+  let km : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hk in
+  let vm : Pia.Mem.Heap.typed u64 r = Pia.Mem.Heap.of_heap<u64> hv in
+  let um : Pia.Mem.Heap.typed u32 r = Pia.Mem.Heap.of_heap<u32> hu in
+  let zm : Pia.Mem.Heap.typed usize r = Pia.Mem.Heap.of_heap<usize> hz in
+  let bm : Pia.Mem.Heap.typed bool r = Pia.Mem.Heap.of_heap<bool> hb in
+  Pia.Mem.BtreeMap.with_capacity<u32, u64> km vm um zm bm 1
+
+let bt_run (n : int{0..10000000}) (res : borrowed inout mutable [u64]) : i32
+= let sp : mutable Pia.Sys.Pages.space = { maps = 0 } in
+  match made sp with
+  | Err _ -> 1
+  | Ok fresh ->
+    let m : mutable Pia.Mem.BtreeMap.btree_map u32 u64 (Pia.Mem.Heap.typed u32) (Pia.Mem.Heap.typed u64) (Pia.Mem.Heap.typed u32) (Pia.Mem.Heap.typed usize) (Pia.Mem.Heap.typed bool) = fresh in
+    let ok : mutable bool = true in
+    for i in 0 .. n
+      invariant Pia.Mem.BtreeMap.valid m
+    do
+      let v : u64 = i in
+      match Pia.Mem.BtreeMap.insert m (key i) v with
+      | Ok _ -> ()
+      | Err _ -> ok <- false
+    done;
+    let hits : mutable u64 = 0 in
+    for i in 0 .. n do
+      match Pia.Mem.BtreeMap.get m (key i) with
+      | Some v -> hits <- hits +| v
+      | None -> ()
+    done;
+    let misses : mutable u64 = 0 in
+    for i in 0 .. n do
+      if Pia.Mem.BtreeMap.contains m (key (i + n)) then misses <- misses +| 1 else ()
+    done;
+    let seen : mutable u64 = 0 in
+    let sum : mutable u64 = 0 in
+    let cur : mutable Pia.Core.Option.option u32 = Pia.Mem.BtreeMap.first m in
+    for i in 0 .. n do
+      match cur with
+      | None -> ()
+      | Some x ->
+        seen <- seen +| 1;
+        sum <- sum +| x;
+        cur <- Pia.Mem.BtreeMap.next m x
+    done;
+    let erased : mutable u64 = 0 in
+    for i in 0 .. n
+      invariant Pia.Mem.BtreeMap.valid m
+    do
+      if i % 2 = 0 then (if Pia.Mem.BtreeMap.erase m (key i) then erased <- erased +| 1 else ()) else ()
+    done;
+    res.[0] <- Pia.Mem.BtreeMap.size m;
+    res.[1] <- hits;
+    res.[2] <- misses;
+    res.[3] <- seen;
+    res.[4] <- sum;
+    res.[5] <- erased;
+    Pia.Mem.BtreeMap.free m;
+    if ok then 0 else 1
