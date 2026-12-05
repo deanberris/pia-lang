@@ -34,17 +34,19 @@ let fills (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls 
   let bm : Pia.Mem.Alloc.bump u64 = { mem = bmem; used = 0 } in
   let im : Pia.Mem.Alloc.bump u32 = { mem = imem; used = 0 } in
   let m : mutable Pia.Mem.SparseHash.flat_sparse_hash_map u16 u8 (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32) = Pia.Mem.SparseHash.with_capacity<u16, u8> km vm bm im p 4? in
-  let a = Pia.Mem.SparseHash.insert m p 20 2? in
-  let b = Pia.Mem.SparseHash.insert m p 10 1? in
-  let c = Pia.Mem.SparseHash.insert m p 20 9? in
+  let ea, a = Pia.Mem.SparseHash.insert m p 20 2? in
+  let eb, b = Pia.Mem.SparseHash.insert m p 10 1? in
+  let e, c = Pia.Mem.SparseHash.insert m p 20 9? in
   assert a && b && c = false && Pia.Mem.SparseHash.size m = 2;
+  Pia.Mem.SparseHash.put_at m 20 e 7;
+  assert Pia.Mem.SparseHash.pairs m.keys m.vals m.bits m.ids 20 7 && Pia.Mem.SparseHash.size m = 2;
   assert Pia.Mem.SparseHash.contains m 10 && Pia.Mem.SparseHash.contains m 20 && Pia.Mem.SparseHash.contains m 15 = false;
   let d = Pia.Mem.SparseHash.erase m p 15 in
   assert d = false && Pia.Mem.SparseHash.size m = 2;
   let y = Pia.Mem.SparseHash.take m p 10 in
   assert Pia.Mem.SparseHash.contains m 10 = false && Pia.Mem.SparseHash.contains m 20 && Pia.Mem.SparseHash.size m = 1;
-  let e = Pia.Mem.SparseHash.erase m p 20 in
-  assert e && Pia.Mem.SparseHash.size m = 0 && Pia.Mem.SparseHash.contains m 20 = false;
+  let gone = Pia.Mem.SparseHash.erase m p 20 in
+  assert gone && Pia.Mem.SparseHash.size m = 0 && Pia.Mem.SparseHash.contains m 20 = false;
   let bm2 : Pia.Mem.Alloc.bump u64 = { mem = bmem2; used = 0 } in
   let im2 : Pia.Mem.Alloc.bump u32 = { mem = imem2; used = 0 } in
   let s : mutable Pia.Mem.SparseHash.flat_sparse_hash_set u16 (Pia.Mem.Alloc.bump u64) (Pia.Mem.Alloc.bump u32) = Pia.Mem.SparseHash.with_capacity<u16> km2 tm bm2 im2 p 2? in
