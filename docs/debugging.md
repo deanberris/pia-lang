@@ -548,7 +548,7 @@ $ piac --emit=msl -g -o - glow.pia
 ...
 ```
 
-The body's three lines become one statement, since the Metal compiler is given the whole expression; lines 5 and 6 are in it. When piac compiles the kernel for Metal, it passes `-gline-tables-only -frecord-sources`, so the library in the binary carries the line table and the source, with the `.pia` path made absolute for Xcode to find.
+The body's three lines become one statement, since the Metal compiler is given the whole expression; lines 5 and 6 are in it. Each line of Metal a statement becomes keeps the statement's `#line`, and the kernel's signature has the spread's. When piac compiles the kernel for Metal, it passes `-gline-tables-only -frecord-sources`. The library in the binary then carries a line table by `.pia` line: for `glow.pia`, lines 4 and 7. It also carries the generated Metal source, but not the `.pia` file, so Xcode reads that from its path, which piac makes absolute.
 
 To step through the kernel, record a GPU trace and open it in Xcode. `PIA_GPU_CAPTURE` names the file, and the program's first GPU run, a placed spread or sequence, is recorded:
 
@@ -557,7 +557,7 @@ PIA_GPU_CAPTURE=glow.gputrace ./glow
 open glow.gputrace
 ```
 
-In Xcode, select the dispatch and use **Debug** on the shader to pick a thread, by its position in the grid, which is the spread's index, and step through `glow.pia` line by line, with its values. Metal records a trace only when `MTL_CAPTURE_ENABLED=1` is set before it starts, which the program sets for you when `PIA_GPU_CAPTURE` is set.
+Metal records a trace only when `MTL_CAPTURE_ENABLED=1` is set before it starts, which the program sets for you when `PIA_GPU_CAPTURE` is set. In Xcode, select the dispatch and use **Debug** on the shader to pick a thread, by its position in the grid, which is the spread's index. Stepping through the kernel this way has not been tested yet ([#658](https://github.com/pia-language/pia-lang/issues/658)). A GPU program links only under Bazel for now, since releases do not ship the Metal runtime ([#895](https://github.com/pia-language/pia-lang/issues/895)).
 
 ## Coroutines
 
