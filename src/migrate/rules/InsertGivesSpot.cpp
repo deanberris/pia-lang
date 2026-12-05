@@ -5,7 +5,9 @@
 // search.
 //
 // A map's insert takes three arguments and a set's two, so the rule looks
-// at the syntax alone. Where the old result was read as a bool, it reads
+// at the syntax alone; a sparse map's, reached through
+// Pia.Mem.SparseHash, takes four and its set's three, since both take the
+// slab. Where the old result was read as a bool, it reads
 // the bool out of the tuple, which keeps the old meaning, so `piac migrate`
 // applies it: `let b = insert m k v ? in` becomes `let _, b = ...`, a
 // `match insert m k v with | Ok b ->` arm becomes `| Ok (_, b) ->`, and
@@ -26,14 +28,31 @@ using syntax::Node;
 using syntax::NodeKind;
 using syntax::NodePtr;
 
-// Whether `n` is `insert m k v`, or `M.insert m k v` through a path.
+// Whether a path to `insert` goes through Pia.Mem.SparseHash, whose map
+// insert also takes the slab, as `insert m sp k v`, and whose set insert
+// is `insert s sp x`, which still gives a bool.
+bool sparsePath(const Node &fn) {
+  const Node *n = &fn;
+  while (n->kind == NodeKind::Field && !n->kids.empty()) {
+    n = n->kids[0].get();
+    if ((n->kind == NodeKind::Field || n->kind == NodeKind::Name) &&
+        n->text == "SparseHash")
+      return true;
+  }
+  return false;
+}
+
+// Whether `n` is `insert m k v`, or `M.insert m k v` through a path, or
+// `Pia.Mem.SparseHash.insert m sp k v`.
 bool oldInsert(const Node &n) {
-  if (n.kind != NodeKind::Apply || n.kids.size() != 4)
+  if (n.kind != NodeKind::Apply)
     return false;
   const Node &fn = *n.kids[0];
   if (fn.kind == NodeKind::Name)
-    return fn.text == "insert";
-  return fn.kind == NodeKind::Field && fn.text == "insert";
+    return fn.text == "insert" && n.kids.size() == 4;
+  if (fn.kind != NodeKind::Field || fn.text != "insert")
+    return false;
+  return n.kids.size() == (sparsePath(fn) ? 5u : 4u);
 }
 
 // Where the call starts: the head of its function's path.

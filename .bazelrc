@@ -34,12 +34,48 @@ test --test_output=errors
 
 # CI logs: no progress bar, and a progress line at most once a minute.
 common:ci --curses=no --show_progress_rate_limit=60
+# CI builds piac, and everything else, with config optimised (#893).
+build:ci --config=optimised
 
-# Release builds: optimised, with ThinLTO across Pia, LLVM, MLIR and Z3,
-# for the targets and for the tools Bazel runs (piac in pia_object). The
-# first build compiles everything again as LLVM bitcode, so day-to-day work
-# stays on the default fastbuild, and --config=lto is for releases and the
-# build-time benchmark.
+# Optimised builds with debug info, for CI, releases and cloud sessions
+# (#893). Every lit test runs the target configuration's piac, as do the
+# proof benchmark, the binaries fetch-piac.sh downloads and the releases,
+# and a fastbuild (-O0) piac spends up to 8 times as long building and
+# encoding goals: on tests/std/btree_map_edges.pia, 65 s against 8 s.
+#
+# - Debug info: full for Pia's own code, line tables for LLVM, MLIR and the
+#   rest (Z3 builds with its own CMake flags), so a crash's backtrace has
+#   lines everywhere and piac's own frames have variables. DWARF 4, since
+#   gdb 15 cannot read the DWARF 5 skeleton units of split DWARF.
+# - Split DWARF (fission): on ELF the debug info goes to .dwo files, which
+#   neither the links nor the remote cache's downloads carry; `bazel build
+#   //tools/piac:piac.dwp` packs them for gdb. Toolchains without it (Apple
+#   ld) ignore the flag, and ld64 never copies DWARF into the binary anyway.
+# - ThinLTO across Pia, LLVM and MLIR: Bazel's distributed ThinLTO on ELF
+#   (toolchains_llvm), which runs each object's LTO backend as an action of
+#   its own, so the remote executors run them in parallel and the cache
+#   keeps every backend whose imports did not change. Tests link through
+#   shared non-LTO backends, so only the binaries pay for LTO. The backends
+#   get Pia's per-file -Werror, and clang warns that compile-only flags are
+#   unused there, so that warning is off for Pia's sources.
+build:optimised -c opt
+build:optimised --copt=-gdwarf-4 --copt=-gline-tables-only
+build:optimised --per_file_copt=^(src|tools)/.*@-g
+build:optimised --fission=yes
+build:optimised --features=thin_lto
+build:optimised --features=thin_lto_linkstatic_tests_use_shared_nonlto_backends
+build:optimised --per_file_copt=^(src|tools|tests|examples)/.*@-Wno-unused-command-line-argument
+
+# The published macOS binaries' ThinLTO (ci.yml, job package-macos): Apple
+# ld cannot run Bazel's distributed ThinLTO, so the linker does it. The
+# links run on the runner and are never cached, so the LTO objects that
+# dsymutil reads (-object_path_lto, which the job passes) are always there.
+build:macos_lto --copt=-flto=thin --linkopt=-flto=thin
+build:macos_lto --strategy=CppLink=local --modify_execution_info=CppLink=+no-cache
+
+# Linker-managed ThinLTO across Pia, LLVM, MLIR and Z3, for the targets and
+# for the tools Bazel runs (piac in pia_object), as the build-time benchmark
+# measures it. CI and releases build with config optimised instead.
 build:lto -c opt
 build:lto --copt=-flto=thin --linkopt=-flto=thin
 build:lto --host_copt=-flto=thin --host_linkopt=-flto=thin
@@ -47,6 +83,7 @@ build:lto --host_copt=-flto=thin --host_linkopt=-flto=thin
 # Stamped builds: piac's version from git (src/version, ADR 0073), for the
 # binaries CI publishes. Only those are stamped, since a stamped piac
 # changes with every commit and so would every test that runs it.
+build:release --config=optimised
 build:release --stamp
 build:release --workspace_status_command=src/version/workspace_status.sh
 
@@ -100,6 +137,9 @@ common:cloud --config=rbe
 common:cloud --credential_helper=remote.buildbuddy.io=%workspace%/tools/cloud/buildbuddy-credential-helper
 common:cloud --experimental_remote_downloader=grpcs://remote.buildbuddy.io
 common:cloud --build_metadata=ROLE=CLOUD
+# Optimised, as CI builds (config ci), so a session shares CI's remote cache
+# and its tests run with the piac CI tests.
+build:cloud --config=optimised
 # Bazel's build event upload does not use credential helpers, so cloud
 # builds send no results to BuildBuddy's UI; logs stay in the session.
 common:cloud --bes_backend= --bes_results_url=

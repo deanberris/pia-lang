@@ -36,6 +36,11 @@ for tool in "$@"; do
   fi
 done
 
+# On a mismatch FileCheck shows only the input lines near its error, which
+# for a goal report's summary line leaves out the goal that failed. The whole
+# input is shown instead, so a CI log names it.
+export FILECHECK_OPTS="${FILECHECK_OPTS:---dump-input-filter=all}"
+
 DIR="$(dirname "$TEST")"
 TMP="$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/lit.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT

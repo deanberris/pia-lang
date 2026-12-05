@@ -402,4 +402,129 @@
       )
     )
   )
+  (LetItem "span"
+    (Params
+      (Param "x0_y0"
+        (Annot
+          (Modifiers)
+          (TypeApp
+            (TypeName "__pia_tuple2")
+            (TypeName "u32")
+            (TypeName "u32")
+          )
+          (None)
+        )
+      )
+      (Param "p1"
+        (Annot
+          (Modifiers)
+          (TypeName "spot")
+          (None)
+        )
+      )
+    )
+    (RetAnnot
+      (Annot
+        (Modifiers)
+        (TypeName "u32")
+        (None)
+      )
+      (Attrs)
+    )
+    (Contracts
+      (Requires
+        (Binary "<="
+          (Field "_0"
+            (Name "x0_y0")
+          )
+          (Field "_1"
+            (Name "x0_y0")
+          )
+        )
+      )
+    )
+    (Match [let]
+      (Name "x0_y0")
+      (Arm
+        (PRecord [tuple]
+          (PField "_0"
+            (PVar "x0")
+          )
+          (PField "_1"
+            (PVar "y0")
+          )
+        )
+        (Match [let]
+          (Name "p1")
+          (Arm
+            (PRecord [rest]
+              (PField "at"
+                (None)
+              )
+            )
+            (Sequence
+              (For
+                (PVar "#each881")
+                (Name "pairs")
+                (None)
+                (LoopAnnots)
+                (Match [let]
+                  (Name "#each881")
+                  (Arm
+                    (PRecord [tuple]
+                      (PField "_0"
+                        (PVar "k")
+                      )
+                      (PField "_1"
+                        (PVar "v")
+                      )
+                    )
+                    (Unit)
+                  )
+                )
+              )
+              (Apply
+                (Lambda
+                  (LParam
+                    (PVar "a_b")
+                    (Annot
+                      (Modifiers)
+                      (TypeApp
+                        (TypeName "__pia_tuple2")
+                        (TypeName "u32")
+                        (TypeName "u32")
+                      )
+                      (None)
+                    )
+                  )
+                  (Match [let]
+                    (Name "a_b")
+                    (Arm
+                      (PRecord [tuple]
+                        (PField "_0"
+                          (PVar "a")
+                        )
+                        (PField "_1"
+                          (PVar "b")
+                        )
+                      )
+                      (Name "a")
+                    )
+                  )
+                )
+                (RecordLit [tuple]
+                  (FieldInit "_0"
+                    (Name "x0")
+                  )
+                  (FieldInit "_1"
+                    (Name "y0")
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
 )

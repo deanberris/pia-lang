@@ -19,7 +19,7 @@ let added_one (r : region) (m : inout mutable Pia.Mem.SparseHash.flat_sparse_has
   requires Pia.Mem.SparseHash.valid m && Pia.Mem.SparseHash.lent m p
   ensures Pia.Mem.SparseHash.valid m && Pia.Mem.SparseHash.lent m p && p.id = old p.id && p.n = old p.n
 = match Pia.Mem.SparseHash.insert m p k v with
-  | Ok b -> if b then 1 else 0
+  | Ok (e, inserted) -> if inserted then 1 else 0
   | Err _ -> 0
 
 (* Erases 21 and takes 14 out: 0 when both go and every other key stays. *)
@@ -54,7 +54,7 @@ let looks (r : region) (m : inout mutable Pia.Mem.SparseHash.flat_sparse_hash_ma
 let maps (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (spos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) (km : borrowed mutable [u16]) (vm : borrowed mutable [u8]) (bmem : borrowed mutable [u64]) (imem : borrowed mutable [u32]) : i32
   requires len bytes = 512 && len sbits = 8 && len cls = 8 && len spos = 8 && len lst = 64 && len tops = 7 && len cnt = 7
   requires len km = 512 && len vm = 512
-= let p : mutable Pia.Mem.Slab.slab u8 = { mem = bytes; bits = sbits; cls = cls; pos = spos; lst = lst; tops = tops; cnt = cnt; n = 8; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
+= let p : mutable Pia.Mem.Slab.slab u8 = { mem = bytes; bits = sbits; cls = cls; pos = spos; lst = lst; tops = tops; cnt = cnt; n = 8; used = 0; idle = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
   Pia.Mem.Slab.reset p;
   let bm : Pia.Mem.Alloc.bump u64 = { mem = bmem; used = 0 } in
   let im : Pia.Mem.Alloc.bump u32 = { mem = imem; used = 0 } in
@@ -73,7 +73,7 @@ let maps (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls :
 let sets (bytes : borrowed mutable [u8]) (sbits : borrowed mutable [u64]) (cls : borrowed mutable [u8]) (spos : borrowed mutable [u32]) (lst : borrowed mutable [u32]) (tops : borrowed mutable [u32]) (cnt : borrowed mutable [u32]) (km : borrowed mutable [u16]) (tm : borrowed mutable [u8]) (bmem : borrowed mutable [u64]) (imem : borrowed mutable [u32]) : i32
   requires len bytes = 128 && len sbits = 2 && len cls = 2 && len spos = 2 && len lst = 16 && len tops = 7 && len cnt = 7
   requires len km = 128 && len tm = 128
-= let p : mutable Pia.Mem.Slab.slab u8 = { mem = bytes; bits = sbits; cls = cls; pos = spos; lst = lst; tops = tops; cnt = cnt; n = 2; used = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 2 } in
+= let p : mutable Pia.Mem.Slab.slab u8 = { mem = bytes; bits = sbits; cls = cls; pos = spos; lst = lst; tops = tops; cnt = cnt; n = 2; used = 0; idle = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 2 } in
   Pia.Mem.Slab.reset p;
   let bm : Pia.Mem.Alloc.bump u64 = { mem = bmem; used = 0 } in
   let im : Pia.Mem.Alloc.bump u32 = { mem = imem; used = 0 } in

@@ -1,9 +1,9 @@
 (* `piac -g` for a spread placed on the GPU (#658): the kernel keeps the
    line of each Pia statement, as a `#line` in its MSL, which Metal
    compiles into the kernel's line table for Xcode's shader debugger.
-   Only the last `#line` before each statement is kept, with the path as
-   piac was given it (made absolute only for Metal). The RUN lines are
-   at the end, so the lines stay put.
+   Each MSL line gets its statement's line, the signature the spread's,
+   with the path as piac was given it (made absolute only for Metal).
+   The RUN lines are at the end, so the lines stay put.
 *)
 module DebugKernel : Run
 
@@ -26,11 +26,17 @@ let glow (xs : [u32]) (ys : out mutable [u32]) : i32
 // RUN: piac --emit=msl --no-lint -g --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s
 // RUN: piac --emit=msl --no-lint --target=x86_64-unknown-linux-gnu --cpu=x86-64-v3 %s | FileCheck %s --check-prefix=PLAIN
 // CHECK: kernel void pia_kernel_0(
-// CHECK: #line 17 "{{.*}}kernel.pia"
+// CHECK-NEXT: #line 17 "{{.*}}kernel.pia"
+// CHECK-NEXT: {
+// CHECK-NEXT: #line 17 "{{.*}}kernel.pia"
 // CHECK-NEXT: uint [[I:_[0-9]+]] = gl_GlobalInvocationID.x
 // CHECK: #line 20 "{{.*}}kernel.pia"
 // CHECK-NEXT: uint _
-// CHECK-NOT: #line 17
+// Each MSL line of the statement keeps line 20, so the Metal compiler
+// does not count on to 21 for the comparison.
+// CHECK-NEXT: #line 20 "{{.*}}kernel.pia"
+// CHECK-NEXT: if ({{.*}} > 100u)
+// CHECK-NOT: #line 21
 // CHECK: pia_kernel_0_arg_1._m0{{\[}}[[I]]{{\]}} = ({{.*}} / 2u) +
 // CHECK-NEXT: #line 17 "{{.*}}kernel.pia"
 // PLAIN-NOT: #line

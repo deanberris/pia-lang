@@ -1,0 +1,95 @@
+(* Runs Pia.Mem.Heap, linked by pia_binary: a heap over mapped pages
+   takes a block from each tier, writes its first and last bytes and
+   reads them back, gives it back, and takes the same size again, which
+   reuses the freed block. A span whose blocks are all free again serves
+   any size class, so blocks of three more sizes fit in a tier of one
+   span. Then, as a typed heap of u64, it runs code
+   generic over any allocator that frees (Pia.Mem.Pool.Freeing). 0 when every step holds, otherwise the number
+   of the step that did not. *)
+import Pia.Mem.Alloc.Allocators
+import Pia.Mem.Blocks.Protocol
+import Pia.Mem.Pool.Pools
+import Pia.Mem.Slab.Slabs
+import Pia.Sys.Pages.Pages as G
+import Pia.Mem.Heap.Heaps as H
+
+(* Writes 7 to the first byte and 9 to byte n - 1, and reads them. *)
+let mark (xs : inout mutable [u8]) (n : usize) : bool
+  requires n >= 1 && n <= len xs
+  ensures len xs = old (len xs)
+= xs.[0] <- 7;
+  xs.[n - 1] <- 9;
+  xs.[0] = 7 && xs.[n - 1] = 9
+
+(* Takes n bytes, marks them, and gives them back: 0, or the failed step. *)
+let step (r : region) (h : inout mutable H.heap r) (n : int{1..134217728}) : int{0..2}
+  requires H.ok h
+  ensures H.ok h
+= match H.take h n with
+  | Err _ -> 1
+  | Ok a ->
+    let b : mutable Pia.Mem.Pool.lease u8 = a in
+    let seen = mark b.slot n in
+    H.give h b;
+    if seen then 0 else 2
+
+let put (t : type) (xs : inout mutable [t]) (x : t) : unit
+  requires len xs >= 1
+  ensures len xs = old (len xs)
+= xs.[0] <- x
+
+(* Takes 4 elements from any freeing allocator, writes the first, and
+   gives them back. *)
+let twice (t : type) (r : region) (a : type where Pia.Mem.Pool.Freeing a t r) (m : inout mutable a) (x : t) : result bool Pia.Mem.Alloc.oom
+  requires ready m
+  ensures ready m
+= let b = take m 4? in
+  let c : mutable Pia.Mem.Pool.lease t = b in
+  let ok = len c.slot >= 4 in
+  (if ok then put c.slot x else ());
+  give m c;
+  Ok ok
+
+(* 0, 1 when the typed take failed, or 2 when it gave too few. *)
+let typed (r : region) (h : moved H.heap r) : int{0..2}
+  requires H.ok h
+= let m : mutable H.typed u64 = H.of_heap<u64> h in
+  let seven : u64 = 7 in
+  let t = twice m seven in
+  H.close m;
+  match t with
+  | Err _ -> 1
+  | Ok ok -> if ok then 0 else 2
+
+let run (r : region) (s : borrowed inout mutable G.space r) : i32
+= match H.make s 0 1 1 1 1 with
+  | Err _ -> 10
+  | Ok h0 ->
+    let h : mutable H.heap = h0 in
+    let a : i32 = step h 24 in
+    let b : i32 = step h 24 in
+    let c : i32 = step h 4000 in
+    let d : i32 = step h 100000 in
+    let e : i32 = step h 3000000 in
+    let f : i32 = step h 3000000 in
+    (* Each tier has one span, so each of these sizes, a class of its
+       own, takes the span the last one gave back. *)
+    let i : i32 = step h 8 in
+    let j : i32 = step h 200 in
+    let k : i32 = step h 512 in
+    let g : i32 = typed h in
+    if a <> 0 then 20 + a
+    else if b <> 0 then 30 + b
+    else if c <> 0 then 40 + c
+    else if d <> 0 then 50 + d
+    else if e <> 0 then 60 + e
+    else if f <> 0 then 70 + f
+    else if i <> 0 then 90 + i
+    else if j <> 0 then 100 + j
+    else if k <> 0 then 110 + k
+    else if g <> 0 then 80 + g
+    else 0
+
+let main () : i32 =
+  let s : mutable G.space = { maps = 0 } in
+  run s

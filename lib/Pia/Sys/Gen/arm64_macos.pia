@@ -92,6 +92,12 @@ interface Posix = sig
   let emfile : i32
   let enospc : i32
   let epipe : i32
+  let prot_read : i32
+  let prot_write : i32
+  let map_private : i32
+  let map_anon : i32
+  let map_noreserve : i32
+  let madv_dontneed : i32
 end
 
 (* Constants: each macro or enumerator's value, with the type C gives it. *)
@@ -177,6 +183,8 @@ let prot_write : i32 = 2
 let map_shared : i32 = 1
 let map_private : i32 = 2
 let map_anon : i32 = 4096
+let map_noreserve : i32 = 64
+let madv_dontneed : i32 = 4
 let so_nosigpipe : i32 = 4130
 let f_nocache : i32 = 48
 let evfilt_read : i32 = -1
@@ -489,6 +497,10 @@ let clock_gettime (clock_id : u32) (tp : [u8]) : i32
 \ int munmap(void *, size_t)
 let munmap (a0 : [u8]) (a1 : usize) : i32
 = extern "munmap"
+
+\ int madvise(void *, size_t, int)
+let madvise (a0 : [u8]) (a1 : usize) (a2 : i32) : i32
+= extern "madvise"
 
 \ int kqueue(void)
 let kqueue () : i32

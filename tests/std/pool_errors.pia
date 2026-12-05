@@ -25,3 +25,17 @@ let stale (m : borrowed mutable [u8]) (f : borrowed mutable [u32]) (q : borrowed
   let s = a.slot in
   Pia.Mem.Pool.give p a;
   Ok (first s)
+
+(* Taken apart, built into a lease again and given back, then read: the
+   lease took the slice.
+// CHECK: pool_errors.pia:[[@LINE+10]]:15: error: 'slot' was moved into a lease
+*)
+let rebuilt (m : borrowed mutable [u8]) (f : borrowed mutable [u32]) (q : borrowed mutable [u32]) : result u8 Pia.Mem.Alloc.oom
+  requires len m = 16 && len f = 1 && len q = 1
+= let p : mutable Pia.Mem.Pool.pool u8 = { mem = m; free = f; pos = q; size = 16; cap = 1; top = 0; heap = Pia.Mem.Blocks.Blocks.none; id = 1 } in
+  Pia.Mem.Pool.reset p;
+  let a = Pia.Mem.Pool.take p? in
+  match a with
+  | { slot; i; _ } ->
+    Pia.Mem.Pool.give p { slot = slot; i = i; owner = 1 };
+    Ok (first slot)

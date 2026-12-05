@@ -53,6 +53,9 @@ These are the [codegen benchmarks](adr/0075-codegen-benchmarks-against-c-cpp-rus
 | base64 | Pia | 66.12 | 2.69 | 39.72 | 15.45 | 8.17 | 0.09 | 50.67 | 1.45 |
 | base64 | C control | 0.18 | | | | | | 0.18 | 1.45 |
 | base64 | C | 0.23 | | | | | | 0.23 | 0.77 |
+| btree | Pia | 728.87 | 16.44 | 87.33 | 600.09 | 24.88 | 0.14 | 128.79 | 0.72 |
+| btree | C++ | 0.28 | | | | | | 0.28 | 0.46 |
+| btree | Rust | 0.55 | | | | | | 0.55 | 0.62 |
 
 The flags, from `bench/codegen/flags.bzl`:
 
@@ -81,6 +84,8 @@ The three small problems build in under a second in Pia, a few tenths of a secon
 | [JSON](json.md): read, write and the document | 6 | 255 | 5 | 107 | 133 | 10 | | 122 | `Pia.Text.Json.Write`, 110 |
 
 `stories` is linked as one unit by `piac --link -O3`, which takes 36 of its seconds; llama2.c's `run.c`, which it is [compared with](llm-speed.md#build-times), builds with `clang -O3 -ffast-math` in 0.39 s on the same machine. The codecs and JSON are libraries with no program of their own, so they have no link step. The streams demo's C is compiled but not linked here, because its programs also link MLIR's async runtime for `spread`, which only Bazel builds.
+
+`btree` ([#666](https://github.com/pia-language/pia-lang/issues/666)) was measured later, on a 4-core Intel Xeon at 2.30 GHz, with a `piac` built from the branch that added it with `--config=lto`, from one build. It inserts, finds, walks and erases a million keys in `Pia.Mem.BtreeMap` on the default page heap, against `std::map` and Rust's `BTreeMap`. Its clean build proves 21 library modules as well as the program, so it takes 12 minutes: `Pia.Mem.BtreeMap` (166 s), `Pia.Mem.Heap` (103 s), the program itself (88 s) and `Pia.Mem.BtreeInner` (83 s) are half of it. With proofs cached it rebuilds in about 2 minutes, most of it encoding goals to look them up. [bench/codegen/btree/README.md](https://github.com/pia-language/pia-lang/blob/main/bench/codegen/btree/README.md) has the run times and peak memory of each program at 1, 2 and 4 million keys.
 
 On Dean's Apple M3, `stories` builds clean in 437 s and rebuilds in 180 s; [llm-speed.md](llm-speed.md#build-times) has that build step by step.
 

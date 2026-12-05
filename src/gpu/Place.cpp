@@ -319,27 +319,51 @@ Type heldType(Type t) {
 }
 
 // SPIRV-Cross writes a `#line` for every SPIR-V op, most of which make
-// no MSL statement: keep the last before each statement. With `absolute`,
-// a relative path is made absolute, since Metal compiles the kernel in a
+// no MSL statement, and one before a statement that spans several MSL
+// lines, which the Metal compiler would count up from: so each line of
+// MSL gets the last `#line` before it, again, and the kernel's signature
+// gets the first in its body, the spread's own. With `absolute`, a
+// relative path is made absolute, since Metal compiles the kernel in a
 // temporary directory and Xcode must find the `.pia` file.
 std::string tidyLines(llvm::StringRef msl, bool absolute) {
+  auto directive = [&](llvm::StringRef line) {
+    auto [number, quoted] = line.drop_front(6).split(' ');
+    llvm::SmallString<256> path(quoted.trim('"'));
+    if (absolute && !path.empty() && llvm::sys::path::is_relative(path))
+      (void)llvm::sys::fs::make_absolute(path);
+    return ("#line " + number + " \"" + path + "\"\n").str();
+  };
   std::string out;
-  llvm::StringRef pending;
+  llvm::StringRef current, kernelLine;
   while (!msl.empty()) {
     auto [line, rest] = msl.split('\n');
     msl = rest;
     if (line.starts_with("#line ")) {
-      pending = line;
+      current = line;
       continue;
     }
-    if (!pending.empty()) {
-      auto [number, quoted] = pending.drop_front(6).split(' ');
-      llvm::SmallString<256> path(quoted.trim('"'));
-      if (absolute && !path.empty() && llvm::sys::path::is_relative(path))
-        (void)llvm::sys::fs::make_absolute(path);
-      out += ("#line " + number + " \"" + path + "\"\n").str();
-      pending = {};
+    // The signature and its brace: the first `#line` inside the body.
+    if (line.starts_with("kernel ")) {
+      llvm::StringRef last;
+      bool inBody = false;
+      for (llvm::StringRef ahead = rest; !ahead.empty();) {
+        auto [l, more] = ahead.split('\n');
+        ahead = more;
+        if (l == "{") {
+          inBody = true;
+        } else if (inBody) {
+          if (!l.starts_with("#line "))
+            break;
+          last = l;
+        }
+      }
+      kernelLine = last;
     }
+    llvm::StringRef at = kernelLine.empty() ? current : kernelLine;
+    if (!at.empty() && !line.trim().empty())
+      out += directive(at);
+    if (line == "{")
+      kernelLine = {};
     out += line;
     out += '\n';
   }

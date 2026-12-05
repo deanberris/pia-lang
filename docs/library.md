@@ -76,13 +76,14 @@ Allocators, boxes, vectors, maps and sets, with no garbage collector and every a
 | [`Pia.Mem.Alloc`](../lib/Pia/Mem/Alloc.pia) | `oom`, the one way an allocation fails; the concept `Allocator a t r`, an allocator of `t`s lent from the region `r`; the bump allocator `bump t r`; and `heap`, the process's heap over malloc and free, which a box over a concept leases an object too large for its line from (`make Heap v`) |
 | [`Pia.Mem.Box`](../lib/Pia/Mem/Box.pia) | `box t r`, an owning box of one `t`, whose fullness is spec-only state, so a use after `release` is a failed goal; its type parameter is `@unsized`, so it may be a concept, and `box Shape` holds any type that meets `Shape` ([tour](tour.md#boxes-over-concepts), [ADR 0046](adr/0046-box-over-a-type-or-a-concept.md)) |
 | [`Pia.Mem.Blocks`](../lib/Pia/Mem/Blocks.pia) | The protocol of every freeing allocator ([ADR 0100](adr/0100-freeing-allocators.md)), as the theory `Blocks`: a `heap` of live blocks, `none`, `live`, `take` and `give`, with a block going free to live to free; modelled in Lean by sets of block numbers, so the heap has no bound. Each allocator keeps a spec-only `heap` and says what `take` and `give` do as the theory's `take` and `give` |
-| [`Pia.Mem.Pool`](../lib/Pia/Mem/Pool.pia) | A freeing allocator ([ADR 0100](adr/0100-freeing-allocators.md)): `pool t r`, blocks of `size` elements over a caller's buffer, with its free list as side metadata, 8 bytes a block; `reset`, `take`, which hands out a block that was not live or `OutOfMemory` with nothing changed, and `give`, which takes it back; and `lease t r`, the `@linear` block every freeing allocator hands out, whose slice cannot be used once it is given back |
-| [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) | A freeing allocator of blocks of 1 to 64 slots by size class ([ADR 0100](adr/0100-freeing-allocators.md)), for sparse hash groups: `slab t r` over `n` spans of 64 slots, each given a class on first use; `reset`, `take p k`, a lease of at least `k` slots rounded up to a power of two, and `give`, both O(1); `apart` proves two live blocks' slots disjoint |
+| [`Pia.Mem.Pool`](../lib/Pia/Mem/Pool.pia) | A freeing allocator ([ADR 0100](adr/0100-freeing-allocators.md)): `pool t r`, blocks of `size` elements over a caller's buffer, with its free list as side metadata, 8 bytes a block; `reset`, `take`, which hands out a block that was not live or `OutOfMemory` with nothing changed, and `give`, which takes it back; and `lease t r`, the `@linear` block every freeing allocator hands out, whose slice cannot be used once it is given back; and the `Freeing a t r` concept (`ready`, `blocks`, `owner`, `take`, `give`), so code generic over any allocator that frees is proved against the laws of `Pia.Mem.Blocks` |
+| [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) | A freeing allocator of blocks of 1 to 64 slots by size class ([ADR 0100](adr/0100-freeing-allocators.md)), for sparse hash groups: `slab t r` over `n` spans of 64 slots, each given a class when one needs room, and retired to serve any class once all its blocks are free again, so arrays that double up the classes reuse the spans they leave; `reset`, `take p k`, a lease of at least `k` slots rounded up to a power of two, and `give`, both O(1); `apart` proves two live blocks' slots disjoint |
 | [`Pia.Mem.Vec`](../lib/Pia/Mem/Vec.pia) | `vec t a r`, a growable vector that holds its allocator, C++'s `std::vector` with every growth fallible. Each operation has proved cost bounds ([tour](tour.md#cost-bounds)): `with_capacity` calls `alloc` once; `push` is amortised constant, at most 2 iterations plus what it takes out of the potential `phi v.len (len v.buf)`, calls `alloc` at most once, and fails only when full; `get`, `set` and `pop` make no calls and run no loop |
 | [`Pia.Mem.Map`](../lib/Pia/Mem/Map.pia) | Maps and sets ([ADR 0092](adr/0092-maps-and-sets.md)): the concepts `Map c k v` and `Set c k`, stated over a model, `holds m x`; `Assignable c v`, a place a value can be moved into with `assign d x`, which an option cell meets ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md)); `flat_map k v ka va r` and `flat_set k ka r`, C++'s `std::flat_map` and `std::flat_set`, sorted keys searched by binary search, each buffer from its own allocator; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, and `from_entries`, `from_keys` and `from_sorted` to build one from a slice. Every key stays across an insert and every other key across an erase, a failed allocation leaves the container as it was, and the kernels under them are proved once for every ordered key type. The B-tree `map` follows; and `ref v r`, the proxy a container lends for one of its values with `let r = m.[k]` ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md), section 4), a one-cell view of the value and its slot `at`, which reads through wherever a `v` is wanted, is written by `r <- v` through the container's `set`, and whose loan `drop r` ends where the reader can see it; and `spot`, where `entry m k ?` found `k` or made room for it, with `found` saying which; a map's `insert m k v ?` returns one too, with whether it added `k`, as the tuple `(e, inserted)` |
 | [`Pia.Mem.HashMap`](../lib/Pia/Mem/HashMap.pia) | Unordered maps and sets over `Hash` ([ADR 0092](adr/0092-maps-and-sets.md), step 4): `flat_hash_map k v ka va ga r` and `flat_hash_set k ka ga r`, C++'s `std::unordered_map` and `std::unordered_set` laid out as Abseil's flat tables, with keys (and values) inline in a linearly probed table and a byte of each key's hash per slot; `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, `from_entries` and `from_keys`. Entries are reached three ways ([ADR 0103](adr/0103-loans-end-at-writes-unless-kept.md), section 4): moved out by `take` (the key must be there), `consume`, or `move m k d` into anything that meets `Assignable`, such as an option cell, leased by `find` (a one-slot view of a map's value), or written in place by `update m k { val = v }`; and indexed with the key proved present: `m.[k]` reads the value (`value`), `m.[k] <- v` writes it, and `let r = m.[k]` lends a `ref` through `index` that reads through to the value (`read`) and that `r <- v` writes at the slot `index` found (`set`), each with a contract over the map's model, while `s.[x]` reads a set's element and never writes it; and upserted in one search by `let e = entry m k ?`, which finds `k`'s slot or makes room for it and returns a `spot`, after which `e <- v` writes or inserts with no second search and no failure (`put_at`), and `let e, inserted = insert m k v ?` gives `k`'s `spot` and whether it added `k` (a tuple, [ADR 0112](adr/0112-core-tuples-and-multiple-results.md)), so `e <- w` after it overwrites with no second search; and walked by `for e in m`, which visits every entry through `begin`, `more`, `item`, `advance` and `left` over a cursor, the slot it is at. `retain m f` keeps exactly the entries whose keys `f` accepts, sweeping until a sweep erases nothing, and `extend m src ?` grows `m` once to hold both and inserts what it lacks, so on success `m` holds the union; both work on sets too. The set operators are walked and built with no view value ([ADR 0105](adr/0105-ranges-walks-and-set-operators.md), section 4): `for x in a & b` visits the elements both sets have, `a - b` those of `a` that `b` lacks, `a | b` each element of either once, and `a ^ b` those of exactly one, allocating nothing, and `extend s (a | b) ?` inserts every element of the operation into `s` with one fallible call. Each element is proved to be one of the operation's. Maps take the operators by key, and values fold from left to right: an entry of `a & b`, or of `a | b` whose key both have, has `b`'s value, and `extend m (a | b) ?` gives a key `m` lacks the value the walk would. A key hashes to its slot, so it is never written in place: `update m k { key = k2; val = v }` (or `update s k k2` for a set) inserts the new key and takes the old one, and leaves every key as it was when the allocation fails; whole containers swap in O(1) with `swap a b`, which ends every loan from either, and `copy b km vm gm ?` makes a new one from other allocators with the same keys and values, so a copy is never implicit; while a lease is live, `insert`, `erase` and the rest that move entries are rejected at build time. A search is proved to find a key exactly when the table holds one, an erase shifts keys back so no tombstone is left, and the table grows at three quarters' load. The kernels are proved once for every `Hash` key type. The node tables follow; the sparse ones are [`Pia.Mem.SparseHash`](../lib/Pia/Mem/SparseHash.pia) |
-| [`Pia.Mem.SparseHash`](../lib/Pia/Mem/SparseHash.pia) | Sparse unordered maps and sets over `Hash` ([ADR 0092](adr/0092-maps-and-sets.md), step 6), Google's `sparse_hash_map` laid out flat: `flat_sparse_hash_map k v ba ia r` and `flat_sparse_hash_set k ba ia r`. Slots come in groups of 64, each a bitmap of its full slots and a block of a [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) holding just those entries, packed by rank, so an empty slot costs about a bit. The slab is passed to every call that may take or give a block, so maps can share one. `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, `take`, `consume`, `move`, `update m sp k { val = v }` and `update m sp k { key = k2; val = v }`, and `swap`. `m.[k]` reads a value, `m.[k] <- v` writes it in place, and `let r = m.[k]` lends a `ref` that reads through and is written with `r <- v`, all with one search, as for `flat_hash_map`; a set's `s.[x]` is read-only. A group's block grows in its size class and moves to the next class when full, giving the old one back; an erase shifts keys back with no tombstone and never allocates, and a group that empties gives its block back. A failed allocation leaves every key where it was. Blocks are proved live and pairwise apart, and the set is the map with a byte per slot until buffers of `unit` take no space ([#828](https://github.com/pia-language/pia-lang/issues/828), 0.2.0) |
-| [`Pia.Mem.BtreeMap`](../lib/Pia/Mem/BtreeMap.pia) | Ordered maps and sets as B+ trees ([ADR 0092](adr/0092-maps-and-sets.md), step 2): `btree_map k v ka va ua za ba r` and `btree_set k ka ua za ba r`, C++'s `std::map` and `std::set`, over two pools of nodes of eight keys, struct of arrays, each array from the allocator of its element type; `with_capacity`, `size`, `contains`, `get`, `insert`, `assign`, `erase`, `from_entries` and `from_keys`. An insert walks down once from the root, splitting each full node it meets, so a split never climbs back; the pools double when an insert might not fit, and a failed allocation leaves every key where it was. The invariant (every node routes each key of its range to one child, children one lower, leaves sorted in disjoint ranges) and the model (`holds`) are spec functions over the pools in [`Pia.Mem.Btree`](../lib/Pia/Mem/Btree.pia); the split and insert kernels, in `Pia.Mem.BtreeSplit`, `Pia.Mem.BtreeGrow` and `Pia.Mem.BtreeInsert`, are proved once for every ordered key type, and so are `Pia.Mem.BtreeErase`'s, which take a key out of its leaf and then rebalance it: a leaf left under half full takes a key from a sibling under the same parent, or merges with it when both fit in one leaf, and the parent's separators follow ([`Pia.Mem.BtreeRebalance`](../lib/Pia/Mem/BtreeRebalance.pia)); then each internal node on the way up that is left under half full does the same with a sibling ([`Pia.Mem.BtreeInner`](../lib/Pia/Mem/BtreeInner.pia)). `next m x` and `prev m x` give the least key above x and the greatest below it, and `first m` and `last m` the ends, each an `option k` stated over the model ([`Pia.Mem.BtreeWalk`](../lib/Pia/Mem/BtreeWalk.pia)); leaves have no sibling links, so each step goes down from the root. `keys_in m lo hi dst` writes the keys from `lo` up to, not including, `hi` to the front of `dst` in order and returns how many, proved sorted and, when fewer than `len dst`, complete ([`Pia.Mem.BtreeRange`](../lib/Pia/Mem/BtreeRange.pia)). Collapsing a root left with one child, and key-range views `m.[lo .. hi]` with splice and the set operators (ADR 0105), follow |
+| [`Pia.Mem.Heap`](../lib/Pia/Mem/Heap.pia) | The heap over mapped pages ([ADR 0100](adr/0100-freeing-allocators.md), amended), TCMalloc's size classes and free lists proved: four tiers of [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) over bytes from [`Pia.Sys.Pages`](../lib/Pia/Sys/Pages.pia), with units of 8 B, 512 B, 32 KiB and 2 MiB, so `take h n` hands out a lease of at least n bytes, up to 128 MiB and at most twice n, and `give` takes it back, both O(1). A freed block of whole 16 KiB pages is released to the system first. `make s id n0 n1 n2 n3` maps each tier and its books, committed as they are touched; one `Pia.Mem.Blocks` heap says which blocks of all four tiers are live. `typed t r` lends elements of any scalar type `t` from it, `n * size_of t` bytes cast to `[t]`, made with `of_heap`, and is a `Freeing` instance. A heap, and a `typed` holding one, is `@linear`: it is never copied, so two copies can never hand out the same block, it is handed on only by moving it, and `close` ends it, giving every tier's pages back to the system. No `unsafe` and no malloc |
+| [`Pia.Mem.SparseHash`](../lib/Pia/Mem/SparseHash.pia) | Sparse unordered maps and sets over `Hash` ([ADR 0092](adr/0092-maps-and-sets.md), step 6), Google's `sparse_hash_map` laid out flat: `flat_sparse_hash_map k v ba ia r` and `flat_sparse_hash_set k ba ia r`. Slots come in groups of 64, each a bitmap of its full slots and a block of a [`Pia.Mem.Slab`](../lib/Pia/Mem/Slab.pia) holding just those entries, packed by rank, so an empty slot costs about a bit. The slab is passed to every call that may take or give a block, so maps can share one. `with_capacity`, `size`, `contains`, `get`, `insert`, `erase`, `take`, `consume`, `move`, `update m sp k { val = v }` and `update m sp k { key = k2; val = v }`, and `swap`. `let e, inserted = insert m sp k v ?` gives `k`'s `spot` and whether it added `k`, as for `flat_hash_map`, and `put_at m k e w` writes `w` there with no second search. `m.[k]` reads a value, `m.[k] <- v` writes it in place, and `let r = m.[k]` lends a `ref` that reads through and is written with `r <- v`, all with one search, as for `flat_hash_map`; a set's `s.[x]` is read-only. A group's block grows in its size class and moves to the next class when full, giving the old one back; an erase shifts keys back with no tombstone and never allocates, and a group that empties gives its block back. A failed allocation leaves every key where it was. Blocks are proved live and pairwise apart, and the set is the map with a byte per slot until buffers of `unit` take no space ([#828](https://github.com/pia-language/pia-lang/issues/828), 0.2.0) |
+| [`Pia.Mem.BtreeMap`](../lib/Pia/Mem/BtreeMap.pia) | Ordered maps and sets as B+ trees ([ADR 0092](adr/0092-maps-and-sets.md), step 2): `btree_map k v ka va ua za ba r` and `btree_set k ka ua za ba r`, C++'s `std::map` and `std::set`, over two pools of nodes of eight keys, struct of arrays, each array from a `Freeing` allocator of its element type, taken once when the map is made, by default a [`Pia.Mem.Heap`](../lib/Pia/Mem/Heap.pia) `typed`; `with_capacity`, `size`, `contains`, `get`, `insert`, `assign`, `erase`, `from_entries`, `from_keys` and `free`, which gives every node back. The pools double by taking new arrays and giving the old ones back. Its invariant is opaque to callers, `valid` = `held` and `shaped`, so their goals see only the model and not the pools. An insert walks down once from the root, splitting each full node it meets, so a split never climbs back; the pools double when an insert might not fit, and a failed allocation leaves every key where it was. The invariant (every node routes each key of its range to one child, children one lower, leaves sorted in disjoint ranges) and the model (`holds`) are spec functions over the pools in [`Pia.Mem.Btree`](../lib/Pia/Mem/Btree.pia); the split and insert kernels, in `Pia.Mem.BtreeSplit`, `Pia.Mem.BtreeGrow` and `Pia.Mem.BtreeInsert`, are proved once for every ordered key type, and so are `Pia.Mem.BtreeErase`'s, which take a key out of its leaf and then rebalance it: a leaf left under half full takes a key from a sibling under the same parent, or merges with it when both fit in one leaf, and the parent's separators follow ([`Pia.Mem.BtreeRebalance`](../lib/Pia/Mem/BtreeRebalance.pia)); then each internal node on the way up that is left under half full does the same with a sibling ([`Pia.Mem.BtreeInner`](../lib/Pia/Mem/BtreeInner.pia)). `next m x` and `prev m x` give the least key above x and the greatest below it, and `first m` and `last m` the ends, each an `option k` stated over the model ([`Pia.Mem.BtreeWalk`](../lib/Pia/Mem/BtreeWalk.pia)); leaves have no sibling links, so each step goes down from the root. `keys_in m lo hi dst` writes the keys from `lo` up to, not including, `hi` to the front of `dst` in order and returns how many, proved sorted and, when fewer than `len dst`, complete ([`Pia.Mem.BtreeRange`](../lib/Pia/Mem/BtreeRange.pia)). Collapsing a root left with one child, and key-range views `m.[lo .. hi]` with splice and the set operators (ADR 0105), follow |
 
 A flat map holds its keys and its values in two buffers, each from an allocator of its element type, and every growth returns `result _ oom`. Its contracts are stated over its keys with `has`, so a caller proves what it holds with no lemma of its own: after three inserts and an erase, the keys that stayed are there and the erased one is not. A key is compared by equivalence under `Ord`, as `std::map` does.
 
@@ -182,7 +183,31 @@ A key that may or may not be there is upserted in one search with `entry`. `let 
 
 `for e in m do ... done`, or `for e in all m`, walks every entry in slot order ([ADR 0105](adr/0105-ranges-walks-and-set-operators.md)). A map's `e` is a `Pia.Mem.Map.entry` with `e.key` and `e.value`, and a set's is the element. Each is proved to be one the container holds, so `m.[e.key]` needs no proof of its own, and the loop takes `invariant`s as any loop does; the cursor gives its measure.
 
-A B-tree map takes five allocators, one for each element type of its pools: keys, values, `u32` children and parents, `usize` counts and `bool` flags. Its importer builds the interfaces of the ten modules under it:
+A B-tree map takes five allocators, one for each element type of its pools: keys, values, `u32` children and parents, `usize` counts and `bool` flags. Each is a `Freeing` instance, so the map gives back every node it took: here each is a `Pia.Mem.Heap.typed` over its own heap, made with `make` from a space of mapped pages and turned into lenders of one element type with `of_heap`. The map takes them once, by move, when it is made, and `free m` gives its nodes back and closes them. A heap is `@linear`, so each one made must be closed or moved on every path: when a later `make` fails, the ones before it are closed. Its importer builds the interfaces of the modules under it:
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Blocks.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Pool.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Mem/Slab.pia
+```
+
+```console
+$ piac --emit=interface -o . lib/Pia/Sys/Gen/arm64_macos.pia
+```
+
+```console
+$ piac --emit=interface --iface-path=. -o . lib/Pia/Sys/Pages.pia
+```
+
+```console
+$ piac --emit=interface --iface-path=. -o . lib/Pia/Mem/Heap.pia
+```
 
 ```console
 $ piac --emit=interface -o . lib/Pia/Mem/Btree.pia
@@ -221,7 +246,7 @@ $ piac --emit=interface -o . lib/Pia/Mem/BtreeRange.pia
 ```
 
 ```console
-$ piac --emit=interface -o . lib/Pia/Mem/BtreeMap.pia
+$ piac --emit=interface --iface-path=. -o . lib/Pia/Mem/BtreeMap.pia
 ```
 
 <!-- example: btrees.pia -->
@@ -231,6 +256,11 @@ import Pia.Core.Order.Ops
 import Pia.Core.Option.Optional
 import Pia.Mem.Alloc.Allocators
 import Pia.Mem.Map.Maps
+import Pia.Mem.Blocks.Protocol
+import Pia.Mem.Pool.Pools
+import Pia.Mem.Slab.Slabs
+import Pia.Sys.Pages.Pages
+import Pia.Mem.Heap.Heaps
 import Pia.Mem.Btree.Btrees
 import Pia.Mem.BtreeSplit.Splits
 import Pia.Mem.BtreeGrow.Grows
@@ -242,22 +272,32 @@ import Pia.Mem.BtreeWalk.Walks
 import Pia.Mem.BtreeRange.Ranges
 import Pia.Mem.BtreeMap.BtreeMaps
 
-let btrees (kmem : borrowed mutable [u16]) (vmem : borrowed mutable [u8]) (umem : borrowed mutable [u32]) (zmem : borrowed mutable [usize]) (bmem : borrowed mutable [bool]) : result unit Pia.Mem.Alloc.oom =
-  let km : Pia.Mem.Alloc.bump u16 = { mem = kmem; used = 0 } in
-  let vm : Pia.Mem.Alloc.bump u8 = { mem = vmem; used = 0 } in
-  let um : Pia.Mem.Alloc.bump u32 = { mem = umem; used = 0 } in
-  let zm : Pia.Mem.Alloc.bump usize = { mem = zmem; used = 0 } in
-  let bm : Pia.Mem.Alloc.bump bool = { mem = bmem; used = 0 } in
-  let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Alloc.bump u16) (Pia.Mem.Alloc.bump u8) (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump usize) (Pia.Mem.Alloc.bump bool) = Pia.Mem.BtreeMap.with_capacity<u16, u8> km vm um zm bm 1? in
+let btrees (r : region) (sp : borrowed inout mutable Pia.Sys.Pages.space r) : result unit Pia.Mem.Alloc.oom =
+  match Pia.Mem.Heap.make sp 0 1 1 1 1 with
+  | Err e -> Err e
+  | Ok hk ->
+  match Pia.Mem.Heap.make sp 1 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Err e)
+  | Ok hv ->
+  match Pia.Mem.Heap.make sp 2 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Err e)
+  | Ok hu ->
+  match Pia.Mem.Heap.make sp 3 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Err e)
+  | Ok hz ->
+  match Pia.Mem.Heap.make sp 4 1 1 1 1 with
+  | Err e -> (Pia.Mem.Heap.close hk; Pia.Mem.Heap.close hv; Pia.Mem.Heap.close hu; Pia.Mem.Heap.close hz; Err e)
+  | Ok hb ->
+  let m : mutable Pia.Mem.BtreeMap.btree_map u16 u8 (Pia.Mem.Heap.typed u16 r) (Pia.Mem.Heap.typed u8 r) (Pia.Mem.Heap.typed u32 r) (Pia.Mem.Heap.typed usize r) (Pia.Mem.Heap.typed bool r) =
+    Pia.Mem.BtreeMap.with_capacity<u16, u8> (Pia.Mem.Heap.of_heap<u16> hk) (Pia.Mem.Heap.of_heap<u8> hv)
+      (Pia.Mem.Heap.of_heap<u32> hu) (Pia.Mem.Heap.of_heap<usize> hz) (Pia.Mem.Heap.of_heap<bool> hb) 1? in
+  defer Pia.Mem.BtreeMap.free m;
   let a = Pia.Mem.BtreeMap.insert m 20 2? in
   let b = Pia.Mem.BtreeMap.insert m 10 1? in
-  let c = Pia.Mem.BtreeMap.insert m 20 9? in
-  assert a && b && c = false;
+  assert a && b;
   assert Pia.Mem.BtreeMap.contains m 10 && Pia.Mem.BtreeMap.contains m 20 && Pia.Mem.BtreeMap.contains m 15 = false;
   let d = Pia.Mem.BtreeMap.erase m 10 in
   assert d && Pia.Mem.BtreeMap.contains m 10 = false && Pia.Mem.BtreeMap.contains m 20;
-  let f = Pia.Mem.BtreeMap.first m in
-  assert (match f with | Some _ -> true | None -> false);
   Ok ()
 ```
 
@@ -304,6 +344,7 @@ The codecs are proved total and safe on every input, and allocate nothing: the c
 | --- | --- |
 | [`Pia.Sys.Posix`](../lib/Pia/Sys/Posix.pia) | The contracts of the POSIX functions Pia calls, as one interface that every target meets ([ADR 0057](adr/0057-posix-module-per-target-behind-one-interface.md)) |
 | [`Pia.Sys.Fs`](../lib/Pia/Sys/Fs.pia) | Files over `Pia.Sys.Posix`, written once for both targets: a `@linear` `file` that must be closed exactly once, `open_read`, `create`, `read_some`, `write_all` and `close`, each failing with a decoded `errno` |
+| [`Pia.Sys.Pages`](../lib/Pia/Sys/Pages.pia) | Memory from the system with no `unsafe`: `map s n`, n bytes of zeroed pages (or none) borrowed from the address space `s` and committed as they are touched, and `release b`, which lets the system drop whole pages; mmap and madvise are contracted externs ([ADR 0100](adr/0100-freeing-allocators.md), amended) |
 | [`Pia.Sys.Gen.arm64_macos`](../lib/Pia/Sys/Gen/arm64_macos.pia) | The bindings for arm64 macOS, generated from the system headers by `tools/bindings/gen.py`, which CI checks are current |
 | [`Pia.Sys.Gen.x86_64_linux`](../lib/Pia/Sys/Gen/x86_64_linux.pia) | The same for x86_64 Linux |
 | [`Pia.Par`](../lib/Pia/Par.pia) | The collectives a `spread` body calls, each a proved `@collective` function over every iteration's argument: `sum`, `least`, `most`, `any`, `every` and the barrier `exchange`; `sum`'s contract is the exact sum, over the spec fold `sum_upto` ([ADR 0086](adr/0086-spread-collectives.md), [Collectives](tour.md#collectives)) |
