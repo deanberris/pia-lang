@@ -204,7 +204,7 @@ jobs:
       - name: Step through Pia in lldb
         if: steps.test.outcome == 'success'
         timeout-minutes: 5
-        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+        run: tests/debug/debugger_test.sh bazel-bin/tools/piac/piac bazel-bin/tests/debug/libmlir_async_runtime.so
 
       # Build time is a benchmark (ADR 0032). Linux gates every change (the
       # bench job below); once a night the bench-macos job proves the corpus
@@ -447,7 +447,7 @@ jobs:
             sudo timeout 120 apt-get install -y -qq -o DPkg::Lock::Timeout=60 gdb > /dev/null
           fi
           echo "running tests/debug/debugger_test.sh"
-          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac
+          tests/debug/debugger_test.sh bazel-bin/tools/piac/piac bazel-bin/tests/debug/libmlir_async_runtime.so
 
       # The library and examples stay migrated (ADR 0073, section 5): a
       # migration rule's pending rewrite fails here, and its suggestions
@@ -893,6 +893,17 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           if git diff --quiet; then echo "ratchet: nothing to lock in"; exit 0; fi
+          # A run can finish after a later one on a newer main has already
+          # ratcheted (a delayed nightly beside a run by hand). Its older
+          # main would then overwrite the newer ratchet, and its older
+          # tools with it (#910), so it leaves the branch alone.
+          if git fetch -q origin bench/ratchet 2>/dev/null; then
+            there=$(git rev-parse FETCH_HEAD^)
+            if [ "$there" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$there"; then
+              echo "ratchet: bench/ratchet already ratchets a newer main (${there::8}); leaving it"
+              exit 0
+            fi
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B bench/ratchet

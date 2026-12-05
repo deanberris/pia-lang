@@ -1,0 +1,13 @@
+let smooth (xs : [u32]) (ys : out mutable [u32]) : unit
+  requires len ys = len xs && len xs >= 2
+= spread i in 1 .. len xs - 1 do
+    let s : u64 = xs.[i - 1] in
+    let t : u64 = s + xs.[i] + xs.[i + 1] in
+    ys.[i] <- (if t / 3 < 4294967295 then t / 3 else 4294967295)
+  done
+
+let main () : i32 =
+  let xs : [u32; 8] = [3; 6; 9; 12; 15; 18; 21; 24] in
+  let ys : mutable [u32; 8] = [0; 0; 0; 0; 0; 0; 0; 0] in
+  smooth xs.[0 .. 8] ys.[0 .. 8];
+  if ys.[3] = 12 then 0 else 1

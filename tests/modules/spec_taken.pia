@@ -1,0 +1,30 @@
+(* A spec function that takes its interface's contract (ADR 0077, #591)
+   is exported with it: the artifact's definition states the clauses, so
+   an importer that sees it opaquely (ADR 0063) gets its precondition as
+   a goal and its postcondition as a fact, as when the definition states
+   them itself.
+// RUN: piac --emit=interface -o %t %S/Inputs/spec_taken.pia
+// RUN: FileCheck --check-prefix=PIAI %s < %t/Num.Taken.Taken.piai
+// RUN: not piac --verify --no-lint --iface-path=%t %s | FileCheck %s
+*)
+import Num.Taken.Taken as T
+
+(* Proved from the postcondition, though the definition is opaque. *)
+let lemma below (x : u8) : unit
+  requires x >= 1
+  ensures T.pred x < x
+= ()
+
+(* Wrong: 0 is outside the precondition. *)
+let lemma at_zero (x : u8) : unit
+  ensures T.pred 0 <= 255
+= ()
+
+(*
+// PIAI: let spec pred (m : u8) : u8 @opaque requires m >= 1 ensures result < m
+// PIAI-NEXT: = m - 1
+// CHECK-DAG: spec_taken.pia:15:11: proved: the precondition of 'Num.Taken.pred' holds
+// CHECK-DAG: spec_taken.pia:15:3: proved: the postcondition holds
+// CHECK-DAG: spec_taken.pia:20:11: failed: the precondition of 'Num.Taken.pred' holds
+// CHECK: 3 proved, 1 failed, 0 skipped
+*)

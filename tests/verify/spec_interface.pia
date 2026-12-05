@@ -1,0 +1,63 @@
+(* A spec function's interface contract is proved (#591). A definition
+   that states no contract takes the interface's (ADR 0077): its body is
+   proved against it, and its `requires` guards the body's arithmetic. A
+   definition that states a contract of its own meets the interface's
+   when the interface's precondition gives its own and its postcondition
+   gives the interface's, by the lemma an ordinary function's is proved
+   by. Before, no goal was made, so an interface could promise anything
+   of a spec function.
+// RUN: not piac --verify --no-lint %s | FileCheck %s
+*)
+module Shapes : Spec
+
+interface Spec = sig
+  (* False of the body: the goal fails at the interface's clause. *)
+  let spec one : (m : u8) -> u8
+    ensures result = 1
+  (* Taken by the definition: `m - 1` does not overflow under it. *)
+  let spec pred : (m : u8) -> u8
+    requires m >= 1
+    ensures result < m
+  (* Weaker than the definition's own: proved from it. *)
+  let spec zero : (m : u8) -> u8
+    ensures result <= 1
+  (* Stronger than the definition's own: fails. *)
+  let spec low : (m : u8) -> u8
+    ensures result = 0
+end
+
+(*
+// CHECK-DAG: spec_interface.pia:16:5: failed: the postcondition holds
+*)
+let spec one (m : u8) : u8 = 0
+
+(*
+// CHECK-DAG: spec_interface.pia:[[@LINE+3]]:33: proved: '-' does not overflow u8
+// CHECK-DAG: spec_interface.pia:20:5: proved: the postcondition holds
+*)
+let spec pred (m : u8) : u8 = m - 1
+
+(*
+// CHECK-DAG: spec_interface.pia:23:5: proved: the postcondition holds
+*)
+let spec zero (m : u8) : u8
+  ensures result = 0
+= 0
+
+(*
+// CHECK-DAG: spec_interface.pia:26:5: failed: the postcondition holds
+*)
+let spec low (m : u8) : u8
+  ensures result <= 1
+= 1
+
+(* In the module, a caller meets what the definition took.
+// CHECK-DAG: spec_interface.pia:[[@LINE+3]]:11: failed: the precondition of 'pred' holds
+*)
+let lemma bad (x : u8) : unit
+  ensures pred 0 < 1
+= ()
+
+(*
+// CHECK: {{[0-9]+}} proved, 3 failed, 0 skipped
+*)

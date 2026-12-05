@@ -29,9 +29,11 @@ void registerPasses();
 // each spirv.module needs. Each gpu.module must carry a spirv.target_env.
 mlir::LogicalResult lowerToSpirv(mlir::ModuleOp module);
 
-// Serialises the one spirv.module in `module` to a SPIR-V binary.
+// Serialises the one spirv.module in `module` to a SPIR-V binary, with
+// each op's source line (OpLine) when `lines` is set.
 mlir::LogicalResult serializeSpirv(mlir::ModuleOp module,
-                                   llvm::SmallVectorImpl<uint32_t> &binary);
+                                   llvm::SmallVectorImpl<uint32_t> &binary,
+                                   bool lines = false);
 
 } // namespace pia::gpu
 
