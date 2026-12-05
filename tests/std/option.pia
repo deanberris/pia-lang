@@ -1,6 +1,6 @@
-(* Pia.Core.Option (ADR 0040): its generic functions are proved at the u8
-   instance the module makes, since a generic over a variant is proved at
-   each instance (ADR 0043). Its interface, Optional, exports the generic
+(* Pia.Core.Option (ADR 0040): its generic functions are proved once,
+   over their type parameter, the variant over its fields (ADR 0043,
+   #770). Its interface, Optional, exports the generic
    type and functions (ADR 0039, step 3).
 // RUN: piac --emit=interface -o %t %S/../../lib/Pia/Core/Order.pia
 // RUN: FileCheck %s < %S/../../lib/Pia/Core/option.goals
@@ -10,8 +10,8 @@
 
 (*
 // CHECK-NOT: failed
-// CHECK-DAG: not proved generically: 'same' is proved at each instance, since it takes a value of option<t> [generic]
-// CHECK: 14 proved, 0 failed, 0 skipped
+// CHECK-NOT: not proved generically
+// CHECK: 19 proved, 0 failed, 0 skipped
 
 // IFACE:      {{^}}module Pia.Core.Option{{$}}
 // IFACE-NEXT: {{^}}interface Optional = sig{{$}}

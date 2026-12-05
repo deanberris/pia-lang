@@ -235,6 +235,46 @@ NodePtr sortItem(Node &sort, const std::string &name, bool abstract) {
   return ti;
 }
 
+// `: unit` with no attributes, the result of a lemma piac writes.
+NodePtr unitResult(syntax::SourceLoc at) {
+  auto ret = syntax::makeNode(NodeKind::RetAnnot, at);
+  auto annot = syntax::makeNode(NodeKind::Annot, at);
+  annot->add(syntax::makeNode(NodeKind::Modifiers, at));
+  annot->add(syntax::makeNode(NodeKind::TypeName, at, "unit"));
+  annot->add(syntax::makeNode(NodeKind::None, at));
+  ret->add(std::move(annot));
+  ret->add(syntax::makeNode(NodeKind::Attrs, at));
+  return ret;
+}
+
+// `x : t` as an annotation with no modifiers.
+NodePtr typeAnnot(syntax::SourceLoc at, const std::string &type) {
+  auto annot = syntax::makeNode(NodeKind::Annot, at);
+  annot->add(syntax::makeNode(NodeKind::Modifiers, at));
+  annot->add(syntax::makeNode(NodeKind::TypeName, at, type));
+  annot->add(syntax::makeNode(NodeKind::None, at));
+  return annot;
+}
+
+// Whether a sort's type has a value whatever else the program says, so
+// the model check asks nothing of it (ADR 0102, section 1): a builtin
+// scalar, a range with literal bounds (piac rejects an empty one), or a
+// buffer, which may be empty. A named type, a record or a variant may
+// carry a refinement or an invariant that no value meets, so it is asked.
+bool inhabitedByConstruction(const Node &type) {
+  switch (type.kind) {
+  case NodeKind::TypeName:
+    return sema::isBuiltinTypeName(type.text);
+  case NodeKind::RangeType:
+    return type.kids.size() == 2 && type.kids[0]->kind == NodeKind::IntLit &&
+           type.kids[1]->kind == NodeKind::IntLit;
+  case NodeKind::SliceType:
+    return true;
+  default:
+    return false;
+  }
+}
+
 // In an axiom of T, each sort and abstract function of T as the model's.
 void substitute(Node &n, const Theory &t, const std::string &model) {
   if ((n.kind == NodeKind::TypeName && t.sorts.count(n.text)) ||
@@ -414,14 +454,7 @@ void flattenTheories(Node &program, syntax::Diagnostics &diags,
       auto lemma = syntax::makeNode(NodeKind::LetItem, at, model->text);
       lemma->flags = "lemma";
       lemma->add(syntax::makeNode(NodeKind::Params, at));
-      auto ret = syntax::makeNode(NodeKind::RetAnnot, at);
-      auto annot = syntax::makeNode(NodeKind::Annot, at);
-      annot->add(syntax::makeNode(NodeKind::Modifiers, at));
-      annot->add(syntax::makeNode(NodeKind::TypeName, at, "unit"));
-      annot->add(syntax::makeNode(NodeKind::None, at));
-      ret->add(std::move(annot));
-      ret->add(syntax::makeNode(NodeKind::Attrs, at));
-      lemma->add(std::move(ret));
+      lemma->add(unitResult(at));
       auto contracts = syntax::makeNode(NodeKind::Contracts, at);
       auto ensures = syntax::makeNode(NodeKind::Ensures, at);
       ensures->add(syntax::makeNode(NodeKind::BoolLit, at, "true"));
@@ -439,6 +472,16 @@ void flattenTheories(Node &program, syntax::Diagnostics &diags,
     for (size_t i = 1; i < model->kids.size(); ++i)
       scope.members.insert(model->kids[i]->text);
     std::set<std::string> defined;
+    // The model's sorts, each with its `@witness(e)` if it names one, for
+    // the obligation that its type has a value (ADR 0102, section 1).
+    struct Carrier {
+      std::string sort; // `T.s`
+      std::string item; // `m.s`
+      syntax::SourceLoc loc;
+      bool byConstruction;
+      NodePtr witness;
+    };
+    std::vector<Carrier> carriers;
     for (size_t i = 1; i < model->kids.size(); ++i) {
       NodePtr &m = model->kids[i];
       std::string qualified = t.name + "." + m->text;
@@ -449,6 +492,24 @@ void flattenTheories(Node &program, syntax::Diagnostics &diags,
         if (!t.sorts.count(qualified))
           diags.error(m->loc, "the theory '" + t.name + "' has no sort '" +
                                   m->text + "' for the model to define");
+        Carrier c{qualified, model->text + "." + m->text, m->loc,
+                  !m->kids.empty() && inhabitedByConstruction(*m->kids[0]),
+                  nullptr};
+        if (m->kids.size() > 1)
+          for (NodePtr &a : m->kids[1]->kids) {
+            if (a->text != "witness" || a->kids.size() != 1 ||
+                a->kids[0]->kind == NodeKind::NamedArg) {
+              diags.error(a->loc, "a model's sort takes one attribute, "
+                                  "'@witness(e)', a value of its type");
+              continue;
+            }
+            if (c.witness)
+              diags.error(a->loc,
+                          "the sort '" + m->text + "' already names a witness");
+            c.witness = std::move(a->kids[0]);
+            qualify(*c.witness, scope, diags);
+          }
+        carriers.push_back(std::move(c));
         m = sortItem(*m, m->text, false);
       } else if (!t.abstracts.count(qualified)) {
         diags.error(m->loc, "the theory '" + t.name + "' has no abstract "
@@ -487,20 +548,59 @@ void flattenTheories(Node &program, syntax::Diagnostics &diags,
       lemma->text = name;
       lemma->flags = "lemma model";
       // `: unit`, with no @trigger: a lemma, proved over the model.
-      auto ret = syntax::makeNode(NodeKind::RetAnnot, axiom->loc);
-      auto annot = syntax::makeNode(NodeKind::Annot, axiom->loc);
-      annot->add(syntax::makeNode(NodeKind::Modifiers, axiom->loc));
-      annot->add(syntax::makeNode(NodeKind::TypeName, axiom->loc, "unit"));
-      annot->add(syntax::makeNode(NodeKind::None, axiom->loc));
-      ret->add(std::move(annot));
-      ret->add(syntax::makeNode(NodeKind::Attrs, axiom->loc));
-      lemma->kids[1] = std::move(ret);
+      lemma->kids[1] = unitResult(axiom->loc);
       lemma->kids[3] = syntax::makeNode(NodeKind::Unit, axiom->loc);
       if (info) {
         info->obligations[name] = {model->text, axiom->text};
         info->modelOf[name] = model->text;
       }
       out.push_back(std::move(lemma));
+    }
+    // Each carrier has a value (ADR 0102, section 1). SMT sorts are never
+    // empty, so a model whose sort is a type with no values would meet
+    // every axiom, contradictory ones included, and prove anything (#741).
+    for (Carrier &c : carriers) {
+      if (builtin || (c.byConstruction && !c.witness))
+        continue;
+      std::string name =
+          model->text + ".carrier" + c.sort.substr(t.name.size());
+      auto item = syntax::makeNode(NodeKind::LetItem, c.loc, name);
+      auto params = syntax::makeNode(NodeKind::Params, c.loc);
+      auto contracts = syntax::makeNode(NodeKind::Contracts, c.loc);
+      if (c.witness) {
+        // `let spec m.carrier.s : m.s = e`: its invariant and refinements
+        // are its postcondition, so e is shown to be a value of the type.
+        item->flags = "spec model";
+        auto ret = syntax::makeNode(NodeKind::RetAnnot, c.loc);
+        ret->add(typeAnnot(c.loc, c.item));
+        ret->add(syntax::makeNode(NodeKind::Attrs, c.loc));
+        item->add(std::move(params));
+        item->add(std::move(ret));
+        item->add(std::move(contracts));
+        item->add(std::move(c.witness));
+        if (info)
+          info->named.insert(name);
+      } else {
+        // `let lemma m.carrier.s (carrier' : m.s) : unit ensures true`:
+        // the verifier shows its hypotheses, the type's refinements and
+        // invariant at the parameter, satisfiable rather than the goal.
+        item->flags = "lemma model";
+        auto p = syntax::makeNode(NodeKind::Param, c.loc, "carrier'");
+        p->add(typeAnnot(c.loc, c.item));
+        params->add(std::move(p));
+        auto ensures = syntax::makeNode(NodeKind::Ensures, c.loc);
+        ensures->add(syntax::makeNode(NodeKind::BoolLit, c.loc, "true"));
+        contracts->add(std::move(ensures));
+        item->add(std::move(params));
+        item->add(unitResult(c.loc));
+        item->add(std::move(contracts));
+        item->add(syntax::makeNode(NodeKind::Unit, c.loc));
+      }
+      if (info) {
+        info->carriers[name] = {model->text, c.sort};
+        info->modelOf[name] = model->text;
+      }
+      out.push_back(std::move(item));
     }
     if (info) info->modelled[t.name] = model->text;
   }

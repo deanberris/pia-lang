@@ -169,6 +169,10 @@ interface HashMaps = sig
     ensures forall (i in 0 .. len tags). tags.[i] = 0
   (** No full slot holds a key the same as x: x is not stored. *)
   let lemma stored_none : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> (x : k) -> unit
+  (** A key the same as a stored key is stored too. *)
+  let lemma stored_same : (k : type where Pia.Core.Hash.Hash k) -> (ks : [k]) -> (tags : [u8]) -> unit
+    requires len tags = len ks
+    ensures forall (y : k) (z : k). stored ks tags y && same y z ==> stored ks tags z
   (** The full slot j pairs its key with its value. *)
   let lemma paired_at : (k : type where Pia.Core.Hash.Hash k) -> (t : type) -> (ks : [k]) -> (vs : [t]) -> (tags : [u8]) -> (j : usize) -> (x : k) -> unit
   (** Some full slot of ks.[0 .. i] holds a key the same as x. *)
@@ -218,8 +222,8 @@ interface HashMaps = sig
   let widen : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (nb : usize) -> bool
   (** The empty slot where x, which the map lacks, goes, with room for one more entry under three quarters' load; the map grows to get it. *)
   let room : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> result usize Pia.Mem.Alloc.oom
-  (** Adds x with value y, unless the map has a key the same as x, and gives x's slot: e.found says whether x was there before, and x is at e.at either way, so `e <- y2` overwrites (ADR 0103). Every key stays, and a failed allocation leaves the map's keys as they were. *)
-  let insert : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (y : v) -> result Pia.Mem.Map.spot Pia.Mem.Alloc.oom
+  (** Adds x with value y, unless the map has a key the same as x, and gives x's slot and whether it added x: `let e, inserted = insert m x y ?` (ADR 0112, section 8). x is at e.at either way, so `e <- y2` overwrites. Every key stays, and a failed allocation leaves the map's keys as they were. *)
+  let insert : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (r : region) -> (ka : type where Pia.Mem.Alloc.Allocator ka k r) -> (va : type where Pia.Mem.Alloc.Allocator va v r) -> (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (y : v) -> result (Pia.Mem.Map.spot, bool) Pia.Mem.Alloc.oom
   (** Removes x's key and its value; true when the map had one. Every other key stays, and no key comes. *)
   let erase : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> bool
   (** insert, false when an allocation failed. *)
@@ -253,7 +257,7 @@ interface HashMaps = sig
     ensures (match result with
              | Ok e -> (if e.found then at_key m.keys m.tags e.at x else vacant m.keys m.tags m.buckets m.len e.at x)
              | Err _ -> true)
-  (** `e <- y` for `let e = entry m x ?` or `let e = insert m x y0 ?`: writes y as x's value at the place found or made, inserting x if it is not there. No entry moves, so every loan is kept. *)
+  (** `e <- y` for `let e = entry m x ?` or `let e, inserted = insert m x y0 ?`: writes y as x's value at the place found or made, inserting x if it is not there. No entry moves, so every loan is kept. *)
   let put_at : (k : type where Pia.Core.Hash.Hash k) -> (v : type) -> (ka : type) -> (va : type) -> (ga : type) -> (r : region) -> (@keeps m : inout mutable flat_hash_map k v ka va ga r) -> (x : k) -> (e : Pia.Mem.Map.spot) -> (y : v) -> unit
     requires valid m && (at_key m.keys m.tags e.at x || vacant m.keys m.tags m.buckets m.len e.at x)
     ensures valid m && at_key m.keys m.tags e.at x && m.vals.[e.at] = y && paired m.keys m.vals m.tags x y
@@ -513,14 +517,11 @@ end
 
 (* The bucket of hash h in a table of m buckets. *)
 let spec bucket (h : u64) (m : usize) : usize
-  requires m > 0
-  ensures result < m
 = let w : u64 = h % m in let r : usize = w in r
 
 (* The byte of a hash kept in a full slot: its top seven bits, and the
    high bit set, so it is never 0, the empty slot's. *)
 let spec tag (h : u64) : u8
-  ensures result >= 128
 = let t : u64 = (h >> 57) + 128 in let r : u8 = t in r
 
 (* x's bucket in a table of m buckets. A spec function, so a contract
@@ -546,8 +547,6 @@ let spec stored (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (
 
 (* How many of tags.[0 .. n] are full. *)
 let spec full (tags : [u8]) (n : usize) : usize
-  requires n <= len tags
-  ensures result <= n
   decreases n
 = if n = 0 then 0 else full tags (n - 1) + (if tags.[n - 1] <> 0 then 1 else 0)
 
@@ -1017,6 +1016,15 @@ let lemma paired_at (k : type where Pia.Core.Hash.Hash k) (t : type) (ks : [k]) 
   with paired
 = ()
 
+(* A key the same as a stored one is stored too, since `same` is an
+   equivalence (Eq's laws). Over a type parameter, where `same` is not
+   equality, a proof needs this to move between keys (#770). *)
+let lemma stored_same (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) : unit
+  requires len tags = len ks
+  ensures forall (y : k) (z : k). stored ks tags y && same y z ==> stored ks tags z
+  with stored
+= ()
+
 (* Some full slot of ks.[0 .. i] holds a key the same as x. *)
 let spec early (k : type where Pia.Core.Hash.Hash k) (ks : [k]) (tags : [u8]) (i : usize) (x : k) : bool @opaque
   requires len tags = len ks && i <= len ks
@@ -1357,20 +1365,21 @@ let room (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : typ
      if q < len m.keys && (m.len + 1) * 4 <= m.buckets * 3 then Ok q else Err OutOfMemory)
 
 (* Adds x with value y, unless the map has a key the same as x, and
-   gives x's slot: e.found says whether x was there before, and x is at
-   e.at either way, so `e <- y2` overwrites (ADR 0103). Every key stays,
-   and a failed allocation leaves the map's keys as they were. *)
-let insert (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) (y : v) : result Pia.Mem.Map.spot Pia.Mem.Alloc.oom
+   gives x's slot and whether it added x: `let e, inserted = insert m x y ?`
+   (ADR 0112, section 8). x is at e.at either way, so `e <- y2`
+   overwrites. Every key stays, and a failed allocation leaves the map's
+   keys as they were. *)
+let insert (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : type where Pia.Mem.Alloc.Allocator ka k r) (va : type where Pia.Mem.Alloc.Allocator va v r) (ga : type where Pia.Mem.Alloc.Allocator ga u8 r) (m : inout mutable flat_hash_map k v ka va ga r) (x : k) (y : v) : result (Pia.Mem.Map.spot, bool) Pia.Mem.Alloc.oom
   requires valid m
   ensures valid m
   ensures (match result with
-           | Ok e -> stored m.keys m.tags x && at_key m.keys m.tags e.at x && e.found = stored (old m.keys) (old m.tags) x
+           | Ok (e, inserted) -> stored m.keys m.tags x && at_key m.keys m.tags e.at x && e.found && inserted = (stored (old m.keys) (old m.tags) x = false)
                      && (forall (z : k). stored (old m.keys) (old m.tags) z ==> stored m.keys m.tags z)
                      && (forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || same x z)
-                     && (if e.found then m.len = old m.len else m.len = old m.len + 1 && paired m.keys m.vals m.tags x y)
+                     && (if inserted then m.len = old m.len + 1 && paired m.keys m.vals m.tags x y else m.len = old m.len)
            | Err _ -> m.len = old m.len && (forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z))
 = let p = probe m.keys m.tags m.buckets x in
-  if p < len m.keys && m.tags.[p] <> 0 then (stored_by m.keys m.tags p; Ok { at = p; found = true })
+  if p < len m.keys && m.tags.[p] <> 0 then (stored_by m.keys m.tags p; Ok ({ at = p; found = true }, false))
   else
     (stored_none m.keys m.tags x;
      let q = room m x? in
@@ -1379,7 +1388,7 @@ let insert (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
      let gs = m.tags in
      fill ks vs gs m.buckets q x y;
      m.len <- m.len + 1;
-     Ok { at = q; found = false })
+     Ok ({ at = q; found = true }, true))
 
 (* Removes x's key and its value; true when the map had one. Every other
    key stays, and no key comes. *)
@@ -1701,10 +1710,12 @@ let update (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
            | Err _ -> forall (z : k). stored m.keys m.tags z = stored (old m.keys) (old m.tags) z)
   ensures forall (z : k). stored (old m.keys) (old m.tags) z && same x z = false ==> stored m.keys m.tags z
   ensures forall (z : k). stored m.keys m.tags z ==> stored (old m.keys) (old m.tags) z || same e.key z
-= if same e.key x then (update m x { val = e.val }; Ok ())
+= if same e.key x then (update m x { val = e.val }; stored_same m.keys m.tags; Ok ())
   else
-    (let added = insert m e.key e.val? in
+    (assert (same x e.key = false);
+     let added = insert m e.key e.val? in
      let y = take m x in
+     assert (stored m.keys m.tags e.key);
      Ok ())
 
 (* Every key of xs.[0 .. i] that the table ks0, tags0 stored, the table
@@ -1842,7 +1853,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
     (if failed || src.tags.[i] = 0 then ()
      else
        (match insert m src.keys.[i] src.vals.[i] with
-        | Ok _ -> ()
+        | Ok _ -> stored_same m.keys m.tags
         | Err _ -> failed <- true))
   done;
   early_all src.keys src.vals src.tags;
@@ -1866,6 +1877,8 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
            | Err _ -> true)
 = early_none a.keys a.vals a.tags;
   early_none b.keys b.vals b.tags;
+  stored_same a.keys a.tags;
+  stored_same b.keys b.tags;
   let failed : mutable bool = false in
   for j in 0 .. len b.keys
     invariant valid m
@@ -1880,7 +1893,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
         let x = b.keys.[j] in
         if op = 2 || (op = 0) = contains a x then
           (match insert m x b.vals.[j] with
-           | Ok _ -> ()
+           | Ok _ -> stored_same m.keys m.tags
            | Err _ -> failed <- true)
         else ()))
   done;
@@ -1899,7 +1912,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (v : type) (r : region) (ka : t
         let x = a.keys.[i] in
         if op = 2 || contains b x = false then
           (match insert m x a.vals.[i] with
-           | Ok _ -> ()
+           | Ok _ -> stored_same m.keys m.tags
            | Err _ -> failed <- true)
         else ()))
   done;
@@ -2341,10 +2354,12 @@ let update (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
            | Err _ -> forall (z : k). stored s.keys s.tags z = stored (old s.keys) (old s.tags) z)
   ensures forall (z : k). stored (old s.keys) (old s.tags) z && same x z = false ==> stored s.keys s.tags z
   ensures forall (z : k). stored s.keys s.tags z ==> stored (old s.keys) (old s.tags) z || same y z
-= if same y x then Ok ()
+= if same y x then (stored_same s.keys s.tags; Ok ())
   else
-    (let added = insert s y? in
+    (assert (same x y = false);
+     let added = insert s y? in
      let z = take s x in
+     assert (stored s.keys s.tags y);
      Ok ())
 
 (* Adds xs.[i] to a table that holds the keys of xs.[0 .. i]; false when
@@ -2427,7 +2442,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
     (if failed || src.tags.[i] = 0 then ()
      else
        (match insert s src.keys.[i] with
-        | Ok _ -> ()
+        | Ok _ -> stored_same s.keys s.tags
         | Err _ -> failed <- true))
   done;
   early_all src.keys src.keys src.tags;
@@ -2449,6 +2464,8 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
            | Err _ -> true)
 = early_none a.keys a.keys a.tags;
   early_none b.keys b.keys b.tags;
+  stored_same a.keys a.tags;
+  stored_same b.keys b.tags;
   let failed : mutable bool = false in
   for i in 0 .. len a.keys
     invariant valid s
@@ -2463,7 +2480,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
         let x = a.keys.[i] in
         if op = 2 || (op = 0) = contains b x then
           (match insert s x with
-           | Ok _ -> ()
+           | Ok _ -> stored_same s.keys s.tags
            | Err _ -> failed <- true)
         else ()))
   done;
@@ -2483,7 +2500,7 @@ let extend (k : type where Pia.Core.Hash.Hash k) (r : region) (ka : type where P
         if contains a x then ()
         else
           (match insert s x with
-           | Ok _ -> ()
+           | Ok _ -> stored_same s.keys s.tags
            | Err _ -> failed <- true)))
   done;
   early_all b.keys b.keys b.tags;
@@ -2548,7 +2565,7 @@ let checks (kmem : borrowed mutable [u32]) (vmem : borrowed mutable [u64]) (gmem
   let t : mutable flat_hash_set u32 (Pia.Mem.Alloc.bump u32) (Pia.Mem.Alloc.bump u8) = from_keys<u32> km gm ks? in
   let d = insert t 7? in
   let e = erase t 5 in
-  Ok (a.found = false && b.found = false && c && d && e && contains m 1 && contains t 6 && size f + size t > 0
+  Ok (a.1 && b.1 && c && d && e && contains m 1 && contains t 6 && size f + size t > 0
       && (match get m 1 with | Some _ -> true | None -> false))
 
 (* The access operations of ADR 0103 at the module's instances, each in a

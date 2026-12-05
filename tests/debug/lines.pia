@@ -23,6 +23,16 @@ let total (n : int{0..1000}) : int{0..1000000} =
   done;
   t
 
+let ones (s : [u8]) : int{0..1000}
+  requires len s <= 1000 =
+  let c : mutable int{0..1000} = 0 in
+  for j in 0 .. len s
+    invariant c <= j
+  do
+    if s.[j] = 1 then c <- c + 1
+  done;
+  c
+
 (*
 // RUN: piac --emit=llvm --no-lint -g -O0 %s | FileCheck %s
 // CHECK: define internal {{.*}} @bump({{.*}} !dbg [[BUMP:![0-9]+]]
@@ -51,6 +61,10 @@ let total (n : int{0..1000}) : int{0..1000000} =
 // VARS-DAG: [[TT]] = !DIBasicType(name: "int{0..1000000}", size: 32, encoding: DW_ATE_unsigned)
 // VARS-DAG: !DILocalVariable(name: "i", scope: {{.*}}line: 19,
 // VARS-DAG: !DILocalVariable(name: "n", arg: 1, {{.*}}line: 17,
+// A loop index only used to index a buffer is the induction variable
+// itself, which carries its name.
+// VARS-DAG: !DILocalVariable(name: "j", scope: {{.*}}line: 29, type: [[JT:![0-9]+]]{{[,)]}}
+// VARS-DAG: [[JT]] = !DIBasicType(name: "usize", size: 64, encoding: DW_ATE_unsigned)
 // VARS-DAG: !DICompileUnit({{.*}}producer: "clang LLVM (piac)"
 // RUN: piac --emit=llvm --no-lint -g -O2 %s | FileCheck --check-prefix=OPT %s
 // OPT-NOT: alloca

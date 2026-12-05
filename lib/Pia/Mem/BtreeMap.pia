@@ -643,7 +643,6 @@ let lemma kid_wl (k : type where Pia.Core.Order.Ord k) (seps : [k]) (kids : [u32
 
 (* No child comes twice among the first d of node n. Opaque. *)
 let spec kid_uniq (kids : [u32]) (n : usize) (d : usize) : bool @opaque
-  requires n * 8 + 8 <= len kids && d <= 8
 = forall (i in 0 .. d). forall (j in 0 .. d). i = j || kids.[n * 8 + i] <> kids.[n * 8 + j]
 
 (* n's children are distinct, when n routes. *)

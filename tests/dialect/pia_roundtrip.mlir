@@ -85,11 +85,14 @@ func.func @dyn(%x: !pia.int<0, 255>) -> i1 {
 // CHECK: pia.rem %{{.*}}, %{{.*}} overflow(trap) : <0, 255>, <0, 255> -> <0, 255>
 // CHECK: %[[I:.*]] = pia.to_index %{{.*}} : <0, 255>
 // CHECK: pia.from_index %[[I]] : !usize
+// CHECK: pia.to_index loop_bound %{{.*}} : <-3, 127>
 func.func @div_rem_index(%a: !pia.int<0, 255>, %b: !pia.int<0, 255>) -> !pia.int<0, 18446744073709551615> {
   %q = pia.div %a, %b : !pia.int<0, 255>, !pia.int<0, 255> -> !pia.int<0, 255>
   %r = pia.rem %q, %b overflow(trap) : !pia.int<0, 255>, !pia.int<0, 255> -> !pia.int<0, 255>
   %i = pia.to_index %r : !pia.int<0, 255>
   %u = pia.from_index %i : !pia.int<0, 18446744073709551615>
+  %lb = pia.constant -3 : !pia.int<-3, 127>
+  %j = pia.to_index loop_bound %lb : !pia.int<-3, 127>
   return %u : !pia.int<0, 18446744073709551615>
 }
 

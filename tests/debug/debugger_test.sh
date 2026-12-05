@@ -8,12 +8,17 @@
 # its `simd f32 4` local's lanes, and box.pia a `box Shape`'s type and
 # object. gdb on Linux, lldb on macOS. CI runs it after the tests, on
 # the piac they built.
+# smooth.pia, the spread docs/debugging.md debugs, stops in one
+# iteration on a worker thread, reads the index and the slices there, and
+# finds the program's thread waiting in the function the spread is in; it
+# links with the spread runtime, the second argument (BUILD.bazel).
 #
-#   tests/debug/debugger_test.sh <piac>
+#   tests/debug/debugger_test.sh <piac> <libmlir_async_runtime.so>
 set -eu
 # Absolute, since the script works in a directory of its own.
 piac=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 here=$(cd "$(dirname "$0")" && pwd)
+runtime=$(cd "$(dirname "$2")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -30,7 +35,8 @@ if [ "$(uname)" != Darwin ]; then
   }
 fi
 cp "$here/lines.pia" "$here/lines_main.c" "$here/types.pia" "$here/types_main.c" \
-  "$here/simd.pia" "$here/simd_main.c" "$here/box.pia" "$here/box_main.c" .
+  "$here/simd.pia" "$here/simd_main.c" "$here/box.pia" "$here/box_main.c" \
+  "$here/shapes.pia" "$here/smooth.pia" .
 "$piac" --emit=obj -g -O0 --no-lint -o lines.o lines.pia
 cc -g -O0 -o lines lines_main.c lines.o
 "$piac" --emit=obj -g -O0 --no-lint -o types.o types.pia
@@ -157,4 +163,92 @@ grep -Eq "$desc" box.txt ||
   { echo "FAIL: box.pia: b's descriptor is not rect's"; exit 1; }
 grep -Eq 'w = 2.*h = 5|h = 5' box.txt ||
   { echo "FAIL: box.pia: b's rect is not 2 by 5"; exit 1; }
+# shapes.pia is docs/debugging.md's program, a whole program whose `main`
+# is Pia, and these are its sessions' commands: a source listing, breakpoints on a function and a line, a
+# variant and a buffer of records, the loop's locals, a watchpoint's old
+# and new values, and the caller's frame.
+"$piac" --emit=obj -g -O0 -o shapes.o shapes.pia
+cc -o shapes shapes.o
+if [ "$(uname)" = Darwin ]; then
+  dsymutil shapes
+  lldb --batch -o 'source list -f shapes.pia -l 9 -c 9' \
+    -o 'breakpoint set -n reach' -o 'breakpoint set -f shapes.pia -l 15' \
+    -o run -o 'frame variable s' -o 'expression -- s.Dot.x' -o continue \
+    -o 'frame variable' -o 'expression -- ps.x[2]' \
+    -o 'watchpoint set variable t' -o 'breakpoint delete 2' -o continue \
+    -o continue -o 'thread backtrace' -o up -o 'frame variable' \
+    -o 'watchpoint delete' -o kill ./shapes > shapes.txt 2>&1 || true
+  expect='^ *15 .*t <- t \+ ps\.\[i\]\.x$
+stop reason = breakpoint 1\.1
+^ *tag = Dot$
+\$0 = 7$
+^ *len = 3$
+\) i = 0$
+\$1 = 5$
+^old value: 1$
+^new value: 4$
+frame #1: .*__pia_main at shapes\.pia:22
+\) d = 15$'
+else
+  gdb -nx -batch -ex 'list shapes.pia:9,17' -ex 'break reach' \
+    -ex 'break shapes.pia:15' -ex run -ex 'print s' -ex 'print s.Dot.x' \
+    -ex continue -ex 'info args' -ex 'info locals' -ex 'print ps.x[2]' \
+    -ex 'watch t' -ex 'delete 2' -ex continue -ex continue -ex backtrace \
+    -ex up -ex 'info locals' -ex kill ./shapes > shapes.txt 2>&1 || true
+  expect='^15	    t <- t \+ ps\.\[i\]\.x$
+^Breakpoint 1, reach \(s=\.\.\.\) at shapes\.pia:6$
+= \{tag = Dot, Dot = \{x = 7, y = 8\}\}$
+^ps = \{x = 0x[0-9a-f]+, y = 0x[0-9a-f]+.*, len = 3\}$
+^i = 0$
+= 5$
+^Old value = 1$
+^New value = 4$
+^#1  .* in __pia_main \(\) at shapes\.pia:22$
+^d = 15$'
+fi
+cat shapes.txt
+while IFS= read -r line; do
+  grep -Eq -- "$line" shapes.txt || { echo "FAIL: shapes.pia: no line matching '$line'"; exit 1; }
+done <<EOF
+$expect
+EOF
+
+# smooth.pia: a conditional breakpoint in the spread's body stops the
+# iteration where i is 4, on whichever thread runs it; the body is
+# `smooth.spread`, and the program's thread waits in `smooth`.
+"$piac" --emit=obj -g -O0 -o smooth.o smooth.pia
+cc -o smooth smooth.o -L"$runtime" -lmlir_async_runtime -Wl,-rpath,"$runtime"
+if [ "$(uname)" = Darwin ]; then
+  dsymutil smooth
+  lldb --batch -o 'breakpoint set -f smooth.pia -l 5 -c "i == 4"' -o run \
+    -o 'thread list' -o 'frame variable' -o 'p xs.ptr[i]' \
+    -o 'thread backtrace -c 3' -o 'thread select 1' -o 'thread backtrace' \
+    -o kill ./smooth > smooth.txt 2>&1 || true
+  expect='frame #0: .*smooth\.spread\(xs=.*ys=.*\) at smooth\.pia:5
+^ *len = 8$
+\) i = 4$
+\) 15$
+frame #1: .*smooth\.spread\.dispatch at smooth\.pia:3
+frame #[0-9]+: .*smooth`smooth\(xs=.*\) at smooth\.pia:3
+frame #[0-9]+: .*__pia_main at smooth\.pia:12'
+else
+  gdb -nx -batch -ex 'break smooth.pia:5 if i == 4' -ex run \
+    -ex 'info threads' -ex 'info args' -ex 'info locals' -ex 'p xs.ptr[i]' \
+    -ex 'bt 3' -ex 'thread 1' -ex 'bt -3' -ex kill ./smooth > smooth.txt 2>&1 || true
+  expect='hit Breakpoint 1, smooth\.spread \(xs=\.\.\., ys=\.\.\.\) at smooth\.pia:5$
+"llvm-worker-[0-9]+" 
+^xs = \{ptr = 0x[0-9a-f]+, len = 8\}$
+^i = 4$
+= 15$
+^#1  .* in smooth\.spread\.dispatch \(\) at smooth\.pia:3$
+^#[0-9]+ +0x[0-9a-f]+ in smooth \(xs=\.\.\., ys=\.\.\.\) at smooth\.pia:3$
+^#[0-9]+ +0x[0-9a-f]+ in __pia_main \(\) at smooth\.pia:12$'
+fi
+cat smooth.txt
+while IFS= read -r line; do
+  grep -Eq -- "$line" smooth.txt || { echo "FAIL: smooth.pia: no line matching '$line'"; exit 1; }
+done <<EOF
+$expect
+EOF
+
 echo "PASS"

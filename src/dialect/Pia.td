@@ -470,11 +470,15 @@ def Pia_ToIndexOp : Pia_Op<"to_index", [Pure]> {
   let summary = "use a range-typed integer as an index";
   let description = [{
     Indices are MLIR `index` values. The input must be proved non-negative
-    when its type allows negative values.
+    when its type allows negative values, unless `loop_bound` is set: a
+    `for` loop's bounds may be negative, because `scf.for` compares its
+    bounds and induction variable as signed values and the variable goes
+    back to the bounds' own type through `from_index` (#888).
   }];
-  let arguments = (ins Pia_AnyInt:$input);
+  let arguments = (ins Pia_AnyInt:$input, UnitAttr:$loop_bound);
   let results = (outs Index:$result);
-  let assemblyFormat = "$input attr-dict `:` type($input)";
+  let assemblyFormat =
+      "(`loop_bound` $loop_bound^)? $input attr-dict `:` type($input)";
 }
 
 def Pia_FromIndexOp : Pia_Op<"from_index", [Pure]> {

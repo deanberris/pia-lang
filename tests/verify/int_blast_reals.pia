@@ -1,0 +1,34 @@
+(* Int-blasting a query that mixes bit-vectors and reals (#371). Z3's
+   int-blasting solver (`smt` with `bv.solver 2`, ADR 0066) freed a term
+   it had just made while its arithmetic solver still used it, so this
+   function's loop invariant, a float's bits beside its real value, made
+   Z3 print an ASSERTION VIOLATION in ast.cpp and piac crash.
+   third_party/z3/intblast_term_refs.patch holds the term; the goals are
+   decided as they are without the strategy (tests/verify/fast_types.pia).
+// RUN: not piac --verify --solver-timeout=2000 %s | FileCheck %s
+// CHECK-NOT: ASSERTION
+*)
+
+let fast = let (t : type) => type t @fp(reassoc, contract)
+
+(* Reassociating the three positive terms of [1.5e38, -1.5e38, 1.5e38,
+   1.5e38] overflows, so finiteness fails, as in fast_types.pia.
+// CHECK: int_blast_reals.pia:[[@LINE+10]]:5: failed: the loop invariant holds after each iteration
+*)
+let overflow (xs : [fast f32]) : fast f32 @solver(tactic = "(using-params smt :bv.solver 2)")
+  requires len xs = 4
+  requires finite xs.[0] && finite xs.[1] && finite xs.[2] && finite xs.[3]
+  requires to_real xs.[0] = 1.5e38 && to_real xs.[1] = -1.5e38
+  requires to_real xs.[2] = 1.5e38 && to_real xs.[3] = 1.5e38
+  ensures finite result
+= let s : mutable fast f32 = fast 0.0f32 in
+  for i in 0..4
+    invariant finite s
+  do
+    s <- s + xs.[i]
+  done;
+  s
+
+(* Expected report.
+// CHECK: {{[0-9]+}} proved, 1 failed, 0 skipped
+*)

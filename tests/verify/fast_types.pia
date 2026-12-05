@@ -76,5 +76,5 @@ let unwrap (x : fast f32) : f32
 = f32 x
 
 (*
-// CHECK: 10 proved, 2 failed, 0 skipped
+// CHECK: 11 proved, 2 failed, 0 skipped
 *)

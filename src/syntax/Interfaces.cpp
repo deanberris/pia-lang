@@ -2,6 +2,7 @@
 
 #include "syntax/Tolerance.h"
 
+#include <algorithm>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -818,6 +819,74 @@ std::map<std::string, std::string> trustedContracts(const Node &resolved) {
   return out;
 }
 
+namespace {
+
+bool callerClause(const Node &c);
+
+// The text of the clauses a definition takes from an interface entry, each
+// after a space, with the entry's parameter names renamed to the
+// definition's: what the definition would state had it written them.
+std::string inheritedClauses(const std::vector<Token> &tokens,
+                             const Node &program, const InheritedContract &h) {
+  // Where the entry's text ends: the next entry, or the interface's `end`.
+  uint32_t limit = static_cast<uint32_t>(-1);
+  bool after = false;
+  for (const NodePtr &k : h.iface->kids) {
+    if (after && k->kind != N::Comment) {
+      limit = k->loc.offset;
+      break;
+    }
+    after = after || k.get() == h.entry;
+  }
+  if (limit == static_cast<uint32_t>(-1)) {
+    uint32_t next = static_cast<uint32_t>(-1);
+    for (const NodePtr &other : program.kids)
+      if (other->loc.offset > h.iface->loc.offset)
+        next = std::min(next, other->loc.offset);
+    for (const Token &t : tokens)
+      if (t.kind == K::End && t.loc.offset > h.entry->loc.offset &&
+          t.loc.offset < next)
+        limit = t.loc.offset;
+  }
+  const Node &clauses = *h.entry->kids[2];
+  std::string out;
+  for (size_t c = 0; c < clauses.kids.size(); ++c) {
+    const Node &clause = *clauses.kids[c];
+    if (!callerClause(clause))
+      continue;
+    uint32_t begin = firstOffset(clause);
+    uint32_t end = limit;
+    for (size_t d = c + 1; d < clauses.kids.size(); ++d)
+      end = std::min(end, firstOffset(*clauses.kids[d]));
+    // The offsets of the names that are the entry's parameters.
+    std::map<uint32_t, std::string> renamed;
+    preorder(clause, [&](const Node &n) {
+      if (n.kind == N::Name && n.flags.empty())
+        if (auto r = h.rename.find(n.text); r != h.rename.end())
+          renamed.emplace(n.loc.offset, r->second);
+      return true;
+    });
+    const Token *prev = nullptr;
+    for (const Token &t : tokens) {
+      if (t.kind == K::Eof || t.loc.offset >= end)
+        break;
+      if (t.loc.offset < begin || t.kind == K::Sep)
+        continue;
+      // `reads` is a keyword only first on its line (ADR 0060).
+      if (t.kind == K::Reads)
+        out += "\n ";
+      else if (!prev || prev->loc.offset + prev->text.size() != t.loc.offset)
+        out += " ";
+      auto r = renamed.find(t.loc.offset);
+      out += r != renamed.end() && t.kind == K::Ident ? r->second : t.text;
+      prev = &t;
+    }
+  }
+  return out;
+}
+
+} // namespace
+
 std::vector<InterfaceArtifact>
 interfaceArtifacts(const Node &program, std::string_view source, bool literate,
                    Diagnostics &diags, const EmbedOptions *embeds,
@@ -829,6 +898,26 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
   LexOptions lex;
   lex.literate = literate;
   std::vector<Token> tokens = tokenize(source, diags, lex);
+  // A spec function exported with a definition that states no contract
+  // carries the one it takes from its interface (ADR 0077, #591), so that
+  // importers see what the module proved. Resolving the program reports
+  // the ones that cannot take one.
+  std::map<size_t, InheritedContract> inherits;
+  {
+    Diagnostics ignored;
+    for (InheritedContract &h : inheritedContracts(program, ignored))
+      if (inlinedItem(*program.kids[h.item]))
+        inherits.emplace(h.item, std::move(h));
+  }
+  NodePtr withInherited;
+  if (!inherits.empty()) {
+    withInherited = clone(program);
+    Diagnostics ignored;
+    inheritInterfaceContracts(*withInherited, ignored);
+    // The text states the clauses, so it reads back without the mark.
+    for (const auto &[index, h] : inherits)
+      withInherited->kids[index]->kids[2]->flags.clear();
+  }
   for (const NodePtr &item : program.kids) {
     if (item->kind != N::Interface) continue;
     if (!header) {
@@ -1147,8 +1236,26 @@ interfaceArtifacts(const Node &program, std::string_view source, bool literate,
       uint32_t end = i + 1 < program.kids.size()
                          ? program.kids[i + 1]->loc.offset
                          : static_cast<uint32_t>(source.size());
-      a.text += canonicalItem(tokens, def.loc.offset, end, bodyStart(def));
-      exported.push_back(&def);
+      std::string text =
+          canonicalItem(tokens, def.loc.offset, end, bodyStart(def));
+      if (auto h = inherits.find(i); h != inherits.end()) {
+        // Before any `with`, else before the body's `=`, which
+        // canonicalItem starts a line with.
+        size_t at = text.find("\n=");
+        for (const NodePtr &c : def.kids[2]->kids)
+          if (c->kind == N::Reveal) {
+            std::string before =
+                canonicalItem(tokens, def.loc.offset, firstOffset(*c));
+            at = before.size() - 1;
+            break;
+          }
+        if (at != std::string::npos)
+          text.insert(at, inheritedClauses(tokens, program, h->second));
+        exported.push_back(withInherited->kids[i].get());
+      } else {
+        exported.push_back(&def);
+      }
+      a.text += text;
     }
     // An ordinary function an exported metaprogram calls runs compiled in
     // the importer's expansion (ADR 0097), so its definition, and every
@@ -1652,9 +1759,11 @@ std::vector<InheritedContract> inheritedContracts(const Node &program,
   }
   if (!header || header->kids.size() < 2)
     return out;
-  // The ordinary functions and lemmas the claimed interfaces list with a
-  // contract. Spec functions and generics are exported with their
-  // definitions, whose contract is the real one, so they inherit nothing.
+  // The ordinary functions, spec functions and lemmas the claimed
+  // interfaces list with a contract. A spec function is exported with its
+  // definition, so the contract it takes is the one importers see, and it
+  // is proved like any other (#591). Generics inherit nothing: each
+  // instance is proved against its definition's own contract.
   std::map<std::string, std::vector<Entry>> entries;
   std::set<std::string> claimed;
   for (const NodePtr &path : header->kids[1]->kids) {
@@ -1664,7 +1773,7 @@ std::vector<InheritedContract> inheritedContracts(const Node &program,
     for (const NodePtr &k : it->second->kids) {
       const Node &val = *k;
       if (val.kind != N::SigVal || val.kids.size() < 3 || val.flags == "meta" ||
-          val.flags == "spec" || genericSig(val))
+          genericSig(val))
         continue;
       bool any = false;
       for (const NodePtr &c : val.kids[2]->kids)
@@ -1681,7 +1790,7 @@ std::vector<InheritedContract> inheritedContracts(const Node &program,
       ++defined[item->text];
   for (size_t index = 0; index < program.kids.size(); ++index) {
     const NodePtr &item = program.kids[index];
-    if (item->kind != N::LetItem || item->kids.size() < 4 || specItem(*item) ||
+    if (item->kind != N::LetItem || item->kids.size() < 4 ||
         metaprogramItem(*item) || genericItem(*item) || statesContract(*item))
       continue;
     auto e = entries.find(item->text);
@@ -1764,13 +1873,21 @@ void inheritInterfaceContracts(Node &program, Diagnostics &diags) {
     // implies itself where a lemma over the definition cannot be formed,
     // as for a collective's (ADR 0086).
     contracts.flags = "inherited";
+    // Before any `with`, where the clauses would be written: a spec
+    // function's are written so in its interface artifact (#591).
+    auto at =
+        std::find_if(contracts.kids.begin(), contracts.kids.end(),
+                     [](const NodePtr &c) { return c->kind == N::Reveal; });
+    std::vector<NodePtr> copies;
     for (const NodePtr &c : h.entry->kids[2]->kids) {
       if (!callerClause(*c))
         continue;
       NodePtr copy = clone(*c);
       renameParams(*copy, h.rename);
-      contracts.add(std::move(copy));
+      copies.push_back(std::move(copy));
     }
+    contracts.kids.insert(at, std::make_move_iterator(copies.begin()),
+                          std::make_move_iterator(copies.end()));
   }
 }
 

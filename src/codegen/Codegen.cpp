@@ -61,6 +61,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "transforms/ScalarizeRecords.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/BitVector.h"
@@ -70,12 +71,15 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -2651,6 +2655,38 @@ std::string linkSymbol(llvm::StringRef path, llvm::StringRef name) {
   std::replace(p.begin(), p.end(), '.', '$');
   return "__pia$" + p + "$" + cName(name);
 }
+
+// An imported overload's name as its own module spells it (#447). The
+// importer names the module's own types by their path, `get(Repro.A.box)`,
+// where the module says `get(box)`, and an overload's link symbol carries
+// its parameter types, so the path comes off each type the module itself
+// defines. A type of a module nested in it, `Repro.A.Sub.t`, keeps its path,
+// as the module spells it too.
+std::string definerSpelling(llvm::StringRef path, llvm::StringRef name) {
+  size_t open = name.find('(');
+  if (open == llvm::StringRef::npos)
+    return name.str();
+  std::string prefix = (path + ".").str();
+  auto isIdent = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '\'';
+  };
+  std::string out = name.take_front(open).str();
+  for (size_t i = open; i < name.size();) {
+    bool starts = !isIdent(name[i - 1]) && name[i - 1] != '.';
+    if (starts && name.substr(i).starts_with(prefix)) {
+      size_t j = i + prefix.size();
+      while (j < name.size() && isIdent(name[j]))
+        ++j;
+      if (j > i + prefix.size() && (j == name.size() || name[j] != '.')) {
+        out += name.slice(i + prefix.size(), j);
+        i = j;
+        continue;
+      }
+    }
+    out += name[i++];
+  }
+  return out;
+}
 }  // namespace
 
 // Spec state (ADR 0058): the storage of each `let spec` local and each
@@ -2904,6 +2940,48 @@ void eraseSpecState(mlir::ModuleOp module) {
   }
 }
 
+// Keeps an `@fp(contract)` product from being fused anywhere the
+// verifier did not see it fused (#887). The verifier lets a licensed add
+// or subtract fuse with a licensed product it reads directly, and bounds
+// that case (ADR 0038). Every other way a product reaches an add takes it
+// as a float already rounded: stored to a buffer and read back, chosen by
+// an `if`, carried round a loop, negated, or put in a record. MLIR and
+// LLVM see through each of those, folding the `if` or forwarding a store
+// to its load, and LLVM would then fuse the product into an add the proof
+// took as separate, as in `s.[0] <- a * b; s.[0] + c` becoming
+// `fma(a, b, c)` while `s.[0]` holds the rounded product. So each use of a
+// licensed product other than a float operation or comparison reading it
+// reads it through `llvm.arithmetic.fence`, which neither optimises
+// across. A product only read by arithmetic, as in a dot product, keeps
+// no fence. A kernel placed on the GPU takes the fences out again and
+// keeps its adds from fusing instead (`forbidContraction`).
+static void fenceEscapingProducts(mlir::ModuleOp module) {
+  auto escapes = [](mlir::OpOperand &use) {
+    return !mlir::isa<mlir::arith::AddFOp, mlir::arith::SubFOp,
+                      mlir::arith::MulFOp, mlir::arith::DivFOp,
+                      mlir::arith::RemFOp, mlir::arith::CmpFOp>(use.getOwner());
+  };
+  llvm::SmallVector<mlir::arith::MulFOp> products;
+  module.walk([&](mlir::arith::MulFOp mul) {
+    if (mlir::arith::bitEnumContainsAll(mul.getFastmath(),
+                                        mlir::arith::FastMathFlags::contract) &&
+        llvm::any_of(mul->getUses(), escapes))
+      products.push_back(mul);
+  });
+  if (products.empty())
+    return;
+  module.getContext()->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+  for (mlir::arith::MulFOp mul : products) {
+    OpBuilder b(mul->getContext());
+    b.setInsertionPointAfter(mul);
+    Value fence = make<mlir::LLVM::ArithmeticFenceOp>(
+        b, mul.getLoc(), mul.getType(), mul.getResult());
+    mul.getResult().replaceUsesWithIf(fence, [&](mlir::OpOperand &use) {
+      return use.getOwner() != fence.getDefiningOp() && escapes(use);
+    });
+  }
+}
+
 void eraseContracts(mlir::ModuleOp module) {
   // A generic's proof over sorts (ADR 0043) is for the verifier only.
   for (auto f : llvm::make_early_inc_range(module.getOps<mlir::func::FuncOp>()))
@@ -2966,8 +3044,9 @@ void eraseContracts(mlir::ModuleOp module) {
     llvm::StringRef local = f.getSymName();
     local.consume_front(from.getValue());
     local.consume_front(".");
-    auto link = mlir::StringAttr::get(module.getContext(),
-                                      linkSymbol(from.getValue(), local));
+    auto link = mlir::StringAttr::get(
+        module.getContext(),
+        linkSymbol(from.getValue(), definerSpelling(from.getValue(), local)));
     (void)mlir::SymbolTable::replaceAllSymbolUses(f, link, module);
     f.setSymName(link);
     f.getBody().getBlocks().clear();
@@ -3211,6 +3290,8 @@ void eraseContracts(mlir::ModuleOp module) {
         f->hasAttr(PiaDialect::getSpecAttrName()) ||
         f->hasAttr(PiaDialect::getAxiomAttrName()))
       f.erase();
+  // What is left is the code the proofs were about.
+  fenceEscapingProducts(module);
 }
 
 // The heap's lease, `pia$l$heap` (BoxGiveLowering), defined before the
@@ -3491,6 +3572,8 @@ static LogicalResult lowerSpreads(mlir::ModuleOp module) {
         mlir::ValueRange{f.getUpperBound()}, mlir::ValueRange{f.getStep()});
     mlir::Block *src = f.getBody();
     mlir::Block *dst = par.getBody();
+    // The index keeps its name for the debugger (nameSpreads).
+    par.getInductionVars()[0].setLoc(src->getArgument(0).getLoc());
     src->getArgument(0).replaceAllUsesWith(par.getInductionVars()[0]);
     dst->getOperations().splice(mlir::Block::iterator(dst->getTerminator()),
                                 src->getOperations(), src->begin(),
@@ -4829,6 +4912,139 @@ std::string hostCpu() {
   return name.str();
 }
 
+// What MLIR's async lowering loses of a spread when it outlines the body
+// into `parallel_compute_fn`: the function it is in, and for the debugger,
+// the names of the index and of the values the body reads from that
+// function, which become the outlined function's arguments.
+struct SpreadNames {
+  std::string in; // the enclosing function's symbol
+  llvm::SmallVector<mlir::Location> ivs, captures;
+};
+
+constexpr llvm::StringLiteral kSpreadTag = "pia.spread";
+
+// The position `tagSpreads` gave the spread a function was made from.
+static std::optional<size_t> spreadTag(mlir::Location loc) {
+  std::optional<size_t> found;
+  loc->walk([&](mlir::Location l) {
+    auto f = mlir::dyn_cast<mlir::FusedLoc>(l);
+    auto d = f ? mlir::dyn_cast_or_null<mlir::DictionaryAttr>(f.getMetadata())
+               : mlir::DictionaryAttr();
+    if (auto n =
+            d ? d.getAs<mlir::IntegerAttr>(kSpreadTag) : mlir::IntegerAttr()) {
+      found = size_t(n.getInt());
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return found;
+}
+
+// Marks each spread's location with its position in `out`, which every
+// function the async lowering makes from it inherits, and records its
+// names.
+static void tagSpreads(mlir::ModuleOp module, std::vector<SpreadNames> &out) {
+  mlir::MLIRContext *ctx = module.getContext();
+  module.walk([&](mlir::scf::ParallelOp par) {
+    SpreadNames n;
+    if (auto f = par->getParentOfType<mlir::func::FuncOp>())
+      n.in = f.getSymName().str();
+    for (mlir::Value iv : par.getInductionVars())
+      n.ivs.push_back(iv.getLoc());
+    llvm::SetVector<mlir::Value> captures;
+    mlir::getUsedValuesDefinedAbove(par.getRegion(), par.getRegion(), captures);
+    // The lowering clones the constants the body uses into it first, so
+    // they are not arguments.
+    for (mlir::Value c : captures)
+      if (!mlir::matchPattern(c, mlir::m_Constant()))
+        n.captures.push_back(c.getDefiningOp() ? c.getDefiningOp()->getLoc()
+                                               : c.getLoc());
+    auto tag = mlir::DictionaryAttr::get(
+        ctx, {mlir::NamedAttribute(
+                 mlir::StringAttr::get(ctx, kSpreadTag),
+                 mlir::IntegerAttr::get(mlir::IntegerType::get(ctx, 64),
+                                        int64_t(out.size())))});
+    par->setLoc(mlir::FusedLoc::get(ctx, {par.getLoc()}, tag));
+    out.push_back(std::move(n));
+  });
+}
+
+// The op of an outlined spread's work loop that computes the spread's
+// index, `lb + iv * step` folded as far as the constants allow, or null
+// when the index is the loop's own (a range from 0 in steps of 1).
+static mlir::Operation *indexOf(mlir::scf::ForOp loop) {
+  mlir::Value iv = loop.getInductionVar();
+  for (auto add : loop.getBody()->getOps<mlir::arith::AddIOp>())
+    for (mlir::Value x : {add.getLhs(), add.getRhs()}) {
+      auto mul = x.getDefiningOp<mlir::arith::MulIOp>();
+      if (x == iv || (mul && (mul.getLhs() == iv || mul.getRhs() == iv)))
+        return add;
+    }
+  return nullptr;
+}
+
+// Names the functions the async lowering made from each spread in `f`
+// after it, as a debugger's backtrace or a profiler shows them:
+// `f.spread` runs a block of the iterations, and `f.spread.dispatch` and
+// `f.spread.task` hand blocks to the runtime's workers. The body gets back
+// the names `tagSpreads` recorded: its captures are its arguments after
+// the block, bounds and steps, and each index is computed in its work
+// loop (indexOf).
+static LogicalResult nameSpreads(mlir::ModuleOp module,
+                                 llvm::ArrayRef<SpreadNames> spreads) {
+  mlir::SymbolTable symbols(module);
+  llvm::SmallVector<std::pair<mlir::func::FuncOp, std::string>> renames;
+  for (auto f : module.getOps<mlir::func::FuncOp>()) {
+    llvm::StringRef sym = f.getSymName();
+    const char *role = sym.starts_with("parallel_compute_fn") ? ".spread"
+                       : sym.starts_with("async_dispatch_fn")
+                           ? ".spread.dispatch"
+                       : sym.starts_with("async_execute_fn") ? ".spread.task"
+                                                             : nullptr;
+    std::optional<size_t> at = role ? spreadTag(f.getLoc()) : std::nullopt;
+    if (!at || *at >= spreads.size() || spreads[*at].in.empty())
+      continue;
+    const SpreadNames &n = spreads[*at];
+    renames.push_back({f, n.in + role});
+    if (!sym.starts_with("parallel_compute_fn"))
+      continue;
+    size_t loops = n.ivs.size(), first = 2 + 4 * loops;
+    if (f.getNumArguments() != first + n.captures.size())
+      continue;
+    for (auto [i, loc] : llvm::enumerate(n.captures))
+      f.getArgument(first + i).setLoc(loc);
+    size_t depth = 0;
+    f.walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp loop) {
+      if (depth >= loops)
+        return mlir::WalkResult::interrupt();
+      if (mlir::Operation *at = indexOf(loop))
+        at->setLoc(n.ivs[depth]);
+      else
+        loop.getInductionVar().setLoc(n.ivs[depth]);
+      ++depth;
+      return mlir::WalkResult::advance();
+    });
+  }
+  for (auto &[f, name] : renames) {
+    std::string unique = name;
+    for (unsigned k = 1; symbols.lookup(unique); ++k)
+      unique = name + "." + std::to_string(k);
+    if (mlir::failed(symbols.rename(
+            f, mlir::StringAttr::get(module.getContext(), unique))))
+      return mlir::failure();
+  }
+  return mlir::success();
+}
+
+std::string defaultCpu(const std::string &triple) {
+  llvm::Triple t(triple);
+  if (t.isAArch64())
+    return t.isOSDarwin() ? kAppleSiliconCpu : "generic";
+  if (t.getArch() == llvm::Triple::x86_64)
+    return kLinuxX86Cpu;
+  return "generic";
+}
+
 LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
                           unsigned optLevel, unsigned vectorBits,
                           unsigned maskedBits, bool debugInfo) {
@@ -4992,8 +5208,14 @@ LogicalResult lowerToLLVM(mlir::ModuleOp module, bool exportsOnly,
     par.asyncDispatch = true;
     par.numWorkerThreads = -1;
     par.minTaskSize = 1;
-    pm.addPass(mlir::createAsyncParallelForPass(par));
-    pm.addPass(mlir::createAsyncToAsyncRuntimePass());
+    std::vector<SpreadNames> spreads;
+    tagSpreads(module, spreads);
+    mlir::PassManager outline(ctx);
+    outline.addPass(mlir::createAsyncParallelForPass(par));
+    outline.addPass(mlir::createAsyncToAsyncRuntimePass());
+    if (mlir::failed(outline.run(module)) ||
+        mlir::failed(nameSpreads(module, spreads)))
+      return mlir::failure();
     pm.addPass(mlir::createAsyncRuntimeRefCountingPass());
     pm.addPass(mlir::createAsyncRuntimeRefCountingOptPass());
     pm.addPass(mlir::createConvertAsyncToLLVMPass());
@@ -5104,6 +5326,19 @@ std::unique_ptr<llvm::TargetMachine> targetMachine(const Options &options,
   // a multiply and an add into an FMA only when both carry the `contract`
   // fast-math flag, which IRGen never sets, and it never flushes
   // subnormals unless a function asks for it.
+  // A CPU the backend does not know would only be a warning from LLVM,
+  // which then builds for a target with no features: on AArch64 that has
+  // no FP or SIMD, so every float operation becomes a soft-float call
+  // (#882). Asking a subtarget with no CPU named does not warn.
+  std::unique_ptr<llvm::MCSubtargetInfo> probe(
+      target->createMCSubtargetInfo(triple, "", ""));
+  if (probe && !probe->isCPUStringValid(options.cpu)) {
+    error = "'" + options.cpu + "' is not a CPU of " + options.triple +
+            " (name one with --cpu, or leave --cpu out for the target's "
+            "default, " +
+            defaultCpu(options.triple) + ")";
+    return nullptr;
+  }
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
       triple, options.cpu, "", llvm::TargetOptions(), llvm::Reloc::PIC_,
       std::nullopt, level));
@@ -5452,6 +5687,86 @@ static void markEffects(llvm::Module &m) {
     f->setWillReturn();
 }
 
+// Whether `i` carries an `@fp` licence (ADR 0012): `reassoc` or
+// `contract`, from `@fp(...)` or a licensed type such as `fast f32`.
+static bool licensedFloatOp(const llvm::Instruction &i) {
+  auto *fp = llvm::dyn_cast<llvm::FPMathOperator>(&i);
+  return fp && (fp->hasAllowReassoc() || fp->hasAllowContract());
+}
+
+// Puts each float in `v` through `llvm.arithmetic.fence` right after
+// `at`, for every use of it but the fence's own. An aggregate, such as a
+// record returned by value, has each float that is read out of it fenced.
+static void fenceFloats(llvm::Value *v, llvm::Instruction *at,
+                        llvm::DebugLoc loc) {
+  if (v->use_empty())
+    return;
+  llvm::Type *t = v->getType();
+  if (t->isAggregateType()) {
+    llvm::SmallVector<llvm::ExtractValueInst *> reads;
+    for (llvm::User *u : v->users())
+      if (auto *x = llvm::dyn_cast<llvm::ExtractValueInst>(u))
+        reads.push_back(x);
+    for (llvm::ExtractValueInst *x : reads)
+      fenceFloats(x, x, x->getDebugLoc());
+    return;
+  }
+  if (!t->isFPOrFPVectorTy())
+    return;
+  llvm::IRBuilder<> b(at->getNextNode());
+  b.SetCurrentDebugLocation(loc);
+  llvm::Value *fence =
+      b.CreateUnaryIntrinsic(llvm::Intrinsic::arithmetic_fence, v);
+  v->replaceUsesWithIf(fence,
+                       [&](llvm::Use &u) { return u.getUser() != fence; });
+}
+
+// Keeps an `@fp` licence inside the function that has it (#627). The
+// verifier bounds a licensed operation's error from its operands as
+// values: a call's result or a parameter is a leaf, a float already
+// rounded. Once LLVM inlines a call, that leaf may be the callee's own
+// licensed operation, which LLVM would then fuse or reassociate with the
+// caller's, as in `q = prod a b; r = q + c` becoming `fma(a, b, c)` while
+// `q` is rounded apart. The proofs hold only for the code they saw, so
+// every float crossing a call into or out of a licensed function goes
+// through an arithmetic fence, which LLVM never optimises across:
+// - in a licensed function, each parameter and each call's result;
+// - so in any function, nothing from a licensed callee meets a licensed
+//   operation of its caller, and nothing from the caller meets the
+//   callee's, however deep the inlining.
+// A strict operation never fuses or reassociates, so a function with no
+// licensed operation needs no fence, and an unlicensed program has none.
+static void fenceLicensedCalls(llvm::Module &m) {
+  for (llvm::Function &f : m) {
+    if (f.isDeclaration() ||
+        llvm::none_of(llvm::instructions(f), licensedFloatOp))
+      continue;
+    llvm::SmallVector<llvm::CallInst *> calls;
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&i))
+        if (!call->getCalledFunction() ||
+            !call->getCalledFunction()->isIntrinsic())
+          calls.push_back(call);
+    for (llvm::CallInst *call : calls)
+      fenceFloats(call, call, call->getDebugLoc());
+    llvm::Instruction *entry = &*f.getEntryBlock().getFirstInsertionPt();
+    for (llvm::Argument &arg : f.args()) {
+      if (arg.getType()->isAggregateType()) {
+        fenceFloats(&arg, entry, entry->getDebugLoc());
+        continue;
+      }
+      if (!arg.getType()->isFPOrFPVectorTy() || arg.use_empty())
+        continue;
+      llvm::IRBuilder<> b(entry);
+      b.SetCurrentDebugLocation(entry->getDebugLoc());
+      llvm::Value *fence =
+          b.CreateUnaryIntrinsic(llvm::Intrinsic::arithmetic_fence, &arg);
+      arg.replaceUsesWithIf(fence,
+                            [&](llvm::Use &u) { return u.getUser() != fence; });
+    }
+  }
+}
+
 // LLVM's per-module pipeline at `optLevel`, with every loop and SLP
 // transform on. `inlineThreshold`, when positive, replaces the level's
 // inlining threshold.
@@ -5522,6 +5837,7 @@ std::unique_ptr<llvm::Module> translate(mlir::ModuleOp module,
   lowerOrdered(*m);
   markEffects(*m);
   finishDebugInfo(*m, tm->getTargetTriple(), facts);
+  fenceLicensedCalls(*m);
   if (optimise) {
     runPipeline(*m, tm.get(), options.optLevel, /*inlineThreshold=*/0);
     if (!checkTso(*m, tagged, error))

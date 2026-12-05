@@ -1,0 +1,25 @@
+(* A generic that calls another generic at a concrete type, `first ys`
+   with `ys : [u32]`, as well as at its own type parameter. The instance
+   `first<u32>` is an ordinary instance, not part of `both`'s proof over
+   sorts: the proof's copy used to take its name, so `both<u32>` called a
+   function that was never code (#815).
+// RUN: piac --verify %s | FileCheck %s
+// RUN: piac --emit=llvm %s | FileCheck --check-prefix=IR %s
+*)
+let first (t : type) (xs : [t]) : t
+  requires len xs > 0
+= xs.[0]
+
+let both (k : type) (xs : [k]) (ys : [u32]) : u32
+  requires len xs > 0 && len ys > 0
+= let a = first xs in
+  first ys
+
+let main () : i32 =
+  let xs : [u32; 2] = [3; 4] in
+  if both xs xs = 3 then 0 else 1
+
+(*
+// CHECK: 0 failed
+// IR: define {{.*}}@main
+*)

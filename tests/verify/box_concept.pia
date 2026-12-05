@@ -157,5 +157,5 @@ let refill (b : inout mutable box Shape) (x : box Shape) : unit
 // CHECK: box_concept.pia:123:24: proved: the precondition of 'area(box_Shape)#2' holds [smt]
 // CHECK: box_concept.pia:127:3: failed: the precondition of 'area(box_Shape)' holds
 // CHECK: 'twice<box_Shape>' is an instance of the generic proof of 'twice' [generic]
-// CHECK: 100 proved, 2 failed, 0 skipped
+// CHECK: 96 proved, 2 failed, 0 skipped
 *)
