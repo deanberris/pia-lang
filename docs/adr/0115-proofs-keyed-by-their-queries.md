@@ -2,7 +2,7 @@
 
 Date: 2026-12-04
 
-Status: Proposed
+Status: Accepted
 
 Amends [ADR 0032](0032-parallel-sliced-cached-proving.md) (parallel, sliced, cached proving) and [ADR 0017](0017-bazel-build.md) (the Bazel build). Issue #868.
 
